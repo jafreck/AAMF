@@ -2,7 +2,5 @@
 /source/
 /target/
 /state/
-/oracle/baseline.tar
-/oracle/fixtures/tls/
 
 __pycache__/

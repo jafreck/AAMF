@@ -72,6 +72,8 @@ jobs:
           else
             npm run test:all -- --reporter=default --reporter=json --outputFile.json=results.json
           fi
+      - name: Run Celeborn oracle tests
+        run: npm run test:celeborn
       - name: Retain evidence
         if: always()
         uses: actions/upload-artifact@v7

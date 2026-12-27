@@ -1,496 +1,320 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { connect as netConnect, createServer as netCreateServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { beforeAll, expect, it, onTestFinished } from 'vitest';
+import { join, resolve } from 'node:path';
+import { describe, expect, it, onTestFinished } from 'vitest';
 import { parseConfig } from '../../../../src/config.ts';
 import { runInSandbox } from '../../../../src/verification/sandbox.ts';
+import { createFdBridge } from '../fd-bridge.mjs';
+import { startMockS3 } from '../mock-s3.mjs';
+import { lz4DecompressRawBlock } from '../protocol.mjs';
 
-async function oracleSandboxFixture(oracle: {
-  command: string;
-  assetsPath: string;
-  loopbackListeners: { name: string; host: '127.0.0.1' }[];
-}) {
-  const root = await mkdtemp(join(tmpdir(), 'aamf-celeborn-oracle-'));
-  onTestFinished(() => rm(root, { recursive: true, force: true }));
-  const cwd = join(root, 'target');
-  const sourceRoot = join(root, 'source');
-  await mkdir(cwd, { recursive: true });
-  await mkdir(sourceRoot, { recursive: true });
-  const spec = parseConfig({
-    name: 'celeborn-oracle-test',
-    stateDir: join(root, 'state'),
-    source: { path: sourceRoot, languages: ['scala'] },
-    target: { path: cwd, language: 'rust', oracle },
-    checks: { offline: true },
-  }, root);
-  async function put(relPath: string, content: string) {
-    const dest = join(cwd, relPath);
-    await mkdir(dirname(dest), { recursive: true });
-    await writeFile(dest, content, 'utf8');
-  }
-  return { spec, put, env: { cwd, sourceRoot, signal: new AbortController().signal } };
-}
+const celebornRoot = resolve('examples/celeborn-worker');
+const oracleScript = join(celebornRoot, 'oracle', 'oracle.mjs');
+const listenerHost = join(celebornRoot, 'oracle', 'test', 'listener-host.mjs');
+const referenceWorker = join(celebornRoot, 'oracle', 'test', 'reference-worker.mjs');
 
-const celeborn = resolve('examples/celeborn-worker');
-const celebornOracle = join(celeborn, 'oracle', 'oracle.mjs');
-const baselineBundle = join(celeborn, 'oracle', 'baseline.tar');
-
-beforeAll(() => {
-  if (!existsSync(baselineBundle)) {
-    throw new Error(`Missing Celeborn oracle baseline bundle at ${baselineBundle}`);
-  }
-});
-
-function celebornCommand(args: string[], env: NodeJS.ProcessEnv = {}, input?: string, cwd?: string) {
-  return spawnSync(process.execPath, args, {
-    encoding: 'utf8', env: { ...process.env, ...env }, input, cwd,
+function runOracle(args: string[], env: NodeJS.ProcessEnv = {}) {
+  return spawnSync(process.execPath, [listenerHost, oracleScript, ...args], {
+    encoding: 'utf8',
+    env: { ...process.env, ...env },
   });
 }
 
-async function writeCargoWorkspace(target: string) {
-  await mkdir(join(target, 'crates', 'worker', 'src'), { recursive: true });
-  await writeFile(join(target, 'Cargo.toml'), '[workspace]\nmembers = ["crates/worker"]\nresolver = "2"\n');
-  await writeFile(join(target, 'Cargo.lock'),
-    'version = 4\n\n[[package]]\nname = "worker"\nversion = "0.1.0"\n');
-  await writeFile(join(target, 'crates', 'worker', 'Cargo.toml'),
-    '[package]\nname = "worker"\nversion = "0.1.0"\nedition = "2021"\n');
-}
-
-it('replays the frozen Celeborn JVM control, rejects a mutated response, and refuses unknown units', async () => {
-  const root = await mkdtemp(resolve('.celeborn-oracle-'));
+async function createWorkerTarget() {
+  const root = await mkdtemp(join(tmpdir(), 'aamf-celeborn-target-'));
   onTestFinished(() => rm(root, { recursive: true, force: true }));
-  const baseline = join(root, 'baseline');
   const target = join(root, 'target');
-  await writeCargoWorkspace(target);
-  const cargoTarget = join(root, 'cargo-target');
-  await mkdir(join(cargoTarget, 'debug'), { recursive: true });
-  await copyFile(join(celeborn, 'oracle', 'test', 'fixture-worker.py'), join(cargoTarget, 'debug', 'celeborn-worker'));
-  await chmod(join(cargoTarget, 'debug', 'celeborn-worker'), 0o755);
-  const listenerHost = join(celeborn, 'oracle', 'test', 'listener-host.mjs');
-  const cargoEnv = { CARGO_TARGET_DIR: cargoTarget };
-
-  const captured = celebornCommand([celebornOracle, 'capture', '--bundle', baselineBundle, '--baseline', baseline]);
-  expect(captured.status, captured.stderr).toBe(0);
-
-  const fixtureCase = 'worker-reduce-push-commit-fetch';
-  const clean = celebornCommand([listenerHost, celebornOracle, 'differential', '--case', fixtureCase,
-    '--target', target, '--baseline', baseline], {
-    ...cargoEnv, CELEBORN_FIXTURE_BASELINE: baseline, CELEBORN_FIXTURE_CASE: fixtureCase,
-  });
-  expect(clean.status, clean.stderr).toBe(0);
-  expect(clean.stdout).toContain(fixtureCase);
-  expect(clean.stdout).toContain('17 transcript events matched');
-  expect(clean.stdout).not.toContain('AAMF_ORACLE_FINDINGS_V1');
-
-  const mutated = celebornCommand([listenerHost, celebornOracle, 'differential', '--case', fixtureCase,
-    '--target', target, '--baseline', baseline], {
-    ...cargoEnv, CELEBORN_FIXTURE_BASELINE: baseline, CELEBORN_FIXTURE_CASE: fixtureCase, CELEBORN_FIXTURE_MUTATION: '1',
-  });
-  expect(mutated.status).toBe(1);
-  expect(mutated.stderr).toContain('response mismatch at event 15');
-  const markers = mutated.stdout.split('\n').filter(line => line.startsWith('AAMF_ORACLE_FINDINGS_V1 '));
-  expect(markers).toHaveLength(1);
-  const { findings } = JSON.parse(markers[0].slice('AAMF_ORACLE_FINDINGS_V1 '.length));
-  expect(findings).toHaveLength(1);
-  const [finding] = findings;
-  expect(finding.id).toBe('oracle-mismatch.worker-reduce-push-commit-fetch.transcript');
-  expect(finding.severity).toBe('major');
-  expect(finding.category).toBe('behavior');
-  expect(finding.message).toContain('response mismatch at event 15');
-  expect(finding.repairPaths).toEqual(['Cargo.toml', 'Cargo.lock', 'crates/worker', 'crates/worker/Cargo.toml']);
-  for (const repairPath of finding.repairPaths) {
-    expect(repairPath).not.toBe('.');
-    expect(existsSync(join(target, repairPath))).toBe(true);
-  }
-
-  const missing = celebornCommand([listenerHost, celebornOracle, 'differential', '--target', join(root, 'missing'), '--baseline', baseline], {
-    CELEBORN_FIXTURE_BASELINE: baseline, CARGO_TARGET_DIR: join(root, 'missing-target'),
-  });
-  expect(missing.status).toBe(2);
-  expect(missing.stdout).not.toContain('AAMF_ORACLE_FINDINGS_V1');
-
-  const unknown = celebornCommand([listenerHost, celebornOracle, 'unit', '--unit', 'not-a-defined-unit', '--package', 'x',
-    '--unit-path', 'x', '--target', target, '--baseline', baseline], {
-    CELEBORN_FIXTURE_BASELINE: baseline, CELEBORN_FIXTURE_CASE: fixtureCase,
-  });
-  expect(unknown.status).toBe(2);
-  expect(unknown.stderr).toContain('Unknown oracle unit');
-
-  const unit = celebornCommand([listenerHost, celebornOracle, 'unit', '--unit', 'worker-push', '--package', 'worker-push',
-    '--unit-path', 'crates/worker-push', '--target', target, '--baseline', baseline], {
-    ...cargoEnv, CELEBORN_FIXTURE_BASELINE: baseline, CELEBORN_FIXTURE_CASE: fixtureCase,
-  });
-  expect(unit.status, unit.stderr).toBe(0);
-  expect(unit.stdout).toContain('10 transcript events matched');
-});
-
-it('replays the compression cases from the frozen JVM baseline', async () => {
-  const root = await mkdtemp(resolve('.celeborn-cases-'));
-  onTestFinished(() => rm(root, { recursive: true, force: true }));
-  const baseline = join(root, 'baseline');
-  const target = join(root, 'target');
-  await writeCargoWorkspace(target);
-  await mkdir(join(target, 'target', 'debug'), { recursive: true });
-  await copyFile(join(celeborn, 'oracle', 'test', 'fixture-worker.py'), join(target, 'target', 'debug', 'celeborn-worker'));
-  await chmod(join(target, 'target', 'debug', 'celeborn-worker'), 0o755);
-  const listenerHost = join(celeborn, 'oracle', 'test', 'listener-host.mjs');
-  const captured = celebornCommand([celebornOracle, 'capture', '--bundle', baselineBundle, '--baseline', baseline]);
-  expect(captured.status, captured.stderr).toBe(0);
-  for (const caseId of ['worker-reduce-push-commit-fetch-lz4', 'worker-reduce-push-commit-fetch-zstd']) {
-    const added = celebornCommand([listenerHost, celebornOracle, 'differential', '--case', caseId,
-      '--target', target, '--baseline', baseline], {
-      CELEBORN_FIXTURE_BASELINE: baseline, CELEBORN_FIXTURE_CASE: caseId,
-    });
-    expect(added.status, added.stderr).toBe(0);
-  }
-});
-
-it('replays the sorting and credit-stream cases from the frozen JVM baseline', async () => {
-  const root = await mkdtemp(resolve('.celeborn-cases-'));
-  onTestFinished(() => rm(root, { recursive: true, force: true }));
-  const baseline = join(root, 'baseline');
-  const target = join(root, 'target');
-  await writeCargoWorkspace(target);
-  await mkdir(join(target, 'target', 'debug'), { recursive: true });
-  await copyFile(join(celeborn, 'oracle', 'test', 'fixture-worker.py'), join(target, 'target', 'debug', 'celeborn-worker'));
-  await chmod(join(target, 'target', 'debug', 'celeborn-worker'), 0o755);
-  const listenerHost = join(celeborn, 'oracle', 'test', 'listener-host.mjs');
-  const captured = celebornCommand([celebornOracle, 'capture', '--bundle', baselineBundle, '--baseline', baseline]);
-  expect(captured.status, captured.stderr).toBe(0);
-  for (const caseId of ['worker-reduce-sort-range-fetch', 'worker-map-credit-stream-fetch']) {
-    const added = celebornCommand([listenerHost, celebornOracle, 'differential', '--case', caseId,
-      '--target', target, '--baseline', baseline], {
-      CELEBORN_FIXTURE_BASELINE: baseline, CELEBORN_FIXTURE_CASE: caseId,
-    });
-    expect(added.status, added.stderr).toBe(0);
-  }
-  const creditMutation = celebornCommand([listenerHost, celebornOracle, 'differential',
-    '--case', 'worker-map-credit-stream-fetch', '--target', target, '--baseline', baseline], {
-    CELEBORN_FIXTURE_BASELINE: baseline,
-    CELEBORN_FIXTURE_CASE: 'worker-map-credit-stream-fetch',
-    CELEBORN_FIXTURE_MUTATION: '1',
-  });
-  expect(creditMutation.status).toBe(1);
-});
-
-async function captureCelebornShapeFixture() {
-  const root = await mkdtemp(resolve('.celeborn-shape-'));
-  onTestFinished(() => rm(root, { recursive: true, force: true }));
-  const baseline = join(root, 'baseline');
-  const target = join(root, 'target');
-  await writeCargoWorkspace(target);
-  await mkdir(join(target, 'target', 'debug'), { recursive: true });
-  await copyFile(join(celeborn, 'oracle', 'test', 'fixture-worker.py'), join(target, 'target', 'debug', 'celeborn-worker'));
-  await chmod(join(target, 'target', 'debug', 'celeborn-worker'), 0o755);
-  const captured = celebornCommand([celebornOracle, 'capture', '--bundle', baselineBundle, '--baseline', baseline]);
-  expect(captured.status, captured.stderr).toBe(0);
-  return { root, baseline, target, listenerHost: join(celeborn, 'oracle', 'test', 'listener-host.mjs') };
+  const binDir = join(target, 'target', 'debug');
+  await mkdir(binDir, { recursive: true });
+  const wrapper = join(binDir, 'celeborn-worker');
+  await writeFile(
+    wrapper,
+    `#!/bin/sh\nexec "${process.execPath}" "${referenceWorker}" "$@"\n`,
+    'utf8',
+  );
+  await chmod(wrapper, 0o755);
+  return { root, target, wrapper };
 }
 
-type CelebornShapeFixture = Awaited<ReturnType<typeof captureCelebornShapeFixture>>;
+const MUTATION_CASES: ReadonlyArray<readonly [string, string, string]> = [
+  ['reduce-push-commit-fetch-none', 'corrupt-fetch', 'first diff at byte 0'],
+  ['settings-validation', 'accept-unknown-conf', 'unknown celeborn.worker.*'],
+  ['reduce-sort-subrange-fetch', 'bad-sort', 'Sub-range [1,2)'],
+  ['map-partition-credit-flow', 'bad-map-filter', 'leaked subpartition 0 payload'],
+  ['replication-two-workers', 'drop-replica', 'worker2 replica'],
+  ['crash-recovery-durability', 'drop-recovery', 'recovery metadata'],
+  ['tls-pkcs12-transport', 'skip-mtls', 'untrusted client certificate'],
+  ['sasl-digest-md5-enforcement', 'accept-unauth-sasl', 'Unauthenticated PushData'],
+  ['rest-v1-legacy-and-metrics', 'bad-rest', '/api/v1/workers rpcPort mismatch'],
+  ['rest-v1-legacy-and-metrics', 'bad-metrics', 'metrics_WriteDataSuccessCount_Count'],
+  ['remote-storage-s3-multipart', 'skip-s3', 'Expected S3 objects uploaded'],
+  ['ha-master-failover-and-expiry', 'skip-expired-cleanup', 'expired shuffle'],
+  ['listener-handoff-and-malformed-input', 'bad-register-port', 'PbRegisterWorker'],
+];
 
-function replayShapeFixture(context: CelebornShapeFixture, caseId: string, mutation = '') {
-  return celebornCommand([context.listenerHost, celebornOracle, 'differential', '--case', caseId,
-    '--target', context.target, '--baseline', context.baseline], {
-    CELEBORN_FIXTURE_BASELINE: context.baseline,
-    CELEBORN_FIXTURE_CASE: caseId,
-    ...(mutation ? { CELEBORN_FIXTURE_MUTATION: mutation } : {}),
+describe('protocol-native Celeborn 0.7.0 oracle', () => {
+  it('parses examples/celeborn-worker/migration.config.json cleanly', async () => {
+    const raw = JSON.parse(await readFile(join(celebornRoot, 'migration.config.json'), 'utf8')) as unknown;
+    const spec = parseConfig(raw, celebornRoot);
+    expect(spec.name).toBe('celeborn-worker-rs');
+    expect(spec.target.oracle?.differentialCommand).toBeUndefined();
+    expect(spec.target.oracle?.loopbackListeners?.length).toBeGreaterThanOrEqual(21);
   });
-}
 
-it('replays Worker REST exchanges and rejects a one-byte response mutation', async () => {
-  const context = await captureCelebornShapeFixture();
-  const clean = replayShapeFixture(context, 'worker-rest-endpoints');
-  expect(clean.status, clean.stderr).toBe(0);
-  expect(clean.stdout).toContain('5 HTTP exchanges matched');
-  const mutated = replayShapeFixture(context, 'worker-rest-endpoints', 'http');
-  expect(mutated.status).toBe(1);
-  expect(mutated.stderr).toContain('HTTP GET /ping body differs from the JVM control');
-  const unit = celebornCommand([context.listenerHost, celebornOracle, 'unit', '--unit', 'worker-rest',
-    '--package', 'worker', '--unit-path', 'crates/worker', '--target', context.target, '--baseline', context.baseline], {
-    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-rest-endpoints',
+  it('passes all 16 behavioral parity scenarios in a single non-fail-fast verify run', async () => {
+    const { target } = await createWorkerTarget();
+    const res = runOracle(['verify', '--target', target]);
+    expect(res.status, `${res.stdout}\n${res.stderr}`).toBe(0);
+    expect(res.stdout).toContain('16 passed, 0 failed');
+    for (const id of [
+      'listener-handoff-and-malformed-input',
+      'settings-validation',
+      'reduce-push-commit-fetch-none',
+      'reduce-compression-lz4-zstd',
+      'reduce-sort-subrange-fetch',
+      'reduce-split-revive-lifecycle',
+      'map-partition-credit-flow',
+      'memory-hdd-ssd-tiering',
+      'replication-two-workers',
+      'crash-recovery-durability',
+      'ha-master-failover-and-expiry',
+      'graceful-drain-active-slot',
+      'tls-pkcs12-transport',
+      'sasl-digest-md5-enforcement',
+      'rest-v1-legacy-and-metrics',
+      'remote-storage-s3-multipart',
+    ]) {
+      expect(res.stdout).toContain(`PASS [${id}]`);
+    }
   });
-  expect(unit.status, unit.stderr).toBe(0);
-  expect(unit.stdout).toContain('5 HTTP exchanges matched');
-});
 
-it('replays selected Worker metrics and rejects a one-byte metric value mutation', async () => {
-  const context = await captureCelebornShapeFixture();
-  const clean = replayShapeFixture(context, 'worker-metrics');
-  expect(clean.status, clean.stderr).toBe(0);
-  expect(clean.stdout).toContain('19 metric samples matched');
-  const mutated = replayShapeFixture(context, 'worker-metrics', 'metrics');
-  expect(mutated.status).toBe(1);
-  expect(mutated.stderr).toContain('expected 3');
-  const unit = celebornCommand([context.listenerHost, celebornOracle, 'unit', '--unit', 'worker-metrics',
-    '--package', 'worker', '--unit-path', 'crates/worker', '--target', context.target, '--baseline', context.baseline], {
-    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-metrics',
-  });
-  expect(unit.status, unit.stderr).toBe(0);
-  expect(unit.stdout).toContain('19 metric samples matched');
-});
+  it.each(MUTATION_CASES)(
+    'catches mutation %s (%s) with decoded diagnostic',
+    async (caseId, mutation, expectedDiagnostic) => {
+      const { target } = await createWorkerTarget();
+      const res = runOracle(['verify', '--target', target, '--case', caseId, '--timeout', '8000'], {
+        CELEBORN_ORACLE_MUTATION: mutation,
+      });
+      expect(res.status, `${res.stdout}\n${res.stderr}`).toBe(1);
+      expect(res.stderr).toContain(expectedDiagnostic);
+    },
+  );
 
-it('replays memory-HDD eviction evidence and rejects HTTP and metric mutations', async () => {
-  const context = await captureCelebornShapeFixture();
-  const clean = replayShapeFixture(context, 'worker-memory-hdd-tiering');
-  expect(clean.status, clean.stderr).toBe(0);
-  expect(clean.stdout).toContain('5 HTTP exchanges matched');
-  expect(clean.stdout).toContain('19 metric samples matched');
-  expect(replayShapeFixture(context, 'worker-memory-hdd-tiering', 'http').status).toBe(1);
-  expect(replayShapeFixture(context, 'worker-memory-hdd-tiering', 'metrics').status).toBe(1);
-});
-
-it('fails closed for missing shape fixtures and explicitly unimplemented categories', async () => {
-  const context = await captureCelebornShapeFixture();
-  const missing = celebornCommand([context.listenerHost, celebornOracle, 'differential', '--case', 'worker-rest-endpoints',
-    '--target', join(context.root, 'missing'), '--baseline', context.baseline], {
-    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-rest-endpoints',
-  });
-  expect(missing.status).toBe(2);
-  const unknown = celebornCommand([context.listenerHost, celebornOracle, 'unit', '--unit', 'not-a-defined-unit',
-    '--package', 'x', '--unit-path', 'x', '--target', context.target, '--baseline', context.baseline], {
-    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-rest-endpoints',
-  });
-  expect(unknown.status).toBe(2);
-  expect(unknown.stderr).toContain('Unknown oracle unit');
-  for (const category of ['worker-remote-storage']) {
-    const unimplementedUnit = celebornCommand([context.listenerHost, celebornOracle, 'unit', '--unit', category,
-      '--package', 'x', '--unit-path', 'x', '--target', context.target, '--baseline', context.baseline], {
-      CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-rest-endpoints',
+  it('reports multiple scenario failures in one run instead of failing fast on the first mismatch', async () => {
+    const { target } = await createWorkerTarget();
+    const res = runOracle(['verify', '--target', target], {
+      CELEBORN_ORACLE_MUTATION: 'corrupt-fetch',
     });
-    expect(unimplementedUnit.status).toBe(2);
-    expect(unimplementedUnit.stderr).toContain('explicitly unimplemented');
-    const unimplementedCase = celebornCommand([context.listenerHost, celebornOracle, 'differential',
-      '--case', category, '--target', context.target, '--baseline', context.baseline], {
-      CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-rest-endpoints',
+    expect(res.status).toBe(1);
+    expect(res.stdout).toContain('PASS [listener-handoff-and-malformed-input]');
+    expect(res.stderr).toContain('FAIL [reduce-push-commit-fetch-none]');
+    expect(res.stderr).toContain('FAIL [reduce-sort-subrange-fetch]');
+    expect(res.stderr).toContain('FAIL [replication-two-workers]');
+  });
+
+  it('exits 2 for missing executables or unknown cases', async () => {
+    const { root, target } = await createWorkerTarget();
+    const missing = runOracle(['verify', '--target', join(root, 'missing-target')]);
+    expect(missing.status).toBe(2);
+    expect(missing.stderr).toContain('Missing Celeborn Worker executable');
+
+    const unknown = runOracle(['verify', '--target', target, '--case', 'does-not-exist']);
+    expect(unknown.status).toBe(2);
+    expect(unknown.stderr).toContain('Unknown oracle case');
+  });
+
+  it('validates CompleteMultipartUpload parts and supports ListObjectsV2 and batch DeleteObjects in mock-s3', async () => {
+    const s3 = await startMockS3({});
+    onTestFinished(() => s3.close());
+    const base = `http://127.0.0.1:${s3.port}`;
+
+    const init = await fetch(`${base}/bucket/prefix/obj-a?uploads`, { method: 'POST' });
+    expect(init.status).toBe(200);
+    const uploadId = /<UploadId>([^<]+)<\/UploadId>/.exec(await init.text())?.[1];
+    expect(uploadId).toBeTruthy();
+
+    const p1 = await fetch(`${base}/bucket/prefix/obj-a?partNumber=1&uploadId=${uploadId}`, {
+      method: 'PUT',
+      body: 'hello-',
     });
-    expect(unimplementedCase.status).toBe(2);
-    expect(unimplementedCase.stderr).toContain('explicitly unimplemented');
-  }
-});
+    const etag1 = p1.headers.get('etag');
+    const p2 = await fetch(`${base}/bucket/prefix/obj-a?partNumber=2&uploadId=${uploadId}`, {
+      method: 'PUT',
+      body: 'world',
+    });
+    const etag2 = p2.headers.get('etag');
 
-it('replays the REST case under confined offline verification with inherited loopback listeners', async () => {
-  const context = await captureCelebornShapeFixture();
-  const assets = join(celeborn, 'oracle');
-  const command = 'node "$AAMF_ORACLE_ASSETS/oracle.mjs" differential --case worker-rest-endpoints --target "$AAMF_TARGET_PATH" --bundle "$AAMF_ORACLE_ASSETS/baseline.tar"';
-  const { spec, put, env } = await oracleSandboxFixture({
-    command,
-    assetsPath: assets,
-    loopbackListeners: [
-      { name: 'master-rpc', host: '127.0.0.1' },
-      { name: 'worker-rpc', host: '127.0.0.1' },
-      { name: 'worker-push', host: '127.0.0.1' },
-      { name: 'worker-fetch', host: '127.0.0.1' },
-      { name: 'worker-replicate', host: '127.0.0.1' },
-      { name: 'worker-http', host: '127.0.0.1' },
-    ],
-  });
-  await put('target/debug/celeborn-worker', await readFile(join(assets, 'test', 'fixture-worker.py'), 'utf8'));
-  await chmod(join(env.cwd, 'target', 'debug', 'celeborn-worker'), 0o755);
-  await runInSandbox(spec, env, async job => {
-    const result = await job.exec(command, {
-      CELEBORN_FIXTURE_BASELINE: context.baseline,
-      CELEBORN_FIXTURE_CASE: 'worker-rest-endpoints',
-    }, { oracle: true, readableRoots: [context.baseline] });
-    expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain('5 HTTP exchanges matched');
-  });
-});
+    const emptyComplete = await fetch(`${base}/bucket/prefix/obj-a?uploadId=${uploadId}`, {
+      method: 'POST',
+      body: '<CompleteMultipartUpload></CompleteMultipartUpload>',
+    });
+    expect(emptyComplete.status).toBe(400);
 
-it('replays the dual-worker replication case and rejects a response mutation', async () => {
-  const context = await captureCelebornShapeFixture();
-  const clean = replayShapeFixture(context, 'worker-replication');
-  expect(clean.status, clean.stderr).toBe(0);
-  expect(clean.stdout).toContain('2 worker startup registrations observed');
-  expect(clean.stdout).toContain('29 transcript events matched');
-  expect(clean.stdout).toContain('worker1 storage matched');
-  expect(clean.stdout).toContain('worker2 storage matched');
-  const mutated = replayShapeFixture(context, 'worker-replication', '1');
-  expect(mutated.status).toBe(1);
-  expect(mutated.stderr).toContain('response mismatch');
-  const unit = celebornCommand([context.listenerHost, celebornOracle, 'unit', '--unit', 'worker-replication',
-    '--package', 'worker', '--unit-path', 'crates/worker', '--target', context.target, '--baseline', context.baseline], {
-    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-replication',
-  });
-  expect(unit.status, unit.stderr).toBe(0);
-  expect(unit.stdout).toContain('29 transcript events matched');
-  const missing = celebornCommand([context.listenerHost, celebornOracle, 'differential', '--case', 'worker-replication',
-    '--target', join(context.root, 'missing'), '--baseline', context.baseline], {
-    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-replication',
-  });
-  expect(missing.status).toBe(2);
-  const unknown = celebornCommand([context.listenerHost, celebornOracle, 'unit', '--unit', 'not-a-defined-unit',
-    '--package', 'x', '--unit-path', 'x', '--target', context.target, '--baseline', context.baseline], {
-    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-replication',
-  });
-  expect(unknown.status).toBe(2);
-});
+    const badEtag = await fetch(`${base}/bucket/prefix/obj-a?uploadId=${uploadId}`, {
+      method: 'POST',
+      body: `<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>"deadbeef"</ETag></Part></CompleteMultipartUpload>`,
+    });
+    expect(badEtag.status).toBe(400);
 
-it('replays the graceful drain case and rejects an exit-code mutation', async () => {
-  const context = await captureCelebornShapeFixture();
-  const clean = replayShapeFixture(context, 'worker-drain');
-  expect(clean.status, clean.stderr).toBe(0);
-  expect(clean.stdout).toContain('2 HTTP exchanges matched');
-  expect(clean.stdout).toContain('drain request, shutdown status and exit matched');
-  const mutated = replayShapeFixture(context, 'worker-drain', 'drain');
-  expect(mutated.status).toBe(1);
-  expect(mutated.stderr).toContain('drain exit');
-  const unit = celebornCommand([context.listenerHost, celebornOracle, 'unit', '--unit', 'worker-drain',
-    '--package', 'worker', '--unit-path', 'crates/worker', '--target', context.target, '--baseline', context.baseline], {
-    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-drain',
-  });
-  expect(unit.status, unit.stderr).toBe(0);
-  expect(unit.stdout).toContain('drain request, shutdown status and exit matched');
-  const missing = celebornCommand([context.listenerHost, celebornOracle, 'differential', '--case', 'worker-drain',
-    '--target', join(context.root, 'missing'), '--baseline', context.baseline], {
-    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-drain',
-  });
-  expect(missing.status).toBe(2);
-  const unknown = celebornCommand([context.listenerHost, celebornOracle, 'unit', '--unit', 'not-a-defined-unit',
-    '--package', 'x', '--unit-path', 'x', '--target', context.target, '--baseline', context.baseline], {
-    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-drain',
-  });
-  expect(unknown.status).toBe(2);
-});
+    const validComplete = await fetch(`${base}/bucket/prefix/obj-a?uploadId=${uploadId}`, {
+      method: 'POST',
+      body: `<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>${etag1}</ETag></Part><Part><PartNumber>2</PartNumber><ETag>${etag2}</ETag></Part></CompleteMultipartUpload>`,
+    });
+    expect(validComplete.status).toBe(200);
 
-it('replays the replication case under confined offline verification with inherited loopback listeners', async () => {
-  const context = await captureCelebornShapeFixture();
-  const assets = join(celeborn, 'oracle');
-  const command = 'node "$AAMF_ORACLE_ASSETS/oracle.mjs" differential --case worker-replication --target "$AAMF_TARGET_PATH" --bundle "$AAMF_ORACLE_ASSETS/baseline.tar"';
-  const { spec, put, env } = await oracleSandboxFixture({
-    command,
-    assetsPath: assets,
-    loopbackListeners: [
-      { name: 'master-rpc', host: '127.0.0.1' },
-      { name: 'worker1-rpc', host: '127.0.0.1' },
-      { name: 'worker1-push', host: '127.0.0.1' },
-      { name: 'worker1-fetch', host: '127.0.0.1' },
-      { name: 'worker1-replicate', host: '127.0.0.1' },
-      { name: 'worker1-http', host: '127.0.0.1' },
-      { name: 'worker2-rpc', host: '127.0.0.1' },
-      { name: 'worker2-push', host: '127.0.0.1' },
-      { name: 'worker2-fetch', host: '127.0.0.1' },
-      { name: 'worker2-replicate', host: '127.0.0.1' },
-      { name: 'worker2-http', host: '127.0.0.1' },
-    ],
-  });
-  await put('target/debug/celeborn-worker', await readFile(join(assets, 'test', 'fixture-worker.py'), 'utf8'));
-  await chmod(join(env.cwd, 'target', 'debug', 'celeborn-worker'), 0o755);
-  await runInSandbox(spec, env, async job => {
-    const result = await job.exec(command, {
-      CELEBORN_FIXTURE_BASELINE: context.baseline,
-      CELEBORN_FIXTURE_CASE: 'worker-replication',
-    }, { oracle: true, readableRoots: [context.baseline] });
-    expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain('29 transcript events matched');
-  });
-});
+    await fetch(`${base}/bucket/prefix/obj-b`, { method: 'PUT', body: 'second' });
 
-it('replays the crash-recovery kill/restart case and rejects a response mutation', async () => {
-  const context = await captureCelebornShapeFixture();
-  const clean = replayShapeFixture(context, 'worker-crash-recovery');
-  expect(clean.status, clean.stderr).toBe(0);
-  expect(clean.stdout).toContain('23 transcript events matched');
-  expect(clean.stdout).toContain('SIGKILL sent to worker');
-  expect(clean.stdout).toContain('worker exit matched');
-  expect(clean.stdout).toContain('worker restart registration observed');
-  expect(clean.stdout).toContain('3 HTTP exchanges matched');
-  const mutated = replayShapeFixture(context, 'worker-crash-recovery', '1');
-  expect(mutated.status).toBe(1);
-  const unit = celebornCommand([context.listenerHost, celebornOracle, 'unit', '--unit', 'worker-crash-recovery',
-    '--package', 'worker', '--unit-path', 'crates/worker', '--target', context.target, '--baseline', context.baseline], {
-    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-crash-recovery',
-  });
-  expect(unit.status, unit.stderr).toBe(0);
-  const missing = celebornCommand([context.listenerHost, celebornOracle, 'differential', '--case', 'worker-crash-recovery',
-    '--target', join(context.root, 'missing'), '--baseline', context.baseline], {
-    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-crash-recovery',
-  });
-  expect(missing.status).toBe(2);
-  const unknown = celebornCommand([context.listenerHost, celebornOracle, 'unit', '--unit', 'not-a-defined-unit',
-    '--package', 'x', '--unit-path', 'x', '--target', context.target, '--baseline', context.baseline], {
-    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-crash-recovery',
-  });
-  expect(unknown.status).toBe(2);
-});
+    const listV2 = await fetch(`${base}/bucket?list-type=2&prefix=prefix/&max-keys=1`);
+    expect(listV2.status).toBe(200);
+    const page1 = await listV2.text();
+    expect(page1).toContain('<Key>prefix/obj-a</Key>');
+    expect(page1).toContain('<IsTruncated>true</IsTruncated>');
+    const nextToken = /<NextContinuationToken>([^<]+)<\/NextContinuationToken>/.exec(page1)?.[1];
+    expect(nextToken).toBe('prefix/obj-a');
 
-it('replays the HA master failover case and rejects a response mutation', async () => {
-  const context = await captureCelebornShapeFixture();
-  const clean = replayShapeFixture(context, 'worker-ha');
-  expect(clean.status, clean.stderr).toBe(0);
-  expect(clean.stdout).toContain('16 transcript events matched');
-  expect(clean.stdout).toContain('re-registered on');
-  expect(clean.stdout).toContain('3 HTTP exchanges matched');
-  const mutated = replayShapeFixture(context, 'worker-ha', '1');
-  expect(mutated.status).toBe(1);
-  const unit = celebornCommand([context.listenerHost, celebornOracle, 'unit', '--unit', 'worker-ha-failover',
-    '--package', 'worker', '--unit-path', 'crates/worker', '--target', context.target, '--baseline', context.baseline], {
-    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-ha',
-  });
-  expect(unit.status, unit.stderr).toBe(0);
-  const missing = celebornCommand([context.listenerHost, celebornOracle, 'differential', '--case', 'worker-ha',
-    '--target', join(context.root, 'missing'), '--baseline', context.baseline], {
-    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-ha',
-  });
-  expect(missing.status).toBe(2);
-  const unknown = celebornCommand([context.listenerHost, celebornOracle, 'unit', '--unit', 'not-a-defined-unit',
-    '--package', 'x', '--unit-path', 'x', '--target', context.target, '--baseline', context.baseline], {
-    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-ha',
-  });
-  expect(unknown.status).toBe(2);
-});
+    const listV2Page2 = await fetch(
+      `${base}/bucket?list-type=2&prefix=prefix/&continuation-token=${encodeURIComponent(nextToken ?? '')}`,
+    );
+    const page2 = await listV2Page2.text();
+    expect(page2).toContain('<Key>prefix/obj-b</Key>');
+    expect(page2).toContain('<IsTruncated>false</IsTruncated>');
 
-it('replays the TLS semantic case and rejects a decoded transcript mutation', async () => {
-  const context = await captureCelebornShapeFixture();
-  const clean = replayShapeFixture(context, 'worker-tls-transport');
-  expect(clean.status, clean.stderr).toBe(0);
-  expect(clean.stdout).toContain('decoded records matched');
-  expect(clean.stdout).toContain('TLS identity matched (TLSv1.2)');
-  expect(clean.stdout).toContain('rejected identity matched');
-  const mutated = replayShapeFixture(context, 'worker-tls-transport', '1');
-  expect(mutated.status).toBe(1);
-  const unit = celebornCommand([context.listenerHost, celebornOracle, 'unit', '--unit', 'worker-tls',
-    '--package', 'worker', '--unit-path', 'crates/worker', '--target', context.target, '--baseline', context.baseline], {
-    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-tls-transport',
-  });
-  expect(unit.status, unit.stderr).toBe(0);
-  const missing = celebornCommand([context.listenerHost, celebornOracle, 'differential', '--case', 'worker-tls-transport',
-    '--target', join(context.root, 'missing'), '--baseline', context.baseline], {
-    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-tls-transport',
-  });
-  expect(missing.status).toBe(2);
-  const unknown = celebornCommand([context.listenerHost, celebornOracle, 'unit', '--unit', 'not-a-defined-unit',
-    '--package', 'x', '--unit-path', 'x', '--target', context.target, '--baseline', context.baseline], {
-    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-tls-transport',
-  });
-  expect(unknown.status).toBe(2);
-});
+    const del = await fetch(`${base}/bucket?delete`, {
+      method: 'POST',
+      body: '<Delete><Object><Key>prefix/obj-a</Key></Object><Object><Key>prefix/obj-b</Key></Object></Delete>',
+    });
+    expect(del.status).toBe(200);
+    const delXml = await del.text();
+    expect(delXml).toContain('<Deleted><Key>prefix/obj-a</Key></Deleted>');
+    expect(delXml).toContain('<Deleted><Key>prefix/obj-b</Key></Deleted>');
+    expect(s3.stats().objectKeys).toEqual([]);
 
-it('replays the SASL DIGEST-MD5 identity case and rejects a wrong-secret acceptance mutation', async () => {
-  const context = await captureCelebornShapeFixture();
-  const clean = replayShapeFixture(context, 'worker-sasl-auth');
-  expect(clean.status, clean.stderr).toBe(0);
-  expect(clean.stdout).toContain('SASL identity matched (DIGEST-MD5 on rpc, push, fetch)');
-  expect(clean.stdout).toContain('rejected identity matched');
-  const mutated = replayShapeFixture(context, 'worker-sasl-auth', 'sasl');
-  expect(mutated.status).toBe(1);
-  expect(mutated.stderr).toContain('SASL accepted the wrong secret');
-  const unit = celebornCommand([context.listenerHost, celebornOracle, 'unit', '--unit', 'worker-sasl',
-    '--package', 'worker', '--unit-path', 'crates/worker', '--target', context.target, '--baseline', context.baseline], {
-    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-sasl-auth',
+    const mismatchInit = await fetch(`${base}/bucket/prefix/obj-c?uploads`, { method: 'POST' });
+    const mismatchUploadId = /<UploadId>([^<]+)<\/UploadId>/.exec(await mismatchInit.text())?.[1];
+    expect(mismatchUploadId).toBeTruthy();
+    const wrongKeyPut = await fetch(
+      `${base}/bucket/prefix/other-key?partNumber=1&uploadId=${mismatchUploadId}`,
+      { method: 'PUT', body: 'x' },
+    );
+    expect(wrongKeyPut.status).toBe(404);
+    const wrongKeyList = await fetch(`${base}/bucket/prefix/other-key?uploadId=${mismatchUploadId}`);
+    expect(wrongKeyList.status).toBe(404);
+    const wrongKeyAbort = await fetch(`${base}/bucket/prefix/other-key?uploadId=${mismatchUploadId}`, {
+      method: 'DELETE',
+    });
+    expect(wrongKeyAbort.status).toBe(404);
+
+    const chunkedBody = '5;chunk-signature=0000\r\nhello\r\n0;chunk-signature=0000\r\n\r\n';
+    const chunkedPut = await fetch(`${base}/bucket/prefix/chunked`, {
+      method: 'PUT',
+      headers: { 'x-amz-content-sha256': 'STREAMING-AWS4-HMAC-SHA256-PAYLOAD' },
+      body: chunkedBody,
+    });
+    expect(chunkedPut.status).toBe(200);
+    const chunkedGet = await fetch(`${base}/bucket/prefix/chunked`);
+    expect(await chunkedGet.text()).toBe('hello');
+
+    const badRange = await fetch(`${base}/bucket/prefix/chunked`, {
+      headers: { range: 'bytes=10-20' },
+    });
+    expect(badRange.status).toBe(416);
+    const invertedRange = await fetch(`${base}/bucket/prefix/chunked`, {
+      headers: { range: 'bytes=4-2' },
+    });
+    expect(invertedRange.status).toBe(416);
   });
-  expect(unit.status, unit.stderr).toBe(0);
-  expect(unit.stdout).toContain('SASL identity matched');
-  const missing = celebornCommand([context.listenerHost, celebornOracle, 'differential', '--case', 'worker-sasl-auth',
-    '--target', join(context.root, 'missing'), '--baseline', context.baseline], {
-    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-sasl-auth',
+
+  it('rejects corrupt LZ4 raw blocks cleanly with bounds checks', () => {
+    expect(() => lz4DecompressRawBlock(Buffer.from([0x10, 0x41, 0x00, 0x00]), 5)).toThrow(/offset/i);
+    expect(() => lz4DecompressRawBlock(Buffer.from([0x10, 0x41, 0x05, 0x00]), 5)).toThrow(/offset/i);
+    expect(() => lz4DecompressRawBlock(Buffer.from([0xf0]), 16)).toThrow(/literal/i);
+    expect(() => lz4DecompressRawBlock(Buffer.from([0x50, 0x41, 0x42]), 5)).toThrow(/literal/i);
+    expect(() => lz4DecompressRawBlock(Buffer.from([0x30, 0x41, 0x42, 0x43]), 2)).toThrow(/overflow/i);
   });
-  expect(missing.status).toBe(2);
-  const unknown = celebornCommand([context.listenerHost, celebornOracle, 'unit', '--unit', 'not-a-defined-unit',
-    '--package', 'x', '--unit-path', 'x', '--target', context.target, '--baseline', context.baseline], {
-    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-sasl-auth',
+
+  it('preserves in-flight responses across TCP half-close in fd-bridge', async () => {
+    const listener = netCreateServer();
+    await new Promise<void>((resolveListen, rejectListen) => {
+      listener.once('error', rejectListen);
+      listener.listen(0, '127.0.0.1', () => resolveListen());
+    });
+    const addr = listener.address();
+    if (!addr || typeof addr === 'string') throw new Error('Expected TCP listener address');
+    const fd = Reflect.get(Reflect.get(listener, '_handle') as object, 'fd') as number;
+    const bridge = await createFdBridge([fd]);
+    listener.close();
+    onTestFinished(() => bridge.close());
+
+    bridge.onConnection(0, socket => {
+      const reqChunks: Buffer[] = [];
+      socket.on('data', chunk => reqChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+      socket.on('end', () => {
+        const reqText = Buffer.concat(reqChunks).toString('utf8');
+        socket.end(`echo:${reqText}`);
+      });
+    });
+
+    const response = await new Promise<string>((resolveResp, rejectResp) => {
+      const client = netConnect({ host: '127.0.0.1', port: addr.port });
+      const chunks: Buffer[] = [];
+      client.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+      client.on('end', () => resolveResp(Buffer.concat(chunks).toString('utf8')));
+      client.on('error', rejectResp);
+      client.end('half-close-request');
+    });
+    expect(response).toBe('echo:half-close-request');
   });
-  expect(unknown.status).toBe(2);
+
+  it('runs inside AAMF confined offline sandbox with inherited loopback listeners', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aamf-celeborn-sandbox-'));
+    onTestFinished(() => rm(root, { recursive: true, force: true }));
+    const cwd = join(root, 'target');
+    const sourceRoot = join(root, 'source');
+    await mkdir(join(cwd, 'target', 'debug'), { recursive: true });
+    await mkdir(sourceRoot, { recursive: true });
+    const command =
+      'node "$AAMF_ORACLE_ASSETS/oracle.mjs" verify --target "$AAMF_TARGET_PATH" --case remote-storage-s3-multipart --timeout 10000';
+    const spec = parseConfig(
+      {
+        name: 'celeborn-sandbox-test',
+        stateDir: join(root, 'state'),
+        source: { path: sourceRoot, languages: ['scala'] },
+        target: {
+          path: cwd,
+          language: 'rust',
+          oracle: {
+            command,
+            timeoutMs: 15000,
+            assetsPath: 'oracle',
+            loopbackListeners: [
+              { name: 'master-rpc', host: '127.0.0.1' },
+              { name: 'remote-storage', host: '127.0.0.1' },
+              { name: 'worker-rpc', host: '127.0.0.1' },
+              { name: 'worker-push', host: '127.0.0.1' },
+              { name: 'worker-fetch', host: '127.0.0.1' },
+              { name: 'worker-replicate', host: '127.0.0.1' },
+              { name: 'worker-http', host: '127.0.0.1' },
+            ],
+          },
+        },
+        checks: { offline: true },
+      },
+      celebornRoot,
+    );
+    const workerBin = join(cwd, 'target', 'debug', 'celeborn-worker');
+    await writeFile(
+      workerBin,
+      `#!/bin/sh\nexec "${process.execPath}" "${referenceWorker}" "$@"\n`,
+      'utf8',
+    );
+    await chmod(workerBin, 0o755);
+
+    await runInSandbox(spec, { cwd, sourceRoot, signal: new AbortController().signal }, async job => {
+      const result = await job.exec(command, {}, { oracle: true });
+      expect(result.exitCode, `${result.stdout}\n${result.stderr}`).toBe(0);
+      expect(result.stdout).toContain('PASS [remote-storage-s3-multipart]');
+    });
+  });
 });

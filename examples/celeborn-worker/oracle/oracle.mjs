@@ -1,1896 +1,543 @@
 #!/usr/bin/env node
-import { createHash } from 'node:crypto';
-import { constants, existsSync } from 'node:fs';
-import { access, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { connect } from 'node:net';
-import { connect as tlsConnect } from 'node:tls';
-import { request as httpRequest } from 'node:http';
+import { constants } from 'node:fs';
+import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { join, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
-import { fileURLToPath } from 'node:url';
-import {
-  frameOf, parseRpcRequest, rebuildRpcRequest, parseRpcBody, rebuildRpcBodyFrame,
-  isDirectTransportBody, rewriteContentForCandidate, rewriteStreamIdContent,
-  rewriteResponseForComparison, streamHandlerFromFrame, writeVarint, frame,
-  rebuildTransportMessage, sha256, canonicalRestBody, metricIdentity, selectPrometheusSamples,
-} from './lib.mjs';
+import { MismatchError, SetupError, commitFiles, openConnection, openStream, pushData, reserveSlots, fetchChunk } from './client.mjs';
+import { startMockMasters } from './mock-master.mjs';
+import { startMockS3 } from './mock-s3.mjs';
+import { STATUS_CODE, buildBatch, deterministicPayload } from './protocol.mjs';
+import { SCENARIOS, SCENARIO_IDS } from './scenarios.mjs';
 
-const here = dirname(fileURLToPath(import.meta.url));
-const WORKER_ROLES = ['rpc', 'push', 'fetch', 'replicate', 'http'];
+const PINNED_COMMIT = '90d79ff96ed26d3ce9ccac0b0d4f653601d73c23';
 
-class Mismatch extends Error { exitCode = 1; }
-class SetupError extends Error { exitCode = 2; }
-
-let activeTarget = null;
-
-const flags = {
-  bundle: { type: 'string' },
-  baseline: { type: 'string' },
+const FLAGS = {
   target: { type: 'string' },
-  unit: { type: 'string' },
-  slice: { type: 'string' },
-  package: { type: 'string' },
-  'unit-path': { type: 'string' },
-  timeout: { type: 'string', default: '30000' },
-  case: { type: 'string' },
+  source: { type: 'string' },
   binary: { type: 'string' },
-  assets: { type: 'string' },
-  help: { type: 'boolean' },
+  case: { type: 'string' },
+  timeout: { type: 'string', default: '30000' },
+  'skip-build': { type: 'boolean', default: false },
+  help: { type: 'boolean', default: false },
 };
 
 function usage() {
   return [
-    'oracle.mjs <capture|differential|unit|slice> [options]',
-    '  capture --bundle <tar> --baseline <dir>',
-    '  differential --target <dir> (--baseline <dir> | --bundle <tar>) [--case <id>]',
-    '  unit --unit <id> --package <name> --unit-path <path> --target <dir> (--baseline <dir> | --bundle <tar>)',
-    '  slice --slice <id> --target <dir> (--baseline <dir> | --bundle <tar>)',
+    'oracle.mjs <verify|certify-jvm|qualify-live|list> [options]',
+    '  verify --target <dir> [--case <id>] [--binary <path>] [--timeout <ms>]',
+    '  certify-jvm --source <celeborn-0.7.0-dir> [--case <id>] [--skip-build] [--timeout <ms>]',
+    '  qualify-live --source <celeborn-0.7.0-dir> --target <rust-dir> [--binary <path>] [--timeout <ms>]',
+    '  list',
   ].join('\n');
 }
 
-function optionString(input, name) {
-  if (!input) throw new SetupError(`Missing required option: ${name}`);
-  return input;
+function requireOption(value, name) {
+  if (!value) throw new SetupError(`Missing required option: --${name}`);
+  return value;
 }
 
-function readInput(args) {
-  return parseArgs({ args, options: flags, allowPositionals: true });
-}
-
-async function fileExists(path) {
-  try { await access(path, constants.F_OK); return true; } catch { return false; }
-}
-
-async function readBaselineJson(baseline, name, label) {
-  let raw;
-  try { raw = await readFile(join(baseline, name), 'utf8'); }
-  catch (error) { throw new SetupError(`Cannot read oracle ${label} file ${name}: ${error.message}`); }
-  try { return JSON.parse(raw); }
-  catch (error) { throw new SetupError(`Invalid oracle ${label} file ${name}: ${error.message}`); }
-}
-
-function isPlainObject(value) {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-function isNonEmptyString(value) {
-  return typeof value === 'string' && value.length > 0;
-}
-
-function validateTopology(caseItem, fail) {
-  const topology = caseItem.topology;
-  if (!isPlainObject(topology)) fail(`Oracle case ${caseItem.id} has no topology`);
-  if (!Array.isArray(topology.masters) || topology.masters.length === 0) {
-    fail(`Oracle case ${caseItem.id} topology has no masters`);
-  }
-  if (!Array.isArray(topology.workers) || topology.workers.length === 0) {
-    fail(`Oracle case ${caseItem.id} topology has no workers`);
-  }
-  const listenerNames = new Set();
-  const registerListener = name => {
-    if (!isNonEmptyString(name)) fail(`Oracle case ${caseItem.id} topology has an invalid listener name`);
-    if (listenerNames.has(name)) fail(`Oracle case ${caseItem.id} duplicate topology listener ${name}`);
-    listenerNames.add(name);
-  };
-  const masterIds = new Set();
-  for (const master of topology.masters) {
-    if (!isPlainObject(master) || !isNonEmptyString(master.id) || masterIds.has(master.id)) {
-      fail(`Oracle case ${caseItem.id} has an invalid master topology entry`);
-    }
-    if (!Array.isArray(master.listeners) || master.listeners.length === 0) {
-      fail(`Oracle case ${caseItem.id} master ${master.id} has no listeners`);
-    }
-    for (const name of master.listeners) registerListener(name);
-    masterIds.add(master.id);
-  }
-  const workerIds = new Set();
-  const storageKeys = new Set();
-  for (const worker of topology.workers) {
-    if (!isPlainObject(worker) || !isNonEmptyString(worker.id) || workerIds.has(worker.id)) {
-      fail(`Oracle case ${caseItem.id} has an invalid worker topology entry`);
-    }
-    if (!isPlainObject(worker.listeners)) fail(`Oracle case ${caseItem.id} worker ${worker.id} has no listeners`);
-    for (const role of WORKER_ROLES) {
-      if (!isNonEmptyString(worker.listeners[role])) {
-        fail(`Oracle case ${caseItem.id} worker ${worker.id} has no ${role} listener`);
-      }
-      registerListener(worker.listeners[role]);
-    }
-    if (worker.listeners.internal !== undefined) registerListener(worker.listeners.internal);
-    for (const key of Object.keys(worker.listeners)) {
-      if (![...WORKER_ROLES, 'internal'].includes(key)) {
-        fail(`Oracle case ${caseItem.id} worker ${worker.id} has an unsupported listener role ${key}`);
-      }
-    }
-    if (!isNonEmptyString(worker.storage) || storageKeys.has(worker.storage)) {
-      fail(`Oracle case ${caseItem.id} worker ${worker.id} has an invalid storage key`);
-    }
-    storageKeys.add(worker.storage);
-    if (worker.properties !== undefined) {
-      if (!isPlainObject(worker.properties)) fail(`Oracle case ${caseItem.id} worker ${worker.id} has invalid properties`);
-      for (const [key, value] of Object.entries(worker.properties)) {
-        if (!isNonEmptyString(key) || typeof value !== 'string') {
-          fail(`Oracle case ${caseItem.id} worker ${worker.id} has an invalid property ${key}`);
-        }
-      }
-    }
-    workerIds.add(worker.id);
-  }
-  return { listenerNames, masterIds, workerIds };
-}
-
-function validateExchanges(id, exchanges, fail) {
-  if (!Array.isArray(exchanges) || exchanges.length === 0) {
-    fail(`Oracle case ${id} has no HTTP exchanges`);
-  }
-  const seen = new Set();
-  for (const exchange of exchanges) {
-    validateExchange(id, exchange, seen, fail);
-  }
-}
-
-function validateExchange(id, exchange, seen, fail) {
-  if (!isPlainObject(exchange) || !isNonEmptyString(exchange.id) || seen.has(exchange.id) ||
-      !['GET', 'POST'].includes(exchange.method) || typeof exchange.path !== 'string' || !exchange.path.startsWith('/') ||
-      !Number.isInteger(exchange.status) || typeof exchange.body !== 'string') {
-    fail(`Invalid HTTP exchange in oracle case ${id}`);
-  }
-  if (exchange.requestBody !== undefined) {
-    if (exchange.method !== 'POST' || typeof exchange.requestBody !== 'string') {
-      fail(`Invalid HTTP request body in oracle case ${id} exchange ${exchange.id}`);
-    }
-  }
-  if (exchange.contentType !== undefined && typeof exchange.contentType !== 'string') {
-    fail(`Invalid HTTP response content type in oracle case ${id} exchange ${exchange.id}`);
-  }
-  seen.add(exchange.id);
-}
-
-function validateMetrics(id, metrics, workerIds, fail) {
-  if (!isPlainObject(metrics) || typeof metrics.path !== 'string' || !metrics.path.startsWith('/') ||
-      !isNonEmptyString(metrics.worker) || !workerIds.has(metrics.worker) ||
-      !Array.isArray(metrics.selected) || metrics.selected.length === 0) {
-    fail(`Invalid metrics observation in oracle case ${id}`);
-  }
-  if (metrics.status !== undefined && !Number.isInteger(metrics.status)) {
-    fail(`Invalid metrics status in oracle case ${id}`);
-  }
-  for (const sample of metrics.selected) {
-    if (!isPlainObject(sample) || typeof sample.name !== 'string' || typeof sample.labels !== 'string' ||
-        typeof sample.value !== 'number' || !Number.isFinite(sample.value)) {
-      fail(`Invalid selected metric in oracle case ${id}`);
-    }
-  }
-}
-
-function validateStoragePhase(id, phase, workerIds, fail) {
-  if (!isNonEmptyString(phase.worker) || !workerIds.has(phase.worker)) {
-    fail(`Oracle case ${id} storage phase ${phase.id} has no valid worker`);
-  }
-  if (!Array.isArray(phase.files)) fail(`Oracle case ${id} storage phase ${phase.id} has no files`);
-  for (const entry of phase.files) {
-    if (!isPlainObject(entry) || typeof entry.path !== 'string' || entry.path.startsWith('/') ||
-        entry.path.split('/').includes('..') || !Number.isInteger(entry.size) || entry.size < 0 ||
-        typeof entry.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(entry.sha256) ||
-        (entry.file !== undefined && (typeof entry.file !== 'string' || entry.file.startsWith('/') ||
-          entry.file.split('/').includes('..')))) {
-      fail(`Invalid storage file entry in oracle case ${id} phase ${phase.id}`);
-    }
-  }
-}
-
-function validatePhase(id, phase, context, phaseIds, fail) {
-  if (!isPlainObject(phase) || !isNonEmptyString(phase.id) || phaseIds.has(phase.id)) {
-    fail(`Oracle case ${id} has an invalid or duplicate phase id`);
-  }
-  if (!['start', 'gate', 'transcript', 'http', 'metrics', 'storage', 'signal', 'restart',
-    'wait-exit', 'drain', 'semantic', 'failover'].includes(phase.kind)) {
-    fail(`Unsupported oracle phase kind in case ${id}: ${phase.kind}`);
-  }
-  const { workerIds, listenerNames, masterIds } = context;
-  const requireWorker = () => {
-    if (!isNonEmptyString(phase.worker) || !workerIds.has(phase.worker)) {
-      fail(`Oracle case ${id} phase ${phase.id} has no valid worker`);
-    }
-  };
-  if (phase.kind === 'start') {
-    if (phase.workers !== undefined) {
-      if (!Array.isArray(phase.workers) || phase.workers.length === 0 ||
-          phase.workers.some(worker => !workerIds.has(worker))) {
-        fail(`Oracle case ${id} start phase ${phase.id} has invalid workers`);
-      }
-    }
-  } else if (phase.kind === 'gate') {
-    if (!Array.isArray(phase.listeners) || phase.listeners.length === 0 ||
-        phase.listeners.some(name => !listenerNames.has(name))) {
-      fail(`Oracle case ${id} gate phase ${phase.id} has invalid listeners`);
-    }
-  } else if (phase.kind === 'transcript') {
-    if (!isNonEmptyString(phase.transcript)) {
-      fail(`Oracle case ${id} transcript phase ${phase.id} has no transcript file`);
-    }
-    if (phase.events !== undefined && (!Number.isInteger(phase.events) || phase.events < 0)) {
-      fail(`Oracle case ${id} transcript phase ${phase.id} has invalid event count`);
-    }
-    if (phase.templates !== undefined && !isNonEmptyString(phase.templates)) {
-      fail(`Oracle case ${id} transcript phase ${phase.id} has invalid templates`);
-    }
-  } else if (phase.kind === 'http') {
-    requireWorker();
-    validateExchanges(id, phase.exchanges, fail);
-  } else if (phase.kind === 'metrics') {
-    validateMetrics(id, phase, workerIds, fail);
-  } else if (phase.kind === 'storage') {
-    validateStoragePhase(id, phase, workerIds, fail);
-  } else if (phase.kind === 'signal') {
-    requireWorker();
-    if (!['SIGKILL', 'SIGTERM'].includes(phase.signal)) {
-      fail(`Oracle case ${id} signal phase ${phase.id} has an unsupported signal`);
-    }
-  } else if (phase.kind === 'restart') {
-    requireWorker();
-  } else if (phase.kind === 'wait-exit') {
-    requireWorker();
-    if (!Object.hasOwn(phase, 'exitCode') && !Object.hasOwn(phase, 'signal')) {
-      fail(`Oracle case ${id} wait-exit phase ${phase.id} expects no exit dimension`);
-    }
-    if (Object.hasOwn(phase, 'exitCode') && phase.exitCode !== null && !Number.isInteger(phase.exitCode)) {
-      fail(`Oracle case ${id} wait-exit phase ${phase.id} has invalid exit code`);
-    }
-    if (Object.hasOwn(phase, 'signal') && phase.signal !== null && !isNonEmptyString(phase.signal)) {
-      fail(`Oracle case ${id} wait-exit phase ${phase.id} has invalid exit signal`);
-    }
-  } else if (phase.kind === 'drain') {
-    requireWorker();
-    validateExchange(id, phase.request, new Set(), fail);
-    validateExchange(id, phase.status, new Set(), fail);
-    if (!isPlainObject(phase.exit) || (!Number.isInteger(phase.exit.exitCode) && phase.exit.exitCode !== null)) {
-      fail(`Oracle case ${id} drain phase ${phase.id} has no exit expectation`);
-    }
-  } else if (phase.kind === 'failover') {
-    requireWorker();
-    if (phase.master !== undefined && (!isNonEmptyString(phase.master) || !masterIds.has(phase.master))) {
-      fail(`Oracle case ${id} failover phase ${phase.id} has an invalid master`);
-    }
-    if (phase.expectRegistration !== undefined &&
-        (!isNonEmptyString(phase.expectRegistration) || !masterIds.has(phase.expectRegistration))) {
-      fail(`Oracle case ${id} failover phase ${phase.id} has an invalid expectRegistration`);
-    }
-  } else if (phase.kind === 'semantic') {
-    if (!isNonEmptyString(phase.driver) || !isNonEmptyString(phase.evidence)) {
-      fail(`Oracle case ${id} semantic phase ${phase.id} has no driver or evidence`);
-    }
-  }
-  phaseIds.add(phase.id);
-}
-
-function validateManifestShape(manifest) {
-  const fail = message => { throw new SetupError(message); };
-  if (!manifest || manifest.version !== 3 || manifest.kind !== 'celeborn-worker-jvm-control') {
-    fail('Invalid oracle manifest');
-  }
-  if (!manifest.reference || manifest.reference.commit !== '90d79ff96ed26d3ce9ccac0b0d4f653601d73c23' ||
-      manifest.reference.version !== '0.7.0' || manifest.reference.project !== 'Apache Celeborn') {
-    fail('Oracle manifest does not pin Apache Celeborn v0.7.0 at the required commit');
-  }
-  if (!isNonEmptyString(manifest.templates) || !isNonEmptyString(manifest.handshake)) {
-    fail('Oracle manifest has no templates or handshake file');
-  }
-  if (!Array.isArray(manifest.cases) || manifest.cases.length === 0) fail('Invalid oracle manifest cases');
-  const ids = new Set();
-  const caseContexts = new Map();
-  for (const item of manifest.cases) {
-    if (!item || !isNonEmptyString(item.id) || ids.has(item.id)) {
-      fail('Invalid or duplicate oracle case id');
-    }
-    if (!['listener-handoff', 'phased', 'semantic'].includes(item.kind)) {
-      fail(`Unsupported oracle case kind: ${item.kind}`);
-    }
-    const topology = validateTopology(item, fail);
-    if (!Array.isArray(item.phases) || item.phases.length === 0) {
-      fail(`Oracle case ${item.id} has no phases`);
-    }
-    const phaseIds = new Set();
-    for (const phase of item.phases) validatePhase(item.id, phase, topology, phaseIds, fail);
-    if (item.kind === 'listener-handoff') {
-      if (!isPlainObject(item.stimulus) || !Number.isInteger(item.stimulus.invalidMessageType) ||
-          !isNonEmptyString(item.expect)) {
-        fail(`Oracle listener-handoff case ${item.id} has no invalid-frame stimulus`);
-      }
-      if (!item.phases.some(phase => phase.kind === 'gate')) {
-        fail(`Oracle listener-handoff case ${item.id} has no gate phase`);
-      }
-    }
-    caseContexts.set(item.id, { topology, phaseIds });
-    ids.add(item.id);
-  }
-  if (!Array.isArray(manifest.coverage) || manifest.coverage.length === 0) {
-    fail('Oracle manifest has no category coverage declaration');
-  }
-  const coverage = new Set();
-  for (const item of manifest.coverage) {
-    if (!item || !isNonEmptyString(item.category) || typeof item.implemented !== 'boolean' ||
-        coverage.has(item.category)) {
-      fail('Invalid or duplicate oracle coverage entry');
-    }
-    coverage.add(item.category);
-    if (item.implemented) {
-      if (!Array.isArray(item.cases) || item.cases.length === 0 ||
-          item.cases.some(id => !ids.has(id))) {
-        fail(`Oracle coverage ${item.category} references a missing case`);
-      }
-      if (!Array.isArray(item.units) || item.units.length === 0 ||
-          item.units.some(id => !isPlainObject(manifest.units) || !Object.hasOwn(manifest.units, id))) {
-        fail(`Oracle coverage ${item.category} references a missing unit`);
-      }
-    } else if (!isNonEmptyString(item.reason) || !isNonEmptyString(item.unit)) {
-      fail(`Unimplemented oracle coverage ${item.category} must name its unit and reason`);
-    }
-  }
-  if (!manifest.units || !isPlainObject(manifest.units) || Object.keys(manifest.units).length === 0) {
-    fail('Oracle manifest has no units');
-  }
-  for (const [unitId, unit] of Object.entries(manifest.units)) {
-    if (!isPlainObject(unit) || !isNonEmptyString(unit.case) || !ids.has(unit.case)) {
-      fail(`Oracle unit ${unitId} references a missing case`);
-    }
-    for (const key of Object.keys(unit)) {
-      if (!['case', 'events', 'through'].includes(key)) {
-        fail(`Oracle unit ${unitId} has an unsupported field ${key}`);
-      }
-    }
-    if (unit.events !== undefined && (!Number.isInteger(unit.events) || unit.events < 0)) {
-      fail(`Oracle unit ${unitId} has an invalid event count`);
-    }
-    if (unit.through !== undefined) {
-      const context = caseContexts.get(unit.case);
-      if (!isNonEmptyString(unit.through) || !context.phaseIds.has(unit.through)) {
-        fail(`Oracle unit ${unitId} has an invalid through phase`);
-      }
-    }
-    const unavailable = manifest.coverage.find(item => !item.implemented && item.unit === unitId);
-    if (unavailable) fail(`Oracle unit ${unitId} is declared unimplemented and cannot also be a unit`);
-  }
-  if (!manifest.files || !isPlainObject(manifest.files) || Object.keys(manifest.files).length === 0) {
-    fail('Oracle manifest has no baseline file hashes');
-  }
-}
-
-async function loadManifest(baseline) {
-  const manifestPath = join(baseline, 'manifest.json');
-  let manifest;
-  try {
-    manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
-  } catch (error) {
-    throw new SetupError(`Cannot read oracle manifest: ${error.message}`);
-  }
-  validateManifestShape(manifest);
-  for (const [name, expected] of Object.entries(manifest.files ?? {})) {
-    if (typeof name !== 'string' || name.startsWith('/') || name.split('/').includes('..')) {
-      throw new SetupError(`Invalid oracle baseline file path: ${name}`);
-    }
-    let data;
-    try { data = await readFile(join(baseline, name)); }
-    catch (error) { throw new SetupError(`Cannot read oracle baseline file ${name}: ${error.message}`); }
-    if (sha256(data) !== expected) throw new SetupError(`Oracle baseline file changed: ${name}`);
-  }
-  for (const name of [manifest.templates, manifest.handshake]) {
-    if (!Object.hasOwn(manifest.files ?? {}, name)) {
-      throw new SetupError(`Oracle manifest file is not hashed: ${name}`);
-    }
-  }
-  for (const item of manifest.cases) {
-    for (const phase of item.phases) {
-      if (phase.kind === 'transcript' && !Object.hasOwn(manifest.files ?? {}, phase.transcript)) {
-        throw new SetupError(`Oracle case ${item.id} references an unhashed transcript: ${phase.transcript}`);
-      }
-      if (phase.kind === 'semantic') {
-        if (!Object.hasOwn(manifest.files ?? {}, phase.evidence)) {
-          throw new SetupError(`Oracle case ${item.id} references unhashed semantic evidence: ${phase.evidence}`);
-        }
-        if (phase.transcript !== undefined && !Object.hasOwn(manifest.files ?? {}, phase.transcript)) {
-          throw new SetupError(`Oracle case ${item.id} references an unhashed semantic transcript: ${phase.transcript}`);
-        }
-      }
-      if (phase.kind === 'storage') {
-        for (const entry of phase.files) {
-          if (entry.file !== undefined && !Object.hasOwn(manifest.files ?? {}, entry.file)) {
-            throw new SetupError(`Oracle case ${item.id} references unhashed storage file: ${entry.file}`);
-          }
-        }
-      }
-    }
-  }
-  const templates = await readBaselineJson(baseline, manifest.templates, 'templates');
-  if (!isPlainObject(templates) || templates.version !== 3 || !isPlainObject(templates.sets) ||
-      Object.keys(templates.sets).length === 0) {
-    throw new SetupError('Invalid oracle templates file');
-  }
-  for (const [setId, set] of Object.entries(templates.sets)) {
-    if (!isNonEmptyString(setId) || !isPlainObject(set)) throw new SetupError('Invalid oracle template set');
-    for (const [masterId, entries] of Object.entries(set)) {
-      if (!isNonEmptyString(masterId) || !isPlainObject(entries)) {
-        throw new SetupError(`Invalid oracle templates for master ${masterId}`);
-      }
-      for (const [key, entry] of Object.entries(entries)) {
-        if (!isNonEmptyString(key)) throw new SetupError(`Invalid oracle template key for master ${masterId}`);
-        let frames;
-        if (typeof entry === 'string') frames = [entry];
-        else if (isPlainObject(entry)) {
-          for (const state of Object.keys(entry)) {
-            if (!['registered', 'unregistered'].includes(state)) {
-              throw new SetupError(`Invalid oracle template state ${state} for ${key}`);
-            }
-          }
-          frames = Object.values(entry);
-        } else throw new SetupError(`Invalid oracle template ${key} for master ${masterId}`);
-        if (frames.length === 0 || frames.some(frame => typeof frame !== 'string' || frame.length === 0)) {
-          throw new SetupError(`Invalid oracle template ${key} for master ${masterId}`);
-        }
-        for (const frame of frames) {
-          let bytes;
-          try { bytes = Buffer.from(frame, 'base64'); } catch { throw new SetupError(`Invalid oracle template bytes ${key}`); }
-          if (bytes.length < 9) throw new SetupError(`Oracle template ${key} is shorter than a frame`);
-        }
-      }
-    }
-  }
-  for (const item of manifest.cases) {
-    for (const phase of item.phases) {
-      if (phase.kind !== 'transcript') continue;
-      const setId = phase.templates ?? 'default';
-      if (!Object.hasOwn(templates.sets, setId)) {
-        throw new SetupError(`Oracle case ${item.id} references missing template set ${setId}`);
-      }
-      for (const master of item.topology.masters) {
-        if (!Object.hasOwn(templates.sets[setId], master.id)) {
-          throw new SetupError(`Oracle template set ${setId} has no templates for master ${master.id}`);
-        }
-      }
-    }
-  }
-  const handshake = await readBaselineJson(baseline, manifest.handshake, 'handshake');
-  if (!isPlainObject(handshake) || handshake.version !== 3 || !isPlainObject(handshake.cases)) {
-    throw new SetupError('Invalid oracle handshake file');
-  }
-  for (const item of manifest.cases) {
-    if (item.kind === 'listener-handoff') continue;
-    const sessions = handshake.cases[item.id];
-    if (!isPlainObject(sessions)) throw new SetupError(`Oracle handshake has no session for case ${item.id}`);
-    for (const worker of item.topology.workers) {
-      if (sessions[worker.id] !== undefined) continue;
-      const starts = item.phases.some(phase => phase.kind === 'start' &&
-        (phase.workers === undefined || phase.workers.includes(worker.id)));
-      if (starts) throw new SetupError(`Oracle handshake has no session for case ${item.id} worker ${worker.id}`);
-    }
-  }
-  return manifest;
-}
-
-function listenerInfo() {
+function readInheritedListeners() {
   const count = Number(process.env.LISTEN_FDS ?? 0);
   const names = (process.env.LISTEN_FDNAMES ?? '').split(':').filter(Boolean);
   if (!Number.isInteger(count) || count < 1 || names.length !== count) {
-    throw new SetupError('Oracle was not started with named listeners');
+    throw new SetupError('Oracle requires inherited loopback listeners via LISTEN_FDS and LISTEN_FDNAMES');
   }
   let ports;
-  try { ports = JSON.parse(process.env.CADRE_LOOPBACK_PORTS ?? ''); }
-  catch { throw new SetupError('Missing CADRE_LOOPBACK_PORTS'); }
-  if (!ports || typeof ports !== 'object' || Array.isArray(ports)) throw new SetupError('Invalid CADRE_LOOPBACK_PORTS');
+  try {
+    ports = JSON.parse(process.env.CADRE_LOOPBACK_PORTS ?? '');
+  } catch {
+    throw new SetupError('Missing or invalid CADRE_LOOPBACK_PORTS');
+  }
+  if (!ports || typeof ports !== 'object' || Array.isArray(ports)) {
+    throw new SetupError('Invalid CADRE_LOOPBACK_PORTS object');
+  }
   for (const name of names) {
     const port = ports[name];
-    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new SetupError(`Missing port for listener ${name}`);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new SetupError(`Missing valid loopback port for listener ${name}`);
+    }
   }
   return { count, names, ports };
 }
 
-const REPAIR_IGNORED_DIRECTORIES = new Set(['.git', '.aamf', 'node_modules', 'target']);
-
-function normalizeRepoPath(value) {
-  if (typeof value !== 'string') return null;
-  const normalized = value.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
-  if (!normalized || normalized.startsWith('/') || normalized.includes(':') || /[\0\r\n]/.test(normalized)) return null;
-  const parts = normalized.split('/');
-  if (parts.some(part => part === '' || part === '.' || part === '..')) return null;
-  return normalized;
-}
-
-async function existingRepoPath(target, targetReal, value) {
-  const normalized = normalizeRepoPath(value);
-  if (!normalized) return null;
-  const absolute = resolve(target, normalized);
-  if (absolute !== target && !absolute.startsWith(`${target}${sep}`)) return null;
-  let real;
-  try { real = await realpath(absolute); } catch { return null; }
-  if (real !== targetReal && !real.startsWith(`${targetReal}${sep}`)) return null;
-  return normalized;
-}
-
-function stripTomlComment(line) {
-  let quote = null;
-  for (let index = 0; index < line.length; index += 1) {
-    const char = line[index];
-    if (quote) {
-      if (char === '\\' && quote === '"') index += 1;
-      else if (char === quote) quote = null;
-    } else if (char === '"' || char === "'") quote = char;
-    else if (char === '#') return line.slice(0, index);
-  }
-  return line;
-}
-
-function tomlStrings(text) {
-  const values = [];
-  const pattern = /"((?:[^"\\]|\\.)*)"|'([^']*)'/g;
-  let match;
-  while ((match = pattern.exec(text)) !== null) {
-    values.push(match[1] !== undefined ? match[1].replace(/\\(["\\])/g, '$1') : match[2]);
-  }
-  return values;
-}
-
-function workspaceMembers(manifest) {
-  const members = [];
-  let section = '';
-  let collecting = null;
-  for (const raw of manifest.split(/\r?\n/)) {
-    const line = stripTomlComment(raw);
-    if (collecting !== null) {
-      collecting += `\n${line}`;
-      if (line.includes(']')) {
-        members.push(...tomlStrings(collecting));
-        collecting = null;
-      }
-      continue;
-    }
-    const header = /^\s*\[([^\]]+)\]\s*$/.exec(line);
-    if (header) {
-      section = header[1].trim();
-      continue;
-    }
-    if (section !== 'workspace') continue;
-    const entry = /^\s*members\s*=\s*(.*)$/.exec(line);
-    if (!entry) continue;
-    const value = entry[1].trim();
-    if (!value.startsWith('[')) continue;
-    if (value.includes(']')) members.push(...tomlStrings(value));
-    else collecting = value;
-  }
-  return members;
-}
-
-async function expandWorkspaceMember(target, member) {
-  if (!/[*?]/.test(member)) return [member];
-  const escapeLiteral = part => part.replace(/[.+^${}()|[\]\\]/g, '\\$&');
-  let current = [''];
-  for (const part of member.split('/')) {
-    const next = [];
-    const pattern = part.includes('*') || part.includes('?')
-      ? new RegExp(`^${escapeLiteral(part).replace(/\*/g, '.*').replace(/\?/g, '.')}$`)
-      : null;
-    for (const base of current) {
-      if (!pattern) {
-        next.push(base ? `${base}/${part}` : part);
-        continue;
-      }
-      let entries;
-      try { entries = await readdir(base ? join(target, base) : target, { withFileTypes: true }); }
-      catch { continue; }
-      for (const entry of entries) {
-        if (entry.isDirectory() && pattern.test(entry.name)) next.push(base ? `${base}/${entry.name}` : entry.name);
-      }
-    }
-    current = next;
-  }
-  return current;
-}
-
-async function cargoManifestDirectories(target, targetReal) {
-  const directories = [];
-  const queue = [{ rel: '', depth: 0 }];
-  let visited = 0;
-  while (queue.length > 0 && visited < 4000) {
-    const { rel, depth } = queue.shift();
-    visited += 1;
-    let entries;
-    try { entries = await readdir(rel ? join(target, rel) : target, { withFileTypes: true }); }
-    catch { continue; }
-    entries.sort((left, right) => left.name.localeCompare(right.name));
-    for (const entry of entries) {
-      const child = rel ? `${rel}/${entry.name}` : entry.name;
-      if (entry.isDirectory()) {
-        if (depth >= 4 || REPAIR_IGNORED_DIRECTORIES.has(entry.name) || entry.name.startsWith('.')) continue;
-        queue.push({ rel: child, depth: depth + 1 });
-      } else if (entry.isFile() && entry.name === 'Cargo.toml' && rel) {
-        const existing = await existingRepoPath(target, targetReal, rel);
-        if (existing && !directories.includes(existing)) directories.push(existing);
-      }
-    }
-  }
-  return directories.sort((left, right) => left.localeCompare(right));
-}
-
-async function repairPathsFor(target) {
-  let targetReal;
-  let targetStat;
-  try {
-    targetStat = await stat(target);
-    targetReal = await realpath(target);
-  } catch { return []; }
-  if (!targetStat.isDirectory()) return [];
-  const paths = [];
-  const add = async value => {
-    const existing = await existingRepoPath(target, targetReal, value);
-    if (existing && !paths.includes(existing)) paths.push(existing);
-  };
-  let manifest = null;
-  try { manifest = await readFile(join(target, 'Cargo.toml'), 'utf8'); }
-  catch { manifest = null; }
-  let derived = false;
-  if (manifest !== null) {
-    await add('Cargo.toml');
-    await add('Cargo.lock');
-    for (const raw of workspaceMembers(manifest)) {
-      const member = normalizeRepoPath(raw);
-      if (!member) continue;
-      for (const expanded of await expandWorkspaceMember(target, member)) {
-        const normalized = normalizeRepoPath(expanded);
-        if (!normalized) continue;
-        const directory = await existingRepoPath(target, targetReal, normalized);
-        if (!directory) continue;
-        await add(directory);
-        await add(`${directory}/Cargo.toml`);
-        derived = true;
-      }
-    }
-    const uncommented = manifest.split(/\r?\n/).map(stripTomlComment).join('\n');
-    if (/^\s*\[package\]\s*$/m.test(uncommented)) {
-      await add('src');
-      await add('tests');
-      if (paths.includes('src') || paths.includes('tests')) derived = true;
-    }
-  }
-  if (!derived) {
-    for (const directory of await cargoManifestDirectories(target, targetReal)) {
-      await add(directory);
-      await add(`${directory}/Cargo.toml`);
-      derived = true;
-    }
-  }
-  if (!derived) {
-    for (const name of ['src', 'crates', 'packages', 'lib', 'apps', 'tests', 'benches']) {
-      await add(name);
-      if (paths.includes(name)) derived = true;
-    }
-  }
-  if (!derived) {
-    let entries = [];
-    try { entries = await readdir(target, { withFileTypes: true }); } catch { entries = []; }
-    for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
-      if (entry.name === '.git') continue;
-      await add(entry.name);
-      if (paths.includes(entry.name)) derived = true;
-    }
-  }
-  return paths;
-}
-
-function mismatchFindingId(error) {
-  const parts = ['oracle-mismatch'];
-  if (isNonEmptyString(error.caseId)) parts.push(error.caseId);
-  if (isNonEmptyString(error.phaseId)) parts.push(error.phaseId);
-  const cleaned = parts.join('.').replace(/[^a-zA-Z0-9_.-]+/g, '-').replace(/^[^a-zA-Z0-9]+/, '');
-  return /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(cleaned) ? cleaned : 'oracle-mismatch';
-}
-
-async function reportMismatch(error) {
-  if (!activeTarget) return;
-  let repairPaths = [];
-  try { repairPaths = await repairPathsFor(activeTarget); }
-  catch (repairError) {
-    console.error(`Cannot derive oracle repair paths: ${repairError instanceof Error ? repairError.message : String(repairError)}`);
-  }
-  const context = [error.caseId, error.phaseId].filter(isNonEmptyString).join('/');
-  const finding = {
-    id: mismatchFindingId(error),
-    severity: 'major',
-    category: 'behavior',
-    message: `${context ? `Oracle mismatch in ${context}: ` : ''}${String(error.message ?? 'Oracle behavior differs from the JVM control').trim()}`,
-  };
-  if (repairPaths.length > 0) finding.repairPaths = repairPaths;
-  console.log(`AAMF_ORACLE_FINDINGS_V1 ${JSON.stringify({ findings: [finding] })}`);
-}
-
-async function candidateBinary(target, override) {
+async function resolveCandidateBinary(target, override, profile = 'debug') {
   const candidates = [];
   if (override) candidates.push(resolve(override));
-  for (const variable of ['CARGO_TARGET_DIR', 'CARGO_BUILD_TARGET_DIR']) {
-    const directory = process.env[variable];
-    if (!directory) continue;
-    candidates.push(resolve(directory, 'debug', 'celeborn-worker'));
-    candidates.push(resolve(target, directory, 'debug', 'celeborn-worker'));
+  for (const envName of ['CARGO_TARGET_DIR', 'CARGO_BUILD_TARGET_DIR']) {
+    const dir = process.env[envName];
+    if (!dir) continue;
+    candidates.push(resolve(dir, profile, 'celeborn-worker'));
+    candidates.push(resolve(target, dir, profile, 'celeborn-worker'));
   }
-  candidates.push(join(target, 'target', 'debug', 'celeborn-worker'));
-  candidates.push(join(target, 'debug', 'celeborn-worker'));
+  candidates.push(join(target, 'target', profile, 'celeborn-worker'));
+  candidates.push(join(target, profile, 'celeborn-worker'));
   for (const candidate of candidates) {
-    try { await access(candidate, constants.X_OK); return candidate; } catch { continue; }
+    try {
+      await access(candidate, constants.X_OK);
+      return candidate;
+    } catch {
+      continue;
+    }
   }
-  throw new SetupError(`Missing Celeborn Worker executable; tried ${candidates.join(', ')}`);
+  throw new SetupError(`Missing Celeborn Worker executable (${profile}); tried: ${candidates.join(', ')}`);
 }
 
-function delay(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
+function selectScenarios(caseId) {
+  if (!caseId) return SCENARIOS;
+  const found = SCENARIOS.find(item => item.id === caseId);
+  if (!found) throw new SetupError(`Unknown oracle case: ${caseId}. Valid cases: ${SCENARIO_IDS.join(', ')}`);
+  return [found];
+}
 
-async function waitForFile(path, timeoutMs, child) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (existsSync(path)) return true;
-    if (child && child.exitCode !== null) throw new SetupError(`Candidate exited during startup with code ${child.exitCode}`);
-    await delay(50);
+function masterSpecsFromListeners(listeners) {
+  const mapping = [
+    ['master-rpc', 'master'],
+    ['master-internal-rpc', 'master'],
+    ['master1-rpc', 'master1'],
+    ['master2-rpc', 'master2'],
+  ];
+  const specs = [];
+  for (const [name, masterId] of mapping) {
+    const index = listeners.names.indexOf(name);
+    if (index < 0) continue;
+    specs.push({ name, masterId, fd: 3 + index, port: listeners.ports[name] });
   }
-  return false;
+  if (specs.length === 0) throw new SetupError('Oracle requires at least one master loopback listener');
+  return specs;
 }
 
-function probeRejectsInvalidFrame(port, timeoutMs, messageType) {
-  return new Promise(resolve => {
-    const socket = connect({ host: '127.0.0.1', port });
-    let settled = false;
-    let connected = false;
-    const finish = value => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      socket.destroy();
-      resolve(value);
-    };
-    const timer = setTimeout(() => finish(false), timeoutMs);
-    socket.once('connect', () => {
-      connected = true;
-      const frame = Buffer.alloc(9);
-      frame[4] = messageType;
-      socket.write(frame);
-    });
-    socket.once('close', () => finish(true));
-    socket.once('error', () => finish(connected));
-  });
-}
-
-function connectTcp(port, timeoutMs) {
-  return new Promise((resolveConnect, rejectConnect) => {
-    const socket = connect({ host: '127.0.0.1', port });
-    const timer = setTimeout(() => {
-      socket.destroy();
-      rejectConnect(new Mismatch(`Timed out connecting to candidate listener on port ${port}`));
-    }, timeoutMs);
-    socket.once('connect', () => { clearTimeout(timer); resolveConnect(socket); });
-    socket.once('error', error => { clearTimeout(timer); rejectConnect(error); });
-  });
-}
-
-function createSocketReader(socket) {
-  let pending = Buffer.alloc(0);
-  let waiter = null;
-  let ended = null;
-  socket.on('data', chunk => {
-    pending = Buffer.concat([pending, chunk]);
-    if (waiter) waiter();
-  });
-  socket.on('close', () => { ended = new Error('Connection closed'); if (waiter) waiter(); });
-  socket.on('error', error => { ended = error; if (waiter) waiter(); });
-  return {
-    async readFrame(timeoutMs) {
-      const deadline = Date.now() + timeoutMs;
-      while (true) {
-        if (pending.length >= 9) {
-          const messageSize = pending.readInt32BE(0);
-          const bodySize = pending.readInt32BE(5);
-          const total = 9 + messageSize + bodySize;
-          if (total < 9 || messageSize < 0 || bodySize < 0) throw new Mismatch('Candidate sent an invalid frame header');
-          if (pending.length >= total) {
-            const result = pending.subarray(0, total);
-            pending = pending.subarray(total);
-            return result;
-          }
-        }
-        if (ended) {
-          if (pending.length > 0) throw new Mismatch(`Connection closed after a partial frame: ${pending.length} bytes`);
-          throw new Mismatch(`Connection closed while waiting for a response: ${ended.message}`);
-        }
-        if (Date.now() >= deadline) throw new Mismatch('Timed out waiting for candidate response');
-        await new Promise((resolve, reject) => {
-          const timer = setTimeout(() => { if (waiter === check) waiter = null; reject(new Mismatch('Timed out waiting for candidate response')); }, Math.max(1, deadline - Date.now()));
-          const check = () => { clearTimeout(timer); waiter = null; resolve(); };
-          waiter = check;
-        });
+async function runSuite(scenarios, ctx) {
+  const passed = [];
+  const failed = [];
+  for (const scenario of scenarios) {
+    ctx.masters.reset();
+    ctx.mockS3?.reset();
+    const start = Date.now();
+    try {
+      const detail = await scenario.run(ctx);
+      const elapsed = Date.now() - start;
+      passed.push({ id: scenario.id, detail, elapsed });
+      console.log(`PASS [${scenario.id}] (${elapsed}ms): ${detail}`);
+    } catch (error) {
+      const elapsed = Date.now() - start;
+      const message = error instanceof Error ? error.message : String(error);
+      failed.push({ id: scenario.id, message, elapsed, setup: error instanceof SetupError });
+      console.error(`FAIL [${scenario.id}] (${elapsed}ms): ${message}`);
+      if (scenario.gate && scenarios.length > 1) {
+        console.error(`Gate scenario [${scenario.id}] failed; skipping remaining ${scenarios.length - 1} scenarios until inherited listener handoff succeeds.`);
+        break;
       }
-    },
-  };
+    }
+  }
+  console.log(`\nOracle summary: ${passed.length} passed, ${failed.length} failed (of ${scenarios.length} selected)`);
+  if (failed.length > 0) {
+    const anySetup = failed.some(item => item.setup);
+    const summary = failed.map(item => `[${item.id}] ${item.message}`).join('\n\n');
+    if (anySetup) throw new SetupError(summary);
+    throw new MismatchError(summary);
+  }
 }
 
-function waitForExitOrTimeout(child, timeoutMs) {
-  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
-  return new Promise(resolve => {
-    let timer = null;
-    const onExit = () => {
-      clearTimeout(timer);
-      resolve(true);
-    };
-    timer = setTimeout(() => {
-      child.removeListener('exit', onExit);
-      resolve(false);
-    }, timeoutMs);
-    child.once('exit', onExit);
+async function runVerify(options) {
+  const target = resolve(requireOption(options.target, 'target'));
+  const timeoutMs = Number(options.timeout);
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new SetupError(`Invalid --timeout: ${options.timeout}`);
+  const listeners = readInheritedListeners();
+  const binary = await resolveCandidateBinary(target, options.binary, 'debug');
+  const selected = selectScenarios(options.case);
+
+  let masters = null;
+  let mockS3 = null;
+  try {
+    masters = await startMockMasters(masterSpecsFromListeners(listeners));
+    const s3Index = listeners.names.indexOf('remote-storage');
+    mockS3 =
+      s3Index >= 0 ? await startMockS3({ fd: 3 + s3Index, port: listeners.ports['remote-storage'] }) : null;
+    await runSuite(selected, { target, binary, listeners, masters, mockS3, timeoutMs });
+  } finally {
+    if (mockS3) await mockS3.close();
+    if (masters) await masters.close();
+  }
+}
+
+async function allocateFreePort() {
+  const srv = createServer();
+  await new Promise((resolveListen, rejectListen) => {
+    srv.once('error', rejectListen);
+    srv.listen(0, '127.0.0.1', resolveListen);
   });
+  const port = srv.address().port;
+  await new Promise(resolveClose => srv.close(resolveClose));
+  return port;
 }
 
-async function stopProcessGroup(child) {
-  if (!child || !child.pid) return;
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  try { process.kill(-child.pid, 'SIGTERM'); }
-  catch { try { child.kill('SIGTERM'); } catch { void 0; } }
-  if (await waitForExitOrTimeout(child, 1200)) return;
-  try { process.kill(-child.pid, 'SIGKILL'); }
-  catch { try { child.kill('SIGKILL'); } catch { void 0; } }
-  await waitForExitOrTimeout(child, 1200);
-}
-
-function workerListenerNames(worker) {
-  const roles = [...WORKER_ROLES];
-  if (worker.listeners.internal !== undefined) roles.push('internal');
-  return roles.map(role => worker.listeners[role]);
-}
-
-function topologyListenerNames(topology) {
-  const names = [];
-  for (const master of topology.masters) for (const name of master.listeners) names.push(name);
-  for (const worker of topology.workers) for (const name of workerListenerNames(worker)) names.push(name);
-  return names;
-}
-
-function candidateConfigText(worker, topology, listeners, storage, recovery, fixturesDir) {
-  const ports = listeners.ports;
-  const properties = {};
-  for (const [key, raw] of Object.entries(worker.properties ?? {})) {
-    properties[key] = String(raw)
-      .replace(/\{\{storage\}\}/g, storage)
-      .replace(/\{\{recovery\}\}/g, recovery)
-      .replace(/\{\{tls:([^}]+)\}\}/g, (match, name) => join(fixturesDir, name))
-      .replace(/\{\{([a-z0-9-]+)\}\}/g, (match, name) => Number.isInteger(ports[name]) ? String(ports[name]) : match);
+function verifyPinnedCelebornSource(source) {
+  const rev = spawnSync('git', ['-C', source, 'rev-parse', 'HEAD'], { encoding: 'utf8' });
+  if (rev.status !== 0 || rev.stdout.trim() !== PINNED_COMMIT) {
+    throw new SetupError(`Celeborn source at ${source} must be at pinned commit ${PINNED_COMMIT} (found ${rev.stdout.trim()})`);
   }
-  const masterListeners = topology.masters.flatMap(master => master.listeners);
-  const masterEndpoints = masterListeners.map(name => `127.0.0.1:${ports[name]}`).join(',');
-  const firstMasterPort = ports[masterListeners[0]];
-  if (!Number.isInteger(firstMasterPort)) throw new SetupError('Oracle topology has no usable master listener port');
-  properties['celeborn.master.endpoints'] = masterEndpoints;
-  properties['celeborn.master.internal.endpoints'] = masterEndpoints;
-  properties['celeborn.master.host'] = '127.0.0.1';
-  properties['celeborn.master.port'] = String(firstMasterPort);
-  properties['celeborn.worker.rpc.port'] = String(ports[worker.listeners.rpc]);
-  properties['celeborn.worker.push.port'] = String(ports[worker.listeners.push]);
-  properties['celeborn.worker.fetch.port'] = String(ports[worker.listeners.fetch]);
-  properties['celeborn.worker.replicate.port'] = String(ports[worker.listeners.replicate]);
-  properties['celeborn.worker.http.port'] = String(ports[worker.listeners.http]);
-  properties['celeborn.worker.http.host'] = '127.0.0.1';
-  properties['celeborn.worker.storage.dirs'] = storage;
-  for (const [key, value] of Object.entries({
-    'celeborn.worker.disk.monitor.enabled': 'false',
-    'celeborn.metrics.enabled': 'false',
-    'celeborn.port.maxRetry': '0',
-    'celeborn.worker.register.timeout': '180s',
-    'celeborn.worker.heartbeat.timeout': '3600000',
-    'celeborn.internal.port.enabled': 'false',
-  })) {
-    if (!Object.hasOwn(properties, key)) properties[key] = value;
+  const status = spawnSync('git', ['-C', source, 'status', '--porcelain', '--untracked-files=no'], { encoding: 'utf8' });
+  if (status.status !== 0 || status.stdout.trim() !== '') {
+    throw new SetupError(`Celeborn source at ${source} has tracked modifications`);
   }
-  return Object.entries(properties).sort(([left], [right]) => left.localeCompare(right))
-    .map(([key, value]) => `${key}=${value}`).join('\n') + '\n';
 }
 
-function workerPortPairs(caseItem, listeners) {
-  return caseItem.topology.workers.map(worker => ({
-    workerId: worker.id,
-    baseline: {
-      rpc: caseItem.ports[worker.listeners.rpc],
-      push: caseItem.ports[worker.listeners.push],
-      fetch: caseItem.ports[worker.listeners.fetch],
-      replicate: caseItem.ports[worker.listeners.replicate],
-    },
-    candidate: {
-      rpc: listeners.ports[worker.listeners.rpc],
-      push: listeners.ports[worker.listeners.push],
-      fetch: listeners.ports[worker.listeners.fetch],
-      replicate: listeners.ports[worker.listeners.replicate],
-    },
-  }));
-}
-
-function portMappingFor(caseItem, listeners) {
-  const mapping = new Map();
-  for (const name of topologyListenerNames(caseItem.topology)) {
-    const candidate = listeners.ports[name];
-    for (const key of [name, `${name}-actual`]) {
-      const baseline = caseItem.ports[key];
-      if (Number.isInteger(baseline) && Number.isInteger(candidate)) mapping.set(baseline, candidate);
-    }
-  }
-  return mapping;
-}
-
-function exchangeContext(runtime) {
-  const ports = {};
-  for (const name of topologyListenerNames(runtime.caseItem.topology)) ports[name] = runtime.listeners.ports[name];
-  const storages = {};
-  for (const worker of runtime.caseItem.topology.workers) storages[worker.id] = runtime.storageRoots.get(worker.id);
-  return { ports, storages, timeout: Number(runtime.options.timeout), storage: null };
-}
-
-async function writeControl(runtime, phase) {
-  const workers = {};
-  for (const worker of runtime.caseItem.topology.workers) {
-    workers[worker.id] = { rpc: runtime.listeners.ports[worker.listeners.rpc] };
-    if (worker.listeners.internal !== undefined) {
-      workers[worker.id].internal = runtime.listeners.ports[worker.listeners.internal];
-    }
-  }
-  const masterIds = {};
-  for (const master of runtime.caseItem.topology.masters) masterIds[master.id] = master.listeners;
-  const temporary = `${runtime.controlFile}.tmp`;
-  await writeFile(temporary, JSON.stringify({
-    phase: phase ? phase.id : '',
-    templateSet: phase?.templates ?? 'default',
-    workers,
-    masters: masterIds,
-    disabledMasters: [...(runtime.disabledMasters ?? [])],
-  }));
-  await rename(temporary, runtime.controlFile);
-}
-
-function spawnWorker(runtime, worker, phaseId, transcriptStart = 0) {
-  const names = workerListenerNames(worker);
-  const ports = {};
-  for (const name of names) {
-    if (!runtime.listeners.names.includes(name)) {
-      throw new SetupError(`Oracle baseline requires listener ${name}`);
-    }
-    if (!Number.isInteger(runtime.listeners.ports[name])) {
-      throw new SetupError(`Oracle has no port for listener ${name}`);
-    }
-    ports[name] = runtime.listeners.ports[name];
-  }
-  const env = {
-    ...process.env,
-    LISTEN_FDS: String(names.length),
-    LISTEN_FDNAMES: names.join(':'),
-    CADRE_LOOPBACK_PORTS: JSON.stringify(ports),
-    CELEBORN_ORACLE_WORKER_ID: worker.id,
-    CELEBORN_ORACLE_TRANSCRIPT_START: String(transcriptStart),
-    CELEBORN_ORACLE_CONTROL_PATH: runtime.controlFile,
-  };
-  const stdio = ['ignore', 'pipe', 'pipe', ...names.map(name => 3 + runtime.listeners.names.indexOf(name))];
-  const entry = {
-    child: null, phaseId, output: '', exited: false, exit: null, error: null,
-  };
-  const workerArgs = ['--host', '127.0.0.1', '--properties-file',
-    join(runtime.work, `${worker.id}.conf`)];
-  const child = process.platform === 'win32'
-    ? spawn(runtime.binary, workerArgs, {
-      cwd: runtime.target, env, detached: true, stdio,
-    })
-    : spawn('/bin/sh', ['-c', 'LISTEN_PID="$$" exec "$@"', 'sh', runtime.binary, ...workerArgs], {
-      cwd: runtime.target, env, detached: true, stdio,
+function buildCelebornJvmClasspath(source, skipBuild) {
+  if (!skipBuild) {
+    const build = spawnSync('mvn', ['-q', '-DskipTests', '-pl', 'worker,master', '-am', 'package'], {
+      cwd: source,
+      stdio: 'inherit',
     });
-  entry.child = child;
-  entry.exitPromise = new Promise(resolve => {
-    child.once('exit', (code, signal) => {
-      entry.exited = true;
-      entry.exit = { code, signal };
-      resolve(entry.exit);
-    });
+    if (build.status !== 0) throw new SetupError('Maven build of pinned Celeborn 0.7.0 failed');
+  }
+  return [
+    join(source, 'worker/target/classes'),
+    join(source, 'master/target/classes'),
+    join(source, 'common/target/classes'),
+    join(source, 'service/target/classes'),
+    join(source, 'spi/target/classes'),
+    join(source, 'multipart-uploader/multipart-uploader-s3/target/classes'),
+    join(source, 'multipart-uploader/multipart-uploader-oss/target/classes'),
+    join(source, 'worker/target/scala-2.12/jars/*'),
+  ].join(':');
+}
+
+const JVM_FLAGS = [
+  '-Xmx2g',
+  '--add-opens=java.base/java.nio=ALL-UNNAMED',
+  '--add-opens=java.base/java.lang=ALL-UNNAMED',
+  '--add-opens=java.base/java.util=ALL-UNNAMED',
+  '--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED',
+  '--add-opens=java.base/jdk.internal.misc=ALL-UNNAMED',
+  '--add-exports=java.base/sun.nio.ch=ALL-UNNAMED',
+  '--add-opens=java.base/sun.nio.ch=ALL-UNNAMED',
+];
+
+async function runCertifyJvm(options) {
+  const source = resolve(requireOption(options.source, 'source'));
+  const timeoutMs = Number(options.timeout);
+  verifyPinnedCelebornSource(source);
+  const classpath = buildCelebornJvmClasspath(source, options['skip-build']);
+
+  const allListenerNames = [
+    'master-rpc',
+    'master-internal-rpc',
+    'master1-rpc',
+    'master2-rpc',
+    'remote-storage',
+    'worker-rpc',
+    'worker-push',
+    'worker-fetch',
+    'worker-replicate',
+    'worker-http',
+    'worker-internal',
+    'worker1-rpc',
+    'worker1-push',
+    'worker1-fetch',
+    'worker1-replicate',
+    'worker1-http',
+    'worker2-rpc',
+    'worker2-push',
+    'worker2-fetch',
+    'worker2-replicate',
+    'worker2-http',
+  ];
+  const ports = {};
+  for (const name of allListenerNames) ports[name] = await allocateFreePort();
+  const listeners = { count: allListenerNames.length, names: allListenerNames, ports };
+
+  const selected = selectScenarios(options.case).filter(s => s.id !== 'settings-validation');
+  const workerLauncher = (workerArgs, env) => ({
+    command: 'java',
+    args: [...JVM_FLAGS, '-cp', classpath, 'org.apache.celeborn.service.deploy.worker.Worker', ...workerArgs],
+    env: { ...env, CELEBORN_LOCAL_HOSTNAME: '127.0.0.1' },
+    stdio: ['ignore', 'pipe', 'pipe'],
   });
-  child.once('error', error => { entry.error = error; });
+
+  let masters = null;
+  let mockS3 = null;
+  try {
+    masters = await startMockMasters([
+      { name: 'master-rpc', masterId: 'master', port: ports['master-rpc'] },
+      { name: 'master-internal-rpc', masterId: 'master', port: ports['master-internal-rpc'] },
+      { name: 'master1-rpc', masterId: 'master1', port: ports['master1-rpc'] },
+      { name: 'master2-rpc', masterId: 'master2', port: ports['master2-rpc'] },
+    ]);
+    mockS3 = await startMockS3({ port: ports['remote-storage'] });
+    await runSuite(selected, { target: source, binary: 'java', listeners, masters, mockS3, timeoutMs, workerLauncher });
+  } finally {
+    if (mockS3) await mockS3.close();
+    if (masters) await masters.close();
+  }
+}
+
+const MAX_CAPTURED_LOG_BYTES = 16384;
+
+function spawnTrackedProcess(label, command, args, options) {
+  const child = spawn(command, args, options);
+  const tracked = {
+    label,
+    child,
+    output: '',
+    exited: false,
+    exitCode: null,
+    signalCode: null,
+    spawnError: null,
+  };
   const collect = chunk => {
-    entry.output = `${entry.output}${chunk}`.slice(-32768);
-    runtime.output = `${runtime.output}${chunk}`.slice(-131072);
+    tracked.output = `${tracked.output}${chunk.toString('utf8')}`.slice(-MAX_CAPTURED_LOG_BYTES);
   };
   child.stdout?.on('data', collect);
   child.stderr?.on('data', collect);
-  runtime.workers.set(worker.id, entry);
-  return entry;
-}
-
-async function waitForRegistration(runtime, worker, phaseId) {
-  const marker = join(runtime.readyDir, `registered.${phaseId}.${worker.id}`);
-  const deadline = Date.now() + Number(runtime.options.timeout);
-  while (Date.now() < deadline) {
-    if (existsSync(marker)) {
-      try {
-        const info = JSON.parse(await readFile(marker, 'utf8'));
-        if (typeof info.master === 'string') {
-          runtime.workerMaster.set(worker.id, info.master);
-          return;
-        }
-      } catch { void 0; }
-    }
-    const entry = runtime.workers.get(worker.id);
-    if (entry?.error) throw new SetupError(`Candidate ${worker.id} could not start: ${entry.error.message}`);
-    if (entry?.exited) {
-      throw new Mismatch(`Candidate ${worker.id} exited during startup with code ${entry.exit.code}\n${runtime.output}`);
-    }
-    await delay(50);
-  }
-  throw new SetupError(`Candidate ${worker.id} did not register with the oracle master\n${runtime.output}`);
-}
-
-async function waitForExit(runtime, worker, timeoutMs) {
-  const entry = runtime.workers.get(worker.id);
-  if (!entry?.child) throw new SetupError(`Oracle worker ${worker.id} is not running`);
-  if (entry.exited) return entry.exit;
-  let timer = null;
-  const timeout = new Promise(resolve => {
-    timer = setTimeout(() => resolve(null), timeoutMs);
+  child.once('error', error => {
+    tracked.spawnError = error;
+    tracked.exited = true;
   });
-  const result = await Promise.race([entry.exitPromise, timeout]);
-  clearTimeout(timer);
-  if (result === null) throw new Mismatch(`Candidate ${worker.id} did not exit within ${timeoutMs}ms\n${runtime.output}`);
-  return result;
-}
-
-function exitMatches(expected, actual) {
-  if (Object.hasOwn(expected, 'exitCode') && expected.exitCode !== null && expected.exitCode !== actual.code) return false;
-  if (Object.hasOwn(expected, 'signal') && expected.signal !== null && expected.signal !== actual.signal) return false;
-  if (Object.hasOwn(expected, 'exitCode') && expected.exitCode === null && actual.code !== null) return false;
-  if (Object.hasOwn(expected, 'signal') && expected.signal === null && actual.signal !== null) return false;
-  return true;
-}
-
-function sendSignal(runtime, worker, signal) {
-  const entry = runtime.workers.get(worker.id);
-  if (!entry?.child?.pid) throw new SetupError(`Oracle worker ${worker.id} is not running`);
-  try { process.kill(-entry.child.pid, signal); }
-  catch { try { entry.child.kill(signal); } catch { void 0; } }
-}
-
-async function listFiles(root) {
-  const result = [];
-  async function visit(directory) {
-    let entries;
-    try { entries = await readdir(directory, { withFileTypes: true }); }
-    catch (error) { throw new SetupError(`Cannot read storage directory ${directory}: ${error.message}`); }
-    entries.sort((a, b) => a.name.localeCompare(b.name));
-    for (const entry of entries) {
-      const path = join(directory, entry.name);
-      if (entry.isDirectory()) await visit(path);
-      else if (entry.isFile()) {
-        const data = await readFile(path);
-        result.push({ path: relative(root, path).split(sep).join('/'), size: data.length, sha256: sha256(data) });
-      }
-    }
-  }
-  await visit(root);
-  return result;
-}
-
-async function compareStorage(runtime, phase, worker) {
-  const actual = await listFiles(runtime.storageRoots.get(worker.id));
-  const expected = phase.files.map(entry => ({ path: entry.path, size: entry.size, sha256: entry.sha256 }));
-  if (JSON.stringify(actual) !== JSON.stringify(expected)) {
-    throw new Mismatch(`On-disk storage for ${worker.id} differs from the JVM control\n` +
-      `expected ${JSON.stringify(expected)}\nactual ${JSON.stringify(actual)}`);
-  }
-  return `${worker.id} storage matched (${actual.length} files)`;
-}
-
-function requestExchange(port, exchange, timeoutMs) {
-  return new Promise((resolve, reject) => {
-    const headers = { connection: 'close' };
-    let payload = null;
-    if (exchange.requestBody !== undefined) {
-      payload = Buffer.from(exchange.requestBody, 'utf8');
-      headers['content-type'] = 'application/x-www-form-urlencoded';
-      headers['content-length'] = String(payload.length);
-    }
-    const request = httpRequest({
-      host: '127.0.0.1', port, method: exchange.method, path: exchange.path, headers,
-    }, response => {
-      const chunks = [];
-      response.on('data', chunk => chunks.push(chunk));
-      response.on('end', () => resolve({
-        status: response.statusCode,
-        contentType: String(response.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase(),
-        body: Buffer.concat(chunks).toString('utf8'),
-      }));
+  tracked.exitPromise = new Promise(resolveExit => {
+    child.once('exit', (code, signal) => {
+      tracked.exited = true;
+      tracked.exitCode = code;
+      tracked.signalCode = signal;
+      resolveExit();
     });
-    request.setTimeout(timeoutMs, () => {
-      request.destroy(new Error(`timed out after ${timeoutMs}ms`));
-    });
-    request.on('error', reject);
-    request.end(payload ?? undefined);
   });
+  return tracked;
 }
 
-function exchangeResponseMatches(expected, actual, context) {
-  return actual.status === expected.status &&
-    (expected.contentType === undefined || actual.contentType === expected.contentType) &&
-    canonicalRestBody(actual.body, context) === expected.body;
-}
-
-function compareExchange(caseId, exchange, port, context, timeoutMs) {
-  return requestExchange(port, exchange, timeoutMs).then(actual => {
-    if (actual.status !== exchange.status) {
-      throw new Mismatch(`${caseId}: HTTP ${exchange.method} ${exchange.path} returned status ${actual.status}, expected ${exchange.status}`);
-    }
-    if (exchange.contentType !== undefined && actual.contentType !== exchange.contentType) {
-      throw new Mismatch(`${caseId}: HTTP ${exchange.method} ${exchange.path} returned content type ${actual.contentType}, expected ${exchange.contentType}`);
-    }
-    const body = canonicalRestBody(actual.body, context);
-    if (body !== exchange.body) {
-      throw new Mismatch(`${caseId}: HTTP ${exchange.method} ${exchange.path} body differs from the JVM control\n` +
-        `expected sha256=${sha256(Buffer.from(exchange.body))} length=${Buffer.byteLength(exchange.body)}\n` +
-        `actual   sha256=${sha256(Buffer.from(body))} length=${Buffer.byteLength(body)}`);
-    }
-  });
-}
-
-async function compareHttpExchanges(caseId, worker, exchanges, context, runtime) {
-  const port = runtime.listeners.ports[worker.listeners.http];
-  if (!Number.isInteger(port)) throw new SetupError('Oracle case requires a worker-http listener');
-  for (const exchange of exchanges) {
+async function stopTrackedProcess(tracked) {
+  const { child } = tracked;
+  if (!tracked.exited && child.exitCode === null && child.signalCode === null) {
     try {
-      await compareExchange(caseId, exchange, port, context, context.timeout);
-    } catch (error) {
-      if (error instanceof Mismatch) throw error;
-      throw new Mismatch(`${caseId}: HTTP exchange ${exchange.id} failed: ${error.message}`);
-    }
-  }
-  return `${exchanges.length} HTTP exchanges matched`;
-}
-
-async function compareMetrics(caseId, worker, metrics, context, runtime) {
-  const port = runtime.listeners.ports[worker.listeners.http];
-  if (!Number.isInteger(port)) throw new SetupError('Oracle case requires a worker-http listener');
-  let actual;
-  try {
-    actual = await requestExchange(port, { method: 'GET', path: metrics.path }, context.timeout);
-  } catch (error) {
-    throw new Mismatch(`${caseId}: metrics scrape failed: ${error.message}`);
-  }
-  if (metrics.status !== undefined && actual.status !== metrics.status) {
-    throw new Mismatch(`${caseId}: metrics scrape returned status ${actual.status}, expected ${metrics.status}`);
-  }
-  const names = [...new Set(metrics.selected.map(sample => sample.name))];
-  const actualSamples = selectPrometheusSamples(actual.body, names).map(sample => ({
-    name: sample.name,
-    labels: canonicalRestBody(sample.labels, context),
-    value: sample.value,
-  }));
-  const actualByIdentity = new Map(actualSamples.map(sample => [metricIdentity(sample), sample.value]));
-  for (const sample of metrics.selected) {
-    const identity = metricIdentity(sample);
-    if (!actualByIdentity.has(identity)) {
-      throw new Mismatch(`${caseId}: metrics scrape is missing ${identity}`);
-    }
-    const value = actualByIdentity.get(identity);
-    if (typeof value !== 'number' || value !== sample.value) {
-      throw new Mismatch(`${caseId}: metric ${identity} is ${value}, expected ${sample.value}`);
-    }
-    actualByIdentity.delete(identity);
-  }
-  if (actualByIdentity.size > 0) {
-    throw new Mismatch(`${caseId}: metrics scrape has unexpected selected samples: ${[...actualByIdentity.keys()].join(', ')}`);
-  }
-  return `${metrics.selected.length} metric samples matched`;
-}
-
-function openTlsSocket(port, tlsOptions, timeoutMs) {
-  return new Promise((resolveSocket, rejectSocket) => {
-    let settled = false;
-    let timer = null;
-    let socket = null;
-    const settle = (value, error) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (error) {
-        socket.destroy();
-        rejectSocket(error);
-      } else resolveSocket(value);
-    };
-    socket = tlsConnect({
-      host: '127.0.0.1', port, servername: 'MyServer',
-      ca: tlsOptions.ca, cert: tlsOptions.cert, key: tlsOptions.key,
-      minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2', rejectUnauthorized: false,
-    });
-    timer = setTimeout(() => settle(null, new Mismatch(`TLS handshake with candidate timed out on port ${port}`)), timeoutMs);
-    socket.once('secureConnect', () => {
-      const peer = socket.getPeerCertificate();
-      const fingerprint = String(peer.fingerprint256 ?? '').replace(/:/g, '').toLowerCase();
-      if (fingerprint !== tlsOptions.serverCertificateSha256) {
-        settle(null, new Mismatch(`TLS server certificate identity differs: ${fingerprint}`));
-        return;
-      }
-      const protocol = socket.getProtocol();
-      if (protocol !== tlsOptions.protocol) {
-        settle(null, new Mismatch(`TLS protocol ${protocol} differed from ${tlsOptions.protocol}`));
-        return;
-      }
-      settle(socket);
-    });
-    socket.once('error', error => settle(null, error));
-  });
-}
-
-async function replayTranscript(runtime, phase, eventLimit, tlsOptions = null, capture = null) {
-  const transcript = JSON.parse(await readFile(join(runtime.baseline, phase.transcript), 'utf8'));
-  let events = transcript.events;
-  if (eventLimit !== undefined) events = events.slice(0, eventLimit);
-  const portPairs = workerPortPairs(runtime.caseItem, runtime.listeners);
-  const portMapping = portMappingFor(runtime.caseItem, runtime.listeners);
-  const contexts = new Map();
-  const sockets = new Map();
-  const readers = new Map();
-  const timeoutMs = Number(runtime.options.timeout);
-  const appId = runtime.caseItem.appId ?? runtime.manifest.config.appId;
-  try {
-    for (let index = 0; index < events.length; index += 1) {
-      const event = events[index];
-      let context = contexts.get(event.connection);
-      if (!context) {
-        context = { baselineStreamId: null, candidateStreamId: null };
-        contexts.set(event.connection, context);
-      }
-      let socket = sockets.get(event.connection);
-      if (!socket) {
-        const port = runtime.listeners.ports[event.endpoint];
-        if (!Number.isInteger(port)) throw new SetupError(`Oracle transcript references listener ${event.endpoint}`);
-        try {
-          socket = tlsOptions && (!tlsOptions.listeners || tlsOptions.listeners.has(event.endpoint))
-            ? await openTlsSocket(port, tlsOptions, timeoutMs)
-            : await connectTcp(port, timeoutMs);
-        } catch (error) {
-          throw new Mismatch(`${runtime.caseItem.id}: candidate connection failed at event ${index} (${event.endpoint}): ${error.message}`);
-        }
-        sockets.set(event.connection, socket);
-        readers.set(event.connection, createSocketReader(socket));
-      }
-      const expected = Buffer.from(event.bytes, 'base64');
-      if (event.direction === 'c2s') {
-        let next = expected;
-        const parsedFrame = frameOf(expected);
-        if (parsedFrame.type === 3) {
-          const raw = parseRpcBody(expected);
-          if (isDirectTransportBody(raw.body)) {
-            if (context.baselineStreamId !== null && context.candidateStreamId !== null) {
-              const body = rewriteStreamIdContent(raw.body, context.baselineStreamId, context.candidateStreamId);
-              next = rebuildRpcBodyFrame(expected, body);
-            }
-          } else {
-            const parsed = parseRpcRequest(expected);
-            const content = rewriteContentForCandidate(parsed.content, {
-              appId,
-              portPairs,
-              baselineStreamId: context.baselineStreamId,
-              candidateStreamId: context.candidateStreamId,
-            });
-            next = rebuildRpcRequest(expected, {
-              senderPort: parsed.senderPort === null ? undefined
-                : (portMapping.get(parsed.senderPort) ?? parsed.senderPort),
-              receiverPort: runtime.listeners.ports[event.endpoint],
-              content,
-            });
-          }
-        }
-        socket.write(next);
-      } else {
-        let actual;
-        try {
-          actual = await readers.get(event.connection).readFrame(timeoutMs);
-        } catch (error) {
-          if (error instanceof Mismatch) {
-            throw new Mismatch(`${runtime.caseItem.id}: ${error.message} at event ${index} (${event.endpoint} ${event.direction})\n${runtime.output}`);
-          }
-          throw error;
-        }
-        if (capture) {
-          if (actual[4] === 5) capture.failures += 1;
-          if (actual[4] === 1) capture.chunks.push(Buffer.from(actual.subarray(29)));
-          else if (actual[4] === 17) capture.chunks.push(Buffer.from(actual.subarray(17)));
-        }
-        if (expected[4] === 4) {
-          const handler = streamHandlerFromFrame(expected);
-          if (handler) context.baselineStreamId = handler.streamId;
-        }
-        if (actual[4] === 4) {
-          const handler = streamHandlerFromFrame(actual);
-          if (handler) context.candidateStreamId = handler.streamId;
-        }
-        let expectedComparable = rewriteResponseForComparison(expected, context);
-        if (expectedComparable[4] === 3) {
-          expectedComparable = Buffer.from(expectedComparable);
-          actual.copy(expectedComparable, 9, 9, 17);
-        }
-        if (!expectedComparable.equals(actual)) {
-          throw new Mismatch(`${runtime.caseItem.id}: response mismatch at event ${index} (${event.endpoint} ${event.direction})\n` +
-            `expected ${expectedComparable.length} bytes sha256=${sha256(expectedComparable)}\n` +
-            `actual   ${actual.length} bytes sha256=${sha256(actual)}`);
-        }
-      }
-    }
-  } finally {
-    for (const socket of sockets.values()) { try { socket.destroy(); } catch { void 0; } }
-  }
-  return `${events.length} transcript events matched`;
-}
-
-async function drainWorker(runtime, caseItem, phase, context) {
-  const worker = caseItem.topology.workers.find(candidate => candidate.id === phase.worker);
-  const port = runtime.listeners.ports[worker.listeners.http];
-  if (!Number.isInteger(port)) throw new SetupError('Oracle drain phase requires a worker-http listener');
-  try {
-    await compareExchange(caseItem.id, phase.request, port, context, context.timeout);
-  } catch (error) {
-    if (error instanceof Mismatch) throw error;
-    throw new Mismatch(`${caseItem.id}: drain request failed: ${error.message}`);
-  }
-  const deadline = Date.now() + Number(runtime.options.timeout);
-  let observed = false;
-  while (Date.now() < deadline) {
-    const entry = runtime.workers.get(worker.id);
-    let actual;
-    try {
-      actual = await requestExchange(port, phase.status, Math.min(1000, Math.max(1, deadline - Date.now())));
+      child.kill('SIGKILL');
     } catch {
-      if (entry?.exited) break;
-      await delay(20);
-      continue;
+      void 0;
     }
-    if (exchangeResponseMatches(phase.status, actual, context)) {
-      observed = true;
-      break;
-    }
-    if (entry?.exited) break;
-    await delay(20);
   }
-  if (!observed) throw new Mismatch(`${caseItem.id}: drain shutdown status was not observed`);
-  const exit = await waitForExit(runtime, worker, Number(runtime.options.timeout));
-  if (!exitMatches(phase.exit, exit)) {
-    throw new Mismatch(`${caseItem.id}: drain exit ${JSON.stringify(exit)} did not match ${JSON.stringify(phase.exit)}`);
-  }
-  return `drain request, shutdown status and exit matched`;
+  await Promise.race([
+    tracked.exitPromise,
+    new Promise(resolveTimeout => setTimeout(resolveTimeout, 5000)),
+  ]);
 }
 
-function ongoingMaster(runtime, worker, phase, masterIds) {
-  if (phase.master !== undefined) return phase.master;
-  const recorded = runtime.workerMaster.get(worker.id);
-  if (recorded !== undefined) return recorded;
-  return masterIds[0];
-}
+async function runQualifyLive(options) {
+  const source = resolve(requireOption(options.source, 'source'));
+  const target = resolve(requireOption(options.target, 'target'));
+  const timeoutMs = Number(options.timeout);
+  verifyPinnedCelebornSource(source);
+  const classpath = buildCelebornJvmClasspath(source, options['skip-build']);
+  const releaseBin = await resolveCandidateBinary(target, options.binary, 'release');
 
-function probeRejectedTls(port) {
-  return new Promise(resolve => {
-    let settled = false;
-    const finish = outcome => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve(outcome);
+  const work = await mkdtemp(join(tmpdir(), 'celeborn-qualify-live-'));
+  const children = [];
+  try {
+    const masterPort = await allocateFreePort();
+    const masterHttp = await allocateFreePort();
+    const jvmPorts = {
+      rpc: await allocateFreePort(),
+      push: await allocateFreePort(),
+      fetch: await allocateFreePort(),
+      replicate: await allocateFreePort(),
+      http: await allocateFreePort(),
     };
-    const socket = tlsConnect({
-      host: '127.0.0.1', port, servername: 'MyServer',
-      rejectUnauthorized: true, minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2',
-    });
-    const timer = setTimeout(() => { socket.destroy(); finish('accepted'); }, 5000);
-    socket.once('secureConnect', () => { socket.destroy(); finish('accepted'); });
-    socket.once('error', () => { socket.destroy(); finish('rejected'); });
-  });
-}
+    const rustPorts = {
+      rpc: await allocateFreePort(),
+      push: await allocateFreePort(),
+      fetch: await allocateFreePort(),
+      replicate: await allocateFreePort(),
+      http: await allocateFreePort(),
+    };
 
-async function runTlsSemanticPhase(runtime, phase) {
-  const semantic = JSON.parse(await readFile(join(runtime.baseline, phase.evidence), 'utf8'));
-  if (semantic.driver !== 'tls-transport') {
-    throw new SetupError(`Unknown oracle semantic driver: ${semantic.driver}`);
-  }
-  const fixtures = join(runtime.baseline, 'fixtures', 'tls');
-  const workerTopology = runtime.caseItem.topology.workers[0];
-  const tlsListeners = new Set(['push', 'fetch']
-    .filter(role => workerTopology.properties?.[`celeborn.ssl.${role}.enabled`] === 'true')
-    .map(role => workerTopology.listeners[role]));
-  const tlsOptions = {
-    ca: await readFile(join(fixtures, 'ca.pem'), 'utf8'),
-    cert: await readFile(join(fixtures, 'server.pem'), 'utf8'),
-    key: await readFile(join(fixtures, 'server.key.pem'), 'utf8'),
-    protocol: semantic.tls.protocol,
-    serverCertificateSha256: semantic.tls.serverCertificateSha256,
-    listeners: tlsListeners,
-  };
-  const capture = { chunks: [], failures: 0 };
-  await replayTranscript(runtime, { transcript: phase.transcript }, undefined, tlsOptions, capture);
-  if (capture.failures > 0) {
-    throw new Mismatch(`${runtime.caseItem.id}: TLS replay received ${capture.failures} RPC failure frames`);
-  }
-  const fetched = Buffer.concat(capture.chunks);
-  if (fetched.length !== semantic.fetchedFile.length ||
-      sha256(fetched) !== semantic.fetchedFile.sha256) {
-    throw new Mismatch(`${runtime.caseItem.id}: decoded fetched file differs from the JVM control`);
-  }
-  const input = JSON.parse(await readFile(join(runtime.baseline, semantic.input), 'utf8'));
-  const records = input.records.map(record => Buffer.from(record.base64, 'base64'));
-  const order = semantic.recordOrderIndexes;
-  if (!Array.isArray(order) || order.some(index => !Number.isInteger(index) || index < 0 || index >= records.length)) {
-    throw new SetupError(`${runtime.caseItem.id}: semantic evidence has no valid record order`);
-  }
-  const decoded = Buffer.concat(order.map(index => records[index]));
-  if (sha256(decoded) !== semantic.outputSha256 || decoded.length !== semantic.outputLength) {
-    throw new Mismatch(`${runtime.caseItem.id}: decoded records differ from the JVM control output`);
-  }
-  const worker = runtime.caseItem.topology.workers[0];
-  const rejection = await probeRejectedTls(runtime.listeners.ports[worker.listeners.push]);
-  if (rejection !== semantic.tls.rejectedIdentity.outcome) {
-    throw new Mismatch(`${runtime.caseItem.id}: TLS rejected identity probe returned ${rejection}`);
-  }
-  return `decoded records matched (${records.length} records); TLS identity matched (${semantic.tls.protocol}); rejected identity matched`;
-}
+    const masterConf = join(work, 'master.conf');
+    await writeFile(
+      masterConf,
+      [
+        'celeborn.master.host=127.0.0.1',
+        `celeborn.master.port=${masterPort}`,
+        `celeborn.master.endpoints=127.0.0.1:${masterPort}`,
+        `celeborn.master.http.port=${masterHttp}`,
+        'celeborn.metrics.enabled=false',
+      ].join('\n') + '\n',
+    );
+    const masterProc = spawnTrackedProcess(
+      'JVM Master',
+      'java',
+      [...JVM_FLAGS, '-cp', classpath, 'org.apache.celeborn.service.deploy.master.Master', '--host', '127.0.0.1', '--properties-file', masterConf],
+      { cwd: source, env: { ...process.env, CELEBORN_LOCAL_HOSTNAME: '127.0.0.1' }, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    children.push(masterProc);
 
-function saslProtoBytes(field, body) {
-  return Buffer.concat([Buffer.from([(field << 3) | 2]), writeVarint(body.length), body]);
-}
+    const jvmStorage = join(work, 'jvm-storage');
+    const rustStorage = join(work, 'rust-storage');
+    await mkdir(jvmStorage, { recursive: true });
+    await mkdir(rustStorage, { recursive: true });
+    const jvmConf = join(work, 'jvm-worker.conf');
+    const rustConf = join(work, 'rust-worker.conf');
+    const makeWorkerConf = (ports, storage) =>
+      [
+        `celeborn.master.endpoints=127.0.0.1:${masterPort}`,
+        `celeborn.worker.rpc.port=${ports.rpc}`,
+        `celeborn.worker.push.port=${ports.push}`,
+        `celeborn.worker.fetch.port=${ports.fetch}`,
+        `celeborn.worker.replicate.port=${ports.replicate}`,
+        `celeborn.worker.http.port=${ports.http}`,
+        'celeborn.worker.http.host=127.0.0.1',
+        `celeborn.worker.storage.dirs=${storage}`,
+        'celeborn.worker.disk.monitor.enabled=false',
+        'celeborn.metrics.enabled=false',
+      ].join('\n') + '\n';
+    await writeFile(jvmConf, makeWorkerConf(jvmPorts, jvmStorage));
+    await writeFile(rustConf, makeWorkerConf(rustPorts, rustStorage));
 
-function saslProtoVarint(field, value) {
-  return Buffer.concat([Buffer.from([(field << 3) | 0]), writeVarint(value)]);
-}
+    const jvmWorker = spawnTrackedProcess(
+      'JVM Worker',
+      'java',
+      [...JVM_FLAGS, '-cp', classpath, 'org.apache.celeborn.service.deploy.worker.Worker', '--host', '127.0.0.1', '--properties-file', jvmConf],
+      { cwd: source, env: { ...process.env, CELEBORN_LOCAL_HOSTNAME: '127.0.0.1' }, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    const rustWorker = spawnTrackedProcess(
+      'Rust --release Worker',
+      releaseBin,
+      ['--host', '127.0.0.1', '--properties-file', rustConf],
+      { cwd: target, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    children.push(jvmWorker, rustWorker);
 
-function saslDigestMd5Response(challenge, appId, secret) {
-  const attributes = {};
-  const pattern = /([a-zA-Z-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^,\s]+))/g;
-  let match;
-  while ((match = pattern.exec(challenge)) !== null) {
-    attributes[match[1].toLowerCase()] = match[2] !== undefined ? match[2] : match[3];
-  }
-  const realm = attributes.realm ?? 'default';
-  const nonce = attributes.nonce;
-  if (!nonce) throw new Error('DIGEST-MD5 challenge is missing a nonce');
-  const qop = (attributes.qop ?? 'auth').split(',')[0];
-  const cnonce = 'aamfcelebornoraclecnonce';
-  const nc = '00000001';
-  const digestUri = 'null/default';
-  const username = Buffer.from(appId, 'utf8').toString('base64');
-  const password = Buffer.from(secret, 'utf8').toString('base64');
-  const hex = value => Buffer.from(value).toString('hex');
-  const inner = createHash('md5').update(`${username}:${realm}:${password}`).digest();
-  const ha1 = createHash('md5').update(Buffer.concat([inner, Buffer.from(`:${nonce}:${cnonce}`)])).digest();
-  const ha2 = createHash('md5').update(`AUTHENTICATE:${digestUri}`).digest();
-  const response = createHash('md5')
-    .update(`${hex(ha1)}:${nonce}:${nc}:${cnonce}:${qop}:${hex(ha2)}`).digest('hex');
-  return {
-    response: `username="${username}",realm="${realm}",nonce="${nonce}",cnonce="${cnonce}",nc=${nc},qop=${qop},digest-uri="${digestUri}",response=${response},charset=utf-8`,
-    expectedRspauth: createHash('md5')
-      .update(`${hex(ha1)}:${nonce}:${nc}:${cnonce}:${qop}:${hex(createHash('md5').update(`:${digestUri}`).digest())}`)
-      .digest('hex'),
-  };
-}
+    const checkAlive = proc => {
+      if (proc.spawnError) {
+        throw new SetupError(`${proc.label} failed to spawn: ${proc.spawnError.message}`);
+      }
+      if (proc.exited) {
+        throw new MismatchError(
+          `${proc.label} exited prematurely (code=${proc.exitCode}, signal=${proc.signalCode})\n${proc.output}`,
+        );
+      }
+    };
 
-function saslRpcRequestFrame(requestId, transport) {
-  const rest = Buffer.alloc(12 + transport.length);
-  rest.writeBigUInt64BE(BigInt(requestId), 0);
-  rest.writeInt32BE(transport.length, 8);
-  transport.copy(rest, 12);
-  return frame(3, rest);
-}
+    const waitReady = async (port, workerProc) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        checkAlive(masterProc);
+        checkAlive(workerProc);
+        try {
+          const res = await fetch(`http://127.0.0.1:${port}/isRegistered`);
+          const text = await res.text();
+          if (res.ok && text.toLowerCase().includes('true')) return;
+        } catch {
+          void 0;
+        }
+        await new Promise(r => setTimeout(r, 200));
+      }
+      throw new MismatchError(
+        `${workerProc.label} did not register with live JVM Master within ${timeoutMs}ms\n--- ${workerProc.label} ---\n${workerProc.output}\n--- JVM Master ---\n${masterProc.output}`,
+      );
+    };
+    await waitReady(jvmPorts.http, jvmWorker);
+    await waitReady(rustPorts.http, rustWorker);
 
-async function saslConnect(port, appId, secret, timeoutMs) {
-  let socket = null;
-  let stage = 'initial';
-  try {
-    socket = await connectTcp(port, timeoutMs);
-    const reader = createSocketReader(socket);
-    let requestId = 11;
-    let response = null;
-    while (true) {
-      const payload = stage === 'initial'
-        ? Buffer.concat([
-          saslProtoBytes(1, Buffer.from('DIGEST-MD5', 'utf8')),
-          saslProtoVarint(2, 2),
-          saslProtoBytes(3, Buffer.alloc(0)),
-        ])
-        : Buffer.concat([
-          saslProtoVarint(2, 2),
-          saslProtoBytes(3, Buffer.from(response.response, 'utf8')),
-        ]);
-      socket.write(saslRpcRequestFrame(requestId, rebuildTransportMessage(71, payload)));
-      requestId += 1;
-      let frame;
+    const runMixedReplication = async (label, primary, replica, shuffleId) => {
+      const appId = 'qualify-mixed-cluster';
+      const shuffleKey = `${appId}-${shuffleId}`;
+      const replicaLoc = {
+        mode: 1,
+        id: 0,
+        epoch: 0,
+        host: '127.0.0.1',
+        rpcPort: replica.rpc,
+        pushPort: replica.push,
+        fetchPort: replica.fetch,
+        replicatePort: replica.replicate,
+      };
+      const primaryLoc = {
+        mode: 0,
+        id: 0,
+        epoch: 0,
+        host: '127.0.0.1',
+        rpcPort: primary.rpc,
+        pushPort: primary.push,
+        fetchPort: primary.fetch,
+        replicatePort: primary.replicate,
+        peer: replicaLoc,
+      };
+      const r1 = await reserveSlots(primary.rpc, { applicationId: appId, shuffleId, primaryLocations: [primaryLoc] });
+      const r2 = await reserveSlots(replica.rpc, { applicationId: appId, shuffleId, replicaLocations: [replicaLoc] });
+      if (r1.status !== STATUS_CODE.SUCCESS || r2.status !== STATUS_CODE.SUCCESS) {
+        throw new MismatchError(`${label}: ReserveSlots failed (${r1.status}/${r2.status})`);
+      }
+      const batch = buildBatch(0, 0, 0, deterministicPayload(label, 65536));
+      const pc = await openConnection(primary.push, { timeoutMs });
       try {
-        frame = await reader.readFrame(timeoutMs);
-      } catch (error) {
-        if (stage === 'response' && error instanceof Mismatch && error.message.startsWith('Connection closed')) {
-          return { ok: false, reason: 'rejected' };
+        const pushRes = await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: batch }, timeoutMs);
+        if (pushRes.status !== STATUS_CODE.SUCCESS) {
+          throw new MismatchError(`${label}: PushData failed with ${pushRes.statusName}`);
         }
-        throw error;
+      } finally {
+        pc.close();
       }
-      if (frame[4] === 5) return { ok: false, reason: 'rejected' };
-      if (frame[4] !== 4) return { ok: false, reason: `frame-${frame[4]}` };
-      const rest = frame.subarray(9);
-      const length = rest.readInt32BE(8);
-      const body = rest.subarray(12, 12 + length).toString('utf8');
-      if (stage === 'initial') {
-        response = saslDigestMd5Response(body, appId, secret);
-        stage = 'response';
-        continue;
+      const c1 = await commitFiles(primary.rpc, { applicationId: appId, shuffleId, primaryIds: ['0-0'], mapAttempts: [0], epoch: 1 });
+      const c2 = await commitFiles(replica.rpc, { applicationId: appId, shuffleId, replicaIds: ['0-0'], mapAttempts: [0], epoch: 1 });
+      if (c1.status !== STATUS_CODE.SUCCESS || c2.status !== STATUS_CODE.SUCCESS) {
+        throw new MismatchError(`${label}: CommitFiles failed (${c1.status}/${c2.status})`);
       }
-      const match = /(?:^|,)\s*rspauth=([0-9a-fA-F]+)/.exec(body);
-      if (!match) return { ok: false, reason: 'missing-rspauth' };
-      if (match[1].toLowerCase() !== response.expectedRspauth) return { ok: false, reason: 'bad-rspauth' };
-      return { ok: true };
-    }
-  } catch (error) {
-    if (error instanceof Mismatch && error.message.startsWith('Timed out')) return { ok: false, reason: 'timeout' };
-    return { ok: false, reason: `transport:${error instanceof Error ? error.message : String(error)}` };
+      const fc = await openConnection(replica.fetch, { timeoutMs });
+      try {
+        const replicaFileName = `${replicaLoc.id}-${replicaLoc.epoch}-${replicaLoc.mode}`;
+        const opened = await openStream(fc, { shuffleKey, fileName: replicaFileName }, timeoutMs);
+        if (!opened.ok) throw new MismatchError(`${label}: replica OpenStream failed: ${opened.error}`);
+        const chunk = await fetchChunk(fc, { streamId: opened.handler.streamId, chunkIndex: 0 }, timeoutMs);
+        if (!chunk.ok || !chunk.chunk.body.equals(batch)) {
+          throw new MismatchError(`${label}: replica fetched bytes differed from pushed batch`);
+        }
+      } finally {
+        fc.close();
+      }
+      console.log(`PASS [qualify-live:${label}]`);
+    };
+
+    await runMixedReplication('jvm-primary-to-rust-replica', jvmPorts, rustPorts, 100);
+    await runMixedReplication('rust-primary-to-jvm-replica', rustPorts, jvmPorts, 101);
   } finally {
-    try { socket?.destroy(); } catch { void 0; }
-  }
-}
-
-async function runSaslSemanticPhase(runtime, phase) {
-  const semantic = JSON.parse(await readFile(join(runtime.baseline, phase.evidence), 'utf8'));
-  if (semantic.driver !== 'sasl-digest-md5' || !Array.isArray(semantic.accepted) || semantic.accepted.length === 0 ||
-      !isPlainObject(semantic.rejected) || !isNonEmptyString(semantic.rejected.listener) ||
-      semantic.rejected.outcome !== 'rejected') {
-    throw new SetupError(`${runtime.caseItem.id}: SASL semantic evidence is incomplete`);
-  }
-  const worker = runtime.caseItem.topology.workers[0];
-  const timeoutMs = Number(runtime.options.timeout);
-  const listenerPort = role => {
-    const listener = worker.listeners[role];
-    if (!isNonEmptyString(listener)) throw new SetupError(`Oracle SASL evidence references missing listener role ${role}`);
-    const port = runtime.listeners.ports[listener];
-    if (!Number.isInteger(port)) throw new SetupError(`Oracle has no port for listener ${listener}`);
-    return port;
-  };
-  for (const role of semantic.accepted) {
-    const outcome = await saslConnect(listenerPort(role), semantic.appId, semantic.secret, timeoutMs);
-    if (!outcome.ok) {
-      throw new Mismatch(`${runtime.caseItem.id}: SASL authentication failed for ${role}: ${outcome.reason}`);
-    }
-  }
-  const rejectedRole = semantic.rejected.listener;
-  const rejectedOutcome = await saslConnect(
-    listenerPort(rejectedRole), semantic.appId, `${semantic.secret}-wrong`, timeoutMs);
-  if (rejectedOutcome.ok) {
-    throw new Mismatch(`${runtime.caseItem.id}: SASL accepted the wrong secret on ${rejectedRole}`);
-  }
-  if (rejectedOutcome.reason !== 'rejected') {
-    throw new Mismatch(`${runtime.caseItem.id}: SASL rejected-identity probe did not reach an authentication rejection on ${rejectedRole} (${rejectedOutcome.reason})`);
-  }
-  return `SASL identity matched (${semantic.mechanism} on ${semantic.accepted.join(', ')}); rejected identity matched`;
-}
-
-async function runSemanticPhase(runtime, phase) {
-  if (phase.driver === 'tls-transport') return runTlsSemanticPhase(runtime, phase);
-  if (phase.driver === 'sasl-digest-md5') return runSaslSemanticPhase(runtime, phase);
-  throw new SetupError(`Oracle semantic driver is not implemented: ${phase.driver}`);
-}
-
-async function runCase(caseItem, baseline, manifest, target, options, selection = {}) {
-  const listeners = listenerInfo();
-  for (const name of topologyListenerNames(caseItem.topology)) {
-    if (!listeners.names.includes(name)) throw new SetupError(`Oracle baseline requires listener ${name}`);
-  }
-  const binary = await candidateBinary(target, options.binary);
-  const work = await mkdtemp(join(tmpdir(), 'celeborn-oracle-'));
-  const readyDir = join(work, 'ready');
-  await mkdir(readyDir, { recursive: true });
-  const storageRoots = new Map();
-  for (const worker of caseItem.topology.workers) {
-    const root = join(work, 'storage', worker.storage);
-    storageRoots.set(worker.id, root);
-    await mkdir(root, { recursive: true });
-    const recovery = join(work, 'recovery', worker.storage);
-    await mkdir(recovery, { recursive: true });
-    await writeFile(join(work, `${worker.id}.conf`),
-      candidateConfigText(worker, caseItem.topology, listeners, root, recovery, join(baseline, 'fixtures', 'tls')));
-  }
-  const templates = JSON.parse(await readFile(join(baseline, manifest.templates), 'utf8'));
-  const templatesFile = join(work, 'templates.json');
-  await writeFile(templatesFile, JSON.stringify(templates));
-  const masterListeners = caseItem.topology.masters.flatMap(master => master.listeners);
-  const listenerMaster = {};
-  for (const master of caseItem.topology.masters) {
-    for (const name of master.listeners) listenerMaster[name] = master.id;
-  }
-  const helperConfig = join(work, 'master-config.json');
-  await writeFile(helperConfig, JSON.stringify({
-    templates: templatesFile,
-    control: join(work, 'control.json'),
-    readyDir,
-    listeners: masterListeners.map((name, index) => ({
-      name, fd: 3 + index, master: listenerMaster[name],
-    })),
-  }));
-  const runtime = {
-    listeners, work, readyDir, controlFile: join(work, 'control.json'), storageRoots,
-    binary, target, options, manifest, baseline, caseItem, output: '', workers: new Map(),
-    disabledMasters: new Set(), workerMaster: new Map(),
-  };
-  await writeControl(runtime, null);
-  let helper = null;
-  let helperOutput = '';
-  let currentPhase = null;
-  try {
-    const helperFds = masterListeners.map(name => 3 + listeners.names.indexOf(name));
-    helper = spawn(process.env.CELEBORN_ORACLE_PYTHON ?? 'python3', [join(here, 'master_stub.py'), helperConfig], {
-      cwd: work, env: process.env, detached: true, stdio: ['ignore', 'pipe', 'pipe', ...helperFds],
-    });
-    let helperError = null;
-    helper.on('error', error => { helperError = error; });
-    const collectHelper = chunk => { helperOutput = `${helperOutput}${chunk}`.slice(-32768); };
-    helper.stdout?.on('data', collectHelper);
-    helper.stderr?.on('data', collectHelper);
-    if (!await waitForFile(join(readyDir, 'started'), 5000, helper)) {
-      throw new SetupError(`Oracle master stub did not start${helperError ? `: ${helperError.message}` : ''}\n${helperOutput}`);
-    }
-    const messages = [];
-    let remainingEvents = selection.events;
-    for (let phaseIndex = 0; phaseIndex < caseItem.phases.length; phaseIndex += 1) {
-      const phase = caseItem.phases[phaseIndex];
-      currentPhase = phase;
-      await writeControl(runtime, phase);
-      if (phase.kind === 'start') {
-        const ids = phase.workers ?? caseItem.topology.workers.map(worker => worker.id);
-        for (const workerId of ids) {
-          const worker = caseItem.topology.workers.find(candidate => candidate.id === workerId);
-          const marker = join(readyDir, `registered.${phase.id}.${worker.id}`);
-          await rm(marker, { force: true });
-          spawnWorker(runtime, worker, phase.id, 0);
-        }
-        for (const workerId of ids) {
-          const worker = caseItem.topology.workers.find(candidate => candidate.id === workerId);
-          await waitForRegistration(runtime, worker, phase.id);
-        }
-        messages.push(`${ids.length} worker startup registrations observed`);
-      } else if (phase.kind === 'gate') {
-        const invalidMessageType = caseItem.stimulus?.invalidMessageType ?? 127;
-        const deadline = Date.now() + Number(options.timeout);
-        let ready = false;
-        while (Date.now() < deadline) {
-          for (const entry of runtime.workers.values()) {
-            if (entry.exited) {
-              throw new Mismatch(`Candidate ${entry.child.pid} exited before accepting listeners with code ${entry.exit.code}\n${runtime.output}`);
-            }
-          }
-          const probes = await Promise.all(phase.listeners.map(name => probeRejectsInvalidFrame(listeners.ports[name], 1000, invalidMessageType)));
-          if (probes.every(Boolean)) { ready = true; break; }
-          await delay(50);
-        }
-        if (!ready) {
-          const missing = [];
-          for (const name of phase.listeners) {
-            if (!await probeRejectsInvalidFrame(listeners.ports[name], 1000, invalidMessageType)) missing.push(name);
-          }
-          throw new Mismatch(`Worker did not reject an invalid frame on inherited listeners: ${missing.join(', ')}\n${runtime.output}`);
-        }
-        messages.push('listener gate passed');
-      } else if (phase.kind === 'transcript') {
-        const limit = remainingEvents ?? phase.events;
-        const message = await replayTranscript(runtime, phase, limit);
-        if (remainingEvents !== undefined) {
-          const transcript = JSON.parse(await readFile(join(baseline, phase.transcript), 'utf8'));
-          remainingEvents = Math.max(0, remainingEvents - Math.min(remainingEvents, transcript.events.length));
-        }
-        messages.push(message);
-      } else if (phase.kind === 'http') {
-        const worker = caseItem.topology.workers.find(candidate => candidate.id === phase.worker);
-        messages.push(await compareHttpExchanges(caseItem.id, worker, phase.exchanges,
-          exchangeContext(runtime), runtime));
-      } else if (phase.kind === 'metrics') {
-        const worker = caseItem.topology.workers.find(candidate => candidate.id === phase.worker);
-        messages.push(await compareMetrics(caseItem.id, worker, phase, exchangeContext(runtime), runtime));
-      } else if (phase.kind === 'storage') {
-        const worker = caseItem.topology.workers.find(candidate => candidate.id === phase.worker);
-        messages.push(await compareStorage(runtime, phase, worker));
-      } else if (phase.kind === 'signal') {
-        const worker = caseItem.topology.workers.find(candidate => candidate.id === phase.worker);
-        sendSignal(runtime, worker, phase.signal);
-        messages.push(`${phase.signal} sent to ${worker.id}`);
-      } else if (phase.kind === 'restart') {
-        const worker = caseItem.topology.workers.find(candidate => candidate.id === phase.worker);
-        const entry = runtime.workers.get(worker.id);
-        if (entry && !entry.exited) throw new Mismatch(`${caseItem.id}: worker ${worker.id} is still running before restart`);
-        const marker = join(readyDir, `registered.${phase.id}.${worker.id}`);
-        await rm(marker, { force: true });
-        let transcriptStart = caseItem.phases.length;
-        for (let index = phaseIndex + 1; index < caseItem.phases.length; index += 1) {
-          if (caseItem.phases[index].kind === 'transcript') { transcriptStart = index; break; }
-        }
-        spawnWorker(runtime, worker, phase.id, transcriptStart);
-        await waitForRegistration(runtime, worker, phase.id);
-        messages.push(`${worker.id} restart registration observed`);
-      } else if (phase.kind === 'failover') {
-        const worker = caseItem.topology.workers.find(candidate => candidate.id === phase.worker);
-        const masterIds = caseItem.topology.masters.map(master => master.id);
-        const current = ongoingMaster(runtime, worker, phase, masterIds);
-        const target = phase.expectRegistration ?? masterIds.find(id => id !== current);
-        if (!target || target === current) throw new SetupError('Oracle failover requires two distinct masters');
-        runtime.disabledMasters.add(current);
-        await writeControl(runtime, phase);
-        const marker = join(readyDir, `registered.${phase.id}.${worker.id}`);
-        await rm(marker, { force: true });
-        const failoverDeadline = Date.now() + Number(options.timeout);
-        let markerState = null;
-        while (Date.now() < failoverDeadline) {
-          const entry = runtime.workers.get(worker.id);
-          if (entry?.exited) {
-            throw new Mismatch(`Candidate ${worker.id} exited during master failover with code ${entry.exit.code}\n${runtime.output}`);
-          }
-          if (existsSync(marker)) {
-            try {
-              markerState = JSON.parse(await readFile(marker, 'utf8'));
-              if (markerState.master === target) break;
-            } catch { markerState = null; }
-          }
-          await delay(50);
-        }
-        if (markerState?.master !== target) {
-          throw new Mismatch(`Candidate ${worker.id} did not re-register on ${target} after ${current} failover\n${runtime.output}`);
-        }
-        runtime.workerMaster.set(worker.id, target);
-        messages.push(`${worker.id} re-registered on ${target} after ${current} failover`);
-      } else if (phase.kind === 'wait-exit') {
-        const worker = caseItem.topology.workers.find(candidate => candidate.id === phase.worker);
-        const exit = await waitForExit(runtime, worker, Number(options.timeout));
-        if (!exitMatches(phase, exit)) {
-          throw new Mismatch(`${caseItem.id}: exit ${JSON.stringify(exit)} did not match ${JSON.stringify({
-            exitCode: phase.exitCode, signal: phase.signal,
-          })}`);
-        }
-        messages.push(`${worker.id} exit matched`);
-      } else if (phase.kind === 'drain') {
-        messages.push(await drainWorker(runtime, caseItem, phase, exchangeContext(runtime)));
-      } else if (phase.kind === 'semantic') {
-        messages.push(await runSemanticPhase(runtime, phase));
-      }
-      if (selection.through !== undefined && phase.id === selection.through) break;
-    }
-    return `${selection.id ?? caseItem.id}: ${messages.join('; ')}`;
-  } catch (error) {
-    if (error instanceof Mismatch) {
-      error.caseId ??= caseItem.id;
-      error.phaseId ??= currentPhase?.id;
-      error.phaseKind ??= currentPhase?.kind;
-    }
-    throw error;
-  } finally {
-    for (const entry of runtime.workers.values()) await stopProcessGroup(entry.child);
-    await stopProcessGroup(helper);
+    await Promise.all(children.map(stopTrackedProcess));
     await rm(work, { recursive: true, force: true });
   }
-}
-
-function implementCase(manifest, id) {
-  if (!id) return manifest.cases;
-  const unavailable = manifest.coverage.find(item => !item.implemented && item.unit === id);
-  if (unavailable) {
-    throw new SetupError(`Oracle category ${unavailable.category} is explicitly unimplemented: ${unavailable.reason}`);
-  }
-  const item = manifest.cases.find(candidate => candidate.id === id);
-  if (!item) throw new SetupError(`Unknown oracle case: ${id}`);
-  return [item];
-}
-
-async function extractBundle(bundle, baseline) {
-  await mkdir(baseline, { recursive: true });
-  if (!await fileExists(bundle)) throw new SetupError(`Oracle bundle not found: ${bundle}`);
-  const digest = sha256(await readFile(bundle));
-  const result = spawnSync('/usr/bin/tar', ['-m', '-xf', bundle, '-C', baseline], { encoding: 'utf8' });
-  if (result.status !== 0) throw new SetupError(result.stderr.trim() || 'Cannot extract oracle bundle');
-  const manifest = await loadManifest(baseline);
-  if (manifest.provenance?.kind !== 'jvm-control' || manifest.provenance?.controlRuns !== 2 ||
-      manifest.provenance?.deterministic !== true) {
-    throw new SetupError('Oracle bundle does not carry verified two-run JVM control provenance');
-  }
-  await writeFile(join(baseline, 'bundle.sha256'), `${digest}\n`);
-  return { digest, manifest };
-}
-
-async function withBaseline(options, run) {
-  if (options.baseline) {
-    const baseline = resolve(optionString(options.baseline, 'baseline'));
-    return run(baseline, await loadManifest(baseline));
-  }
-  if (!options.bundle) throw new SetupError('Missing required option: baseline or bundle');
-  const temp = await mkdtemp(join(tmpdir(), 'celeborn-oracle-baseline-'));
-  try {
-    const { manifest } = await extractBundle(resolve(options.bundle), temp);
-    return await run(temp, manifest);
-  } finally {
-    await rm(temp, { recursive: true, force: true });
-  }
-}
-
-async function differential(options) {
-  const target = resolve(optionString(options.target, 'target'));
-  await withBaseline(options, async (baseline, manifest) => {
-    const cases = implementCase(manifest, options.case);
-    const messages = [];
-    for (const item of cases) messages.push(await runCase(item, baseline, manifest, target, options));
-    console.log(messages.join('\n'));
-  });
-}
-
-function unitSelection(manifest, id) {
-  const unavailable = (manifest.coverage ?? []).find(item => !item.implemented && item.unit === id);
-  if (unavailable) {
-    throw new SetupError(`Oracle category ${unavailable.category} is explicitly unimplemented: ${unavailable.reason}`);
-  }
-  const units = manifest.units ?? {};
-  if (!Object.hasOwn(units, id)) {
-    throw new SetupError(`Unknown oracle unit: ${id}; defined units: ${Object.keys(units).join(', ')}`);
-  }
-  const unit = units[id];
-  const caseItem = manifest.cases.find(item => item.id === unit.case);
-  if (!caseItem) throw new SetupError(`Oracle unit ${id} references a missing case: ${unit.case}`);
-  return { id, unit, caseItem };
-}
-
-async function runUnit(options) {
-  const target = resolve(optionString(options.target, 'target'));
-  await withBaseline(options, async (baseline, manifest) => {
-    const id = options.unit ?? options.slice;
-    if (!id) throw new SetupError('Missing required option: unit');
-    const { unit, caseItem } = unitSelection(manifest, id);
-    const message = await runCase(caseItem, baseline, manifest, target, options, {
-      id, events: unit.events, through: unit.through,
-    });
-    console.log(message);
-  });
-}
-
-async function capture(options) {
-  const baseline = resolve(optionString(options.baseline, 'baseline'));
-  const assets = resolve(options.assets ?? process.env.AAMF_ORACLE_ASSETS ?? here);
-  const bundle = resolve(options.bundle ?? join(assets, 'baseline.tar'));
-  const { digest } = await extractBundle(bundle, baseline);
-  console.log(`Imported verified JVM control baseline ${digest}`);
 }
 
 async function main() {
   const raw = process.argv.slice(2);
   const command = raw[0];
-  if (!command || command === '--help') { console.log(usage()); return; }
-  const parsed = readInput(raw.slice(1));
-  const options = parsed.values;
-  if (options.help) { console.log(usage()); return; }
-  if (typeof options.target === 'string') activeTarget = resolve(options.target);
-  if (command === 'capture') await capture(options);
-  else if (command === 'differential') await differential(options);
-  else if (command === 'unit') await runUnit(options);
-  else if (command === 'slice') await runUnit(options);
-  else throw new SetupError(`Unknown command: ${command}`);
+  if (!command || command === '--help' || command === '-h') {
+    console.log(usage());
+    return;
+  }
+  const { values } = parseArgs({ args: raw.slice(1), options: FLAGS, allowPositionals: true });
+  if (values.help) {
+    console.log(usage());
+    return;
+  }
+  if (command === 'list') {
+    console.log(SCENARIO_IDS.join('\n'));
+    return;
+  }
+  if (command === 'verify') {
+    await runVerify(values);
+    return;
+  }
+  if (command === 'certify-jvm') {
+    await runCertifyJvm(values);
+    return;
+  }
+  if (command === 'qualify-live') {
+    await runQualifyLive(values);
+    return;
+  }
+  throw new SetupError(`Unknown oracle command: ${command}\n${usage()}`);
 }
 
 try {
   await main();
 } catch (error) {
-  if (error instanceof Mismatch) await reportMismatch(error);
   console.error(error instanceof Error ? error.message : String(error));
-  process.exitCode = error instanceof Error && 'exitCode' in error ? error.exitCode : 2;
+  process.exitCode = error instanceof Error && typeof error.exitCode === 'number' ? error.exitCode : 2;
 }

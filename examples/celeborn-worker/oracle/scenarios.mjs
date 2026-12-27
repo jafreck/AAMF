@@ -1,0 +1,2089 @@
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { connect as netConnect } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join, relative, sep } from 'node:path';
+import { spawn } from 'node:child_process';
+import {
+  MismatchError,
+  SetupError,
+  batchOpenStream,
+  commitFiles,
+  connectTls,
+  destroyWorkerSlots,
+  fetchChunk,
+  httpRequest,
+  mapPartitionHandshake,
+  mapPartitionRegionFinish,
+  mapPartitionRegionStart,
+  openConnection,
+  openStream,
+  performSaslDigestMd5,
+  pushData,
+  pushMergedData,
+  reserveSlots,
+  sendBufferStreamEnd,
+  sendReadAddCredit,
+  verifyWorkerEndpointExists,
+} from './client.mjs';
+import {
+  FRAME_TYPE,
+  MESSAGE_TYPE,
+  PARTITION_TYPE,
+  RPC_ENDPOINT,
+  SPLIT_MODE,
+  STATUS_CODE,
+  STATUS_CODE_NAME,
+  STORAGE_MASK,
+  STORAGE_TYPE,
+  STREAM_TYPE,
+  buildBatch,
+  buildMapRecord,
+  decodeBacklogAnnouncementFrame,
+  decodeCelebornLz4Block,
+  decodeCelebornZstdBlock,
+  decodeFrame,
+  decodePbBufferStreamEnd,
+  decodeReadDataFrame,
+  decodeRpcContent,
+  decodeRpcRequestFrame,
+  decodeTransportableErrorFrame,
+  deterministicPayload,
+  encodeCelebornLz4Block,
+  encodeCelebornZstdBlock,
+  formatByteDiff,
+  parseBatches,
+  parsePrometheusMetrics,
+  summarizeFrame,
+} from './protocol.mjs';
+import { generateTlsFixtures } from './tls-fixtures.mjs';
+
+const WORKER_ROLES = ['rpc', 'push', 'fetch', 'replicate', 'http'];
+
+function assert(condition, message) {
+  if (!condition) throw new MismatchError(message);
+}
+
+function assertStatus(actual, expected, context) {
+  if (actual !== expected) {
+    throw new MismatchError(
+      `${context}: expected status ${STATUS_CODE_NAME[expected] ?? expected} (${expected}), got ${STATUS_CODE_NAME[actual] ?? actual} (${actual})`,
+    );
+  }
+}
+
+function assertBytesEqual(expected, actual, label) {
+  if (!Buffer.from(expected).equals(Buffer.from(actual))) {
+    throw new MismatchError(formatByteDiff(expected, actual, label));
+  }
+}
+
+function delay(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function waitForExitOrTimeout(child, timeoutMs) {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
+  return new Promise(resolve => {
+    const timer = setTimeout(() => {
+      child.removeListener('exit', onExit);
+      resolve(false);
+    }, timeoutMs);
+    const onExit = () => {
+      clearTimeout(timer);
+      resolve(true);
+    };
+    child.once('exit', onExit);
+  });
+}
+
+async function stopProcessGroup(child) {
+  if (!child || !child.pid) return;
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  try {
+    process.kill(-child.pid, 'SIGTERM');
+  } catch {
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      return;
+    }
+  }
+  if (await waitForExitOrTimeout(child, 1200)) return;
+  try {
+    process.kill(-child.pid, 'SIGKILL');
+  } catch {
+    try {
+      child.kill('SIGKILL');
+    } catch {
+      return;
+    }
+  }
+  await waitForExitOrTimeout(child, 1200);
+}
+
+function sendSignalToWorker(entry, signal) {
+  if (!entry?.child?.pid) throw new SetupError('Worker process is not running');
+  try {
+    process.kill(-entry.child.pid, signal);
+  } catch {
+    entry.child.kill(signal);
+  }
+}
+
+async function listFilesRecursive(root) {
+  const result = [];
+  async function walk(dir) {
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) await walk(full);
+      else if (entry.isFile()) result.push(relative(root, full).split(sep).join('/'));
+    }
+  }
+  await walk(root);
+  return result;
+}
+
+function buildPropertiesText(properties) {
+  return (
+    Object.entries(properties)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([k, v]) => `${k}=${v}`)
+      .join('\n') + '\n'
+  );
+}
+
+function listenerRolesFor(prefix, includeInternal = false) {
+  const map = {
+    rpc: `${prefix}-rpc`,
+    push: `${prefix}-push`,
+    fetch: `${prefix}-fetch`,
+    replicate: `${prefix}-replicate`,
+    http: `${prefix}-http`,
+  };
+  if (includeInternal) map.internal = `${prefix}-internal`;
+  return map;
+}
+
+function createWorkerHarness(ctx) {
+  const workers = [];
+  let workDir = null;
+
+  async function ensureWorkDir() {
+    if (!workDir) workDir = await mkdtemp(join(tmpdir(), 'celeborn-oracle-'));
+    return workDir;
+  }
+
+  function portsFor(roleMap) {
+    const ports = {};
+    for (const [role, name] of Object.entries(roleMap)) {
+      const port = ctx.listeners.ports[name];
+      if (!Number.isInteger(port)) throw new SetupError(`Missing loopback listener port for ${name}`);
+      ports[role] = port;
+    }
+    return ports;
+  }
+
+  async function startWorker({
+    id = 'worker',
+    prefix = 'worker',
+    masterListeners = ['master-rpc'],
+    internalMasterListeners,
+    includeInternal = false,
+    extraProps = {},
+    storageDir,
+    recoveryDir,
+    waitForRegister = true,
+    masterId = 'master',
+  }) {
+    const dir = await ensureWorkDir();
+    const storage = storageDir ?? join(dir, 'storage', id);
+    const recovery = recoveryDir ?? join(dir, 'recovery', id);
+    await mkdir(storage, { recursive: true });
+    await mkdir(recovery, { recursive: true });
+
+    const roleMap = listenerRolesFor(prefix, includeInternal);
+    const ports = portsFor(roleMap);
+    const masterEndpoints = masterListeners.map(name => `127.0.0.1:${ctx.listeners.ports[name]}`).join(',');
+    const internalEndpoints = (internalMasterListeners ?? masterListeners)
+      .map(name => `127.0.0.1:${ctx.listeners.ports[name]}`)
+      .join(',');
+
+    const props = {
+      'celeborn.master.endpoints': masterEndpoints,
+      'celeborn.master.internal.endpoints': internalEndpoints,
+      'celeborn.master.host': '127.0.0.1',
+      'celeborn.master.port': String(ctx.listeners.ports[masterListeners[0]]),
+      'celeborn.worker.rpc.port': String(ports.rpc),
+      'celeborn.worker.push.port': String(ports.push),
+      'celeborn.worker.fetch.port': String(ports.fetch),
+      'celeborn.worker.replicate.port': String(ports.replicate),
+      'celeborn.worker.http.port': String(ports.http),
+      'celeborn.worker.http.host': '127.0.0.1',
+      'celeborn.worker.storage.dirs': storage,
+      'celeborn.worker.disk.monitor.enabled': 'false',
+      'celeborn.metrics.enabled': 'false',
+      'celeborn.port.maxRetry': '0',
+      'celeborn.worker.register.timeout': '60s',
+      'celeborn.worker.heartbeat.timeout': '3600000',
+      'celeborn.internal.port.enabled': includeInternal ? 'true' : 'false',
+      ...(includeInternal ? { 'celeborn.worker.internal.port': String(ports.internal) } : {}),
+      ...extraProps,
+    };
+
+    const confPath = join(dir, `${id}-${Date.now()}-${Math.random().toString(16).slice(2, 6)}.conf`);
+    await writeFile(confPath, buildPropertiesText(props), 'utf8');
+
+    const names = [...WORKER_ROLES, ...(includeInternal ? ['internal'] : [])].map(role => roleMap[role]);
+    const listenerPortMap = {};
+    const fds = [];
+    for (const name of names) {
+      const idx = ctx.listeners.names.indexOf(name);
+      if (idx < 0) throw new SetupError(`Required listener ${name} not provided by harness`);
+      listenerPortMap[name] = ctx.listeners.ports[name];
+      fds.push(3 + idx);
+    }
+
+    const env = {
+      ...process.env,
+      LISTEN_FDS: String(names.length),
+      LISTEN_FDNAMES: names.join(':'),
+      CADRE_LOOPBACK_PORTS: JSON.stringify(listenerPortMap),
+    };
+    const workerArgs = ['--host', '127.0.0.1', '--properties-file', confPath];
+    const spawnSpec = ctx.workerLauncher
+      ? ctx.workerLauncher(workerArgs, env, fds)
+      : {
+          command: process.platform === 'win32' ? ctx.binary : '/bin/sh',
+          args:
+            process.platform === 'win32'
+              ? workerArgs
+              : ['-c', 'LISTEN_PID="$$" exec "$@"', 'sh', ctx.binary, ...workerArgs],
+          env,
+          stdio: ['ignore', 'pipe', 'pipe', ...fds],
+        };
+
+    const child = spawn(spawnSpec.command, spawnSpec.args, {
+      cwd: ctx.target,
+      env: spawnSpec.env,
+      detached: true,
+      stdio: spawnSpec.stdio,
+    });
+
+    const entry = {
+      id,
+      prefix,
+      child,
+      ports,
+      storage,
+      recovery,
+      confPath,
+      output: '',
+      exited: false,
+      exit: null,
+      error: null,
+    };
+    entry.exitPromise = new Promise(resolveExit => {
+      child.once('exit', (code, signal) => {
+        entry.exited = true;
+        entry.exit = { code, signal };
+        resolveExit(entry.exit);
+      });
+    });
+    child.once('error', error => {
+      entry.error = error;
+    });
+    const collect = chunk => {
+      entry.output = `${entry.output}${chunk}`.slice(-32768);
+    };
+    child.stdout?.on('data', collect);
+    child.stderr?.on('data', collect);
+    workers.push(entry);
+
+    if (waitForRegister) {
+      const checkRegistered = () => {
+        if (entry.error) throw new SetupError(`Worker ${id} failed to spawn: ${entry.error.message}`);
+        if (entry.exited) {
+          throw new MismatchError(
+            `Worker ${id} exited prematurely during startup (code=${entry.exit.code}, signal=${entry.exit.signal})\n${entry.output}`,
+          );
+        }
+        assertNoMasterValidationErrors(ctx);
+        const regs = masterId ? ctx.masters.registrationsFor(masterId) : ctx.masters.allRegistrations();
+        const found = regs.find(reg => reg.rpcPort === ports.rpc);
+        if (found) {
+          entry.mountPoint = found.disks[0]?.mountPoint || null;
+          return true;
+        }
+        return false;
+      };
+      const deadline = Date.now() + ctx.timeoutMs;
+      while (!checkRegistered()) {
+        if (Date.now() >= deadline) {
+          throw new MismatchError(
+            `Worker ${id} did not send valid PbRegisterWorker to master within ${ctx.timeoutMs}ms\n${entry.output}`,
+          );
+        }
+        await delay(40);
+      }
+    }
+
+    return entry;
+  }
+
+  async function cleanup() {
+    for (const entry of workers) await stopProcessGroup(entry.child);
+    workers.length = 0;
+    if (workDir) {
+      await rm(workDir, { recursive: true, force: true });
+      workDir = null;
+    }
+  }
+
+  return { startWorker, cleanup, ensureWorkDir, workers };
+}
+
+function probeRawFrameRejection(port, payload, timeoutMs) {
+  return new Promise(resolveProbe => {
+    const socket = netConnect({ host: '127.0.0.1', port });
+    let settled = false;
+    let connected = false;
+    const finish = value => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      resolveProbe(value);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    socket.resume();
+    socket.once('connect', () => {
+      connected = true;
+      socket.write(payload);
+    });
+    socket.once('end', () => finish(connected));
+    socket.once('close', () => finish(connected));
+    socket.once('error', () => finish(connected));
+  });
+}
+
+async function readAllChunks(fetchClient, handler, timeoutMs) {
+  const chunks = [];
+  const totalChunks = Math.max(handler.numChunks, 1);
+  for (let i = 0; i < totalChunks; i += 1) {
+    const res = await fetchChunk(fetchClient, { streamId: handler.streamId, chunkIndex: i }, timeoutMs);
+    if (!res.ok) throw new MismatchError(`ChunkFetch(${i}) failed: ${res.error}`);
+    chunks.push(res.chunk.body);
+  }
+  await sendBufferStreamEnd(fetchClient, { streamType: STREAM_TYPE.CHUNK_STREAM, streamId: handler.streamId });
+  return Buffer.concat(chunks);
+}
+
+function makePartitionLocation(worker, { id = 0, epoch = 0, mode = 0, peer = null, storageInfo } = {}) {
+  const effectiveStorageInfo =
+    storageInfo !== undefined
+      ? storageInfo
+      : worker.mountPoint
+        ? { type: STORAGE_TYPE.HDD, mountPoint: worker.mountPoint, availableStorageTypes: STORAGE_MASK.LOCAL_DISK }
+        : null;
+  return {
+    mode,
+    id,
+    epoch,
+    host: '127.0.0.1',
+    rpcPort: worker.ports.rpc,
+    pushPort: worker.ports.push,
+    fetchPort: worker.ports.fetch,
+    replicatePort: worker.ports.replicate,
+    peer,
+    storageInfo: effectiveStorageInfo,
+  };
+}
+
+function assertNoMasterValidationErrors(ctx) {
+  const errors = ctx.masters.validationErrors();
+  if (errors.length > 0) {
+    throw new MismatchError(`Mock master protocol validation errors:\n  - ${errors.join('\n  - ')}`);
+  }
+}
+
+export const SCENARIOS = [
+  {
+    id: 'listener-handoff-and-malformed-input',
+    gate: true,
+    async run(ctx) {
+      const harness = createWorkerHarness(ctx);
+      try {
+        const worker = await harness.startWorker({ id: 'worker', prefix: 'worker' });
+        const invalidType = Buffer.alloc(9);
+        invalidType[4] = 127;
+        const negativeSize = Buffer.alloc(9);
+        negativeSize.writeInt32BE(-1, 0);
+        negativeSize[4] = FRAME_TYPE.RPC_REQUEST;
+        negativeSize.writeInt32BE(-5, 5);
+
+        for (const role of ['rpc', 'push', 'fetch', 'replicate']) {
+          const closedInvalid = await probeRawFrameRejection(worker.ports[role], invalidType, 3000);
+          assert(closedInvalid, `Worker ${role} listener did not close connection on invalid frame type 127`);
+          const closedNegative = await probeRawFrameRejection(worker.ports[role], negativeSize, 3000);
+          assert(closedNegative, `Worker ${role} listener did not reject negative frame lengths`);
+        }
+        assert(!worker.exited, `Worker crashed after malformed frame probes\n${worker.output}`);
+        const exists = await verifyWorkerEndpointExists(worker.ports.rpc, RPC_ENDPOINT.WORKER, { timeoutMs: ctx.timeoutMs });
+        assert(exists === true, 'Worker endpoint-verifier did not confirm WorkerEndpoint existence');
+        assertNoMasterValidationErrors(ctx);
+        return 'inherited FDs adopted, malformed frames rejected safely, WorkerEndpoint verified';
+      } finally {
+        await harness.cleanup();
+      }
+    },
+  },
+  {
+    id: 'settings-validation',
+    async run(ctx) {
+      const harness = createWorkerHarness(ctx);
+      try {
+        const badWorker = await harness.startWorker({
+          id: 'worker-bad-conf',
+          prefix: 'worker',
+          waitForRegister: false,
+          extraProps: { 'celeborn.worker.definitelyUnknownOption': 'true' },
+        });
+        const exited = await waitForExitOrTimeout(badWorker.child, Math.min(ctx.timeoutMs, 10000));
+        assert(exited, 'Worker did not exit on unknown celeborn.worker.* setting');
+        assert(
+          badWorker.exit?.code !== 0,
+          `Worker exited with 0 on unknown celeborn.worker.* setting; expected non-zero exit`,
+        );
+
+        const goodWorker = await harness.startWorker({
+          id: 'worker-shared-conf',
+          prefix: 'worker',
+          extraProps: {
+            'celeborn.master.ha.enabled': 'false',
+            'celeborn.client.push.buffer.max.size': '256k',
+            'celeborn.metrics.conf.*.sink.prometheusServlet.class':
+              'org.apache.celeborn.common.metrics.sink.PrometheusServlet',
+          },
+        });
+        assert(!goodWorker.exited, `Worker failed to start with non-worker and metrics wildcard properties\n${goodWorker.output}`);
+        assertNoMasterValidationErrors(ctx);
+        return 'rejected unknown celeborn.worker.* setting and accepted shared namespaces + metrics wildcards';
+      } finally {
+        await harness.cleanup();
+      }
+    },
+  },
+  {
+    id: 'reduce-push-commit-fetch-none',
+    async run(ctx) {
+      const harness = createWorkerHarness(ctx);
+      try {
+        const worker = await harness.startWorker({ id: 'worker', prefix: 'worker' });
+        const appId = 'oracle-reduce-none';
+        const shuffleId = 1;
+        const shuffleKey = `${appId}-${shuffleId}`;
+
+        const p0 = makePartitionLocation(worker, { id: 0, epoch: 0 });
+        const p1 = makePartitionLocation(worker, { id: 1, epoch: 0 });
+        const reserve = await reserveSlots(worker.ports.rpc, {
+          applicationId: appId,
+          shuffleId,
+          primaryLocations: [p0, p1],
+          partitionType: PARTITION_TYPE.REDUCE,
+          availableStorageTypes: STORAGE_MASK.LOCAL_DISK,
+        });
+        assertStatus(reserve.status, STATUS_CODE.SUCCESS, 'ReserveSlots');
+
+        const recA = deterministicPayload('reduce-A', 2048);
+        const recB = deterministicPayload('reduce-B', 32768);
+        const recC = deterministicPayload('reduce-C', 4096);
+        const recD = deterministicPayload('reduce-D', 8192);
+        const batch0 = buildBatch(0, 0, 0, recA);
+        const batch1 = buildBatch(0, 0, 1, recB);
+        const batch2 = buildBatch(0, 0, 2, recC);
+        const batch3 = buildBatch(0, 0, 3, recD);
+
+        const pushClient = await openConnection(worker.ports.push, { timeoutMs: ctx.timeoutMs });
+        try {
+          const r0 = await pushData(pushClient, { shuffleKey, partitionUniqueId: '0-0', body: batch0 }, ctx.timeoutMs);
+          assertStatus(r0.status, STATUS_CODE.SUCCESS, 'PushData(0-0, batch0)');
+          const r1 = await pushData(pushClient, { shuffleKey, partitionUniqueId: '0-0', body: batch1 }, ctx.timeoutMs);
+          assertStatus(r1.status, STATUS_CODE.SUCCESS, 'PushData(0-0, batch1)');
+          const mergedBody = Buffer.concat([batch2, batch3]);
+          const rmRes = await pushMergedData(
+            pushClient,
+            {
+              shuffleKey,
+              partitionUniqueIds: ['0-0', '1-0'],
+              batchOffsets: [0, batch2.length],
+              body: mergedBody,
+            },
+            ctx.timeoutMs,
+          );
+          assertStatus(rmRes.status, STATUS_CODE.SUCCESS, 'PushMergedData(0-0, 1-0)');
+        } finally {
+          pushClient.close();
+        }
+
+        const commit = await commitFiles(worker.ports.rpc, {
+          applicationId: appId,
+          shuffleId,
+          primaryIds: ['0-0', '1-0'],
+          mapAttempts: [0],
+          epoch: 1,
+        });
+        assertStatus(commit.status, STATUS_CODE.SUCCESS, 'CommitFiles');
+        assert(commit.committedPrimaryIds.includes('0-0') && commit.committedPrimaryIds.includes('1-0'), 'CommitFiles missing committed IDs');
+
+        const fetchClient = await openConnection(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
+        try {
+          const opened = await openStream(fetchClient, { shuffleKey, fileName: '0-0-0', startIndex: 0, endIndex: 0x7fffffff }, ctx.timeoutMs);
+          assert(opened.ok, `OpenStream(0-0-0) failed: ${opened.error}`);
+          const full0 = await readAllChunks(fetchClient, opened.handler, ctx.timeoutMs);
+          const expected0 = Buffer.concat([batch0, batch1, batch2]);
+          assertBytesEqual(expected0, full0, 'partition 0-0 fetched bytes');
+
+          const sliceStream = await openStream(fetchClient, { shuffleKey, fileName: '0-0-0', startIndex: 0, endIndex: 0x7fffffff }, ctx.timeoutMs);
+          assert(sliceStream.ok, `OpenStream(slice) failed: ${sliceStream.error}`);
+          const partial = await fetchChunk(
+            fetchClient,
+            { streamId: sliceStream.handler.streamId, chunkIndex: 0, offset: 16, len: 512, usePb: true },
+            ctx.timeoutMs,
+          );
+          assert(partial.ok, `Partial PbChunkFetch failed: ${partial.error}`);
+          assertBytesEqual(expected0.subarray(16, 16 + 512), partial.chunk.body, 'partial PbChunkFetch StreamChunkSlice bytes');
+          await sendBufferStreamEnd(fetchClient, { streamType: STREAM_TYPE.CHUNK_STREAM, streamId: sliceStream.handler.streamId });
+
+          const batchOpened = await batchOpenStream(
+            fetchClient,
+            {
+              shuffleKey,
+              items: [
+                { fileName: '0-0-0', startIndex: 0, endIndex: 0x7fffffff },
+                { fileName: '1-0-0', startIndex: 0, endIndex: 0x7fffffff },
+              ],
+            },
+            ctx.timeoutMs,
+          );
+          assert(batchOpened.length === 2, `BatchOpenStream expected 2 handlers, got ${batchOpened.length}`);
+          assertStatus(batchOpened[1].status, STATUS_CODE.SUCCESS, 'BatchOpenStream[1]');
+          const full1 = await readAllChunks(fetchClient, batchOpened[1].streamHandler, ctx.timeoutMs);
+          assertBytesEqual(batch3, full1, 'partition 1-0 fetched bytes');
+          await sendBufferStreamEnd(fetchClient, { streamType: STREAM_TYPE.CHUNK_STREAM, streamId: batchOpened[0].streamHandler.streamId });
+        } finally {
+          fetchClient.close();
+        }
+
+        const destroy = await destroyWorkerSlots(worker.ports.rpc, { shuffleKey, primaryLocations: ['0-0', '1-0'] });
+        assertStatus(destroy.status, STATUS_CODE.SUCCESS, 'DestroyWorkerSlots');
+        assertNoMasterValidationErrors(ctx);
+        return 'ReserveSlots, PushData, PushMergedData, CommitFiles, OpenStream, BatchOpenStream, partial ChunkFetch, DestroyWorkerSlots verified';
+      } finally {
+        await harness.cleanup();
+      }
+    },
+  },
+  {
+    id: 'reduce-compression-lz4-zstd',
+    async run(ctx) {
+      const harness = createWorkerHarness(ctx);
+      try {
+        const worker = await harness.startWorker({ id: 'worker', prefix: 'worker' });
+        const appId = 'oracle-compression';
+        const shuffleId = 2;
+        const shuffleKey = `${appId}-${shuffleId}`;
+
+        const p0 = makePartitionLocation(worker, { id: 0, epoch: 0 });
+        const p1 = makePartitionLocation(worker, { id: 1, epoch: 0 });
+        assertStatus(
+          (
+            await reserveSlots(worker.ports.rpc, {
+              applicationId: appId,
+              shuffleId,
+              primaryLocations: [p0, p1],
+              partitionType: PARTITION_TYPE.REDUCE,
+            })
+          ).status,
+          STATUS_CODE.SUCCESS,
+          'ReserveSlots(compression)',
+        );
+
+        const plainLz4 = Buffer.concat([Buffer.from('celeborn-lz4-compressible-record-'.repeat(256)), deterministicPayload('lz4', 2048)]);
+        const plainZstd = Buffer.concat([Buffer.from('celeborn-zstd-compressible-record-'.repeat(256)), deterministicPayload('zstd', 2048)]);
+        const lz4Block = encodeCelebornLz4Block(plainLz4);
+        const zstdBlock = encodeCelebornZstdBlock(plainZstd);
+        const batchLz4 = buildBatch(0, 0, 0, lz4Block);
+        const batchZstd = buildBatch(0, 0, 0, zstdBlock);
+
+        const pushClient = await openConnection(worker.ports.push, { timeoutMs: ctx.timeoutMs });
+        try {
+          assertStatus(
+            (await pushData(pushClient, { shuffleKey, partitionUniqueId: '0-0', body: batchLz4 }, ctx.timeoutMs)).status,
+            STATUS_CODE.SUCCESS,
+            'PushData(LZ4)',
+          );
+          assertStatus(
+            (await pushData(pushClient, { shuffleKey, partitionUniqueId: '1-0', body: batchZstd }, ctx.timeoutMs)).status,
+            STATUS_CODE.SUCCESS,
+            'PushData(ZSTD)',
+          );
+        } finally {
+          pushClient.close();
+        }
+
+        assertStatus(
+          (await commitFiles(worker.ports.rpc, { applicationId: appId, shuffleId, primaryIds: ['0-0', '1-0'], mapAttempts: [0], epoch: 1 })).status,
+          STATUS_CODE.SUCCESS,
+          'CommitFiles(compression)',
+        );
+
+        const fetchClient = await openConnection(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
+        try {
+          const openLz4 = await openStream(fetchClient, { shuffleKey, fileName: '0-0-0' }, ctx.timeoutMs);
+          assert(openLz4.ok, `OpenStream(LZ4) failed: ${openLz4.error}`);
+          const rawLz4 = await readAllChunks(fetchClient, openLz4.handler, ctx.timeoutMs);
+          const lz4Batches = parseBatches(rawLz4);
+          assert(lz4Batches.length === 1, `Expected 1 LZ4 batch, got ${lz4Batches.length}`);
+          assertBytesEqual(plainLz4, decodeCelebornLz4Block(lz4Batches[0].payload), 'LZ4 decompressed payload');
+
+          const openZstd = await openStream(fetchClient, { shuffleKey, fileName: '1-0-0' }, ctx.timeoutMs);
+          assert(openZstd.ok, `OpenStream(ZSTD) failed: ${openZstd.error}`);
+          const rawZstd = await readAllChunks(fetchClient, openZstd.handler, ctx.timeoutMs);
+          const zstdBatches = parseBatches(rawZstd);
+          assert(zstdBatches.length === 1, `Expected 1 ZSTD batch, got ${zstdBatches.length}`);
+          assertBytesEqual(plainZstd, decodeCelebornZstdBlock(zstdBatches[0].payload), 'ZSTD decompressed payload');
+        } finally {
+          fetchClient.close();
+        }
+        assertNoMasterValidationErrors(ctx);
+        return 'LZ4Block and ZSTDBlock push, commit, fetch, and checksum/decompression round-trip verified';
+      } finally {
+        await harness.cleanup();
+      }
+    },
+  },
+  {
+    id: 'reduce-sort-subrange-fetch',
+    async run(ctx) {
+      const harness = createWorkerHarness(ctx);
+      try {
+        const worker = await harness.startWorker({ id: 'worker', prefix: 'worker' });
+        const appId = 'oracle-sort';
+        const shuffleId = 3;
+        const shuffleKey = `${appId}-${shuffleId}`;
+
+        const p0 = makePartitionLocation(worker, { id: 0, epoch: 0 });
+        assertStatus(
+          (
+            await reserveSlots(worker.ports.rpc, {
+              applicationId: appId,
+              shuffleId,
+              primaryLocations: [p0],
+              partitionType: PARTITION_TYPE.REDUCE,
+              rangeReadFilter: true,
+            })
+          ).status,
+          STATUS_CODE.SUCCESS,
+          'ReserveSlots(sort)',
+        );
+
+        const m2Rec = deterministicPayload('map-2', 4096);
+        const m0Rec = deterministicPayload('map-0', 2048);
+        const m1RecA = deterministicPayload('map-1-a', 3072);
+        const m1RecB = deterministicPayload('map-1-b', 1536);
+        const pushClient = await openConnection(worker.ports.push, { timeoutMs: ctx.timeoutMs });
+        try {
+          for (const batch of [
+            buildBatch(2, 0, 0, m2Rec),
+            buildBatch(0, 0, 0, m0Rec),
+            buildBatch(1, 0, 0, m1RecA),
+            buildBatch(1, 0, 1, m1RecB),
+          ]) {
+            assertStatus(
+              (await pushData(pushClient, { shuffleKey, partitionUniqueId: '0-0', body: batch }, ctx.timeoutMs)).status,
+              STATUS_CODE.SUCCESS,
+              'PushData(sort)',
+            );
+          }
+        } finally {
+          pushClient.close();
+        }
+
+        assertStatus(
+          (await commitFiles(worker.ports.rpc, { applicationId: appId, shuffleId, primaryIds: ['0-0'], mapAttempts: [0, 0, 0], epoch: 1 })).status,
+          STATUS_CODE.SUCCESS,
+          'CommitFiles(sort)',
+        );
+
+        const fetchClient = await openConnection(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
+        try {
+          const subOpen = await openStream(
+            fetchClient,
+            { shuffleKey, fileName: '0-0-0', startIndex: 1, endIndex: 2 },
+            ctx.timeoutMs,
+          );
+          assert(subOpen.ok, `OpenStream([1,2)) failed: ${subOpen.error}`);
+          const subBytes = await readAllChunks(fetchClient, subOpen.handler, ctx.timeoutMs);
+          const subBatches = parseBatches(subBytes);
+          assert(
+            subBatches.length === 2 && subBatches.every(b => b.mapId === 1),
+            `Sub-range [1,2) must contain only mapId=1 batches; got mapIds=[${subBatches.map(b => b.mapId).join(',')}]`,
+          );
+          assertBytesEqual(Buffer.concat([m1RecA, m1RecB]), Buffer.concat(subBatches.map(b => b.payload)), 'sub-range [1,2) payloads');
+
+          const fullOpen = await openStream(
+            fetchClient,
+            { shuffleKey, fileName: '0-0-0', startIndex: 0, endIndex: 3 },
+            ctx.timeoutMs,
+          );
+          assert(fullOpen.ok, `OpenStream([0,3)) failed: ${fullOpen.error}`);
+          const fullBytes = await readAllChunks(fetchClient, fullOpen.handler, ctx.timeoutMs);
+          const fullBatches = parseBatches(fullBytes);
+          const mapOrder = fullBatches.map(b => b.mapId);
+          assert(
+            JSON.stringify(mapOrder) === JSON.stringify([0, 1, 1, 2]),
+            `Sorted [0,3) expected mapIds [0,1,1,2], got [${mapOrder.join(',')}]`,
+          );
+          assertBytesEqual(
+            Buffer.concat([m0Rec, m1RecA, m1RecB, m2Rec]),
+            Buffer.concat(fullBatches.map(b => b.payload)),
+            'sorted [0,3) payloads',
+          );
+        } finally {
+          fetchClient.close();
+        }
+        assertNoMasterValidationErrors(ctx);
+        return 'out-of-order multi-mapper sort verified for both true sub-range [1,2) and full sorted [0,3)';
+      } finally {
+        await harness.cleanup();
+      }
+    },
+  },
+  {
+    id: 'reduce-split-revive-lifecycle',
+    async run(ctx) {
+      const harness = createWorkerHarness(ctx);
+      try {
+        const worker = await harness.startWorker({
+          id: 'worker',
+          prefix: 'worker',
+          extraProps: { 'celeborn.worker.flusher.buffer.size': '4k' },
+        });
+        const appId = 'oracle-split';
+        const shuffleId = 4;
+        const shuffleKey = `${appId}-${shuffleId}`;
+
+        const pEpoch0 = makePartitionLocation(worker, { id: 0, epoch: 0 });
+        assertStatus(
+          (
+            await reserveSlots(worker.ports.rpc, {
+              applicationId: appId,
+              shuffleId,
+              primaryLocations: [pEpoch0],
+              splitThreshold: 4096,
+              splitMode: SPLIT_MODE.HARD,
+              partitionSplitEnabled: true,
+            })
+          ).status,
+          STATUS_CODE.SUCCESS,
+          'ReserveSlots(epoch0)',
+        );
+
+        const epoch0Batches = [];
+        let splitBatch = null;
+        let hardSplitSeen = false;
+        const pushClient = await openConnection(worker.ports.push, { timeoutMs: ctx.timeoutMs });
+        try {
+          for (let i = 0; i < 8; i += 1) {
+            const batch = buildBatch(0, 0, i, deterministicPayload(`epoch0-${i}`, 5000));
+            const res = await pushData(pushClient, { shuffleKey, partitionUniqueId: '0-0', body: batch }, ctx.timeoutMs);
+            if (res.status === STATUS_CODE.HARD_SPLIT) {
+              hardSplitSeen = true;
+              splitBatch = batch;
+              break;
+            }
+            assertStatus(res.status, STATUS_CODE.SUCCESS, `PushData(epoch0 batch ${i})`);
+            epoch0Batches.push(batch);
+          }
+          assert(hardSplitSeen && epoch0Batches.length > 0 && splitBatch !== null, 'PushData never returned HARD_SPLIT after exceeding 4096B splitThreshold');
+        } finally {
+          pushClient.close();
+        }
+
+        const pEpoch1 = makePartitionLocation(worker, { id: 0, epoch: 1 });
+        assertStatus(
+          (
+            await reserveSlots(worker.ports.rpc, {
+              applicationId: appId,
+              shuffleId,
+              primaryLocations: [pEpoch1],
+              splitThreshold: 1024 * 1024,
+              splitMode: SPLIT_MODE.HARD,
+              partitionSplitEnabled: true,
+            })
+          ).status,
+          STATUS_CODE.SUCCESS,
+          'ReserveSlots(epoch1)',
+        );
+
+        const pushClient2 = await openConnection(worker.ports.push, { timeoutMs: ctx.timeoutMs });
+        try {
+          assertStatus(
+            (await pushData(pushClient2, { shuffleKey, partitionUniqueId: '0-1', body: splitBatch }, ctx.timeoutMs)).status,
+            STATUS_CODE.SUCCESS,
+            'PushData(epoch1)',
+          );
+        } finally {
+          pushClient2.close();
+        }
+
+        const commit = await commitFiles(worker.ports.rpc, {
+          applicationId: appId,
+          shuffleId,
+          primaryIds: ['0-0', '0-1'],
+          mapAttempts: [0],
+          epoch: 1,
+        });
+        assertStatus(commit.status, STATUS_CODE.SUCCESS, 'CommitFiles(split epochs)');
+        assert(commit.committedPrimaryIds.includes('0-0') && commit.committedPrimaryIds.includes('0-1'), 'Both split epochs must commit');
+
+        const fetchClient = await openConnection(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
+        try {
+          const open0 = await openStream(fetchClient, { shuffleKey, fileName: '0-0-0' }, ctx.timeoutMs);
+          assert(open0.ok, `OpenStream(0-0-0) failed: ${open0.error}`);
+          const data0 = await readAllChunks(fetchClient, open0.handler, ctx.timeoutMs);
+          assertBytesEqual(Buffer.concat(epoch0Batches), data0, 'epoch0 pre-split fetched bytes');
+
+          const open1 = await openStream(fetchClient, { shuffleKey, fileName: '0-1-0' }, ctx.timeoutMs);
+          assert(open1.ok, `OpenStream(0-1-0) failed: ${open1.error}`);
+          const data1 = await readAllChunks(fetchClient, open1.handler, ctx.timeoutMs);
+          assertBytesEqual(splitBatch, data1, 'epoch1 fetched bytes');
+        } finally {
+          fetchClient.close();
+        }
+        assertNoMasterValidationErrors(ctx);
+        return 'HARD_SPLIT triggered at split threshold, epoch 0->1 rotation, and both epoch 0 & epoch 1 fetch verified';
+      } finally {
+        await harness.cleanup();
+      }
+    },
+  },
+  {
+    id: 'map-partition-credit-flow',
+    async run(ctx) {
+      const harness = createWorkerHarness(ctx);
+      try {
+        const worker = await harness.startWorker({ id: 'worker', prefix: 'worker' });
+        const appId = 'oracle-map-credit';
+        const shuffleId = 5;
+        const shuffleKey = `${appId}-${shuffleId}`;
+
+        const loc = makePartitionLocation(worker, { id: 0, epoch: 0 });
+        assertStatus(
+          (
+            await reserveSlots(worker.ports.rpc, {
+              applicationId: appId,
+              shuffleId,
+              primaryLocations: [loc],
+              partitionType: PARTITION_TYPE.MAP,
+            })
+          ).status,
+          STATUS_CODE.SUCCESS,
+          'ReserveSlots(MAP)',
+        );
+
+        const r0 = deterministicPayload('map-sub0-r0', 4096);
+        const r1 = deterministicPayload('map-sub1-r0', 4096);
+        const rBroadcast = deterministicPayload('map-bcast-r1', 2048);
+
+        const pushClient = await openConnection(worker.ports.push, { timeoutMs: ctx.timeoutMs });
+        try {
+          await mapPartitionHandshake(
+            pushClient,
+            { shuffleKey, partitionUniqueId: '0-0', attemptId: 0, numPartitions: 2, bufferSize: 8192 },
+            ctx.timeoutMs,
+          );
+          await mapPartitionRegionStart(
+            pushClient,
+            { shuffleKey, partitionUniqueId: '0-0', attemptId: 0, currentRegionIndex: 0, isBroadcast: false },
+            ctx.timeoutMs,
+          );
+          assertStatus(
+            (await pushData(pushClient, { shuffleKey, partitionUniqueId: '0-0', body: buildMapRecord(0, 0, 0, r0) }, ctx.timeoutMs)).status,
+            STATUS_CODE.SUCCESS,
+            'Map PushData(sub=0)',
+          );
+          assertStatus(
+            (await pushData(pushClient, { shuffleKey, partitionUniqueId: '0-0', body: buildMapRecord(1, 0, 1, r1) }, ctx.timeoutMs)).status,
+            STATUS_CODE.SUCCESS,
+            'Map PushData(sub=1)',
+          );
+          await mapPartitionRegionFinish(pushClient, { shuffleKey, partitionUniqueId: '0-0', attemptId: 0 }, ctx.timeoutMs);
+
+          await mapPartitionRegionStart(
+            pushClient,
+            { shuffleKey, partitionUniqueId: '0-0', attemptId: 0, currentRegionIndex: 1, isBroadcast: true },
+            ctx.timeoutMs,
+          );
+          assertStatus(
+            (await pushData(pushClient, { shuffleKey, partitionUniqueId: '0-0', body: buildMapRecord(0, 0, 2, rBroadcast) }, ctx.timeoutMs)).status,
+            STATUS_CODE.SUCCESS,
+            'Map PushData(broadcast)',
+          );
+          await mapPartitionRegionFinish(pushClient, { shuffleKey, partitionUniqueId: '0-0', attemptId: 0 }, ctx.timeoutMs);
+        } finally {
+          pushClient.close();
+        }
+
+        assertStatus(
+          (await commitFiles(worker.ports.rpc, { applicationId: appId, shuffleId, primaryIds: ['0-0'], mapAttempts: [0], epoch: 1 })).status,
+          STATUS_CODE.SUCCESS,
+          'CommitFiles(MAP)',
+        );
+
+        const fetchClient = await openConnection(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
+        try {
+          const opened = await openStream(
+            fetchClient,
+            { shuffleKey, fileName: '0-0-0', startIndex: 1, endIndex: 1, initialCredit: 1 },
+            ctx.timeoutMs,
+          );
+          assert(opened.ok, `Map OpenStream failed: ${opened.error}`);
+          const streamId = opened.handler.streamId;
+          const received = [];
+          let creditsAdded = 0;
+          let backlogSeen = 0;
+          let ended = false;
+          while (!ended) {
+            const frame = await fetchClient.readFrame(ctx.timeoutMs);
+            const decoded = decodeFrame(frame);
+            if (decoded.frameType === FRAME_TYPE.READ_DATA) {
+              const rd = decodeReadDataFrame(frame);
+              assert(rd.streamId === streamId, `READ_DATA streamId ${rd.streamId} != ${streamId}`);
+              received.push(rd.body);
+              await sendReadAddCredit(fetchClient, { streamId, credit: 1 });
+              creditsAdded += 1;
+            } else if (decoded.frameType === FRAME_TYPE.BACKLOG_ANNOUNCEMENT) {
+              const ann = decodeBacklogAnnouncementFrame(frame);
+              backlogSeen += 1;
+              if (ann.backlog > 0) {
+                await sendReadAddCredit(fetchClient, { streamId, credit: ann.backlog });
+                creditsAdded += 1;
+              }
+            } else if (decoded.frameType === FRAME_TYPE.RPC_REQUEST) {
+              const rpc = decodeRpcRequestFrame(frame);
+              const inner = decodeRpcContent(rpc.body);
+              if (inner.kind === 'transport' && inner.messageType === MESSAGE_TYPE.BUFFER_STREAM_END) {
+                const endMsg = decodePbBufferStreamEnd(inner.payload);
+                assert(endMsg.streamId === streamId, 'BUFFER_STREAM_END streamId mismatch');
+                ended = true;
+              } else {
+                throw new MismatchError(`Unexpected credit-stream RPC_REQUEST: ${summarizeFrame(frame)}`);
+              }
+            } else if (decoded.frameType === FRAME_TYPE.RPC_RESPONSE) {
+              continue;
+            } else if (decoded.frameType === FRAME_TYPE.TRANSPORTABLE_ERROR) {
+              const err = decodeTransportableErrorFrame(frame);
+              throw new MismatchError(`Credit stream received TRANSPORTABLE_ERROR (streamId=${err.streamId}): ${err.errorMessage}`);
+            } else if (decoded.frameType === FRAME_TYPE.BUFFER_STREAM_END) {
+              ended = true;
+            } else {
+              throw new MismatchError(`Unexpected credit-stream frame: ${summarizeFrame(frame)}`);
+            }
+          }
+          await sendBufferStreamEnd(fetchClient, { streamType: STREAM_TYPE.CREDIT_STREAM, streamId });
+          const allBytes = Buffer.concat(received);
+          assert(allBytes.length >= r1.length + rBroadcast.length, `Credit stream returned too few bytes: ${allBytes.length}`);
+          assert(allBytes.includes(r1), 'Credit stream missing subpartition 1 payload');
+          assert(allBytes.includes(rBroadcast), 'Credit stream missing broadcast region payload');
+          assert(!allBytes.includes(r0), 'Credit stream for subpartition [1,1] leaked subpartition 0 payload');
+          assert(creditsAdded >= 1 || backlogSeen >= 1, 'Credit flow never exercised ReadAddCredit or BacklogAnnouncement');
+        } finally {
+          fetchClient.close();
+        }
+        assertNoMasterValidationErrors(ctx);
+        return 'map partition subpartition [1,1] filtering, broadcast region delivery, and initialCredit=1 credit flow verified';
+      } finally {
+        await harness.cleanup();
+      }
+    },
+  },
+  {
+    id: 'memory-hdd-ssd-tiering',
+    async run(ctx) {
+      const harness = createWorkerHarness(ctx);
+      try {
+        const baseDir = await harness.ensureWorkDir();
+        const ssdDir = join(baseDir, 'tier-ssd');
+        const hddDir = join(baseDir, 'tier-hdd');
+        await mkdir(ssdDir, { recursive: true });
+        await mkdir(hddDir, { recursive: true });
+
+        const worker = await harness.startWorker({
+          id: 'worker',
+          prefix: 'worker',
+          storageDir: ssdDir,
+          extraProps: {
+            'celeborn.worker.storage.dirs': `${ssdDir}:disktype=SSD,${hddDir}:disktype=HDD`,
+            'celeborn.storage.availableTypes': 'MEMORY,SSD,HDD',
+            'celeborn.worker.directMemoryRatioForReadBuffer': '0.1',
+            'celeborn.worker.directMemoryRatioForMemoryFileStorage': '0.5',
+            'celeborn.worker.directMemoryRatioToResume': '0.7',
+            'celeborn.worker.directMemoryRatioToPauseReceive': '0.85',
+            'celeborn.worker.directMemoryRatioToPauseReplicate': '0.95',
+            'celeborn.worker.memoryFileStorage.maxFileSize': '16k',
+            'celeborn.worker.storage.createFilePolicy': 'MEMORY,SSD,HDD',
+            'celeborn.worker.storage.evictFilePolicy': 'MEMORY,SSD,HDD',
+            'celeborn.metrics.enabled': 'true',
+            'celeborn.metrics.conf.*.sink.prometheusServlet.class':
+              'org.apache.celeborn.common.metrics.sink.PrometheusServlet',
+          },
+        });
+
+        const appId = 'oracle-tiering';
+        const shuffleId = 6;
+        const shuffleKey = `${appId}-${shuffleId}`;
+        const pSmall = makePartitionLocation(worker, {
+          id: 0,
+          epoch: 0,
+          storageInfo: {
+            type: STORAGE_TYPE.MEMORY,
+            mountPoint: worker.mountPoint ?? '/',
+            availableStorageTypes: STORAGE_MASK.MEMORY | STORAGE_MASK.LOCAL_DISK,
+          },
+        });
+        const pLarge = makePartitionLocation(worker, {
+          id: 1,
+          epoch: 0,
+          storageInfo: {
+            type: STORAGE_TYPE.MEMORY,
+            mountPoint: worker.mountPoint ?? '/',
+            availableStorageTypes: STORAGE_MASK.MEMORY | STORAGE_MASK.LOCAL_DISK,
+          },
+        });
+
+        assertStatus(
+          (
+            await reserveSlots(worker.ports.rpc, {
+              applicationId: appId,
+              shuffleId,
+              primaryLocations: [pSmall, pLarge],
+              availableStorageTypes: STORAGE_MASK.MEMORY | STORAGE_MASK.LOCAL_DISK,
+            })
+          ).status,
+          STATUS_CODE.SUCCESS,
+          'ReserveSlots(tiering)',
+        );
+
+        const smallBatch = buildBatch(0, 0, 0, deterministicPayload('mem-small', 1024));
+        const largeBatchA = buildBatch(0, 0, 1, deterministicPayload('evict-large-a', 20480));
+        const largeBatchB = buildBatch(0, 0, 2, deterministicPayload('evict-large-b', 12288));
+
+        const pushClient = await openConnection(worker.ports.push, { timeoutMs: ctx.timeoutMs });
+        try {
+          assertStatus(
+            (await pushData(pushClient, { shuffleKey, partitionUniqueId: '0-0', body: smallBatch }, ctx.timeoutMs)).status,
+            STATUS_CODE.SUCCESS,
+            'PushData(small memory)',
+          );
+          assertStatus(
+            (await pushData(pushClient, { shuffleKey, partitionUniqueId: '1-0', body: largeBatchA }, ctx.timeoutMs)).status,
+            STATUS_CODE.SUCCESS,
+            'PushData(large evict part A)',
+          );
+          assertStatus(
+            (await pushData(pushClient, { shuffleKey, partitionUniqueId: '1-0', body: largeBatchB }, ctx.timeoutMs)).status,
+            STATUS_CODE.SUCCESS,
+            'PushData(large evict part B)',
+          );
+        } finally {
+          pushClient.close();
+        }
+
+        const commit = await commitFiles(worker.ports.rpc, {
+          applicationId: appId,
+          shuffleId,
+          primaryIds: ['0-0', '1-0'],
+          mapAttempts: [0],
+          epoch: 1,
+        });
+        assertStatus(commit.status, STATUS_CODE.SUCCESS, 'CommitFiles(tiering)');
+        const smallStorage = commit.committedPrimaryStorageInfos['0-0'];
+        assert(
+          smallStorage?.type === STORAGE_TYPE.MEMORY,
+          `Expected committedPrimaryStorageInfos[0-0] type MEMORY (${STORAGE_TYPE.MEMORY}), got ${smallStorage?.type}`,
+        );
+        const largeStorage = commit.committedPrimaryStorageInfos['1-0'];
+        assert(
+          largeStorage?.type === STORAGE_TYPE.SSD || largeStorage?.type === STORAGE_TYPE.HDD,
+          `Expected committedPrimaryStorageInfos[1-0] type SSD (${STORAGE_TYPE.SSD}) or HDD (${STORAGE_TYPE.HDD}), got ${largeStorage?.type}`,
+        );
+
+        const fetchClient = await openConnection(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
+        try {
+          const open0 = await openStream(fetchClient, { shuffleKey, fileName: '0-0-0' }, ctx.timeoutMs);
+          assert(open0.ok, `OpenStream(small) failed: ${open0.error}`);
+          assertBytesEqual(smallBatch, await readAllChunks(fetchClient, open0.handler, ctx.timeoutMs), 'memory-resident partition');
+
+          const open1 = await openStream(fetchClient, { shuffleKey, fileName: '1-0-0' }, ctx.timeoutMs);
+          assert(open1.ok, `OpenStream(evicted) failed: ${open1.error}`);
+          assertBytesEqual(
+            Buffer.concat([largeBatchA, largeBatchB]),
+            await readAllChunks(fetchClient, open1.handler, ctx.timeoutMs),
+            'evicted partition',
+          );
+        } finally {
+          fetchClient.close();
+        }
+
+        const diskFiles = [...(await listFilesRecursive(ssdDir)), ...(await listFilesRecursive(hddDir))];
+        assert(diskFiles.length >= 1, 'Expected evicted partition file on SSD/HDD disk tier');
+
+        const prom = await httpRequest(worker.ports.http, { method: 'GET', path: '/metrics/prometheus' }, ctx.timeoutMs);
+        assert(prom.status === 200, `Expected 200 from /metrics/prometheus, got ${prom.status}`);
+        const samples = parsePrometheusMetrics(prom.body);
+        const evicted = samples.find(s => s.name === 'metrics_EvictedFileCount_Value' || s.name === 'metrics_EvictedLocalFileCount_Value');
+        assert(evicted && typeof evicted.value === 'number' && evicted.value >= 1, 'Expected evicted file metric >= 1');
+        assertNoMasterValidationErrors(ctx);
+        return 'MEMORY/SSD/HDD tiering, direct memory read, eviction to disk, and eviction metrics verified';
+      } finally {
+        await harness.cleanup();
+      }
+    },
+  },
+  {
+    id: 'replication-two-workers',
+    async run(ctx) {
+      const harness = createWorkerHarness(ctx);
+      try {
+        const w1 = await harness.startWorker({ id: 'worker1', prefix: 'worker1' });
+        const w2 = await harness.startWorker({ id: 'worker2', prefix: 'worker2' });
+        const appId = 'oracle-replication';
+        const shuffleId = 7;
+        const shuffleKey = `${appId}-${shuffleId}`;
+
+        const replicaLoc = makePartitionLocation(w2, { id: 0, epoch: 0, mode: 1 });
+        const primaryLoc = makePartitionLocation(w1, { id: 0, epoch: 0, mode: 0, peer: replicaLoc });
+
+        assertStatus(
+          (await reserveSlots(w1.ports.rpc, { applicationId: appId, shuffleId, primaryLocations: [primaryLoc] })).status,
+          STATUS_CODE.SUCCESS,
+          'ReserveSlots(worker1 primary)',
+        );
+        assertStatus(
+          (await reserveSlots(w2.ports.rpc, { applicationId: appId, shuffleId, replicaLocations: [replicaLoc] })).status,
+          STATUS_CODE.SUCCESS,
+          'ReserveSlots(worker2 replica)',
+        );
+
+        const b0 = buildBatch(0, 0, 0, deterministicPayload('rep-0', 2048));
+        const b1 = buildBatch(0, 0, 1, deterministicPayload('rep-1', 16384));
+        const b2 = buildBatch(0, 0, 2, deterministicPayload('rep-2', 4096));
+
+        const pushClient = await openConnection(w1.ports.push, { timeoutMs: ctx.timeoutMs });
+        try {
+          assertStatus(
+            (await pushData(pushClient, { shuffleKey, partitionUniqueId: '0-0', body: b0 }, ctx.timeoutMs)).status,
+            STATUS_CODE.SUCCESS,
+            'PushData(replicated b0)',
+          );
+          assertStatus(
+            (await pushData(pushClient, { shuffleKey, partitionUniqueId: '0-0', body: b1 }, ctx.timeoutMs)).status,
+            STATUS_CODE.SUCCESS,
+            'PushData(replicated b1)',
+          );
+          assertStatus(
+            (
+              await pushMergedData(
+                pushClient,
+                { shuffleKey, partitionUniqueIds: ['0-0'], batchOffsets: [0], body: b2 },
+                ctx.timeoutMs,
+              )
+            ).status,
+            STATUS_CODE.SUCCESS,
+            'PushMergedData(replicated b2)',
+          );
+        } finally {
+          pushClient.close();
+        }
+
+        const commit1 = await commitFiles(w1.ports.rpc, {
+          applicationId: appId,
+          shuffleId,
+          primaryIds: ['0-0'],
+          mapAttempts: [0],
+          epoch: 1,
+        });
+        const commit2 = await commitFiles(w2.ports.rpc, {
+          applicationId: appId,
+          shuffleId,
+          replicaIds: ['0-0'],
+          mapAttempts: [0],
+          epoch: 1,
+        });
+        assertStatus(commit1.status, STATUS_CODE.SUCCESS, 'CommitFiles(worker1)');
+        assertStatus(commit2.status, STATUS_CODE.SUCCESS, 'CommitFiles(worker2)');
+
+        const expected = Buffer.concat([b0, b1, b2]);
+        for (const [label, worker, fileName] of [
+          ['worker1 primary', w1, `${primaryLoc.id}-${primaryLoc.epoch}-${primaryLoc.mode}`],
+          ['worker2 replica', w2, `${replicaLoc.id}-${replicaLoc.epoch}-${replicaLoc.mode}`],
+        ]) {
+          const fc = await openConnection(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
+          try {
+            const opened = await openStream(fc, { shuffleKey, fileName }, ctx.timeoutMs);
+            assert(opened.ok, `OpenStream(${label}) failed: ${opened.error}`);
+            const actual = await readAllChunks(fc, opened.handler, ctx.timeoutMs);
+            assertBytesEqual(expected, actual, `${label} replicated bytes (no double delivery)`);
+          } finally {
+            fc.close();
+          }
+        }
+
+        const replica2Loc = makePartitionLocation(w2, { id: 1, epoch: 0, mode: 1 });
+        const primary2Loc = makePartitionLocation(w1, { id: 1, epoch: 0, mode: 0, peer: replica2Loc });
+        assertStatus(
+          (await reserveSlots(w1.ports.rpc, { applicationId: appId, shuffleId, primaryLocations: [primary2Loc] })).status,
+          STATUS_CODE.SUCCESS,
+          'ReserveSlots(worker1 fail-replica)',
+        );
+        await stopProcessGroup(w2.child);
+
+        const pushFailClient = await openConnection(w1.ports.push, { timeoutMs: ctx.timeoutMs });
+        try {
+          const res = await pushData(
+            pushFailClient,
+            { shuffleKey, partitionUniqueId: '1-0', body: buildBatch(0, 0, 9, deterministicPayload('rep-fail', 512)) },
+            ctx.timeoutMs,
+          );
+          assert(
+            res.status !== STATUS_CODE.SUCCESS,
+            'Expected replica failure status when peer worker2 is down, got SUCCESS',
+          );
+        } finally {
+          pushFailClient.close();
+        }
+        assertNoMasterValidationErrors(ctx);
+        return 'live worker1->worker2 replication (no double delivery) and peer-failure reporting verified';
+      } finally {
+        await harness.cleanup();
+      }
+    },
+  },
+  {
+    id: 'crash-recovery-durability',
+    async run(ctx) {
+      const harness = createWorkerHarness(ctx);
+      try {
+        const baseDir = await harness.ensureWorkDir();
+        const storageDir = join(baseDir, 'crash-storage');
+        const recoveryDir = join(baseDir, 'crash-recovery');
+        await mkdir(storageDir, { recursive: true });
+        await mkdir(recoveryDir, { recursive: true });
+
+        const recoveryProps = {
+          'celeborn.worker.graceful.shutdown.enabled': 'true',
+          'celeborn.worker.graceful.shutdown.recoverPath': recoveryDir,
+          'celeborn.worker.graceful.shutdown.saveCommittedFileInfo.interval': '50ms',
+          'celeborn.worker.graceful.shutdown.saveCommittedFileInfo.sync': 'true',
+        };
+        const w1 = await harness.startWorker({
+          id: 'worker-before-crash',
+          prefix: 'worker',
+          storageDir,
+          recoveryDir,
+          extraProps: recoveryProps,
+        });
+
+        const appId = 'oracle-crash';
+        const committedKey = `${appId}-1`;
+        const uncommittedKey = `${appId}-2`;
+
+        assertStatus(
+          (
+            await reserveSlots(w1.ports.rpc, {
+              applicationId: appId,
+              shuffleId: 1,
+              primaryLocations: [makePartitionLocation(w1, { id: 0, epoch: 0 })],
+            })
+          ).status,
+          STATUS_CODE.SUCCESS,
+          'ReserveSlots(committed)',
+        );
+        assertStatus(
+          (
+            await reserveSlots(w1.ports.rpc, {
+              applicationId: appId,
+              shuffleId: 2,
+              primaryLocations: [makePartitionLocation(w1, { id: 0, epoch: 0 })],
+            })
+          ).status,
+          STATUS_CODE.SUCCESS,
+          'ReserveSlots(uncommitted)',
+        );
+
+        const committedBatch = buildBatch(0, 0, 0, deterministicPayload('durable-committed', 16384));
+        const uncommittedBatch = buildBatch(0, 0, 0, deterministicPayload('ephemeral-uncommitted', 4096));
+
+        const pushClient = await openConnection(w1.ports.push, { timeoutMs: ctx.timeoutMs });
+        try {
+          assertStatus(
+            (await pushData(pushClient, { shuffleKey: committedKey, partitionUniqueId: '0-0', body: committedBatch }, ctx.timeoutMs)).status,
+            STATUS_CODE.SUCCESS,
+            'PushData(committed)',
+          );
+          assertStatus(
+            (await pushData(pushClient, { shuffleKey: uncommittedKey, partitionUniqueId: '0-0', body: uncommittedBatch }, ctx.timeoutMs)).status,
+            STATUS_CODE.SUCCESS,
+            'PushData(uncommitted)',
+          );
+        } finally {
+          pushClient.close();
+        }
+
+        const commitRes = await commitFiles(w1.ports.rpc, {
+          applicationId: appId,
+          shuffleId: 1,
+          primaryIds: ['0-0'],
+          mapAttempts: [0],
+          epoch: 1,
+        });
+        assertStatus(commitRes.status, STATUS_CODE.SUCCESS, 'CommitFiles(before SIGKILL)');
+        await delay(250);
+
+        sendSignalToWorker(w1, 'SIGKILL');
+        const exited = await waitForExitOrTimeout(w1.child, 5000);
+        assert(exited && w1.exit?.signal === 'SIGKILL', 'Worker did not terminate with SIGKILL');
+
+        const recoveryFiles = await listFilesRecursive(recoveryDir);
+        assert(recoveryFiles.length > 0, 'Expected recovery metadata under celeborn.worker.graceful.shutdown.recoverPath');
+        const storageFiles = await listFilesRecursive(storageDir);
+        assert(
+          !storageFiles.some(file => file.endsWith('.redb') || file.includes('recovery')),
+          `Recovery metadata must not be stored inside celeborn.worker.storage.dirs: ${storageFiles.join(', ')}`,
+        );
+
+        ctx.masters.reset();
+        const w2 = await harness.startWorker({
+          id: 'worker-after-crash',
+          prefix: 'worker',
+          storageDir,
+          recoveryDir,
+          extraProps: recoveryProps,
+        });
+
+        const fetchClient = await openConnection(w2.ports.fetch, { timeoutMs: ctx.timeoutMs });
+        try {
+          const okOpen = await openStream(fetchClient, { shuffleKey: committedKey, fileName: '0-0-0' }, ctx.timeoutMs);
+          assert(okOpen.ok, `Committed partition lost after immediate SIGKILL + restart: ${okOpen.error}`);
+          const recovered = await readAllChunks(fetchClient, okOpen.handler, ctx.timeoutMs);
+          assertBytesEqual(committedBatch, recovered, 'recovered committed partition');
+
+          const badOpen = await openStream(fetchClient, { shuffleKey: uncommittedKey, fileName: '0-0-0' }, ctx.timeoutMs);
+          assert(!badOpen.ok, 'Uncommitted partition must be rejected after crash recovery');
+        } finally {
+          fetchClient.close();
+        }
+        assertNoMasterValidationErrors(ctx);
+        return 'immediate SIGKILL after CommitFiles preserved committed data, rejected uncommitted data, kept recovery DB isolated';
+      } finally {
+        await harness.cleanup();
+      }
+    },
+  },
+  {
+    id: 'ha-master-failover-and-expiry',
+    async run(ctx) {
+      const harness = createWorkerHarness(ctx);
+      try {
+        const worker = await harness.startWorker({
+          id: 'worker',
+          prefix: 'worker',
+          masterListeners: ['master1-rpc', 'master2-rpc'],
+          masterId: null,
+          extraProps: {
+            'celeborn.worker.heartbeat.timeout': '2000',
+            'celeborn.rpc.askTimeout': '1s',
+            'celeborn.rpc.lookupTimeout': '1s',
+            'celeborn.masterClient.rpc.askTimeout': '1s',
+          },
+        });
+
+        const initialRegs = ctx.masters.allRegistrations().filter(r => r.rpcPort === worker.ports.rpc);
+        assert(initialRegs.length >= 1, 'Worker did not register with any HA master');
+        const activeMaster = initialRegs[0].masterId;
+        const standbyMaster = activeMaster === 'master1' ? 'master2' : 'master1';
+
+        const appId = 'oracle-ha';
+        const shuffleId = 8;
+        const shuffleKey = `${appId}-${shuffleId}`;
+        assertStatus(
+          (
+            await reserveSlots(worker.ports.rpc, {
+              applicationId: appId,
+              shuffleId,
+              primaryLocations: [makePartitionLocation(worker, { id: 0, epoch: 0 })],
+            })
+          ).status,
+          STATUS_CODE.SUCCESS,
+          'ReserveSlots(HA)',
+        );
+        const batch = buildBatch(0, 0, 0, deterministicPayload('ha-data', 4096));
+        const pc = await openConnection(worker.ports.push, { timeoutMs: ctx.timeoutMs });
+        try {
+          assertStatus(
+            (await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: batch }, ctx.timeoutMs)).status,
+            STATUS_CODE.SUCCESS,
+            'PushData(HA)',
+          );
+        } finally {
+          pc.close();
+        }
+        assertStatus(
+          (await commitFiles(worker.ports.rpc, { applicationId: appId, shuffleId, primaryIds: ['0-0'], mapAttempts: [0], epoch: 1 })).status,
+          STATUS_CODE.SUCCESS,
+          'CommitFiles(HA)',
+        );
+
+        ctx.masters.disableMaster(activeMaster);
+        await ctx.masters.waitFor(
+          () => ctx.masters.registrationsFor(standbyMaster).some(r => r.rpcPort === worker.ports.rpc),
+          Math.min(ctx.timeoutMs, 20000),
+          `worker re-registration on ${standbyMaster} after ${activeMaster} failover`,
+        );
+
+        const fc1 = await openConnection(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
+        try {
+          const opened = await openStream(fc1, { shuffleKey, fileName: '0-0-0' }, ctx.timeoutMs);
+          assert(opened.ok, `Post-failover fetch failed: ${opened.error}`);
+          assertBytesEqual(batch, await readAllChunks(fc1, opened.handler, ctx.timeoutMs), 'post-failover fetched bytes');
+        } finally {
+          fc1.close();
+        }
+
+        ctx.masters.addExpiredShuffle(shuffleKey);
+        const workerKey = `127.0.0.1:${worker.ports.rpc}`;
+        await ctx.masters.waitFor(
+          () => ctx.masters.deliveredExpiredFor(workerKey).includes(shuffleKey),
+          Math.min(ctx.timeoutMs, 15000),
+          `heartbeat delivering expiredShuffleKey ${shuffleKey}`,
+        );
+        const standbyHeartbeats = ctx.masters.heartbeatsFor(standbyMaster).filter(hb => hb.rpcPort === worker.ports.rpc);
+        assert(
+          standbyHeartbeats.some(hb => hb.activeShuffleKeys.includes(shuffleKey)),
+          `Expected HeartbeatFromWorker on ${standbyMaster} to report activeShuffleKeys containing ${shuffleKey}`,
+        );
+
+        const deadline = Date.now() + 5000;
+        let expiredRejected = false;
+        while (Date.now() < deadline) {
+          const fc2 = await openConnection(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
+          try {
+            const res = await openStream(fc2, { shuffleKey, fileName: '0-0-0' }, ctx.timeoutMs);
+            if (!res.ok) {
+              expiredRejected = true;
+              break;
+            }
+          } finally {
+            fc2.close();
+          }
+          await delay(100);
+        }
+        assert(expiredRejected, `Worker failed to clean up expired shuffle ${shuffleKey} after HeartbeatFromWorkerResponse`);
+        assertNoMasterValidationErrors(ctx);
+        return `HA failover (${activeMaster}->${standbyMaster}), post-failover fetch, and expiredShuffleKeys cleanup verified`;
+      } finally {
+        await harness.cleanup();
+      }
+    },
+  },
+  {
+    id: 'graceful-drain-active-slot',
+    async run(ctx) {
+      const harness = createWorkerHarness(ctx);
+      try {
+        const baseDir = await harness.ensureWorkDir();
+        const recoveryDir = join(baseDir, 'drain-recovery');
+        await mkdir(recoveryDir, { recursive: true });
+        const worker = await harness.startWorker({
+          id: 'worker',
+          prefix: 'worker',
+          recoveryDir,
+          extraProps: {
+            'celeborn.worker.graceful.shutdown.enabled': 'true',
+            'celeborn.worker.graceful.shutdown.recoverPath': recoveryDir,
+            'celeborn.worker.graceful.shutdown.checkSlotsFinished.interval': '100ms',
+            'celeborn.worker.graceful.shutdown.checkSlotsFinished.timeout': '10s',
+            'celeborn.worker.graceful.shutdown.timeout': '15s',
+          },
+        });
+
+        const appId = 'oracle-drain';
+        const shuffleId = 9;
+        const shuffleKey = `${appId}-${shuffleId}`;
+        assertStatus(
+          (
+            await reserveSlots(worker.ports.rpc, {
+              applicationId: appId,
+              shuffleId,
+              primaryLocations: [makePartitionLocation(worker, { id: 0, epoch: 0 })],
+            })
+          ).status,
+          STATUS_CODE.SUCCESS,
+          'ReserveSlots(pre-drain)',
+        );
+        const pc = await openConnection(worker.ports.push, { timeoutMs: ctx.timeoutMs });
+        try {
+          assertStatus(
+            (await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: buildBatch(0, 0, 0, deterministicPayload('drain', 1024)) }, ctx.timeoutMs)).status,
+            STATUS_CODE.SUCCESS,
+            'PushData(pre-drain)',
+          );
+        } finally {
+          pc.close();
+        }
+
+        const exitResp = await httpRequest(
+          worker.ports.http,
+          { method: 'POST', path: '/api/v1/workers/exit', body: JSON.stringify({ type: 'GRACEFUL' }), contentType: 'application/json' },
+          ctx.timeoutMs,
+        );
+        assert(exitResp.status === 200, `POST /api/v1/workers/exit returned ${exitResp.status}: ${exitResp.body}`);
+        assert(exitResp.json?.success === true, `POST /api/v1/workers/exit expected success=true, got ${exitResp.body}`);
+
+        let infoResp = null;
+        const shutdownDeadline = Date.now() + Math.min(ctx.timeoutMs, 15000);
+        while (Date.now() < shutdownDeadline) {
+          infoResp = await httpRequest(worker.ports.http, { method: 'GET', path: '/api/v1/workers' }, ctx.timeoutMs);
+          if (infoResp.status === 200 && infoResp.json?.isShutdown === true) break;
+          await delay(100);
+        }
+        assert(infoResp?.status === 200 && infoResp.json?.isShutdown === true, `Expected isShutdown=true during active-slot drain, got ${infoResp?.body}`);
+
+        const legacyShutdown = await httpRequest(worker.ports.http, { method: 'GET', path: '/isShutdown' }, ctx.timeoutMs);
+        assert(legacyShutdown.status === 200 && legacyShutdown.body.trim().toLowerCase().includes('true'), `Expected /isShutdown true, got ${legacyShutdown.body}`);
+
+        const rejectedReserve = await reserveSlots(worker.ports.rpc, {
+          applicationId: appId,
+          shuffleId: 10,
+          primaryLocations: [makePartitionLocation(worker, { id: 0, epoch: 0 })],
+        });
+        assertStatus(rejectedReserve.status, STATUS_CODE.WORKER_SHUTDOWN, 'ReserveSlots during graceful drain');
+
+        const commitRes = await commitFiles(worker.ports.rpc, {
+          applicationId: appId,
+          shuffleId,
+          primaryIds: ['0-0'],
+          mapAttempts: [0],
+          epoch: 1,
+        });
+        assertStatus(commitRes.status, STATUS_CODE.SUCCESS, 'CommitFiles completing in-flight slot during drain');
+
+        const exited = await waitForExitOrTimeout(worker.child, Math.min(ctx.timeoutMs, 15000));
+        assert(exited, 'Worker did not exit after active slots drained');
+        assert(worker.exit?.code === 0, `Worker drain exited with code ${worker.exit?.code} signal=${worker.exit?.signal}; expected exit code 0`);
+        assertNoMasterValidationErrors(ctx);
+        return 'graceful drain with active slot, WORKER_SHUTDOWN rejection, in-flight commit, and clean exit(0) verified';
+      } finally {
+        await harness.cleanup();
+      }
+    },
+  },
+  {
+    id: 'tls-pkcs12-transport',
+    async run(ctx) {
+      const harness = createWorkerHarness(ctx);
+      try {
+        const tls = await generateTlsFixtures(await harness.ensureWorkDir());
+        const sslProps = {};
+        for (const mod of ['push', 'fetch', 'replicate']) {
+          sslProps[`celeborn.ssl.${mod}.enabled`] = 'true';
+          sslProps[`celeborn.ssl.${mod}.protocol`] = 'TLSv1.2';
+          sslProps[`celeborn.ssl.${mod}.keyStore`] = tls.serverKeyStore;
+          sslProps[`celeborn.ssl.${mod}.keyStorePassword`] = 'password';
+          sslProps[`celeborn.ssl.${mod}.trustStore`] = tls.trustStore;
+          sslProps[`celeborn.ssl.${mod}.trustStorePassword`] = 'password';
+          sslProps[`celeborn.ssl.${mod}.trustStoreReloadingEnabled`] = 'false';
+        }
+
+        const worker = await harness.startWorker({ id: 'worker', prefix: 'worker', extraProps: sslProps });
+        const validTls = {
+          ca: tls.ca,
+          cert: tls.clientCert,
+          key: tls.clientKey,
+          servername: 'localhost',
+          minVersion: 'TLSv1.2',
+          maxVersion: 'TLSv1.2',
+          rejectUnauthorized: true,
+          expectedFingerprintSha256: tls.serverFingerprint,
+        };
+
+        const plaintextProbe = await probeRawFrameRejection(
+          worker.ports.push,
+          Buffer.from([0, 0, 0, 12, 3, 0, 0, 0, 0]),
+          3000,
+        );
+        assert(plaintextProbe, 'TLS-enabled push listener did not reject plaintext traffic');
+
+        const untrustedTls = {
+          ca: tls.ca,
+          cert: tls.untrustedCert,
+          key: tls.untrustedKey,
+          servername: 'localhost',
+          minVersion: 'TLSv1.2',
+          maxVersion: 'TLSv1.2',
+          rejectUnauthorized: true,
+        };
+        const isExpectedTlsRejectError = error => {
+          const msg = String(error?.message ?? error);
+          if (/timed out/i.test(msg)) return false;
+          return /TLS connect failed|certificate|alert|handshake|Connection closed|ECONNRESET|EPIPE|socket hang up/i.test(msg);
+        };
+        let untrustedRejected = false;
+        let unexpectedTlsError = null;
+        try {
+          const badConn = await connectTls(worker.ports.push, untrustedTls, 5000);
+          try {
+            await pushData(
+              badConn.client,
+              { shuffleKey: 'untrusted-0', partitionUniqueId: '0-0', body: Buffer.alloc(16) },
+              3000,
+            );
+          } catch (error) {
+            if (isExpectedTlsRejectError(error)) untrustedRejected = true;
+            else unexpectedTlsError = error;
+          } finally {
+            badConn.client.close();
+          }
+        } catch (error) {
+          if (isExpectedTlsRejectError(error)) untrustedRejected = true;
+          else unexpectedTlsError = error;
+        }
+        if (unexpectedTlsError) throw unexpectedTlsError;
+        assert(untrustedRejected, 'mTLS push listener did not reject untrusted client certificate');
+
+        const replicateTls = await connectTls(worker.ports.replicate, validTls, ctx.timeoutMs);
+        replicateTls.client.close();
+
+        const appId = 'oracle-tls';
+        const shuffleId = 11;
+        const shuffleKey = `${appId}-${shuffleId}`;
+        assertStatus(
+          (
+            await reserveSlots(
+              worker.ports.rpc,
+              { applicationId: appId, shuffleId, primaryLocations: [makePartitionLocation(worker, { id: 0, epoch: 0 })] },
+              { timeoutMs: ctx.timeoutMs },
+            )
+          ).status,
+          STATUS_CODE.SUCCESS,
+          'ReserveSlots(TLS)',
+        );
+
+        const batch = buildBatch(0, 0, 0, deterministicPayload('tls-secret-payload', 8192));
+        const pushClient = await openConnection(worker.ports.push, { tls: validTls, timeoutMs: ctx.timeoutMs });
+        try {
+          assertStatus(
+            (await pushData(pushClient, { shuffleKey, partitionUniqueId: '0-0', body: batch }, ctx.timeoutMs)).status,
+            STATUS_CODE.SUCCESS,
+            'PushData(TLS)',
+          );
+        } finally {
+          pushClient.close();
+        }
+
+        assertStatus(
+          (
+            await commitFiles(
+              worker.ports.rpc,
+              { applicationId: appId, shuffleId, primaryIds: ['0-0'], mapAttempts: [0], epoch: 1 },
+              { timeoutMs: ctx.timeoutMs },
+            )
+          ).status,
+          STATUS_CODE.SUCCESS,
+          'CommitFiles(TLS)',
+        );
+
+        const fetchClient = await openConnection(worker.ports.fetch, { tls: validTls, timeoutMs: ctx.timeoutMs });
+        try {
+          const opened = await openStream(fetchClient, { shuffleKey, fileName: '0-0-0' }, ctx.timeoutMs);
+          assert(opened.ok, `OpenStream(TLS) failed: ${opened.error}`);
+          assertBytesEqual(batch, await readAllChunks(fetchClient, opened.handler, ctx.timeoutMs), 'TLS fetched bytes');
+        } finally {
+          fetchClient.close();
+        }
+        assertNoMasterValidationErrors(ctx);
+        return 'modern PKCS#12 (no PEM sidecars), strict CA-verified TLSv1.2 on push/fetch/replicate, and plaintext rejection verified';
+      } finally {
+        await harness.cleanup();
+      }
+    },
+  },
+  {
+    id: 'sasl-digest-md5-enforcement',
+    async run(ctx) {
+      const harness = createWorkerHarness(ctx);
+      try {
+        const appId = 'oracle-sasl-app';
+        const secret = 'oracle-sasl-secret-key';
+        ctx.masters.setApplicationMeta(appId, secret);
+
+        const worker = await harness.startWorker({
+          id: 'worker',
+          prefix: 'worker',
+          masterListeners: ['master-rpc'],
+          internalMasterListeners: ['master-internal-rpc'],
+          includeInternal: true,
+          extraProps: {
+            'celeborn.auth.enabled': 'true',
+            'celeborn.internal.port.enabled': 'true',
+          },
+        });
+
+        const sasl = { appId, secret };
+        const shuffleId = 12;
+        const shuffleKey = `${appId}-${shuffleId}`;
+        assertStatus(
+          (
+            await reserveSlots(
+              worker.ports.rpc,
+              { applicationId: appId, shuffleId, primaryLocations: [makePartitionLocation(worker, { id: 0, epoch: 0 })] },
+              { sasl, timeoutMs: ctx.timeoutMs },
+            )
+          ).status,
+          STATUS_CODE.SUCCESS,
+          'ReserveSlots(SASL)',
+        );
+
+        const unauthFetch = await openConnection(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
+        let unauthRpcRejected = false;
+        let unexpectedRpcSaslError = null;
+        try {
+          const opened = await openStream(unauthFetch, { shuffleKey, fileName: '0-0-0' }, 5000);
+          if (!opened.ok) unauthRpcRejected = true;
+        } catch (error) {
+          const msg = String(error?.message ?? error);
+          if (!/timed out/i.test(msg) && /Connection closed|Authentication|SASL|ECONNRESET|EPIPE/i.test(msg)) {
+            unauthRpcRejected = true;
+          } else {
+            unexpectedRpcSaslError = error;
+          }
+        } finally {
+          unauthFetch.close();
+        }
+        if (unexpectedRpcSaslError) throw unexpectedRpcSaslError;
+        assert(unauthRpcRejected, 'Unauthenticated OpenStream RPC was NOT rejected when celeborn.auth.enabled=true');
+
+        const unauthPush = await openConnection(worker.ports.push, { timeoutMs: ctx.timeoutMs });
+        let unauthPushRejected = false;
+        try {
+          const res = await pushData(
+            unauthPush,
+            { shuffleKey, partitionUniqueId: '0-0', body: buildBatch(0, 0, 99, Buffer.from('unauth')) },
+            1500,
+          );
+          if (res.status !== STATUS_CODE.SUCCESS) unauthPushRejected = true;
+        } catch (error) {
+          const msg = String(error?.message ?? error);
+          if (/Connection closed|Authentication|SASL|ECONNRESET|EPIPE|Timed out/i.test(msg)) {
+            unauthPushRejected = true;
+          } else {
+            throw error;
+          }
+        } finally {
+          unauthPush.close();
+        }
+        assert(unauthPushRejected, 'Unauthenticated PushData to an active slot was NOT rejected when celeborn.auth.enabled=true');
+
+        const badSasl = await openConnection(worker.ports.push, { timeoutMs: ctx.timeoutMs });
+        try {
+          const auth = await performSaslDigestMd5(badSasl, appId, `${secret}-wrong`, 5000);
+          assert(!auth.ok, 'SASL accepted wrong secret on push port');
+        } finally {
+          badSasl.close();
+        }
+
+        const batch = buildBatch(0, 0, 0, deterministicPayload('sasl-payload', 4096));
+        const pushClient = await openConnection(worker.ports.push, { sasl, timeoutMs: ctx.timeoutMs });
+        try {
+          assertStatus(
+            (await pushData(pushClient, { shuffleKey, partitionUniqueId: '0-0', body: batch }, ctx.timeoutMs)).status,
+            STATUS_CODE.SUCCESS,
+            'PushData(SASL)',
+          );
+        } finally {
+          pushClient.close();
+        }
+
+        assertStatus(
+          (
+            await commitFiles(
+              worker.ports.rpc,
+              { applicationId: appId, shuffleId, primaryIds: ['0-0'], mapAttempts: [0], epoch: 1 },
+              { sasl, timeoutMs: ctx.timeoutMs },
+            )
+          ).status,
+          STATUS_CODE.SUCCESS,
+          'CommitFiles(SASL)',
+        );
+
+        const fetchClient = await openConnection(worker.ports.fetch, { sasl, timeoutMs: ctx.timeoutMs });
+        try {
+          const opened = await openStream(fetchClient, { shuffleKey, fileName: '0-0-0' }, ctx.timeoutMs);
+          assert(opened.ok, `OpenStream(SASL) failed: ${opened.error}`);
+          assertBytesEqual(batch, await readAllChunks(fetchClient, opened.handler, ctx.timeoutMs), 'SASL fetched bytes');
+        } finally {
+          fetchClient.close();
+        }
+        assertNoMasterValidationErrors(ctx);
+        return 'SASL DIGEST-MD5 enforcement (unauth rejection, wrong-secret rejection, MasterInternalEndpoint ApplicationMeta, and post-auth data plane) verified';
+      } finally {
+        await harness.cleanup();
+      }
+    },
+  },
+  {
+    id: 'rest-v1-legacy-and-metrics',
+    async run(ctx) {
+      const harness = createWorkerHarness(ctx);
+      try {
+        const worker = await harness.startWorker({
+          id: 'worker',
+          prefix: 'worker',
+          extraProps: {
+            'celeborn.metrics.enabled': 'true',
+            'celeborn.metrics.conf.*.sink.prometheusServlet.class':
+              'org.apache.celeborn.common.metrics.sink.PrometheusServlet',
+          },
+        });
+
+        const appId = 'oracle-rest-metrics';
+        const shuffleId = 13;
+        const shuffleKey = `${appId}-${shuffleId}`;
+        assertStatus(
+          (
+            await reserveSlots(worker.ports.rpc, {
+              applicationId: appId,
+              shuffleId,
+              primaryLocations: [makePartitionLocation(worker, { id: 0, epoch: 0 })],
+            })
+          ).status,
+          STATUS_CODE.SUCCESS,
+          'ReserveSlots(REST)',
+        );
+
+        const batch = buildBatch(0, 0, 0, deterministicPayload('rest-data', 4096));
+        const pc = await openConnection(worker.ports.push, { timeoutMs: ctx.timeoutMs });
+        try {
+          assertStatus(
+            (await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: batch }, ctx.timeoutMs)).status,
+            STATUS_CODE.SUCCESS,
+            'PushData(REST)',
+          );
+        } finally {
+          pc.close();
+        }
+        assertStatus(
+          (await commitFiles(worker.ports.rpc, { applicationId: appId, shuffleId, primaryIds: ['0-0'], mapAttempts: [0], epoch: 1 })).status,
+          STATUS_CODE.SUCCESS,
+          'CommitFiles(REST)',
+        );
+        const fc = await openConnection(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
+        try {
+          const opened = await openStream(fc, { shuffleKey, fileName: '0-0-0' }, ctx.timeoutMs);
+          assert(opened.ok, `OpenStream(REST) failed: ${opened.error}`);
+          await readAllChunks(fc, opened.handler, ctx.timeoutMs);
+        } finally {
+          fc.close();
+        }
+
+        const v1Workers = await httpRequest(worker.ports.http, { path: '/api/v1/workers' }, ctx.timeoutMs);
+        assert(v1Workers.status === 200 && v1Workers.json, `GET /api/v1/workers failed: ${v1Workers.status}`);
+        assert(v1Workers.json.rpcPort === worker.ports.rpc, `GET /api/v1/workers rpcPort mismatch: ${v1Workers.body}`);
+        assert(v1Workers.json.pushPort === worker.ports.push, `GET /api/v1/workers pushPort mismatch`);
+        assert(v1Workers.json.fetchPort === worker.ports.fetch, `GET /api/v1/workers fetchPort mismatch`);
+        assert(v1Workers.json.replicatePort === worker.ports.replicate, `GET /api/v1/workers replicatePort mismatch`);
+        assert(v1Workers.json.isRegistered === true, `GET /api/v1/workers isRegistered expected true`);
+        assert(v1Workers.json.isShutdown === false, `GET /api/v1/workers isShutdown expected false`);
+
+        const v1Conf = await httpRequest(worker.ports.http, { path: '/api/v1/conf' }, ctx.timeoutMs);
+        assert(v1Conf.status === 200 && Array.isArray(v1Conf.json?.configs) && v1Conf.json.configs.length > 0, `GET /api/v1/conf invalid: ${v1Conf.body}`);
+
+        const v1Shuffles = await httpRequest(worker.ports.http, { path: '/api/v1/shuffles' }, ctx.timeoutMs);
+        assert(v1Shuffles.status === 200 && Array.isArray(v1Shuffles.json?.shuffleIds), `GET /api/v1/shuffles invalid: ${v1Shuffles.body}`);
+        assert(v1Shuffles.json.shuffleIds.includes(shuffleKey), `GET /api/v1/shuffles missing ${shuffleKey}: ${v1Shuffles.body}`);
+
+        const v1Apps = await httpRequest(worker.ports.http, { path: '/api/v1/applications' }, ctx.timeoutMs);
+        assert(v1Apps.status === 200 && Array.isArray(v1Apps.json?.applications), `GET /api/v1/applications invalid: ${v1Apps.body}`);
+        assert(v1Apps.json.applications.includes(appId), `GET /api/v1/applications missing ${appId}: ${v1Apps.body}`);
+
+        const v1Parts = await httpRequest(worker.ports.http, { path: '/api/v1/shuffles/partitions' }, ctx.timeoutMs);
+        assert(v1Parts.status === 200 && typeof v1Parts.json?.primaryPartitions === 'object', `GET /api/v1/shuffles/partitions invalid: ${v1Parts.body}`);
+
+        const v1Peers = await httpRequest(worker.ports.http, { path: '/api/v1/workers/unavailable_peers' }, ctx.timeoutMs);
+        assert(v1Peers.status === 200 && Array.isArray(v1Peers.json?.peers), `GET /api/v1/workers/unavailable_peers invalid: ${v1Peers.body}`);
+
+        const v1Threads = await httpRequest(worker.ports.http, { path: '/api/v1/thread_dump' }, ctx.timeoutMs);
+        assert(v1Threads.status === 200 && Array.isArray(v1Threads.json?.threadStacks), `GET /api/v1/thread_dump invalid: ${v1Threads.body}`);
+
+        const ping = await httpRequest(worker.ports.http, { path: '/ping' }, ctx.timeoutMs);
+        assert(ping.status === 200 && ping.body.toLowerCase().includes('pong'), `GET /ping invalid: ${ping.status} ${ping.body}`);
+        const isReg = await httpRequest(worker.ports.http, { path: '/isRegistered' }, ctx.timeoutMs);
+        assert(isReg.status === 200 && isReg.body.toLowerCase().includes('true'), `GET /isRegistered invalid: ${isReg.body}`);
+        const legacyShuffle = await httpRequest(worker.ports.http, { path: '/shuffle' }, ctx.timeoutMs);
+        assert(legacyShuffle.status === 200 && legacyShuffle.body.includes(shuffleKey), `GET /shuffle missing ${shuffleKey}`);
+        const legacyApps = await httpRequest(worker.ports.http, { path: '/applications' }, ctx.timeoutMs);
+        assert(legacyApps.status === 200 && legacyApps.body.includes(appId), `GET /applications missing ${appId}`);
+        const legacyParts = await httpRequest(worker.ports.http, { path: '/listPartitionLocationInfo' }, ctx.timeoutMs);
+        assert(legacyParts.status === 200, `GET /listPartitionLocationInfo failed: ${legacyParts.status}`);
+
+        const prom = await httpRequest(worker.ports.http, { path: '/metrics/prometheus' }, ctx.timeoutMs);
+        assert(prom.status === 200, `GET /metrics/prometheus failed: ${prom.status}`);
+        const samples = parsePrometheusMetrics(prom.body);
+        const byName = new Map();
+        for (const sample of samples) {
+          if (typeof sample.value === 'number') byName.set(sample.name, (byName.get(sample.name) ?? 0) + sample.value);
+        }
+        for (const required of [
+          'metrics_SlotsAllocated_Count',
+          'metrics_WriteDataSuccessCount_Count',
+          'metrics_OpenStreamSuccessCount_Count',
+          'metrics_FetchLocalChunkSuccessCount_Count',
+        ]) {
+          const val = byName.get(required);
+          assert(val !== undefined && val >= 1, `Prometheus metric ${required} expected >= 1, got ${val}`);
+        }
+        for (const zeroExpected of [
+          'metrics_WriteDataFailCount_Count',
+          'metrics_CommitFilesFailCount_Count',
+          'metrics_OpenStreamFailCount_Count',
+        ]) {
+          const val = byName.get(zeroExpected);
+          assert(val !== undefined && val === 0, `Prometheus metric ${zeroExpected} expected 0, got ${val}`);
+        }
+        assertNoMasterValidationErrors(ctx);
+        return 'OpenAPI /api/v1/* JSON, legacy plain-text HTTP routes, and Prometheus metric invariants verified';
+      } finally {
+        await harness.cleanup();
+      }
+    },
+  },
+  {
+    id: 'remote-storage-s3-multipart',
+    async run(ctx) {
+      const harness = createWorkerHarness(ctx);
+      try {
+        assert(ctx.mockS3, 'Mock S3 loopback listener is required for remote-storage-s3-multipart');
+        const worker = await harness.startWorker({
+          id: 'worker',
+          prefix: 'worker',
+          extraProps: {
+            'celeborn.storage.availableTypes': 'S3',
+            'celeborn.storage.s3.dir': 's3a://celeborn-oracle/shuffle',
+            'celeborn.storage.s3.endpoint.region': 'us-east-1',
+            'celeborn.hadoop.fs.s3a.endpoint': `http://127.0.0.1:${ctx.mockS3.port}`,
+            'celeborn.hadoop.fs.s3a.path.style.access': 'true',
+            'celeborn.hadoop.fs.s3a.access.key': 'oracle-access-key',
+            'celeborn.hadoop.fs.s3a.secret.key': 'oracle-secret-key',
+          },
+        });
+
+        const appId = 'oracle-s3';
+        const shuffleId = 14;
+        const shuffleKey = `${appId}-${shuffleId}`;
+        assertStatus(
+          (
+            await reserveSlots(worker.ports.rpc, {
+              applicationId: appId,
+              shuffleId,
+              primaryLocations: [
+                makePartitionLocation(worker, {
+                  id: 0,
+                  epoch: 0,
+                  storageInfo: { type: STORAGE_TYPE.S3, availableStorageTypes: STORAGE_MASK.S3 },
+                }),
+              ],
+              availableStorageTypes: STORAGE_MASK.S3,
+            })
+          ).status,
+          STATUS_CODE.SUCCESS,
+          'ReserveSlots(S3)',
+        );
+
+        const batch0 = buildBatch(0, 0, 0, deterministicPayload('s3-part-0', 8192));
+        const batch1 = buildBatch(0, 0, 1, deterministicPayload('s3-part-1', 8192));
+        const pc = await openConnection(worker.ports.push, { timeoutMs: ctx.timeoutMs });
+        try {
+          assertStatus(
+            (await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: batch0 }, ctx.timeoutMs)).status,
+            STATUS_CODE.SUCCESS,
+            'PushData(S3 batch0)',
+          );
+          assertStatus(
+            (await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: batch1 }, ctx.timeoutMs)).status,
+            STATUS_CODE.SUCCESS,
+            'PushData(S3 batch1)',
+          );
+        } finally {
+          pc.close();
+        }
+
+        const commit = await commitFiles(worker.ports.rpc, {
+          applicationId: appId,
+          shuffleId,
+          primaryIds: ['0-0'],
+          mapAttempts: [0],
+          epoch: 1,
+        });
+        assertStatus(commit.status, STATUS_CODE.SUCCESS, 'CommitFiles(S3)');
+
+        const s3Stats = ctx.mockS3.stats();
+        assert(
+          s3Stats.objectKeys.length > 0 && (s3Stats.multipartCompleted > 0 || s3Stats.singlePuts > 0),
+          `Expected S3 objects uploaded to loopback S3 endpoint; stats=${JSON.stringify({
+            multipartCompleted: s3Stats.multipartCompleted,
+            singlePuts: s3Stats.singlePuts,
+            objectKeys: s3Stats.objectKeys,
+          })}`,
+        );
+        const s3Info = commit.committedPrimaryStorageInfos['0-0'];
+        assert(
+          s3Info?.type === STORAGE_TYPE.S3,
+          `Expected committedPrimaryStorageInfos[0-0] type S3 (${STORAGE_TYPE.S3}), got ${s3Info?.type}`,
+        );
+        const expectedBytes = Buffer.concat([batch0, batch1]);
+        const dataObjectKey = s3Stats.objectKeys.find(k => k.endsWith('/0-0-0'));
+        assert(dataObjectKey, `Expected uploaded S3 data object ending in /0-0-0; keys=${JSON.stringify(s3Stats.objectKeys)}`);
+        const s3Get = await httpRequest(ctx.mockS3.port, { method: 'GET', path: `/${dataObjectKey}` }, ctx.timeoutMs);
+        assert(s3Get.status === 200, `GET /${dataObjectKey} from mock S3 failed with ${s3Get.status}`);
+        assertBytesEqual(expectedBytes, s3Stats.objects.get(dataObjectKey).data, 'S3 uploaded object bytes');
+
+        const fc = await openConnection(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
+        try {
+          const opened = await openStream(fc, { shuffleKey, fileName: '0-0-0' }, ctx.timeoutMs);
+          assert(opened.ok, `OpenStream(S3) failed: ${opened.error}`);
+          if (opened.handler.numChunks > 0) {
+            const fetched = await readAllChunks(fc, opened.handler, ctx.timeoutMs);
+            assertBytesEqual(expectedBytes, fetched, 'S3 committed partition bytes');
+          } else {
+            await sendBufferStreamEnd(fc, { streamType: STREAM_TYPE.CHUNK_STREAM, streamId: opened.handler.streamId });
+          }
+        } finally {
+          fc.close();
+        }
+        assertNoMasterValidationErrors(ctx);
+        return `S3 remote storage verified (${s3Stats.objectKeys.length} object(s), multipart=${s3Stats.multipartCompleted}, gets=${ctx.mockS3.stats().gets})`;
+      } finally {
+        await harness.cleanup();
+      }
+    },
+  },
+];
+
+export const SCENARIO_IDS = SCENARIOS.map(scenario => scenario.id);
