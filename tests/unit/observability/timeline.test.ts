@@ -1,14 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import {
   attemptDurationMs,
+  formatAttemptHighlights,
   formatAttemptKind,
   formatAttemptLabel,
   formatAttemptTarget,
   formatDuration,
+  formatScopedAttemptTarget,
   shortCommit,
 } from '../../../src/observability/client/format.ts';
 import {
   attemptBarMetrics,
+  attemptBarSegments,
   buildTimelineModel,
   buildTimelineTicks,
   clampZoom,
@@ -119,5 +122,39 @@ describe('observability timeline model', () => {
       nextChartWidth: 1200,
     });
     expect(nextScroll).toBe(400);
+  });
+
+  it('groups setup vs finalization lanes via attemptScopes and splits oracle check bar segments', () => {
+    const attempts = [
+      makeAttempt({ id: 1, kind: 'scaffold', startedAt: 1000, endedAt: 2000, durationMs: 1000 }),
+      makeAttempt({ id: 2, kind: 'check', startedAt: 2000, endedAt: 3000, durationMs: 1000 }),
+      makeAttempt({
+        id: 3,
+        kind: 'check',
+        status: 'failed',
+        startedAt: 4000,
+        endedAt: 9000,
+        durationMs: 5000,
+        checks: [
+          { name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 1000, output: 'ok' },
+          { name: 'oracle', passed: false, severity: 'hard', exitCode: 1, durationMs: 4000, output: 'fail' },
+        ],
+      }),
+    ];
+    const scopes = { 1: 'setup', 2: 'setup', 3: 'finalization' } as const;
+
+    expect(formatScopedAttemptTarget(attempts[1]!, scopes)).toBe('setup');
+    expect(formatScopedAttemptTarget(attempts[2]!, scopes)).toBe('finalization');
+    expect(formatAttemptHighlights(attempts[2]!)).toEqual([
+      { label: '◆ oracle fail', status: 'failed' },
+    ]);
+
+    const model = buildTimelineModel(attempts, scopes);
+    expect(model.lanes).toEqual(['setup', 'finalization']);
+
+    const segments = attemptBarSegments(attempts[2]!);
+    expect(segments).toHaveLength(2);
+    expect(segments[0]?.ratio).toBeCloseTo(0.2, 5);
+    expect(segments[1]?.ratio).toBeCloseTo(0.8, 5);
   });
 });

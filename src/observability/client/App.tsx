@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { SourceOverview } from '../../contracts.ts';
 import type { DashboardSnapshot } from '../model.ts';
-import { FlowGraph } from './FlowGraph.tsx';
-import { defaultExpandedUnits, expandableUnitIds } from './graph-model.ts';
+import { FlowGraph, type GraphSelection } from './FlowGraph.tsx';
+import {
+  defaultExpandedContainers,
+  expandableContainerIds,
+  FINALIZATION_NODE_ID,
+} from './graph-model.ts';
 import { Inspector, type Selection } from './Inspector.tsx';
 import { Ledger } from './Ledger.tsx';
 import { LoreGraph, type LoreViewMode } from './LoreGraph.tsx';
@@ -34,6 +38,11 @@ export function isDashboardSnapshot(value: unknown): value is DashboardSnapshot 
     && typeof value.availability === 'string'
     && isRecord(value.live)
     && typeof value.live.active === 'boolean'
+    && isRecord(value.setup)
+    && Array.isArray(value.setup.steps)
+    && isRecord(value.finalization)
+    && Array.isArray(value.finalization.steps)
+    && isRecord(value.attemptScopes)
     && Array.isArray(value.units)
     && Array.isArray(value.tasks)
     && Array.isArray(value.guidance)
@@ -66,21 +75,36 @@ export function App({ initialRun, initialLore, live }: AppProps) {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<ReadonlySet<string>>(new Set());
   const [selection, setSelection] = useState<Selection>(null);
-  const [expandedUnits, setExpandedUnits] = useState<ReadonlySet<string>>(() => defaultExpandedUnits(initialRun));
+  const [expandedContainers, setExpandedContainers] = useState<ReadonlySet<string>>(
+    () => defaultExpandedContainers(initialRun),
+  );
   const expandedInitRef = useRef(initialRun.tasks.length > 0);
+  const finAutoExpandedRef = useRef(initialRun.finalization.status !== 'pending');
 
   useEffect(() => {
     if (!snapshot.tasks.length) {
       if (expandedInitRef.current) {
         expandedInitRef.current = false;
-        setExpandedUnits(new Set());
+        setExpandedContainers(defaultExpandedContainers(snapshot));
       }
       return;
     }
     if (expandedInitRef.current) return;
     expandedInitRef.current = true;
-    setExpandedUnits(defaultExpandedUnits(snapshot));
+    setExpandedContainers(defaultExpandedContainers(snapshot));
   }, [snapshot]);
+
+  useEffect(() => {
+    if (snapshot.finalization.status !== 'pending' && !finAutoExpandedRef.current) {
+      finAutoExpandedRef.current = true;
+      setExpandedContainers(prev => {
+        if (prev.has(FINALIZATION_NODE_ID)) return prev;
+        const next = new Set(prev);
+        next.add(FINALIZATION_NODE_ID);
+        return next;
+      });
+    }
+  }, [snapshot.finalization.status]);
 
   useEffect(() => {
     if (!live) return;
@@ -155,15 +179,15 @@ export function App({ initialRun, initialLore, live }: AppProps) {
   const unitsDone = snapshot.units.filter(u => u.status === 'done').length;
   const tasksDone = snapshot.tasks.filter(t => t.status === 'done').length;
   const activeGuidanceCount = snapshot.guidance.filter(g => g.active).length;
-  const expandableIds = useMemo(() => expandableUnitIds(snapshot), [snapshot]);
-  const expandedCount = expandableIds.filter(id => expandedUnits.has(id)).length;
-  const allUnitsCollapsed = expandableIds.length === 0 || expandedCount === 0;
-  const allUnitsExpanded = expandableIds.length > 0 && expandedCount === expandableIds.length;
-  const toggleUnitExpanded = useCallback((unitId: string) => {
-    setExpandedUnits(prev => toggleSetItem(prev, unitId));
+  const expandableIds = useMemo(() => expandableContainerIds(snapshot), [snapshot]);
+  const expandedCount = expandableIds.filter(id => expandedContainers.has(id)).length;
+  const allCollapsed = expandableIds.length === 0 || expandedCount === 0;
+  const allExpanded = expandableIds.length > 0 && expandedCount === expandableIds.length;
+  const toggleContainerExpanded = useCallback((containerId: string) => {
+    setExpandedContainers(prev => toggleSetItem(prev, containerId));
   }, []);
-  const handleGraphSelect = useCallback((kind: 'unit' | 'task', id: string) => {
-    setSelection({ kind, id });
+  const handleGraphSelect = useCallback((next: GraphSelection) => {
+    setSelection(next);
   }, []);
   const bannerError = fetchError ?? sseError;
 
@@ -180,6 +204,21 @@ export function App({ initialRun, initialLore, live }: AppProps) {
         <div className="metrics">
           <span>Units {unitsDone}/{snapshot.units.length}</span>
           <span>Tasks {tasksDone}/{snapshot.tasks.length}</span>
+          <span>
+            Final{' '}
+            <button type="button" className="link-btn" onClick={() => setSelection({ kind: 'finalization' })}>
+              <span className={`pill pill-${snapshot.finalization.status}`}>{snapshot.finalization.status}</span>
+            </button>
+          </span>
+          {snapshot.finalization.oracleConfigured && snapshot.finalization.oracleStatus ? (
+            <span>
+              <button type="button" className="link-btn" onClick={() => setSelection({ kind: 'finalization' })}>
+                <span className={`pill pill-${snapshot.finalization.oracleStatus}`}>
+                  ◆ oracle {snapshot.finalization.oracleStatus === 'done' ? 'pass' : snapshot.finalization.oracleStatus}
+                </span>
+              </button>
+            </span>
+          ) : null}
           <span>Guidance {activeGuidanceCount}</span>
           <span>Calls {snapshot.totals.calls}</span>
           <span>Tokens {snapshot.totals.inputTokens + snapshot.totals.outputTokens}</span>
@@ -215,17 +254,17 @@ export function App({ initialRun, initialLore, live }: AppProps) {
           <div className="seg">
             <button
               type="button"
-              className={allUnitsCollapsed ? 'on' : ''}
-              onClick={() => setExpandedUnits(new Set())}
+              className={allCollapsed ? 'on' : ''}
+              onClick={() => setExpandedContainers(new Set())}
             >
-              Units
+              Overview
             </button>
             <button
               type="button"
-              className={allUnitsExpanded ? 'on' : ''}
-              onClick={() => setExpandedUnits(new Set(expandableIds))}
+              className={allExpanded ? 'on' : ''}
+              onClick={() => setExpandedContainers(new Set(expandableIds))}
             >
-              Tasks
+              Detailed
             </button>
           </div>
         ) : null}
@@ -256,7 +295,7 @@ export function App({ initialRun, initialLore, live }: AppProps) {
           <input
             className="search"
             type="search"
-            placeholder="Filter units, tasks, files..."
+            placeholder="Filter stages, units, tasks, oracle..."
             value={search}
             onChange={e => setSearch(e.target.value)}
           />
@@ -271,8 +310,8 @@ export function App({ initialRun, initialLore, live }: AppProps) {
               statusFilter={statusFilter}
               search={search}
               selected={selection && selection.kind !== 'attempt' ? selection : null}
-              expandedUnits={expandedUnits}
-              onToggleUnit={toggleUnitExpanded}
+              expandedContainers={expandedContainers}
+              onToggleContainer={toggleContainerExpanded}
               onSelect={handleGraphSelect}
             />
           ) : null}
@@ -288,6 +327,7 @@ export function App({ initialRun, initialLore, live }: AppProps) {
           {view === 'timeline' ? (
             <TimelineView
               attempts={snapshot.attempts}
+              attemptScopes={snapshot.attemptScopes}
               selectedAttemptId={selection?.kind === 'attempt' ? selection.id : null}
               onSelectAttempt={id => setSelection({ kind: 'attempt', id })}
             />

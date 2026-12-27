@@ -1,8 +1,10 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { AttemptRecord } from '../../state/store.ts';
-import { formatAttemptLabel, formatDuration } from './format.ts';
+import type { AttemptScope } from '../model.ts';
+import { formatAttemptHighlights, formatAttemptLabel, formatDuration } from './format.ts';
 import {
   attemptBarMetrics,
+  attemptBarSegments,
   buildTimelineModel,
   buildTimelineTicks,
   clampZoom,
@@ -11,6 +13,7 @@ import {
 
 export interface TimelineViewProps {
   readonly attempts: readonly AttemptRecord[];
+  readonly attemptScopes?: Readonly<Record<number, AttemptScope>>;
   readonly selectedAttemptId: number | null;
   readonly onSelectAttempt: (id: number) => void;
 }
@@ -32,7 +35,16 @@ const kindColors: Record<string, string> = {
   finalize: 'var(--status-running-border)',
 };
 
-export function TimelineView({ attempts, selectedAttemptId, onSelectAttempt }: TimelineViewProps) {
+const legendItems = [
+  { label: 'task', color: 'var(--status-done-border)' },
+  { label: 'check', color: 'var(--status-verifying-border)' },
+  { label: 'oracle pass', color: '#2ea043' },
+  { label: 'repair', color: 'var(--status-paused-border)' },
+  { label: 'review', color: '#8957e5' },
+  { label: 'failed', color: 'var(--status-failed-border)' },
+] as const;
+
+export function TimelineView({ attempts, attemptScopes, selectedAttemptId, onSelectAttempt }: TimelineViewProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const pendingScrollRef = useRef<number | null>(null);
   const [zoom, setZoom] = useState(1);
@@ -52,7 +64,7 @@ export function TimelineView({ attempts, selectedAttemptId, onSelectAttempt }: T
     return () => observer.disconnect();
   }, [hasAttempts]);
 
-  const model = useMemo(() => buildTimelineModel(attempts), [attempts]);
+  const model = useMemo(() => buildTimelineModel(attempts, attemptScopes), [attempts, attemptScopes]);
 
   const baseChartWidth = Math.max(360, paneWidth - LABEL_WIDTH - CHART_RIGHT_PAD);
   const chartWidth = Math.round(baseChartWidth * zoom);
@@ -110,6 +122,14 @@ export function TimelineView({ attempts, selectedAttemptId, onSelectAttempt }: T
     <div className="timeline-pane">
       <div className="timeline-toolbar">
         <span>{attempts.length} attempts across {model.lanes.length} lanes</span>
+        <div className="timeline-legend">
+          {legendItems.map(item => (
+            <span key={item.label} className="timeline-legend-item">
+              <span className="timeline-swatch" style={{ backgroundColor: item.color }} />
+              {item.label}
+            </span>
+          ))}
+        </div>
       </div>
       <div className="timeline-scroll" ref={scrollRef}>
         <div className="timeline-grid" style={{ width: LABEL_WIDTH + trackWidth }}>
@@ -150,24 +170,42 @@ export function TimelineView({ attempts, selectedAttemptId, onSelectAttempt }: T
                 >
                   {(model.byLane.get(lane) ?? []).map(attempt => {
                     const { left, width, durationMs } = attemptBarMetrics(attempt, model, chartWidth);
+                    const segments = attemptBarSegments(attempt);
                     const bg = attempt.status === 'failed'
                       ? 'var(--status-failed-border)'
                       : (kindColors[attempt.kind] ?? '#58a6ff');
-                    const label = formatAttemptLabel(attempt);
+                    const label = formatAttemptLabel(attempt, attemptScopes);
+                    const highlights = formatAttemptHighlights(attempt).map(tag => tag.label).join(', ');
                     const elapsed = attempt.durationMs ?? durationMs;
+                    const suffix = highlights ? ` · ${highlights}` : '';
                     const tooltip = elapsed !== null
-                      ? `${label} (${formatDuration(elapsed)}, ${attempt.status})`
-                      : `${label} (${attempt.status})`;
+                      ? `${label} (${formatDuration(elapsed)}, ${attempt.status}${suffix})`
+                      : `${label} (${attempt.status}${suffix})`;
                     return (
                       <button
                         key={attempt.id}
                         type="button"
                         className={attempt.id === selectedAttemptId ? 'timeline-bar selected' : 'timeline-bar'}
-                        style={{ left, width, backgroundColor: bg }}
+                        style={{
+                          left,
+                          width,
+                          ...(segments.length ? {} : { backgroundColor: bg }),
+                        }}
                         title={tooltip}
                         aria-label={tooltip}
                         onClick={() => onSelectAttempt(attempt.id)}
-                      />
+                      >
+                        {segments.length ? (
+                          <span className="timeline-bar-segments">
+                            {segments.map((seg, idx) => (
+                              <span
+                                key={`${seg.label}-${idx}`}
+                                style={{ width: `${seg.ratio * 100}%`, backgroundColor: seg.color }}
+                              />
+                            ))}
+                          </span>
+                        ) : null}
+                      </button>
                     );
                   })}
                 </div>

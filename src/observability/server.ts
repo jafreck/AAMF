@@ -1,5 +1,6 @@
 import { createServer, type Server, type ServerResponse } from 'node:http';
 import { lorePathForRun, readLoreOverview } from '../knowledge/index.ts';
+import type { DashboardCapabilities } from './model.ts';
 import { createObservations } from './observations.ts';
 import { renderDashboardPage } from './page.ts';
 import { createEventStreamHub } from './sse.ts';
@@ -27,12 +28,19 @@ function safeLore(lorePath: string, entryPoints?: readonly string[]) {
   }
 }
 
+export interface ServeOptions extends DashboardCapabilities {
+  readonly entryPoints?: readonly string[];
+}
+
 export async function serve(
   dbPath: string,
   port = 0,
-  options: { readonly entryPoints?: readonly string[] } = {},
+  options: ServeOptions = {},
 ): Promise<Server> {
-  const observations = createObservations(dbPath);
+  const observations = createObservations(dbPath, {
+    hasOracle: options.hasOracle,
+    reviewMode: options.reviewMode,
+  });
   const lorePath = lorePathForRun(dbPath);
   const eventStreams = createEventStreamHub(observations, 500);
   const server = createServer((req, res) => {

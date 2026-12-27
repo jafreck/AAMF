@@ -2,13 +2,24 @@ import { describe, expect, it } from 'vitest';
 import {
   AUTO_EXPAND_TASK_LIMIT,
   buildGraphModel,
+  defaultExpandedContainers,
   defaultExpandedUnits,
+  expandableContainerIds,
   expandableUnitIds,
+  FINALIZATION_NODE_ID,
+  SETUP_NODE_ID,
+  stageStepNodeId,
   taskNodeId,
   unitNodeId,
 } from '../../../src/observability/client/graph-model.ts';
 import { layoutGraph } from '../../../src/observability/client/layout.ts';
-import type { DashboardTask, DashboardUnit } from '../../../src/observability/model.ts';
+import type {
+  DashboardFinalization,
+  DashboardSetup,
+  DashboardStageStep,
+  DashboardTask,
+  DashboardUnit,
+} from '../../../src/observability/model.ts';
 
 function makeUnit(overrides: Partial<DashboardUnit> & { readonly id: string }): DashboardUnit {
   return {
@@ -41,6 +52,64 @@ function makeTask(overrides: Partial<DashboardTask> & { readonly id: string; rea
     baseCommit: null,
     commitSha: null,
     attempts: 1,
+    ...overrides,
+  };
+}
+
+function makeStep(overrides: Partial<DashboardStageStep> & { readonly id: string; readonly stage: 'setup' | 'finalization' }): DashboardStageStep {
+  return {
+    kind: 'check',
+    label: overrides.id,
+    meta: '',
+    status: 'done',
+    attemptId: null,
+    trigger: null,
+    checks: [],
+    findings: [],
+    summary: null,
+    diagnostics: null,
+    commit: null,
+    durationMs: null,
+    cost: 0,
+    ...overrides,
+  };
+}
+
+function makeSetup(overrides: Partial<DashboardSetup> = {}): DashboardSetup {
+  return {
+    status: 'done',
+    doneCount: 3,
+    totalCount: 3,
+    repairCount: 0,
+    cost: 0,
+    steps: [
+      makeStep({ id: 'setup:init', stage: 'setup', kind: 'checkpoint', label: 'Init' }),
+      makeStep({ id: 'setup:plan', stage: 'setup', kind: 'plan', label: 'Plan' }),
+      makeStep({ id: 'setup:scaffold', stage: 'setup', kind: 'scaffold', label: 'Scaffold' }),
+    ],
+    attemptIds: [],
+    ...overrides,
+  };
+}
+
+function makeFinalization(overrides: Partial<DashboardFinalization> = {}): DashboardFinalization {
+  return {
+    status: 'verifying',
+    oracleConfigured: true,
+    reviewConfigured: true,
+    oracleStatus: 'failed',
+    latestChecks: [],
+    latestOracle: null,
+    repairCount: 1,
+    reviewCount: 0,
+    cost: 0,
+    checkpointCommit: null,
+    steps: [
+      makeStep({ id: 'fin:check:1', stage: 'finalization', kind: 'check', label: 'Checks #1', status: 'done' }),
+      makeStep({ id: 'fin:oracle:1', stage: 'finalization', kind: 'oracle', label: 'Oracle #1', status: 'failed' }),
+      makeStep({ id: 'fin:repair:2', stage: 'finalization', kind: 'repair', label: 'Repair #1', status: 'running', trigger: 'oracle' }),
+    ],
+    attemptIds: [1, 2],
     ...overrides,
   };
 }
@@ -133,6 +202,53 @@ describe('observability graph model', () => {
     expect(model.entries[0]?.expanded).toBe(false);
     expect(model.entries[0]?.tasks).toEqual([]);
     expect(model.entries[0]?.toggleable).toBe(false);
+  });
+
+  it('connects Setup to root units and sink units to a growing Finalization container on one unified graph', () => {
+    const units = [
+      makeUnit({ id: 'money', status: 'done', taskTotal: 1 }),
+      makeUnit({ id: 'tax', status: 'done', dependsOn: ['money'], taskTotal: 1 }),
+      makeUnit({ id: 'invoice', status: 'done', dependsOn: ['money'], taskTotal: 1 }),
+    ];
+    const tasks = [
+      makeTask({ id: 'money-a', unitId: 'money' }),
+      makeTask({ id: 'tax-a', unitId: 'tax' }),
+      makeTask({ id: 'invoice-a', unitId: 'invoice' }),
+    ];
+    const setup = makeSetup();
+    const finalization = makeFinalization();
+    const snapshot = { units, tasks, setup, finalization };
+
+    expect(expandableContainerIds(snapshot)).toEqual([
+      SETUP_NODE_ID,
+      'money',
+      'tax',
+      'invoice',
+      FINALIZATION_NODE_ID,
+    ]);
+    const defaults = defaultExpandedContainers(snapshot);
+    expect(defaults.has(SETUP_NODE_ID)).toBe(false);
+    expect(defaults.has(FINALIZATION_NODE_ID)).toBe(true);
+
+    const model = buildGraphModel(snapshot, defaults, new Set(), '');
+    expect(model.setupEntry?.expanded).toBe(false);
+    expect(model.finalizationEntry?.expanded).toBe(true);
+    expect(model.finalizationEntry?.intraStepEdges).toEqual([
+      { id: 'finalization:fin:check:1->fin:oracle:1', source: stageStepNodeId('fin:check:1'), target: stageStepNodeId('fin:oracle:1') },
+      { id: 'finalization:fin:oracle:1->fin:repair:2', source: stageStepNodeId('fin:oracle:1'), target: stageStepNodeId('fin:repair:2') },
+    ]);
+    expect(model.stageEdges).toEqual([
+      { id: 'stage:setup->money', source: SETUP_NODE_ID, target: unitNodeId('money') },
+      { id: 'stage:tax->finalization', source: unitNodeId('tax'), target: FINALIZATION_NODE_ID },
+      { id: 'stage:invoice->finalization', source: unitNodeId('invoice'), target: FINALIZATION_NODE_ID },
+    ]);
+
+    const failedOnly = buildGraphModel(snapshot, new Set(), new Set(['failed']), '');
+    expect(failedOnly.setupEntry).toBeNull();
+    expect(failedOnly.entries).toEqual([]);
+    expect(failedOnly.finalizationEntry?.expanded).toBe(false);
+    const failedExpanded = buildGraphModel(snapshot, new Set([FINALIZATION_NODE_ID]), new Set(['failed']), '');
+    expect(failedExpanded.finalizationEntry?.steps.map(s => s.label)).toEqual(['Oracle #1']);
   });
 });
 
