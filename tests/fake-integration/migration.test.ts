@@ -2060,4 +2060,54 @@ describe('end-to-end vNext migration engine', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it('retries failed scaffold attempts with previousError and incremented attempt number', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aamf-fi-scaffold-retry-'));
+    try {
+      const spec = makeSpec(root, {
+        checks: { review: 'none' },
+        budgets: { maxRepairAttempts: 2, onExhausted: 'pause' },
+      });
+      const source = makeSource(root, {
+        'a.ts': 'export const a = 1;\n',
+        'b.ts': 'export const b = 2;\n',
+        'c.ts': 'export const c = 3;\n',
+        'main.ts': 'export const main = 4;\n',
+      });
+      const plan = makeMultiUnitPlan();
+      const git = new FakeGit('scaffold-retry-run');
+      const scaffoldAttempts: Array<{ attempt: number; previousError?: string }> = [];
+
+      const dispatch: Dispatch = async (assignment, env) => {
+        if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+        if (assignment.job === 'scaffold') {
+          scaffoldAttempts.push({ attempt: assignment.attempt, previousError: assignment.previousError });
+          if (assignment.attempt === 1) {
+            return { status: 'failed', summary: 'Workspace layout incomplete', findings: [] };
+          }
+          await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
+          return { status: 'pass', summary: 'Scaffolded', findings: [] };
+        }
+        return { status: 'pass', summary: 'OK', findings: [] };
+      };
+      const check = async (): Promise<CheckResult[]> => [
+        { name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' },
+      ];
+
+      const head = await migrate(spec, 'run', 'skeleton', new AbortController().signal, {
+        index: async () => source,
+        dispatch,
+        check,
+        git,
+      });
+
+      expect(head.name).toBe('skeleton');
+      expect(scaffoldAttempts).toEqual([
+        { attempt: 1, previousError: undefined },
+        { attempt: 2, previousError: 'Workspace layout incomplete' },
+      ]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });
