@@ -103,8 +103,6 @@ export function jobInstruction(job: AgentJob): string {
       return 'Resolve every 3-way merge conflict marker in the listed files, preserving valid changes from both sides.';
     case 'review':
       return 'Review the target implementation against the source code, contract, and active guidance; report actionable gaps.';
-    case 'finalize':
-      return 'Ensure full-workspace integration checks, tests, and any configured oracle pass cleanly.';
   }
 }
 

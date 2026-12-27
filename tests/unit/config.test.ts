@@ -80,4 +80,23 @@ describe('config schema', () => {
     expect(celeborn.name).toBe('celeborn-worker-rs');
     expect(celeborn.target.language).toBe('rust');
   });
+
+  it('supports relative parent oracle.assetsPath and parseConfig(spec) round-trips', () => {
+    const first = parseConfig({
+      name: 'demo',
+      source: { path: './src', languages: ['python'] },
+      target: {
+        path: './out',
+        language: 'rust',
+        oracle: {
+          command: 'run-oracle',
+          assetsPath: '../fixtures/oracle-data',
+        },
+      },
+    }, '/workspace/project');
+
+    expect(first.target.oracle?.assetsPath).toBe('/workspace/fixtures/oracle-data');
+    const roundTripped = parseConfig(first, '/workspace/project');
+    expect(roundTripped).toEqual(first);
+  });
 });

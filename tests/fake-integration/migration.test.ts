@@ -4,9 +4,11 @@ import { dirname, join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { CheckResult, Dispatch } from '../../src/contracts.ts';
 import { checkDependencyPolicy, language } from '../../src/languages/index.ts';
-import { MigrationPausedError } from '../../src/migration/services.ts';
+import { MigrationPausedError, TokenBudgetExceededError } from '../../src/migration/services.ts';
 import { addRunGuidance, database, migrate, replan, rewind, undo } from '../../src/run.ts';
 import { queryRun, readFacts } from '../../src/state/read-model.ts';
+import { claim, open } from '../../src/state/schema.ts';
+import { setRunHead } from '../../src/state/store.ts';
 import { FakeGit } from '../shared/fake-git.ts';
 import { makeMultiUnitPlan, makeSource, makeSpec } from '../shared/fixtures.ts';
 
@@ -14,6 +16,17 @@ async function writeTargetFile(cwd: string, relPath: string, content: string) {
   const dest = join(cwd, relPath);
   await mkdir(dirname(dest), { recursive: true });
   await writeFile(dest, content, 'utf8');
+}
+
+async function readOptionalFile(path: string): Promise<string> {
+  try {
+    return await readFile(path, 'utf8');
+  } catch (error) {
+    if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') {
+      return '';
+    }
+    throw error;
+  }
 }
 
 describe('end-to-end vNext migration engine', () => {
@@ -235,6 +248,7 @@ describe('end-to-end vNext migration engine', () => {
 
       expect(undone.invalidatedUnits).toEqual(['alpha', 'app']);
       expect(undone.preservedUnits).toEqual(['beta']);
+      expect(undone.preservedTasks).toEqual(['beta-c']);
       expect(undone.archiveRef).toContain('/archive/undo-');
       const filesAfterUndo = git.readFiles(undone.head.commit);
       expect(filesAfterUndo['src/beta/c.js']).toBeDefined();
@@ -312,8 +326,8 @@ describe('end-to-end vNext migration engine', () => {
       });
 
       expect(undone.targetKind).toBe('task');
-      expect(undone.invalidatedTasks).toEqual(['alpha-b']);
-      expect(undone.preservedTasks).toEqual(['alpha-a']);
+      expect(undone.invalidatedTasks).toEqual(['alpha-b', 'app-main']);
+      expect(undone.preservedTasks).toEqual(['alpha-a', 'beta-c']);
       expect(undone.preservedUnits).toEqual(['beta']);
 
       const alphaBranch = await git.getRef(`${git.runPrefix}/units/alpha`);
@@ -989,6 +1003,1059 @@ describe('end-to-end vNext migration engine', () => {
       const betaUnit = facts.units.find(u => u.id === 'beta')!;
       expect(git.readFiles(alphaUnit.branchCommit!)['src/beta/c.js']).toBeUndefined();
       expect(git.readFiles(betaUnit.branchCommit!)['src/alpha/a.js']).toBeUndefined();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('marks unit failed without merging under onExhausted continue for task, check, and review failures', async () => {
+    for (const mode of ['task', 'verify', 'review'] as const) {
+      const root = await mkdtemp(join(tmpdir(), `aamf-fi-continue-${mode}-`));
+      try {
+        const spec = makeSpec(root, {
+          checks: { review: mode === 'review' ? 'unit' : 'none' },
+          budgets: { maxRepairAttempts: 0, maxReviewRounds: 0, onExhausted: 'continue' },
+          agents: { concurrency: 1 },
+        });
+        const source = makeSource(root, {
+          'a.ts': 'export const a = 1;\n',
+          'b.ts': 'export const b = 2;\n',
+          'c.ts': 'export const c = 3;\n',
+          'main.ts': 'export const main = 4;\n',
+        });
+        const plan = makeMultiUnitPlan();
+        const git = new FakeGit(`continue-${mode}`);
+
+        const dispatch: Dispatch = async (assignment, env) => {
+          if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+          if (assignment.job === 'scaffold') {
+            await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
+            return { status: 'pass', summary: 'Scaffolded', findings: [] };
+          }
+          if (assignment.job === 'task') {
+            if (mode === 'task' && assignment.task?.id === 'alpha-b') {
+              return { status: 'failed', summary: 'Task alpha-b failed', findings: [] };
+            }
+            for (const file of assignment.scope) {
+              await writeTargetFile(env.cwd, file, `export const id = "${assignment.task!.id}";\n`);
+            }
+            return { status: 'pass', summary: 'Done', findings: [] };
+          }
+          if (assignment.job === 'review' && assignment.unit?.id === 'alpha') {
+            return {
+              status: 'failed',
+              summary: 'Alpha parity gap',
+              findings: [{ id: 'gap-1', message: 'Missing behavior', paths: ['src/alpha/a.js'], severity: 'major' }],
+            };
+          }
+          return { status: 'pass', summary: 'OK', findings: [] };
+        };
+
+        const check = async (req: { scope: string; unit?: { id: string } }): Promise<CheckResult[]> => {
+          if (mode === 'verify' && req.scope === 'unit' && req.unit?.id === 'alpha') {
+            return [{ name: 'test', passed: false, severity: 'hard', exitCode: 1, durationMs: 5, output: 'Alpha failed' }];
+          }
+          return [{ name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' }];
+        };
+
+        await expect(
+          migrate(spec, 'run', 'final', new AbortController().signal, {
+            index: async () => source,
+            dispatch,
+            check,
+            git,
+          }),
+        ).rejects.toThrow(/failed/i);
+
+        const facts = queryRun(database(spec), readFacts)!;
+        expect(facts.run.status).toBe('failed');
+        expect(facts.units.find(u => u.id === 'alpha')?.status).toBe('failed');
+        expect(facts.units.find(u => u.id === 'alpha')?.mergedCommit).toBeNull();
+        expect(facts.checkpoints.some(cp => cp.name === 'unit:alpha')).toBe(false);
+        const headFiles = git.readFiles(facts.run.headCommit!);
+        expect(headFiles['src/alpha/a.js']).toBeUndefined();
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('propagates concurrent fatal errors instead of swallowing them when another unit requests replan', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aamf-fi-fatal-replan-'));
+    try {
+      const spec = makeSpec(root, {
+        checks: { review: 'none' },
+        budgets: { maxRepairAttempts: 0, tokenBudget: 100 },
+        agents: { concurrency: 2 },
+      });
+      const source = makeSource(root, {
+        'a.ts': 'export const a = 1;\n',
+        'b.ts': 'export const b = 2;\n',
+        'c.ts': 'export const c = 3;\n',
+        'main.ts': 'export const main = 4;\n',
+      });
+      const plan = makeMultiUnitPlan();
+      const git = new FakeGit('fatal-replan-run');
+      let bothReady: (() => void) | undefined;
+      const barrier = new Promise<void>(resolve => { bothReady = resolve; });
+      let entered = 0;
+
+      const dispatch: Dispatch = async (assignment, env, accounting) => {
+        const inv = accounting.start('fake-model', `hash:${assignment.workId}`);
+        if (assignment.job === 'plan') {
+          accounting.finish(inv, { input: 10, output: 10 });
+          return { status: 'pass', summary: 'Planned', findings: [], plan };
+        }
+        if (assignment.job === 'scaffold') {
+          accounting.finish(inv, { input: 10, output: 10 });
+          await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
+          return { status: 'pass', summary: 'Scaffolded', findings: [] };
+        }
+        if (assignment.job === 'task') {
+          if (assignment.task?.id === 'alpha-a' || assignment.task?.id === 'beta-c') {
+            entered++;
+            if (entered >= 2) bothReady?.();
+            await barrier;
+          }
+          if (assignment.task?.id === 'alpha-a') {
+            accounting.finish(inv, { input: 80, output: 10 });
+            return { status: 'failed', summary: 'Need replan', findings: [], replanReason: 'Wrong decomposition' };
+          }
+          if (assignment.task?.id === 'beta-c') {
+            accounting.finish(inv, { input: 5, output: 5 });
+            throw new TokenBudgetExceededError(120, 100);
+          }
+        }
+        accounting.finish(inv, { input: 1, output: 1 });
+        return { status: 'pass', summary: 'OK', findings: [] };
+      };
+
+      const check = async (): Promise<CheckResult[]> => [
+        { name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' },
+      ];
+
+      await expect(
+        migrate(spec, 'run', 'final', new AbortController().signal, {
+          index: async () => source,
+          dispatch,
+          check,
+          git,
+        }),
+      ).rejects.toThrow(TokenBudgetExceededError);
+
+      const facts = queryRun(database(spec), readFacts)!;
+      expect(facts.events.some(e => e.kind === 'replan')).toBe(false);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('passes assignment.task to task review-fix and preserves initial task attempt resultCommit', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aamf-fi-task-review-fix-'));
+    try {
+      const spec = makeSpec(root, {
+        checks: { review: 'task' },
+        budgets: { maxReviewRounds: 1, onExhausted: 'pause' },
+        agents: { concurrency: 1 },
+      });
+      const source = makeSource(root, {
+        'a.ts': 'export const a = 1;\n',
+        'b.ts': 'export const b = 2;\n',
+        'c.ts': 'export const c = 3;\n',
+        'main.ts': 'export const main = 4;\n',
+      });
+      const plan = makeMultiUnitPlan();
+      const git = new FakeGit('task-review-fix-run');
+      const seenReviewFixTasks: (string | undefined)[] = [];
+      let alphaAReviewCalls = 0;
+
+      const dispatch: Dispatch = async (assignment, env) => {
+        if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+        if (assignment.job === 'scaffold') {
+          await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
+          return { status: 'pass', summary: 'Scaffolded', findings: [] };
+        }
+        if (assignment.job === 'task') {
+          for (const file of assignment.scope) {
+            await writeTargetFile(env.cwd, file, `export const v = "initial:${assignment.task!.id}";\n`);
+          }
+          return { status: 'pass', summary: 'Implemented', findings: [] };
+        }
+        if (assignment.job === 'review' && assignment.task?.id === 'alpha-a') {
+          alphaAReviewCalls++;
+          if (alphaAReviewCalls === 1) {
+            return {
+              status: 'failed',
+              summary: 'Needs fix',
+              findings: [{ id: 'f1', message: 'Use reviewed value', paths: ['src/alpha/a.js'], severity: 'major' }],
+            };
+          }
+        }
+        if (assignment.job === 'repair' && assignment.workId.includes('alpha-a:review-fix')) {
+          seenReviewFixTasks.push(assignment.task?.id);
+          await writeTargetFile(env.cwd, 'src/alpha/a.js', 'export const v = "fixed:alpha-a";\n');
+          return { status: 'pass', summary: 'Fixed alpha-a', findings: [] };
+        }
+        return { status: 'pass', summary: 'OK', findings: [] };
+      };
+
+      const check = async (): Promise<CheckResult[]> => [
+        { name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' },
+      ];
+
+      await migrate(spec, 'run', 'unit:alpha', new AbortController().signal, {
+        index: async () => source,
+        dispatch,
+        check,
+        git,
+      });
+
+      expect(seenReviewFixTasks).toEqual(['alpha-a']);
+      const facts = queryRun(database(spec), readFacts)!;
+      const initialAttempt = facts.attempts.find(a => a.kind === 'task' && a.taskId === 'alpha-a')!;
+      const fixAttempt = facts.attempts.find(a => a.kind === 'repair' && a.taskId === 'alpha-a')!;
+      const taskRec = facts.tasks.find(t => t.id === 'alpha-a')!;
+      expect(initialAttempt.resultCommit).toBeTruthy();
+      expect(fixAttempt.resultCommit).toBeTruthy();
+      expect(initialAttempt.resultCommit).not.toBe(fixAttempt.resultCommit);
+      expect(initialAttempt.resultCommit).not.toBe(taskRec.commitSha);
+      expect(git.readFiles(initialAttempt.resultCommit!)['src/alpha/a.js']).toContain('initial:alpha-a');
+      expect(git.readFiles(taskRec.commitSha!)['src/alpha/a.js']).toContain('fixed:alpha-a');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects rewinding to final, discards post-rewind zero-diff checkpoints, and runs undo/rewind without source indexing', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aamf-fi-rewind-edge-'));
+    try {
+      const spec = makeSpec(root, { checks: { review: 'none' }, agents: { concurrency: 1 } });
+      const source = makeSource(root, {
+        'a.ts': 'export const a = 1;\n',
+        'b.ts': 'export const b = 2;\n',
+        'c.ts': 'export const c = 3;\n',
+        'main.ts': 'export const main = 4;\n',
+      });
+      const plan = makeMultiUnitPlan();
+      const git = new FakeGit('rewind-edge-run');
+
+      const dispatch: Dispatch = async (assignment, env) => {
+        if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+        if (assignment.job === 'scaffold') {
+          await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
+          return { status: 'pass', summary: 'Scaffolded', findings: [] };
+        }
+        if (assignment.job === 'task') {
+          if (assignment.unit?.id !== 'beta') {
+            for (const file of assignment.scope) {
+              await writeTargetFile(env.cwd, file, `export const id = "${assignment.task!.id}";\n`);
+            }
+          }
+          return { status: 'pass', summary: 'Done', findings: [] };
+        }
+        return { status: 'pass', summary: 'OK', findings: [] };
+      };
+
+      const check = async (): Promise<CheckResult[]> => [
+        { name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' },
+      ];
+
+      await migrate(spec, 'run', 'final', new AbortController().signal, {
+        index: async () => source,
+        dispatch,
+        check,
+        git,
+      });
+
+      const factsCompleted = queryRun(database(spec), readFacts)!;
+      const alphaCp = factsCompleted.checkpoints.find(cp => cp.name === 'unit:alpha')!;
+      const betaCp = factsCompleted.checkpoints.find(cp => cp.name === 'unit:beta')!;
+      expect(betaCp.commit).toBe(alphaCp.commit);
+
+      await expect(
+        rewind(spec, 'final', new AbortController().signal, { git }),
+      ).rejects.toThrow(/Cannot rewind to final/);
+
+      const factsAfterBadRewind = queryRun(database(spec), readFacts)!;
+      expect(factsAfterBadRewind.run.status).toBe('completed');
+      expect(factsAfterBadRewind.run.error).toBeNull();
+
+      const rewoundToAlpha = await rewind(spec, 'unit:alpha', new AbortController().signal, { git });
+      expect(rewoundToAlpha.discardedCheckpoints).toContain('unit:beta');
+      expect(rewoundToAlpha.discardedCheckpoints).toContain('unit:app');
+      expect(rewoundToAlpha.discardedCheckpoints).toContain('final');
+
+      const factsAfterAlphaRewind = queryRun(database(spec), readFacts)!;
+      expect(factsAfterAlphaRewind.units.find(u => u.id === 'alpha')?.status).toBe('done');
+      expect(factsAfterAlphaRewind.units.find(u => u.id === 'beta')?.status).toBe('pending');
+
+      const undoneWithoutIndex = await undo(spec, 'unit:alpha', new AbortController().signal, { git, dispatch });
+      expect(undoneWithoutIndex.invalidatedUnits).toEqual(['alpha', 'app']);
+
+      await expect(
+        rewind(spec, 'does-not-exist', new AbortController().signal, { git }),
+      ).rejects.toThrow(/Unknown checkpoint/);
+      const factsAfterUnknownRewind = queryRun(database(spec), readFacts)!;
+      expect(factsAfterUnknownRewind.run.status).toBe('paused');
+      expect(factsAfterUnknownRewind.run.error).toBeNull();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('invalidates unfinished transitive dependents on replan and honors injected validatePlan', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aamf-fi-replan-deps-'));
+    try {
+      const spec = makeSpec(root, {
+        checks: { review: 'none' },
+        budgets: { maxRepairAttempts: 0, onExhausted: 'pause' },
+        agents: { concurrency: 1 },
+      });
+      const source = makeSource(root, {
+        'a.ts': 'export const a = 1;\n',
+        'b.ts': 'export const b = 2;\n',
+        'c.ts': 'export const c = 3;\n',
+        'main.ts': 'export const main = 4;\n',
+      });
+      const plan = makeMultiUnitPlan();
+      const git = new FakeGit('replan-deps-run');
+      let failApp = true;
+      let customValidateCalls = 0;
+
+      const dispatch: Dispatch = async (assignment, env) => {
+        if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+        if (assignment.job === 'scaffold') {
+          await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
+          return { status: 'pass', summary: 'Scaffolded', findings: [] };
+        }
+        if (assignment.job === 'task') {
+          if (assignment.task?.id === 'app-main' && failApp) {
+            return { status: 'failed', summary: 'Paused app', findings: [] };
+          }
+          for (const file of assignment.scope) {
+            await writeTargetFile(env.cwd, file, `export const id = "${assignment.task!.id}";\n`);
+          }
+          return { status: 'pass', summary: 'Done', findings: [] };
+        }
+        if (assignment.job === 'replan') {
+          return {
+            status: 'pass',
+            summary: 'Revise beta',
+            findings: [],
+            planPatch: {
+              units: [{
+                id: 'beta',
+                root: 'src/beta',
+                contract: 'Revised beta contract',
+                dependsOn: [],
+                tasks: [{ id: 'beta-c-v2', description: 'Port c v2', sources: ['c.ts'], paths: ['src/beta/c.js'], dependsOn: [] }],
+              }],
+              removeUnits: [],
+              skippedSources: [],
+              removeSkippedSources: [],
+            },
+          };
+        }
+        return { status: 'pass', summary: 'OK', findings: [] };
+      };
+      const check = async (): Promise<CheckResult[]> => [
+        { name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' },
+      ];
+
+      await expect(
+        migrate(spec, 'run', 'final', new AbortController().signal, {
+          index: async () => source,
+          dispatch,
+          check,
+          git,
+        }),
+      ).rejects.toThrow(MigrationPausedError);
+
+      await undo(spec, 'unit:beta', new AbortController().signal, { git, dispatch });
+      await expect(
+        migrate(spec, 'resume', 'unit:alpha', new AbortController().signal, {
+          index: async () => source,
+          dispatch,
+          check,
+          git,
+        }),
+      ).resolves.toBeDefined();
+
+      failApp = true;
+      await replan(spec, 'beta', { reason: 'Change beta contract' }, new AbortController().signal, {
+        index: async () => source,
+        dispatch,
+        check,
+        git,
+        validatePlan: (_spec, _source, candidate) => {
+          customValidateCalls++;
+          return candidate;
+        },
+      });
+
+      expect(customValidateCalls).toBeGreaterThanOrEqual(1);
+      const facts = queryRun(database(spec), readFacts)!;
+      expect(facts.units.find(u => u.id === 'alpha')?.status).toBe('done');
+      expect(facts.units.find(u => u.id === 'app')?.status).toBe('pending');
+      expect(facts.units.find(u => u.id === 'app')?.branchCommit).toBeNull();
+      expect(await git.getRef(`${git.runPrefix}/units/app`)).toBeNull();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('accumulates repairAttempts across resumes, provides round-0 finalize diff, preserves post-merge pause commits, and catches shared root overlap', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aamf-fi-polish-invariants-'));
+    try {
+      const spec = makeSpec(root, {
+        checks: { review: 'none' },
+        budgets: { maxRepairAttempts: 1, onExhausted: 'pause' },
+        agents: { concurrency: 2 },
+      });
+      const source = makeSource(root, {
+        'a.ts': 'export const a = 1;\n',
+        'b.ts': 'export const b = 2;\n',
+        'c.ts': 'export const c = 3;\n',
+        'main.ts': 'export const main = 4;\n',
+      });
+      const plan = makeMultiUnitPlan();
+      const git = new FakeGit('polish-invariants-run');
+      let resolveBarrier: (() => void) | undefined;
+      const bothForked = new Promise<void>(resolve => { resolveBarrier = resolve; });
+      let resolveAlphaMerged: (() => void) | undefined;
+      const alphaMerged = new Promise<void>(resolve => { resolveAlphaMerged = resolve; });
+      const origSetRef = git.setRef.bind(git);
+      git.setRef = async (ref, rev) => {
+        await origSetRef(ref, rev);
+        if (ref.endsWith('/checkpoints/unit/alpha')) resolveAlphaMerged?.();
+      };
+      let started = 0;
+      let allowWorkspacePass = false;
+      let finalizeRepairDiff: string | undefined;
+      let postMergeTriggered = false;
+
+      const dispatch: Dispatch = async (assignment, env) => {
+        if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+        if (assignment.job === 'scaffold') {
+          await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
+          await writeTargetFile(env.cwd, 'shared.config.js', 'export const mode = "init";\n');
+          return { status: 'pass', summary: 'Scaffolded', findings: [] };
+        }
+        if (assignment.job === 'task') {
+          if (assignment.task?.id === 'alpha-a' || assignment.task?.id === 'beta-c') {
+            started++;
+            if (started >= 2) resolveBarrier?.();
+            await bothForked;
+          }
+          for (const file of assignment.scope) {
+            await writeTargetFile(env.cwd, file, `export const id = "${assignment.task!.id}";\n`);
+          }
+          if (assignment.task?.id === 'alpha-a') {
+            await writeTargetFile(env.cwd, 'shared.config.js', 'export const mode = "alpha-updated";\n');
+          }
+          if (assignment.task?.id === 'beta-c') {
+            await alphaMerged;
+          }
+          return { status: 'pass', summary: 'Done', findings: [] };
+        }
+        if (assignment.job === 'repair' && assignment.workId.startsWith('post-merge:beta')) {
+          postMergeTriggered = true;
+          await writeTargetFile(env.cwd, 'src/beta/c.js', 'export const repaired = "post-merge-step";\n');
+          return { status: 'pass', summary: 'Post-merge repair', findings: [] };
+        }
+        if (assignment.job === 'repair' && assignment.unit?.id === 'beta') {
+          const currentBeta = await readFile(join(env.cwd, 'src/beta/c.js'), 'utf8');
+          expect(currentBeta).toContain('post-merge-step');
+          await writeTargetFile(env.cwd, 'src/beta/c.js', 'export const repaired = "beta-fixed";\n');
+          return { status: 'pass', summary: 'Beta repair', findings: [] };
+        }
+        if (assignment.job === 'repair' && assignment.workId.startsWith('workspace:')) {
+          finalizeRepairDiff = assignment.targetDiff;
+          allowWorkspacePass = true;
+          await writeTargetFile(env.cwd, 'src/app/main.js', 'export const finalOk = true;\n');
+          return { status: 'pass', summary: 'Workspace repair', findings: [] };
+        }
+        return { status: 'pass', summary: 'OK', findings: [] };
+      };
+
+      const check = async (req: { cwd: string; scope: string; unit?: { id: string } }): Promise<CheckResult[]> => {
+        if (req.scope === 'unit' && req.unit?.id === 'beta') {
+          const shared = await readOptionalFile(join(req.cwd, 'shared.config.js'));
+          const betaCode = await readOptionalFile(join(req.cwd, 'src/beta/c.js'));
+          if (shared.includes('alpha-updated') && !betaCode.includes('beta-fixed')) {
+            return [{ name: 'test', passed: false, severity: 'hard', exitCode: 1, durationMs: 5, output: 'Shared root changed' }];
+          }
+        }
+        if (req.scope === 'workspace' && !allowWorkspacePass) {
+          return [{ name: 'test', passed: false, severity: 'hard', exitCode: 1, durationMs: 5, output: 'Workspace check failed' }];
+        }
+        return [{ name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' }];
+      };
+
+      await expect(
+        migrate(spec, 'run', 'final', new AbortController().signal, {
+          index: async () => source,
+          dispatch,
+          check,
+          git,
+        }),
+      ).rejects.toThrow(MigrationPausedError);
+
+      expect(postMergeTriggered).toBe(true);
+      const pausedFacts = queryRun(database(spec), readFacts)!;
+      const betaPaused = pausedFacts.units.find(u => u.id === 'beta')!;
+      expect(betaPaused.status).toBe('paused');
+      expect(betaPaused.repairAttempts).toBe(1);
+      expect(git.readFiles(betaPaused.branchCommit!)['src/beta/c.js']).toContain('post-merge-step');
+
+      const resumed = await migrate(spec, 'resume', 'final', new AbortController().signal, {
+        index: async () => source,
+        dispatch,
+        check,
+        git,
+      });
+
+      expect(resumed.name).toBe('final');
+      expect(finalizeRepairDiff).toBeTruthy();
+      expect(finalizeRepairDiff).toContain('src/app/main.js');
+      const finalFacts = queryRun(database(spec), readFacts)!;
+      const betaFinal = finalFacts.units.find(u => u.id === 'beta')!;
+      expect(betaFinal.repairAttempts).toBe(2);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('retries merge conflict resolution when unresolved conflict markers remain and allows markdown setext headings', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aamf-fi-conflict-retry-'));
+    try {
+      const spec = makeSpec(root, {
+        checks: { review: 'none' },
+        budgets: { maxRepairAttempts: 1, onExhausted: 'pause' },
+        agents: { concurrency: 2 },
+      });
+      const source = makeSource(root, {
+        'a.ts': 'export const a = 1;\n',
+        'b.ts': 'export const b = 2;\n',
+        'c.ts': 'export const c = 3;\n',
+        'main.ts': 'export const main = 4;\n',
+      });
+      const plan = makeMultiUnitPlan();
+      const git = new FakeGit('conflict-retry-run');
+      let resolveBarrier: (() => void) | undefined;
+      const bothForked = new Promise<void>(resolve => { resolveBarrier = resolve; });
+      let started = 0;
+      const conflictPreviousErrors: (string | undefined)[] = [];
+
+      const dispatch: Dispatch = async (assignment, env) => {
+        if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+        if (assignment.job === 'scaffold') {
+          await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
+          await writeTargetFile(env.cwd, 'NOTES.md', 'Notes\n=======\n\ninitial\n');
+          return { status: 'pass', summary: 'Scaffolded', findings: [] };
+        }
+        if (assignment.job === 'task') {
+          if (assignment.task?.id === 'alpha-a' || assignment.task?.id === 'beta-c') {
+            started++;
+            if (started >= 2) resolveBarrier?.();
+            await bothForked;
+          }
+          for (const file of assignment.scope) {
+            await writeTargetFile(env.cwd, file, `export const id = "${assignment.task!.id}";\n`);
+          }
+          if (assignment.task?.id === 'alpha-a') {
+            await writeTargetFile(env.cwd, 'NOTES.md', 'Notes\n=======\n\nalpha\n');
+          }
+          if (assignment.task?.id === 'beta-c') {
+            await writeTargetFile(env.cwd, 'NOTES.md', 'Notes\n=======\n\nbeta\n');
+          }
+          return { status: 'pass', summary: 'Done', findings: [] };
+        }
+        if (assignment.job === 'conflict') {
+          conflictPreviousErrors.push(assignment.previousError);
+          if (conflictPreviousErrors.length === 1) {
+            await writeTargetFile(env.cwd, 'NOTES.md', '<<<<<<< ours\nalpha\n=======\nbeta\n>>>>>>> theirs\n');
+          } else {
+            await writeTargetFile(env.cwd, 'NOTES.md', 'Notes\n=======\n\nalpha and beta\n');
+          }
+          return { status: 'pass', summary: 'Attempted conflict resolution', findings: [] };
+        }
+        return { status: 'pass', summary: 'OK', findings: [] };
+      };
+      const check = async (): Promise<CheckResult[]> => [
+        { name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' },
+      ];
+
+      const head = await migrate(spec, 'run', 'final', new AbortController().signal, {
+        index: async () => source,
+        dispatch,
+        check,
+        git,
+      });
+
+      expect(head.name).toBe('final');
+      expect(conflictPreviousErrors).toHaveLength(2);
+      expect(conflictPreviousErrors[0]).toBeUndefined();
+      expect(conflictPreviousErrors[1]).toContain('NOTES.md');
+      expect(git.readFiles(head.commit)['NOTES.md']).toBe('Notes\n=======\n\nalpha and beta\n');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('lets independent siblings complete under onExhausted continue while skipping failed dependents', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aamf-fi-continue-parallel-'));
+    try {
+      const spec = makeSpec(root, {
+        checks: { review: 'none' },
+        budgets: { maxRepairAttempts: 0, onExhausted: 'continue' },
+        agents: { concurrency: 2 },
+      });
+      const source = makeSource(root, {
+        'a.ts': 'export const a = 1;\n',
+        'b.ts': 'export const b = 2;\n',
+        'c.ts': 'export const c = 3;\n',
+        'main.ts': 'export const main = 4;\n',
+      });
+      const plan = makeMultiUnitPlan();
+      const git = new FakeGit('continue-parallel-run');
+      const alphaFailed = Promise.withResolvers<void>();
+      const executedTasks: string[] = [];
+
+      const dispatch: Dispatch = async (assignment, env) => {
+        if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+        if (assignment.job === 'scaffold') {
+          await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
+          return { status: 'pass', summary: 'Scaffolded', findings: [] };
+        }
+        if (assignment.job === 'task') {
+          const taskId = assignment.task!.id;
+          executedTasks.push(taskId);
+          if (taskId === 'alpha-a') {
+            alphaFailed.resolve();
+            return { status: 'failed', summary: 'Alpha exhausted', findings: [] };
+          }
+          if (taskId === 'beta-c') {
+            await alphaFailed.promise;
+            await new Promise<void>(resolve => globalThis.setImmediate(resolve));
+          }
+          for (const file of assignment.scope) {
+            await writeTargetFile(env.cwd, file, `export const id = "${taskId}";\n`);
+          }
+          return { status: 'pass', summary: 'Done', findings: [] };
+        }
+        return { status: 'pass', summary: 'OK', findings: [] };
+      };
+      const check = async (): Promise<CheckResult[]> => [
+        { name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' },
+      ];
+
+      await expect(
+        migrate(spec, 'run', 'final', new AbortController().signal, {
+          index: async () => source,
+          dispatch,
+          check,
+          git,
+        }),
+      ).rejects.toThrow(/Migration failed for 2 unit\(s\)/);
+
+      const facts = queryRun(database(spec), readFacts)!;
+      expect(facts.run.status).toBe('failed');
+      expect(facts.units.find(u => u.id === 'alpha')?.status).toBe('failed');
+      expect(facts.units.find(u => u.id === 'alpha')?.mergedCommit).toBeNull();
+      expect(facts.units.find(u => u.id === 'beta')?.status).toBe('done');
+      expect(facts.units.find(u => u.id === 'beta')?.mergedCommit).toBeTruthy();
+      expect(facts.units.find(u => u.id === 'app')?.status).toBe('failed');
+      expect(facts.units.find(u => u.id === 'app')?.mergedCommit).toBeNull();
+      expect(executedTasks).not.toContain('app-main');
+      const headFiles = git.readFiles(facts.run.headCommit!);
+      expect(headFiles['src/beta/c.js']).toContain('beta-c');
+      expect(headFiles['src/alpha/a.js']).toBeUndefined();
+      expect(headFiles['src/app/main.js']).toBeUndefined();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('clamps running status on pre-mutation error, records mid-mutation failures, and clears stale error on recovery', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aamf-fi-preserve-run-'));
+    try {
+      const spec = makeSpec(root, {
+        checks: { review: 'none' },
+        budgets: { maxRepairAttempts: 0, onExhausted: 'pause' },
+        agents: { concurrency: 1 },
+      });
+      const source = makeSource(root, {
+        'a.ts': 'export const a = 1;\n',
+        'b.ts': 'export const b = 2;\n',
+        'c.ts': 'export const c = 3;\n',
+        'main.ts': 'export const main = 4;\n',
+      });
+      const plan = makeMultiUnitPlan();
+      const git = new FakeGit('preserve-run-cases');
+
+      const dispatch: Dispatch = async (assignment, env) => {
+        if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+        if (assignment.job === 'scaffold') {
+          await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
+          return { status: 'pass', summary: 'Scaffolded', findings: [] };
+        }
+        if (assignment.job === 'task') {
+          for (const file of assignment.scope) {
+            await writeTargetFile(env.cwd, file, `export const id = "${assignment.task!.id}";\n`);
+          }
+          return { status: 'pass', summary: 'Done', findings: [] };
+        }
+        return { status: 'pass', summary: 'OK', findings: [] };
+      };
+      const check = async (req: { scope: string; unit?: { id: string } }): Promise<CheckResult[]> => {
+        if (req.scope === 'unit' && req.unit?.id === 'beta') {
+          return [{ name: 'test', passed: false, severity: 'hard', exitCode: 1, durationMs: 5, output: 'Beta paused' }];
+        }
+        return [{ name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' }];
+      };
+
+      await expect(
+        migrate(spec, 'run', 'final', new AbortController().signal, {
+          index: async () => source,
+          dispatch,
+          check,
+          git,
+        }),
+      ).rejects.toThrow(MigrationPausedError);
+
+      const pausedFacts = queryRun(database(spec), readFacts)!;
+      expect(pausedFacts.run.status).toBe('paused');
+      expect(pausedFacts.run.error).toContain('Beta paused');
+
+      await undo(spec, 'unit:alpha', new AbortController().signal, { dispatch, git });
+      const afterUndoFacts = queryRun(database(spec), readFacts)!;
+      expect(afterUndoFacts.run.status).toBe('paused');
+      expect(afterUndoFacts.run.error).toBeNull();
+
+      const headRev = await git.resolveCommit(afterUndoFacts.run.headCommit!);
+      {
+        using db = open(database(spec));
+        const writer = claim(db, spec);
+        setRunHead(writer, headRev, 'running');
+      }
+
+      await expect(
+        rewind(spec, 'does-not-exist', new AbortController().signal, { git }),
+      ).rejects.toThrow(/Unknown checkpoint/);
+      const clampedFacts = queryRun(database(spec), readFacts)!;
+      expect(clampedFacts.run.status).toBe('paused');
+      expect(clampedFacts.run.owner).toBeNull();
+
+      const origDeleteRef = git.deleteRef.bind(git);
+      git.deleteRef = async () => {
+        throw new Error('simulated mid-rewind deleteRef failure');
+      };
+      try {
+        await expect(
+          rewind(spec, 'plan', new AbortController().signal, { git }),
+        ).rejects.toThrow(/simulated mid-rewind deleteRef failure/);
+      } finally {
+        git.deleteRef = origDeleteRef;
+      }
+      const midFailureFacts = queryRun(database(spec), readFacts)!;
+      expect(midFailureFacts.run.status).toBe('failed');
+      expect(midFailureFacts.run.error).toContain('simulated mid-rewind deleteRef failure');
+
+      await rewind(spec, 'init', new AbortController().signal, { git });
+      const afterRewindFacts = queryRun(database(spec), readFacts)!;
+      expect(afterRewindFacts.run.status).toBe('init');
+      expect(afterRewindFacts.run.error).toBeNull();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('ignores aborted sibling check failure during concurrent replan and syncs unit branch refs mid-loop', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aamf-fi-replan-check-abort-'));
+    try {
+      const spec = makeSpec(root, {
+        checks: { review: 'unit' },
+        budgets: { maxRepairAttempts: 1, maxReviewRounds: 1, onExhausted: 'pause' },
+        agents: { concurrency: 2 },
+      });
+      const source = makeSource(root, {
+        'a.ts': 'export const a = 1;\n',
+        'b.ts': 'export const b = 2;\n',
+        'c.ts': 'export const c = 3;\n',
+        'main.ts': 'export const main = 4;\n',
+      });
+      const plan = makeMultiUnitPlan();
+      const git = new FakeGit('replan-check-abort-run');
+      const betaInCheck = Promise.withResolvers<void>();
+      let replanned = false;
+      let alphaCheckCalls = 0;
+      let alphaReviewCalls = 0;
+      let repairRefMatched = false;
+      let reviewRefMatched = false;
+
+      const dispatch: Dispatch = async (assignment, env) => {
+        if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+        if (assignment.job === 'scaffold') {
+          await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
+          return { status: 'pass', summary: 'Scaffolded', findings: [] };
+        }
+        if (assignment.job === 'task') {
+          if (assignment.task?.id === 'alpha-a' && !replanned) {
+            await betaInCheck.promise;
+            return { status: 'failed', summary: 'Need replan', findings: [], replanReason: 'Split alpha differently' };
+          }
+          for (const file of assignment.scope) {
+            await writeTargetFile(env.cwd, file, `export const id = "${assignment.task!.id}";\n`);
+          }
+          return { status: 'pass', summary: 'Done', findings: [] };
+        }
+        if (assignment.job === 'replan') {
+          replanned = true;
+          const alpha = plan.units.find(u => u.id === 'alpha')!;
+          return {
+            status: 'pass',
+            summary: 'Replanned alpha',
+            findings: [],
+            planPatch: {
+              units: [{ ...alpha, contract: `${alpha.contract} (revised)` }],
+              removeUnits: [],
+              skippedSources: [],
+              removeSkippedSources: [],
+            },
+          };
+        }
+        if (assignment.job === 'repair' && assignment.unit?.id === 'alpha') {
+          const facts = queryRun(database(spec), readFacts)!;
+          const dbBranch = facts.units.find(u => u.id === 'alpha')?.branchCommit;
+          const refTip = (await git.getRef(`${git.runPrefix}/units/alpha`))?.commit;
+          if (assignment.workId.includes('review-fix')) {
+            reviewRefMatched = Boolean(dbBranch && refTip === dbBranch);
+          } else {
+            repairRefMatched = Boolean(dbBranch && refTip === dbBranch);
+          }
+          await writeTargetFile(env.cwd, 'src/alpha/a.js', `export const fixed = "${assignment.workId}";\n`);
+          return { status: 'pass', summary: 'Repaired', findings: [] };
+        }
+        if (assignment.job === 'review' && assignment.unit?.id === 'alpha') {
+          alphaReviewCalls++;
+          if (alphaReviewCalls === 1) {
+            return {
+              status: 'failed',
+              summary: 'Needs tweak',
+              findings: [{ id: 'rev-1', message: 'Adjust alpha', paths: ['src/alpha/a.js'], severity: 'major' }],
+            };
+          }
+          return { status: 'pass', summary: 'Approved', findings: [] };
+        }
+        return { status: 'pass', summary: 'OK', findings: [] };
+      };
+
+      const check = async (req: { scope: string; unit?: { id: string }; signal: AbortSignal }): Promise<CheckResult[]> => {
+        if (req.scope === 'unit' && req.unit?.id === 'beta' && !replanned) {
+          betaInCheck.resolve();
+          await new Promise<void>(resolve => {
+            if (req.signal.aborted) resolve();
+            else req.signal.addEventListener('abort', () => resolve(), { once: true });
+          });
+          return [{ name: 'test', passed: false, severity: 'hard', exitCode: 143, durationMs: 5, output: 'Terminated' }];
+        }
+        if (req.scope === 'unit' && req.unit?.id === 'alpha') {
+          alphaCheckCalls++;
+          if (alphaCheckCalls === 1) {
+            return [{ name: 'test', passed: false, severity: 'hard', exitCode: 1, durationMs: 5, output: 'First check failed' }];
+          }
+        }
+        return [{ name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' }];
+      };
+
+      const head = await migrate(spec, 'run', 'final', new AbortController().signal, {
+        index: async () => source,
+        dispatch,
+        check,
+        git,
+      });
+
+      expect(head.name).toBe('final');
+      expect(replanned).toBe(true);
+      expect(repairRefMatched).toBe(true);
+      expect(reviewRefMatched).toBe(true);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves paused status for aborted sibling under onExhausted continue when another unit hits TokenBudgetExceededError', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aamf-fi-continue-budget-abort-'));
+    try {
+      const spec = makeSpec(root, {
+        checks: { review: 'none' },
+        budgets: { maxRepairAttempts: 0, onExhausted: 'continue', tokenBudget: 100 },
+        agents: { concurrency: 2 },
+      });
+      const source = makeSource(root, {
+        'a.ts': 'export const a = 1;\n',
+        'b.ts': 'export const b = 2;\n',
+        'c.ts': 'export const c = 3;\n',
+        'main.ts': 'export const main = 4;\n',
+      });
+      const basePlan = makeMultiUnitPlan();
+      const plan = {
+        ...basePlan,
+        units: basePlan.units.map(u => u.id !== 'alpha'
+          ? u
+          : {
+              ...u,
+              tasks: u.tasks.map(t => t.id === 'alpha-b' ? { ...t, dependsOn: ['alpha-a'] } : t),
+            }),
+      };
+      const git = new FakeGit('continue-budget-abort-run');
+      const betaInFlight = Promise.withResolvers<void>();
+
+      const dispatch: Dispatch = async (assignment, env, accounting) => {
+        const inv = accounting.start('fake-model', `hash:${assignment.workId}`);
+        if (assignment.job === 'plan') {
+          accounting.finish(inv, { input: 5, output: 5 });
+          return { status: 'pass', summary: 'Planned', findings: [], plan };
+        }
+        if (assignment.job === 'scaffold') {
+          accounting.finish(inv, { input: 5, output: 5 });
+          await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
+          return { status: 'pass', summary: 'Scaffolded', findings: [] };
+        }
+        if (assignment.job === 'task') {
+          if (assignment.task?.id === 'beta-c') {
+            betaInFlight.resolve();
+            await new Promise<never>((_resolve, reject) => {
+              const abort = () => reject(new DOMException('Aborted', 'AbortError'));
+              if (env.signal.aborted) abort();
+              else env.signal.addEventListener('abort', abort, { once: true });
+            });
+          }
+          if (assignment.task?.id === 'alpha-a') {
+            await betaInFlight.promise;
+            accounting.finish(inv, { input: 90, output: 20 });
+            for (const file of assignment.scope) {
+              await writeTargetFile(env.cwd, file, `export const id = "${assignment.task.id}";\n`);
+            }
+            return { status: 'pass', summary: 'Done alpha-a', findings: [] };
+          }
+        }
+        accounting.finish(inv, { input: 1, output: 1 });
+        return { status: 'pass', summary: 'OK', findings: [] };
+      };
+      const check = async (): Promise<CheckResult[]> => [
+        { name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' },
+      ];
+
+      await expect(
+        migrate(spec, 'run', 'final', new AbortController().signal, {
+          index: async () => source,
+          dispatch,
+          check,
+          git,
+        }),
+      ).rejects.toThrow(TokenBudgetExceededError);
+
+      const facts = queryRun(database(spec), readFacts)!;
+      expect(facts.units.find(u => u.id === 'beta')?.status).toBe('paused');
+      expect(facts.tasks.find(t => t.id === 'beta-c')?.status).toBe('paused');
+      expect(facts.units.find(u => u.id === 'alpha')?.status).toBe('failed');
+      const betaAttempt = facts.attempts.find(a => a.kind === 'task' && a.taskId === 'beta-c')!;
+      expect(betaAttempt.status).toBe('cancelled');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('records aborted sibling dispatch resolving as failed during concurrent replan as cancelled without killing replan', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aamf-fi-replan-dispatch-abort-'));
+    try {
+      const spec = makeSpec(root, {
+        checks: { review: 'none' },
+        budgets: { maxRepairAttempts: 0, onExhausted: 'pause' },
+        agents: { concurrency: 2 },
+      });
+      const source = makeSource(root, {
+        'a.ts': 'export const a = 1;\n',
+        'b.ts': 'export const b = 2;\n',
+        'c.ts': 'export const c = 3;\n',
+        'main.ts': 'export const main = 4;\n',
+      });
+      const basePlan = makeMultiUnitPlan();
+      const plan = {
+        ...basePlan,
+        units: basePlan.units.map(u => u.id !== 'alpha'
+          ? u
+          : {
+              ...u,
+              tasks: u.tasks.map(t => t.id === 'alpha-b' ? { ...t, dependsOn: ['alpha-a'] } : t),
+            }),
+      };
+      const git = new FakeGit('replan-dispatch-abort-run');
+      const betaInDispatch = Promise.withResolvers<void>();
+      let replanned = false;
+
+      const dispatch: Dispatch = async (assignment, env) => {
+        if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+        if (assignment.job === 'scaffold') {
+          await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
+          return { status: 'pass', summary: 'Scaffolded', findings: [] };
+        }
+        if (assignment.job === 'task') {
+          if (assignment.task?.id === 'beta-c' && !replanned) {
+            betaInDispatch.resolve();
+            await new Promise<void>(resolve => {
+              if (env.signal.aborted) resolve();
+              else env.signal.addEventListener('abort', () => resolve(), { once: true });
+            });
+            return { status: 'failed', summary: 'Aborted by signal', findings: [] };
+          }
+          if (assignment.task?.id === 'alpha-a' && !replanned) {
+            await betaInDispatch.promise;
+            return { status: 'failed', summary: 'Need replan', findings: [], replanReason: 'Restructure alpha' };
+          }
+          for (const file of assignment.scope) {
+            await writeTargetFile(env.cwd, file, `export const id = "${assignment.task!.id}";\n`);
+          }
+          return { status: 'pass', summary: 'Done', findings: [] };
+        }
+        if (assignment.job === 'replan') {
+          replanned = true;
+          const alpha = plan.units.find(u => u.id === 'alpha')!;
+          return {
+            status: 'pass',
+            summary: 'Replanned alpha',
+            findings: [],
+            planPatch: {
+              units: [{ ...alpha, contract: `${alpha.contract} (revised)` }],
+              removeUnits: [],
+              skippedSources: [],
+              removeSkippedSources: [],
+            },
+          };
+        }
+        return { status: 'pass', summary: 'OK', findings: [] };
+      };
+      const check = async (): Promise<CheckResult[]> => [
+        { name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' },
+      ];
+
+      const head = await migrate(spec, 'run', 'final', new AbortController().signal, {
+        index: async () => source,
+        dispatch,
+        check,
+        git,
+      });
+
+      expect(head.name).toBe('final');
+      expect(replanned).toBe(true);
+      const facts = queryRun(database(spec), readFacts)!;
+      expect(facts.run.status).toBe('completed');
+      const betaAttempts = facts.attempts.filter(a => a.kind === 'task' && a.taskId === 'beta-c');
+      expect(betaAttempts.some(a => a.status === 'cancelled')).toBe(true);
+      expect(betaAttempts.some(a => a.status === 'failed')).toBe(false);
+      expect(betaAttempts.some(a => a.status === 'passed')).toBe(true);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

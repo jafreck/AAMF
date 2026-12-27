@@ -27,7 +27,7 @@ import { migrationLanes } from './migration/graph.ts';
 import { CommitQueue, FileLockManager } from './migration/locks.ts';
 import { replanUnit, rewindTarget, undoTarget, type RewindResult, type UndoResult } from './migration/recovery.ts';
 import { execute } from './migration/runner.ts';
-import { MigrationPausedError, type Services } from './migration/services.ts';
+import { MigrationPausedError, type RecoverySession, type Services, type UndoServices } from './migration/services.ts';
 import { checkPaths } from './preflight.ts';
 import { ReportGenerator } from './reporting/index.ts';
 import { openLiveSession } from './state/live.ts';
@@ -50,10 +50,7 @@ import { lock, openGit, type Git } from './workspace/index.ts';
 export type Action =
   | 'run'
   | 'resume'
-  | { readonly rewind: string }
-  | { readonly undo: string }
-  | { readonly retry: string; readonly model?: string; readonly guidance?: readonly string[] }
-  | { readonly replan: string; readonly reason?: string; readonly guidance?: readonly string[] };
+  | { readonly retry: string; readonly model?: string; readonly guidance?: readonly string[] };
 
 export interface Adapters {
   readonly index?: typeof indexSource;
@@ -115,7 +112,7 @@ export async function preview(
   spec: Spec,
   action: Action,
   until: Stop,
-  options: { readonly explicit?: boolean; readonly signal?: AbortSignal } = {},
+  options: { readonly signal?: AbortSignal } = {},
 ): Promise<DryRunPreview> {
   options.signal?.throwIfAborted();
   const file = database(spec);
@@ -140,7 +137,7 @@ export async function preview(
   using db = open(file, true);
   return snapshot(db, () => {
     const run = getRun(db);
-    if (action === 'run' && run && !options.explicit) throw new Error('Run exists; use resume');
+    if (action === 'run' && run) throw new Error('Run exists; use resume');
     return {
       ...base,
       status: run?.status,
@@ -149,79 +146,63 @@ export async function preview(
   });
 }
 
-async function withServices<T>(
+async function withRunSession<T>(
   spec: Spec,
-  action: Action,
+  mode: 'create' | 'existing',
+  options: { readonly preserveRunOnError?: boolean },
   signal: AbortSignal,
   adapters: Adapters,
-  body: (services: Services, db: DatabaseSync) => Promise<T>,
+  body: (session: RecoverySession, db: DatabaseSync) => Promise<T>,
 ): Promise<T> {
   signal.throwIfAborted();
   const file = database(spec);
-  if (action !== 'run' && !existsSync(file)) throw new Error('No run exists; start with run');
+  if (mode === 'existing' && !existsSync(file)) throw new Error('No run exists; start with run');
   const release = await lock(spec, { session: true });
   try {
-    await cleanupOrphans(spec.stateDir);
     signal.throwIfAborted();
     using db = open(file);
     const existing = getRun(db);
-    if (action === 'run' && existing) throw new Error('Run exists; use resume');
-    if (action !== 'run' && !existing) throw new Error('No run exists; start with run');
+    if (mode === 'create' && existing) throw new Error('Run exists; use resume');
+    if (mode === 'existing' && !existing) throw new Error('No run exists; start with run');
+    const previousStatus = existing?.status;
+    const previousError = existing?.error ?? undefined;
     const writer = claim(db, spec);
     const liveSession = openLiveSession(file, { runId: writer.runId, session: writer.session });
+    let mutated = false;
     try {
       liveSession.report({ phase: 'starting' });
       await using git = adapters.git ?? await openGit(spec, writer.runId);
       signal.throwIfAborted();
-      liveSession.report({ phase: 'indexing' });
-      const runRow = getRun(db);
-      const expectedFingerprint = runRow?.sourceFingerprint ?? undefined;
-      const reused = !adapters.index && runRow?.sourceFingerprint && runRow.sourceManifest
-        ? await reuseSource(spec, { fingerprint: runRow.sourceFingerprint, manifest: runRow.sourceManifest }, signal)
-        : null;
-      const source = reused ?? await (adapters.index
-        ? adapters.index(spec, signal)
-        : indexSource(spec, signal, expectedFingerprint));
-      try {
-        if (expectedFingerprint && source.fingerprint !== expectedFingerprint) {
-          throw new Error('Source identity changed');
-        }
-        const services: Services = {
-          spec,
-          writer,
-          git,
-          source,
-          check: adapters.check ?? createChecker(spec),
-          format: adapters.format ?? (adapters.check ? undefined : createFormatter(spec)),
-          reconcile: adapters.reconcile ?? (adapters.check ? undefined : createReconciler(spec)),
-          validatePlan: adapters.validatePlan,
-          dispatch: adapters.dispatch ?? createDispatch(spec),
-          scheduler: new Scheduler(migrationLanes(spec.agents.concurrency)),
-          locks: new FileLockManager(),
-          mainQueue: new CommitQueue(),
-          onPhase: (phase, detail) => liveSession.report({ phase, detail }),
-        };
-        const result = await body(services, db);
-        signal.throwIfAborted();
-        liveSession.report({ phase: 'finishing' });
-        const finalRun = getRun(db);
-        const resting = new Set(['init', 'planned', 'scaffolded', 'completed', 'paused']);
-        const finalStatus = finalRun && resting.has(finalRun.status) ? finalRun.status : 'paused';
-        finish(writer, finalStatus);
-        await writeSessionReport(spec, db, writer.session);
-        return result;
-      } finally {
-        await releaseSource(source);
-      }
+      const session: RecoverySession = {
+        spec,
+        writer,
+        git,
+        onPhase: (phase, detail) => liveSession.report({ phase, detail }),
+        markMutated: () => { mutated = true; },
+      };
+      const result = await body(session, db);
+      signal.throwIfAborted();
+      liveSession.report({ phase: 'finishing' });
+      const finalRun = getRun(db);
+      const resting = new Set(['init', 'planned', 'scaffolded', 'completed', 'paused']);
+      const finalStatus = finalRun && resting.has(finalRun.status) ? finalRun.status : 'paused';
+      finish(writer, finalStatus);
+      await writeSessionReport(spec, db, writer.session);
+      return result;
     } catch (error) {
       const current = getRun(db);
       if (current?.owner === writer.session) {
-        const outcome = signal.aborted
-          ? 'cancelled'
-          : error instanceof MigrationPausedError
-            ? 'paused'
-            : 'failed';
-        finish(writer, outcome, error instanceof Error ? error.message : String(error));
+        if (options.preserveRunOnError && !mutated && previousStatus && !signal.aborted) {
+          const preservedStatus = previousStatus === 'running' ? 'paused' : previousStatus;
+          finish(writer, preservedStatus, previousError);
+        } else {
+          const outcome = signal.aborted
+            ? 'cancelled'
+            : error instanceof MigrationPausedError
+              ? 'paused'
+              : 'failed';
+          finish(writer, outcome, error instanceof Error ? error.message : String(error));
+        }
         await writeSessionReport(spec, db, writer.session);
       }
       throw error;
@@ -233,6 +214,49 @@ async function withServices<T>(
   }
 }
 
+async function withExecutionServices<T>(
+  spec: Spec,
+  mode: 'create' | 'existing',
+  options: { readonly preserveRunOnError?: boolean },
+  signal: AbortSignal,
+  adapters: Adapters,
+  body: (services: Services, db: DatabaseSync) => Promise<T>,
+): Promise<T> {
+  return withRunSession(spec, mode, options, signal, adapters, async (session, db) => {
+    await cleanupOrphans(spec.stateDir);
+    signal.throwIfAborted();
+    session.onPhase?.('indexing');
+    const runRow = getRun(db);
+    const expectedFingerprint = runRow?.sourceFingerprint ?? undefined;
+    const reused = !adapters.index && runRow?.sourceFingerprint && runRow.sourceManifest
+      ? await reuseSource(spec, { fingerprint: runRow.sourceFingerprint, manifest: runRow.sourceManifest }, signal)
+      : null;
+    const source = reused ?? await (adapters.index
+      ? adapters.index(spec, signal)
+      : indexSource(spec, signal, expectedFingerprint));
+    try {
+      if (expectedFingerprint && source.fingerprint !== expectedFingerprint) {
+        throw new Error('Source identity changed');
+      }
+      const services: Services = {
+        ...session,
+        source,
+        check: adapters.check ?? createChecker(spec),
+        format: adapters.format ?? (adapters.check ? undefined : createFormatter(spec)),
+        reconcile: adapters.reconcile ?? (adapters.check ? undefined : createReconciler(spec)),
+        validatePlan: adapters.validatePlan,
+        dispatch: adapters.dispatch ?? createDispatch(spec),
+        scheduler: new Scheduler(migrationLanes(spec.agents.concurrency)),
+        locks: new FileLockManager(),
+        mainQueue: new CommitQueue(),
+      };
+      return await body(services, db);
+    } finally {
+      await releaseSource(source);
+    }
+  });
+}
+
 export async function migrate(
   input: Spec,
   action: Action,
@@ -240,16 +264,11 @@ export async function migrate(
   signal: AbortSignal,
   adapters: Adapters = {},
 ): Promise<CheckpointRecord> {
-  const retry = typeof action === 'object' && 'retry' in action ? action : undefined;
+  const retry = typeof action === 'object' ? action : undefined;
   const spec = applyModelOverride(input, retry?.model);
-  return withServices(spec, action, signal, adapters, async (s, db) => {
-    if (typeof action === 'object' && 'rewind' in action) {
-      s.onPhase?.('recovery', `Rewinding to ${action.rewind}`);
-      await rewindTarget(s, action.rewind, signal);
-    } else if (typeof action === 'object' && 'undo' in action) {
-      s.onPhase?.('recovery', `Undoing ${action.undo}`);
-      await undoTarget(s, action.undo, signal);
-    } else if (retry) {
+  const mode = action === 'run' ? 'create' : 'existing';
+  return withExecutionServices(spec, mode, {}, signal, adapters, async (s, db) => {
+    if (retry) {
       s.onPhase?.('recovery', `Retrying ${retry.retry}`);
       const resolved = resolveSelector(db, retry.retry);
       for (const line of retry.guidance ?? []) {
@@ -267,12 +286,6 @@ export async function migrate(
         target: retry.retry,
         detail: { model: retry.model ?? null, guidance: retry.guidance ?? [] },
       });
-    } else if (typeof action === 'object' && 'replan' in action) {
-      s.onPhase?.('recovery', `Replanning ${action.replan}`);
-      for (const line of action.guidance ?? []) {
-        addGuidance(db, { scope: 'unit', targetId: action.replan, body: line, origin: 'operator' });
-      }
-      await replanUnit(s, action.replan, action.reason ?? 'Operator requested replan', signal);
     }
     return execute(s, until, signal);
   });
@@ -284,9 +297,15 @@ export async function undo(
   signal: AbortSignal,
   adapters: Adapters = {},
 ): Promise<UndoResult> {
-  return withServices(spec, { undo: target }, signal, adapters, s => {
-    s.onPhase?.('recovery', `Undoing ${target}`);
-    return undoTarget(s, target, signal);
+  return withRunSession(spec, 'existing', { preserveRunOnError: true }, signal, adapters, session => {
+    session.onPhase?.('recovery', `Undoing ${target}`);
+    const services: UndoServices = {
+      ...session,
+      dispatch: adapters.dispatch ?? createDispatch(spec),
+      scheduler: new Scheduler(migrationLanes(spec.agents.concurrency)),
+      reconcile: adapters.reconcile ?? (adapters.check ? undefined : createReconciler(spec)),
+    };
+    return undoTarget(services, target, signal);
   });
 }
 
@@ -296,9 +315,9 @@ export async function rewind(
   signal: AbortSignal,
   adapters: Adapters = {},
 ): Promise<RewindResult> {
-  return withServices(spec, { rewind: checkpointName }, signal, adapters, s => {
-    s.onPhase?.('recovery', `Rewinding to ${checkpointName}`);
-    return rewindTarget(s, checkpointName, signal);
+  return withRunSession(spec, 'existing', { preserveRunOnError: true }, signal, adapters, session => {
+    session.onPhase?.('recovery', `Rewinding to ${checkpointName}`);
+    return rewindTarget(session, checkpointName, signal);
   });
 }
 
@@ -309,7 +328,7 @@ export async function replan(
   signal: AbortSignal,
   adapters: Adapters = {},
 ): Promise<Plan> {
-  return withServices(spec, { replan: unitId }, signal, adapters, async (s, db) => {
+  return withExecutionServices(spec, 'existing', { preserveRunOnError: true }, signal, adapters, async (s, db) => {
     s.onPhase?.('recovery', `Replanning ${unitId}`);
     for (const line of options.guidance ?? []) {
       addGuidance(db, { scope: 'unit', targetId: unitId, body: line, origin: 'operator' });
@@ -382,8 +401,9 @@ export async function deliver(
               createdAt: run.updatedAt,
             };
       }
-    } else if (source.startsWith('safe:')) target = getCheckpoint(db, source.slice(5));
-    else target = getCheckpoint(db, source);
+    } else {
+      target = getCheckpoint(db, source);
+    }
     if (!target) throw new Error(`Unknown export source: ${source}`);
 
     await using git = await openGit(spec, run.id);

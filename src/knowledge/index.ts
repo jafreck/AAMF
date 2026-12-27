@@ -28,7 +28,6 @@ import {
   path,
   sourceOverview as sourceOverviewSchema,
   type Plan,
-  type PlanPatch,
   type Source,
   type SourceOverview,
   type SourceOverviewDeclaration,
@@ -37,7 +36,7 @@ import {
 import { sourceAdapters } from '../languages/index.ts';
 import { makeWritableRecursive, nullDevice, preservesPosixMode } from '../platform.ts';
 import { indexerConfiguration } from './indexers.ts';
-import { mergePlanPatch, seamId, symbolId, validate, type Evidence } from './plan.ts';
+import { seamId, symbolId, validate, type Evidence } from './plan.ts';
 import { nativeDatabase, projectInputs } from './project.ts';
 import { assignedSnippets } from './snippets.ts';
 
@@ -185,10 +184,6 @@ export function readLoreOverview(dbPath: string): SourceOverview | null {
 export function validatePlan(spec: Spec, source: Source, plan: Plan): Plan {
   if (released.has(source)) throw new Error('Source snapshot released');
   return validate(spec, source, plan, snapshots.get(source));
-}
-
-export function applyPlanPatch(spec: Spec, source: Source, current: Plan, patch: PlanPatch): Plan {
-  return validatePlan(spec, source, mergePlanPatch(current, patch));
 }
 
 export function sourceManifest(source: Source): string | undefined {

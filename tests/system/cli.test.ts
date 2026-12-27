@@ -47,8 +47,44 @@ describe('CLI guidance, inspect, and report commands', () => {
         expect(await main(['-c', cfgPath, 'inspect', 'units'])).toBe(0);
         expect(JSON.parse(logs.at(-1)!)).toHaveLength(3);
 
+        expect(await main(['-c', cfgPath, 'status', 'units'])).toBe(0);
+        expect(JSON.parse(logs.at(-1)!)).toHaveLength(3);
+
         expect(await main(['-c', cfgPath, 'report', '--json'])).toBe(0);
         expect(JSON.parse(logs.at(-1)!).name).toBe('cli-test');
+
+        const errors: string[] = [];
+        const origError = console.error;
+        console.error = (msg?: unknown) => errors.push(typeof msg === 'string' ? msg : JSON.stringify(msg ?? ''));
+        try {
+          expect(await main(['--json', '-c', cfgPath, 'inspect'])).not.toBe(0);
+          expect(await main(['-c', cfgPath, 'run'])).toBe(1);
+          expect(errors.at(-1)).toContain('Run exists; use resume');
+          expect(await main(['-c', cfgPath, 'export', 'safe:plan', '--ref', 'refs/heads/out'])).toBe(1);
+          expect(errors.at(-1)).toContain('Unknown export source: safe:plan');
+        } finally {
+          console.error = origError;
+        }
+
+        const emptyCfgPath = join(root, 'empty.config.json');
+        await writeFile(emptyCfgPath, JSON.stringify({
+          name: 'cli-empty-db',
+          stateDir: './empty-state',
+          source: { path: './source', languages: ['typescript'] },
+          target: { path: './target', language: 'javascript' },
+          agents: { runtime: 'replay', replayDir: './missing-replay' },
+        }), 'utf8');
+        await mkdir(join(root, 'empty-state'), { recursive: true });
+        await writeFile(join(root, 'empty-state', 'run.db'), '');
+        const emptyErrors: string[] = [];
+        const origError2 = console.error;
+        console.error = (msg?: unknown) => emptyErrors.push(typeof msg === 'string' ? msg : JSON.stringify(msg ?? ''));
+        try {
+          expect(await main(['-c', emptyCfgPath, 'run'])).toBe(1);
+          expect(emptyErrors.at(-1)).not.toContain('Run exists; use resume');
+        } finally {
+          console.error = origError2;
+        }
       } finally {
         console.log = origLog;
       }

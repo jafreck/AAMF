@@ -26,7 +26,7 @@ export type { Action, DryRunPreview } from './run.ts';
 export { inspectViews, RunObservations, type InspectView } from './observability/observations.ts';
 export type { DashboardSnapshot, RunInvalidation } from './observability/model.ts';
 export { ReportGenerator, type ReportJson } from './reporting/index.ts';
-export type { CostTotals, RunAvailability, RunFacts, RunMarker } from './state/read-model.ts';
+export { runAvailability, type CostTotals, type RunAvailability, type RunFacts, type RunMarker } from './state/read-model.ts';
 export type { RewindResult, UndoResult } from './migration/recovery.ts';
 
 export type MigrationSpec = Spec;
@@ -40,7 +40,6 @@ export interface PreflightOptions {
 export interface RunOptions {
   readonly until?: Stop;
   readonly dryRun?: boolean;
-  readonly plan?: boolean;
   readonly signal?: AbortSignal;
 }
 
@@ -103,8 +102,8 @@ class RuntimeRun implements MigrationRun {
   }
 
   private execute(action: Action, options: RunOptions = {}) {
-    if (options.dryRun || options.plan) {
-      return preview(this.spec, action, stopOf(options), { explicit: options.plan, signal: options.signal });
+    if (options.dryRun) {
+      return preview(this.spec, action, stopOf(options), { signal: options.signal });
     }
     return migrate(this.spec, action, stopOf(options), signalOf(options));
   }

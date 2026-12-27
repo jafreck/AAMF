@@ -7,20 +7,28 @@ import type { Writer } from '../state/schema.ts';
 import type { Git } from '../workspace/index.ts';
 import type { CommitQueue, FileLockManager } from './locks.ts';
 
-export interface Services {
+export interface RecoverySession {
   readonly spec: Spec;
   readonly writer: Writer;
   readonly git: Git;
+  readonly onPhase?: (phase: LivePhase, detail?: string) => void;
+  readonly markMutated?: () => void;
+}
+
+export interface UndoServices extends RecoverySession {
+  readonly dispatch: Dispatch;
+  readonly scheduler: Scheduler;
+  readonly reconcile?: (cwd: string, signal: AbortSignal) => Promise<readonly string[]>;
+  readonly source?: Source;
+}
+
+export interface Services extends UndoServices {
   readonly source: Source;
   readonly check: CheckRunner;
   readonly format?: (cwd: string, paths: readonly string[], signal: AbortSignal) => Promise<void>;
-  readonly reconcile?: (cwd: string, signal: AbortSignal) => Promise<readonly string[]>;
   readonly validatePlan?: typeof validatePlan;
-  readonly dispatch: Dispatch;
-  readonly scheduler: Scheduler;
   readonly locks: FileLockManager;
   readonly mainQueue: CommitQueue;
-  readonly onPhase?: (phase: LivePhase, detail?: string) => void;
 }
 
 export interface UnitBranch {

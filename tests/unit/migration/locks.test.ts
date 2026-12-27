@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { CommitQueue, FileLockManager, pathsOverlap } from '../../../src/migration/locks.ts';
+import { pathsOverlap } from '../../../src/contracts.ts';
+import { CommitQueue, FileLockManager } from '../../../src/migration/locks.ts';
 
 function deferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
