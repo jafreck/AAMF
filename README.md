@@ -8,7 +8,7 @@ AAMF migrates codebases between programming languages with deterministic orchest
 - **Relational SQLite ledger:** A 9-table `STRICT` SQLite database (`run.db`) stores the migration plan, DAG edges, persistent scoped guidance, attempt telemetry, checkpoints, and recovery events.
 - **3-role agents:** Only `planner`, `worker`, and `reviewer` roles exist, driven by one prompt builder (`buildPrompt`) and backed by [Lore](https://github.com/jafreck/lore) SCIP source indexing and MCP symbol retrieval.
 - **Opt-in language adapters & invariant checks:** 21 built-in `LanguageAdapter` packs (plus custom config packs) run standard toolchains inside an OS-confined sandbox and verify exit codes directly—no brittle test-output parsers.
-- **Live React Flow dashboard:** Local HTTP + SSE dashboard (`aamf visualize`) powered by React 19, `@xyflow/react`, ELK, and a Canvas 2D attempt timeline.
+- **Live React Flow dashboard:** Local HTTP + SSE dashboard (`aamf visualize`) powered by React 19, `@xyflow/react`, ELK, and an HTML/CSS attempt timeline.
 
 ## End-to-End Architecture
 
@@ -148,7 +148,7 @@ Only `name`, `source.path`, `target.path`, and `stateDir` are bound to run ident
 | `policy` | `apiCompatibility` (`"idiomatic"` \| `"strict"`), `allowExternalDependencies` (`true`), `allowedDependencies`, `prohibitedDependencies` |
 | `checks` | `lint` (`"advisory"` \| `"hard"` \| `"off"`), `autoFormat` (`true`), `review` (`"unit"` \| `"task"` \| `"none"`), `offline` (`false`), `timeoutMs` (`300000`) |
 | `budgets` | `maxRepairAttempts` (`3`), `maxReviewRounds` (`2`), `maxReplans` (`5`), `onExhausted` (`"pause"` \| `"continue"`), `tokenBudget` (optional) |
-| `agents` | `runtime` (`"copilot"` \| `"claude-code"` \| `"deepseek"` \| `"antigravity"` \| `"replay"`), `cliCommand`, `replayDir`, `extraArgs`, `env`, `concurrency` (`4`), `timeoutMs` (`600000`), `inactivityTimeoutMs`, `progressTimeoutMs`, `transportRetries` (`1`), `schemaRetries` (`1`), `models` (`default`, `planner`, `worker`, `reviewer`, `escalate: { onAttempt, ... }`), `costOverrides` |
+| `agents` | `runtime` (`"copilot"` \| `"claude-code"` \| `"deepseek"` \| `"antigravity"` \| `"replay"`), `cliCommand`, `replayDir`, `extraArgs`, `env`, `concurrency` (`4`), `timeoutMs` (`600000`), `inactivityTimeoutMs`, `progressTimeoutMs`, `transportRetries` (`1`), `schemaRetries` (`2`), `models` (`default`, `planner`, `worker`, `reviewer`, `escalate: { onAttempt, ... }`), `costOverrides` |
 | `languages` | Custom or overridden `LanguageAdapter` definitions (`aliases`, `extensions`, `ignorePatterns`, `build`, `test`, `lint`, `format`, `scipCommand`, `lockfiles`, `cacheEnv`) |
 
 ## Programmatic API

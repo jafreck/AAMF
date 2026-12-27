@@ -38,7 +38,7 @@
     "pretypecheck": "npm run sql && npm run client",
     "typecheck": "tsc -p tsconfig.test.json && tsc -p tsconfig.client.json",
     "lint:changes": "node scripts/lint-changes.ts",
-    "lint": "npm run typecheck && oxlint --type-aware src scripts tests examples/celeborn-worker/oracle/test vitest.config.ts vitest.live.config.ts vitest.celeborn.config.ts && npm run lint:changes",
+    "lint": "npm run typecheck && oxlint --type-aware --deny-warnings src scripts tests examples/celeborn-worker/oracle/test vitest.config.ts vitest.live.config.ts vitest.celeborn.config.ts && npm run lint:changes",
     "test": "vitest run --project unit --project fake-integration",
     "test:unit": "vitest run --project unit",
     "test:fake-integration": "vitest run --project fake-integration",
@@ -63,7 +63,6 @@
     "commander": "^15.1.0",
     "saxes": "^6.0.0",
     "smol-toml": "^1.9.1",
-    "typescript": "npm:@typescript/typescript6@^6.0.2",
     "zod": "^4.6.7"
   },
   "devDependencies": {
@@ -75,11 +74,11 @@
     "@xyflow/react": "^13.1.0",
     "elkjs": "^0.12.2",
     "esbuild": "^0.28.2",
-    "memfs": "^4.80.1",
     "oxlint": "^1.98.0",
     "oxlint-tsgolint": "^7.1.2000",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
+    "typescript": "npm:@typescript/typescript6@^6.0.2",
     "vitest": "5.1.2"
   }
 }

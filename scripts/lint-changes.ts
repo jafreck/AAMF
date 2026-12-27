@@ -21,8 +21,15 @@ function literal(node: ts.Node): string | undefined {
 const sqlStart = /^(?:select\s+.+?\s+from|insert(?:\s+or\s+\w+)?\s+into|replace\s+into|update\s+\S+\s+set|delete\s+from|with\s+(?:recursive\s+)?\w+\s+as(?=\s*\()|(?:create|alter|drop)\s+(?:unique\s+)?(?:table|index|view|trigger))\b/is;
 const identity = /(?:^|\.)(?:project|repo(?:sitory)?|fixture|language|(?:language)?pack\.id|model|provider)(?:Name|Id)?$/i;
 
-const unitForbiddenImport = /^(?:(?:\.\.\/)+(?:fake-integration|live-agent|system|scale)\/|(?:(?:\.\.\/)+src\/)?run\.ts$)/;
+const unitForbiddenImport = /^(?:(?:\.\.\/)+(?:fake-integration|live-agent|system)\/|(?:(?:\.\.\/)+src\/)?run\.ts$)/;
 const fakeIntegrationForbiddenImport = /^(?:(?:\.\.\/)+live-agent\/|(?:(?:\.\.\/)+src\/)?agents\/provider\.ts$|(?:node:)?(?:https?|net)$)/;
+
+function receiverName(node: ts.Expression): string | undefined {
+  if (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node)) return receiverName(node.expression);
+  if (ts.isIdentifier(node)) return node.text;
+  if (ts.isPropertyAccessExpression(node)) return node.name.text;
+  return undefined;
+}
 
 function findings(path: string, source: string): Finding[] {
   const file = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true);
@@ -31,14 +38,14 @@ function findings(path: string, source: string): Finding[] {
   const fakeIntegrationTest = path.startsWith('tests/fake-integration/');
   const liveAgentTest = path.startsWith('tests/live-agent/');
   const stateTest = path.startsWith('tests/unit/state/') || path.startsWith('tests/system/state/') || path.startsWith('tests/shared/');
-  const consumer = path.startsWith('src/') && !path.startsWith('src/languages/');
+  const consumer = path.startsWith('src/') && !path.startsWith('src/languages/packs/');
   const dbReceivers = new Set(['db', 'ledger', 'replay', 'tx', 'connection']);
   const importedModules = new Map<string, string>();
   const result: Finding[] = [];
   const report = (start: number, end: number, message: string) => {
     result.push({ line: file.getLineAndCharacterOfPosition(start).line + 1, message, text: source.slice(start, end) });
   };
-  const readModel = path.startsWith('src/observability/') || path.startsWith('src/state/read-model');
+  const readModel = path.startsWith('src/observability/') || path.startsWith('src/reporting/') || path.startsWith('src/state/read-model');
   const comments = new Set<number>();
   const comment = (start: number, end: number) => {
     if (!comments.has(start)) report(start, end, 'Use names and structure instead of comments');
@@ -54,9 +61,9 @@ function findings(path: string, source: string): Finding[] {
       || (ts.isBinaryExpression(node.parent) && node.parent.operatorToken.kind === ts.SyntaxKind.PlusToken));
     const value = nested ? undefined : literal(node)?.trim();
     if (value && sqlStart.test(value)) {
-      if (readModel) reject('Keep visualizer queries in separate .sql files under src/state/sql/read-model/');
+      if (readModel) reject('Keep visualizer and reporting queries in separate .sql files under src/state/sql/read-model/');
       else if (value.length > 240 || value.split('\n').length > 4) {
-        reject(`Move long SQL (>240 characters or >4 lines) into a .sql file under ${test ? 'tests/sql/' : 'src/state/sql/'}`);
+        reject('Move long SQL (>240 characters or >4 lines) into a .sql file under src/state/sql/');
       }
     }
     if (consumer && ts.isBinaryExpression(node) && ['===', '!==', '==', '!='].includes(node.operatorToken.getText(file))) {
@@ -82,9 +89,6 @@ function findings(path: string, source: string): Finding[] {
       if (fakeIntegrationTest && fakeIntegrationForbiddenImport.test(specifier)) {
         reject(`Keep fake-integration tests isolated from ${specifier}`);
       }
-      if (fakeIntegrationTest && specifier.endsWith('/shared/sandbox.ts')) {
-        reject('Use createFakeDispatch or loadRecordingSuite instead of scriptCommands in fake-integration tests');
-      }
       if (/^(?:node:)?timers(?:\/promises)?$/.test(specifier)) reject('Use fake timers or explicit synchronization');
       if ((unitTest || fakeIntegrationTest || (!path.startsWith('tests/system/') && !liveAgentTest))
         && /^(?:(?:node:)?(?:child_process|https?|net)|playwright(?:-core)?)$/.test(specifier)) {
@@ -99,8 +103,7 @@ function findings(path: string, source: string): Finding[] {
       }
       if (!stateTest && ts.isPropertyAccessExpression(node.expression)
         && node.expression.name.text === 'prepare'
-        && ts.isIdentifier(node.expression.expression)
-        && dbReceivers.has(node.expression.expression.text)) {
+        && dbReceivers.has(receiverName(node.expression.expression) ?? '')) {
         reject('Use readFacts or queryRun instead of raw db.prepare()');
       }
       const name = node.expression.getText(file);
@@ -115,7 +118,7 @@ function findings(path: string, source: string): Finding[] {
         reject('Use fake timers or explicit synchronization');
       }
       if (/^(?:it|test|describe)\.(?:only|skip|todo)$/.test(name)) reject('Do not focus or disable tests');
-      if (!path.startsWith('tests/system/') && !path.startsWith('tests/scale/') && !liveAgentTest
+      if (!path.startsWith('tests/system/') && !liveAgentTest
         && /^(?:it|test|describe)$/.test(name) && node.arguments.slice(1).some(arg =>
         ts.isNumericLiteral(arg) || (ts.isObjectLiteralExpression(arg) && arg.properties.some(p => p.name?.getText(file) === 'timeout')))) {
         reject('Keep tests fast instead of overriding the timeout');
@@ -142,21 +145,35 @@ function git(...args: string[]): string {
 }
 
 function main() {
-  const base = process.env.AAMF_LINT_BASE || 'HEAD';
-  const revision = /^0+$/.test(base) ? git('hash-object', '-t', 'tree', '--stdin').trim()
-    : git('rev-parse', '--verify', '--end-of-options', `${base}^{commit}`).trim();
-  const files = git('diff', '--find-renames', '--diff-filter=AMRT', '--name-status', '-z', revision, '--').split('\0');
+  const base = process.env.AAMF_LINT_BASE?.trim();
   const paths = new Map<string, string | undefined>();
-  for (let i = 0; i < files.length - 1;) {
-    const status = files[i++];
-    const path = files[i++]!;
-    if (status?.startsWith('R')) paths.set(files[i++]!, path);
-    else paths.set(path, status === 'M' ? path : undefined);
+  let revision: string | undefined;
+  if (base) {
+    revision = /^0+$/.test(base) ? git('hash-object', '-t', 'tree', '--stdin').trim()
+      : git('rev-parse', '--verify', '--end-of-options', `${base}^{commit}`).trim();
+    const files = git('diff', '--find-renames', '--diff-filter=AMRT', '--name-status', '-z', revision, '--').split('\0');
+    for (let i = 0; i < files.length - 1;) {
+      const status = files[i++];
+      const path = files[i++]!;
+      if (status?.startsWith('R')) paths.set(files[i++]!, path);
+      else paths.set(path, status === 'M' ? path : undefined);
+    }
+    for (const path of git('ls-files', '--others', '--exclude-standard', '-z').split('\0')) {
+      if (path) paths.set(path, undefined);
+    }
+  } else {
+    for (const path of git('ls-files', '--cached', '--others', '--exclude-standard', '-z').split('\0')) {
+      if (path) paths.set(path, undefined);
+    }
   }
-  for (const path of git('ls-files', '--others', '--exclude-standard', '-z').split('\0')) paths.set(path, undefined);
   for (const [path, previousPath] of paths) {
-    if (!/\.[cm]?[jt]sx?$/.test(path) || path.startsWith('tests/fixtures/') || !lstatSync(path).isFile()) continue;
-    const before = previousPath ? git('show', `${revision}:${previousPath}`) : '';
+    if (
+      !/\.[cm]?[jt]sx?$/.test(path)
+      || path.startsWith('tests/fixtures/')
+      || /^examples\/[^/]+\/source\//.test(path)
+      || !lstatSync(path, { throwIfNoEntry: false })?.isFile()
+    ) continue;
+    const before = previousPath && revision ? git('show', `${revision}:${previousPath}`) : '';
     for (const { line, message } of lintChanges(path, before, readFileSync(path, 'utf8'))) {
       console.error(`${path}:${line}: ${message}`);
       process.exitCode = 1;

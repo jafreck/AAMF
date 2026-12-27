@@ -54,9 +54,9 @@ The server binds strictly to `127.0.0.1` and serves an `esbuild`-bundled React 1
 
 | View | Mode / Tabs | What It Shows |
 |---|---|---|
-| **Graph** (`FlowGraph`) | `Units` · `Tasks` | Interactive ELK left-to-right DAG of units or tasks, color-coded by status (`pending`, `running`, `verifying`, `reviewing`, `done`, `paused`, `failed`), with status filter chips, search, repair/reverify badges, controls, and minimap |
+| **Graph** (`FlowGraph`) | Unified compound graph | Interactive ELK left-to-right compound DAG of units with per-unit expand/collapse to inspect nested tasks and intra-/cross-unit edges, color-coded by status (`pending`, `running`, `verifying`, `reviewing`, `done`, `paused`, `failed`), with status filter chips, search, repair/reverify badges, controls, and minimap |
 | **Lore** (`LoreGraph`) | `Modules` · `Mapping` | Source codebase module dependency graph (highlighting entry-point modules and cyclic groups) and source-file-to-target-unit ownership mapping |
-| **Timeline** (`TimelineView`) | Zoomable Canvas 2D | Multi-lane Gantt timeline of every attempt (`plan`, `replan`, `scaffold`, `task`, `check`, `repair`, `review`, `conflict`, `merge`, `finalize`) grouped by unit/task lane with zoom (`0.5x`–`8x`) and click-to-inspect |
+| **Timeline** (`TimelineView`) | Zoomable DOM timeline | Multi-lane HTML/CSS Gantt timeline of every attempt (`plan`, `replan`, `scaffold`, `task`, `check`, `repair`, `review`, `conflict`, `merge`, `finalize`) grouped by unit/task lane with zoom (`0.5x`–`12x`) and click-to-inspect |
 | **Ledger** (`Ledger`) | `Attempts` · `Events & Undo History` · `Guidance` | Filterable tables of all attempts (model, duration, commit, summary), recovery/checkpoint/export events (including `fromCommit`, `toCommit`, and `archiveRef`), and global/unit/task guidance entries |
 | **Inspector** (`Inspector`) | Context-sensitive side pane | Shows Run Overview (status, head commit, checkpoints, active guidance, last error), selected Unit (contract, commits, tasks, guidance, recent attempts), selected Task (description, sources, target paths, commits), or selected Attempt (tokens, cost, check results, review findings, diagnostics) |
 

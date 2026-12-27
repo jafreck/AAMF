@@ -24,6 +24,8 @@ jobs:
         with:
           node-version: '26.13.0'
           registry-url: 'https://registry.npmjs.org'
+          cache: npm
+          cache-dependency-path: package-lock.json
 
       - name: Install npm with trusted publishing support
         run: npm install --global npm@11.20.0
@@ -53,11 +55,11 @@ jobs:
       - name: Publish to npm
         run: npm publish ./aamf.tgz --access public --provenance
 
-      - name: Create GitHub Release
-        id: create_release
+      - name: Create GitHub Release and upload asset
         uses: actions/github-script@v9
         with:
           script: |
+            const fs = require('fs');
             const release = await github.rest.repos.createRelease({
               owner: context.repo.owner,
               repo: context.repo.repo,
@@ -65,22 +67,10 @@ jobs:
               name: context.ref_name,
               generate_release_notes: true,
             });
-            return release.data.upload_url;
-          result-encoding: string
-
-      - name: Upload release asset
-        uses: actions/github-script@v9
-        with:
-          script: |
-            const fs = require('fs');
             await github.rest.repos.uploadReleaseAsset({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              release_id: (await github.rest.repos.getReleaseByTag({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                tag: context.ref_name,
-              })).data.id,
+              release_id: release.data.id,
               name: 'aamf.tgz',
               data: fs.readFileSync('aamf.tgz'),
             });

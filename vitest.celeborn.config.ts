@@ -8,7 +8,6 @@ mkdirSync(process.env.NODE_COMPILE_CACHE, { recursive: true });
 export default defineConfig({
   test: {
     name: 'celeborn-oracle',
-    globalSetup: ['tests/sql-bundle.setup.ts', 'tests/client-bundle.setup.ts'],
     include: ['examples/celeborn-worker/oracle/test/**/*.test.ts'],
     pool: 'forks',
     isolate: true,

@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
@@ -38,12 +38,6 @@ export async function bundle() {
     jsx: 'automatic',
     legalComments: 'none',
     define: { 'process.env.NODE_ENV': '"production"' },
-    plugins: [{
-      name: 'text',
-      setup(pluginBuild) {
-        pluginBuild.onLoad({ filter: /elk-worker\.min\.js$/ }, args => ({ contents: readFileSync(args.path, 'utf8'), loader: 'text' }));
-      },
-    }],
     banner: { js: banner },
     write: false,
     logLevel: 'warning',
@@ -55,8 +49,11 @@ export async function bundle() {
   const css = cssFile?.text ?? '';
   if (/<\/script|<!--/i.test(code)) throw new Error('The client bundle contains markup that would end its script element');
   if (/<\/style/i.test(css)) throw new Error('The client stylesheet contains markup that would end its style element');
+  const next = `export const css = ${JSON.stringify(css)};\nexport default ${JSON.stringify(code)};\n`;
   mkdirSync(dirname(output), { recursive: true });
-  writeFileSync(output, `export const css = ${JSON.stringify(css)};\nexport default ${JSON.stringify(code)};\n`);
+  if (!existsSync(output) || readFileSync(output, 'utf8') !== next) {
+    writeFileSync(output, next);
+  }
 }
 
 if (import.meta.main) await bundle();
