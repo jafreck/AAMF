@@ -1,4 +1,10 @@
 {
-  "compilerOptions": { "module": "NodeNext", "strict": true, "noEmit": true },
-  "include": ["weekday.ts"]
+  "compilerOptions": {
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "allowImportingTsExtensions": true,
+    "strict": true,
+    "noEmit": true
+  },
+  "include": ["weekday.ts", "src/**/*.ts"]
 }

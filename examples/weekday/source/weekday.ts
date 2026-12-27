@@ -1,4 +1,32 @@
-/** Monday is day 0. Offsets may span weeks in either direction. */
-export function weekday(offset: number): number {
-  return ((offset % 7) + 7) % 7;
-}
+export { runCli } from './src/cli.ts';
+export {
+  addDays,
+  dateFromEpochDays,
+  daysInMonth,
+  daysSinceEpoch,
+  formatIsoDate,
+  formatIsoWeek,
+  isBusinessDay,
+  isLeapYear,
+  isoWeekOfDate,
+  isWeekend,
+  parseIsoDate,
+  parseWeekday,
+  validateDate,
+  WEEKDAY_NAMES,
+  WEEKDAY_SHORT_NAMES,
+  weekday,
+  weekdayName,
+  weekdayOfDate,
+  weekdayShortName,
+  type CalendarDate,
+  type IsoWeekDate,
+} from './src/core/index.ts';
+export {
+  addBusinessDays,
+  businessDaysBetween,
+  expandWeeklyRecurrence,
+  isWorkingDay,
+  nextWeekday,
+  nthWeekdayOfMonth,
+} from './src/schedule/index.ts';

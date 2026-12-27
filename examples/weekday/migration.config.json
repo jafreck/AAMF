@@ -13,28 +13,31 @@
   },
   "target": {
     "path": "./target",
-    "language": "javascript",
-    "commands": {
-      "build": "node --check src/index.js",
-      "test": "node --test"
-    },
+    "language": "rust",
     "oracle": {
       "command": "node \"$AAMF_SOURCE_PATH/oracle.mjs\" verify"
     }
   },
   "guidance": [
-    "Use one unit rooted at . and one task owning src/index.js and weekday.test.js. Export weekday as a named ESM function. Use node:test and no external packages.",
-    "The oracle is a source-only fixture."
+    "Structure the target as a 3-crate Cargo workspace (root Cargo.toml with members crates/weekday-core, crates/weekday-schedule, crates/weekday-cli, resolver = \"2\") using zero external crates.",
+    "Plan 3 units matching the crates: (1) unit weekday-core (packageName weekday-core, root crates/weekday-core) with 3 tasks — core-weekday (src/core/weekday.ts -> crates/weekday-core/src/weekday.rs), core-date (src/core/date.ts -> crates/weekday-core/src/date.rs), and core-iso-week (src/core/iso-week.ts and src/core/index.ts -> crates/weekday-core/src/iso_week.rs and crates/weekday-core/src/lib.rs, depending on core-weekday and core-date); (2) unit weekday-schedule (packageName weekday-schedule, root crates/weekday-schedule, depending on weekday-core) with 2 tasks — schedule-business-days (src/schedule/business-days.ts -> crates/weekday-schedule/src/business_days.rs) and schedule-recurrence (src/schedule/recurrence.ts and src/schedule/index.ts -> crates/weekday-schedule/src/recurrence.rs and crates/weekday-schedule/src/lib.rs, depending on schedule-business-days); (3) unit weekday-cli (packageName weekday-cli, root crates/weekday-cli, depending on weekday-core and weekday-schedule) with 1 task implementing the [[bin]] target named weekday in crates/weekday-cli/src/main.rs from src/cli.ts and weekday.ts.",
+    "Use idiomatic Rust APIs internally across weekday-core and weekday-schedule, while treating the CLI contract from src/cli.ts as strict: preserve exact subcommands (offset, name, short-name, parse-weekday, date-info, from-epoch, add-days, is-working-day, add-business-days, business-days-between, next-weekday, nth-weekday, recurrence), flags (--holidays, --inclusive), camelCase JSON keys, stdout formatting, validation, and non-zero exit codes with stderr messages on invalid input, with comprehensive Rust unit tests in every crate. The oracle is a source-only fixture."
   ],
   "policy": {
-    "apiCompatibility": "strict",
     "allowExternalDependencies": false
   },
   "checks": {
+    "lint": "hard",
     "offline": true
   },
   "agents": {
-    "runtime": "copilot",
-    "concurrency": 2
+    "runtime": "antigravity",
+    "concurrency": 3,
+    "models": {
+      "default": {
+        "model": "gemini-helium-medium",
+        "effort": "medium"
+      }
+    }
   }
 }
