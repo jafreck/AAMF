@@ -1,3 +1,4 @@
+import argparse
 import math
 import os
 import sys
@@ -14,25 +15,101 @@ SAMPLES = 24
 
 FONT_BOLD_PATH = "/System/Library/Fonts/Avenir Next.ttc"
 FONT_REG_PATH = "/System/Library/Fonts/SFNS.ttf"
-FONT_MONO_PATH = "/System/Library/Fonts/SFNSMono.ttf"
+FONT_MONO_PATH = "/System/Library/Fonts/Menlo.ttc"
 
-PALETTE = {
-    "bg": "#0B1018",
-    "grid_dot": "#223045",
-    "card_bg": "#151E2C",
-    "card_dark": "#101722",
-    "card_border": "#2C3B52",
-    "fg": "#F0F5FA",
-    "muted": "#8A9BB5",
-    "source": "#4CC9C0",
-    "source_dim": "#2B6A6E",
-    "accent": "#9E86FF",
-    "running": "#4DA3FF",
-    "done": "#38D399",
-    "failed": "#FF6464",
-    "repair": "#F5AE3B",
-    "edge_idle": "#384A63",
+THEMES = {
+    "dark": {
+        "palette": {
+            "bg": "#0B1018",
+            "grid_dot": "#223045",
+            "card_bg": "#151E2C",
+            "card_dark": "#101722",
+            "card_border": "#2C3B52",
+            "band_tint": "#2C3B52",
+            "zone_bg": "#9E86FF",
+            "tgt_bg": "#38D399",
+            "fg": "#F0F5FA",
+            "muted": "#8A9BB5",
+            "source": "#4CC9C0",
+            "source_dim": "#2B6A6E",
+            "accent": "#9E86FF",
+            "running": "#4DA3FF",
+            "done": "#38D399",
+            "failed": "#FF6464",
+            "repair": "#F5AE3B",
+            "edge_idle": "#384A63",
+        },
+        "is_light": False,
+        "floor_base": "#0B1018",
+        "floor_emit": 0.0,
+        "card_emit": 0.0,
+        "dot_strength": 0.75,
+        "zone_bg_alpha": 0.10,
+        "tgt_bg_alpha": 0.08,
+        "band_alpha": 0.14,
+        "scan_alpha": 0.22,
+        "lights": [
+            ("KeyLight", (13.0, -4.0, 21.0), (10, -4, 0), 1100, 46, 22, "#DCE8FF"),
+            ("RimLightViolet", (13.0, 9.0, 14.0), (-26, 0, 0), 580, 46, 12, "#9E86FF"),
+            ("FillLightCool", (24.0, -7.0, 15.0), (20, 6, 0), 520, 28, 14, "#4CC9C0"),
+        ],
+    },
+    "light": {
+        "palette": {
+            "bg": "#EFF3F9",
+            "grid_dot": "#BCC8DA",
+            "card_bg": "#FFFFFF",
+            "card_dark": "#E6ECF5",
+            "card_border": "#B8C5D8",
+            "band_tint": "#E1E8F3",
+            "zone_bg": "#E7E1FC",
+            "tgt_bg": "#DEF7EC",
+            "fg": "#0F172A",
+            "muted": "#475569",
+            "source": "#0B857F",
+            "source_dim": "#5E9B97",
+            "accent": "#5B3CE6",
+            "running": "#1D66D8",
+            "done": "#0F8A5F",
+            "failed": "#D63333",
+            "repair": "#C97604",
+            "edge_idle": "#A9B8CD",
+        },
+        "is_light": True,
+        "floor_base": "#EFF3F9",
+        "floor_emit": 1.0,
+        "card_emit": 0.96,
+        "dot_strength": 1.0,
+        "zone_bg_alpha": 0.65,
+        "tgt_bg_alpha": 0.62,
+        "band_alpha": 0.85,
+        "scan_alpha": 0.24,
+        "lights": [
+            ("KeyLight", (13.0, -3.5, 22.0), (9, -4, 0), 380, 46, 22, "#FFFFFF"),
+            ("RimLightViolet", (13.0, 9.0, 16.0), (-22, 0, 0), 120, 46, 14, "#EDE9FE"),
+            ("FillLightCool", (24.0, -7.0, 16.0), (18, 6, 0), 140, 28, 14, "#F0F7FF"),
+        ],
+    },
 }
+
+ACTIVE_THEME = THEMES["dark"]
+PALETTE = ACTIVE_THEME["palette"]
+
+
+def resolve_emit_strength(strength):
+    if not ACTIVE_THEME["is_light"]:
+        return strength
+    if strength >= 3.0:
+        return 1.06
+    return 1.0
+
+
+def parse_cli_args():
+    argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
+    parser = argparse.ArgumentParser(description="Build AAMF Blender demo animation scene")
+    parser.add_argument("--theme", choices=sorted(THEMES.keys()), default="dark")
+    parser.add_argument("--out", default=None)
+    return parser.parse_args(argv)
 
 STAGES = [
     ("01", "INDEX", "Index Source Code", "Extract symbols & call dependencies", 45, 195, "source"),
@@ -147,17 +224,29 @@ def make_emissive_mat(name, hex_code, strength=1.0, alpha=1.0, blended=False):
     emit = nt.nodes.new("ShaderNodeEmission")
     emit.name = "Emit"
     emit.inputs["Color"].default_value = hex_rgba(hex_code, 1.0)
-    emit.inputs["Strength"].default_value = strength
+    emit.inputs["Strength"].default_value = resolve_emit_strength(strength)
     nt.links.new(trans.outputs["BSDF"], mix.inputs[1])
     nt.links.new(emit.outputs["Emission"], mix.inputs[2])
     nt.links.new(mix.outputs["Shader"], out.inputs["Surface"])
     return mat
 
 
-def make_card_mat(name, hex_code, roughness=0.70, metallic=0.05, emit_hex=None, emit_strength=0.0, alpha=1.0):
+def make_card_mat(name, hex_code, roughness=0.70, metallic=0.05, emit_hex=None, emit_strength=0.0, alpha=1.0, is_floor=False):
     mat = bpy.data.materials.new(name)
     if alpha < 0.999:
         mat.surface_render_method = "BLENDED"
+    is_light = ACTIVE_THEME["is_light"]
+    eff_emit = emit_strength
+    eff_rough = roughness
+    eff_metal = metallic
+    eff_spec = 0.18
+    eff_base = hex_code
+    if is_light and emit_strength == 0.0:
+        eff_emit = ACTIVE_THEME["floor_emit"] if is_floor else ACTIVE_THEME["card_emit"]
+        eff_base = ACTIVE_THEME["floor_base"] if is_floor else hex_code
+        eff_rough = 0.96 if is_floor else 0.86
+        eff_metal = 0.0
+        eff_spec = 0.0 if is_floor else 0.08
     nt = mat.node_tree
     nt.nodes.clear()
     out = nt.nodes.new("ShaderNodeOutputMaterial")
@@ -167,12 +256,12 @@ def make_card_mat(name, hex_code, roughness=0.70, metallic=0.05, emit_hex=None, 
     trans = nt.nodes.new("ShaderNodeBsdfTransparent")
     bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
     bsdf.name = "BSDF"
-    bsdf.inputs["Base Color"].default_value = hex_rgba(hex_code, 1.0)
-    bsdf.inputs["Roughness"].default_value = roughness
-    bsdf.inputs["Metallic"].default_value = metallic
-    bsdf.inputs["Specular IOR Level"].default_value = 0.18
+    bsdf.inputs["Base Color"].default_value = hex_rgba(eff_base, 1.0)
+    bsdf.inputs["Roughness"].default_value = eff_rough
+    bsdf.inputs["Metallic"].default_value = eff_metal
+    bsdf.inputs["Specular IOR Level"].default_value = eff_spec
     bsdf.inputs["Emission Color"].default_value = hex_rgba(emit_hex or hex_code, 1.0)
-    bsdf.inputs["Emission Strength"].default_value = emit_strength
+    bsdf.inputs["Emission Strength"].default_value = eff_emit
     nt.links.new(trans.outputs["BSDF"], mix.inputs[1])
     nt.links.new(bsdf.outputs["BSDF"], mix.inputs[2])
     nt.links.new(mix.outputs["Shader"], out.inputs["Surface"])
@@ -193,14 +282,14 @@ def key_emit_color(mat, frame, hex_code, strength=None):
         node.inputs["Color"].default_value = hex_rgba(hex_code, 1.0)
         node.inputs["Color"].keyframe_insert("default_value", frame=frame)
         if strength is not None:
-            node.inputs["Strength"].default_value = strength
+            node.inputs["Strength"].default_value = resolve_emit_strength(strength)
             node.inputs["Strength"].keyframe_insert("default_value", frame=frame)
     else:
         bsdf = mat.node_tree.nodes["BSDF"]
         bsdf.inputs["Emission Color"].default_value = hex_rgba(hex_code, 1.0)
         bsdf.inputs["Emission Color"].keyframe_insert("default_value", frame=frame)
         if strength is not None:
-            bsdf.inputs["Emission Strength"].default_value = strength
+            bsdf.inputs["Emission Strength"].default_value = resolve_emit_strength(strength)
             bsdf.inputs["Emission Strength"].keyframe_insert("default_value", frame=frame)
 
 
@@ -344,6 +433,8 @@ def create_text(name, body, size, font, col, mat, location=(0, 0, 0), align_x="C
     td.extrude = extrude
     if font:
         td.font = font
+        if ACTIVE_THEME["is_light"] and "Menlo" in font.name:
+            td.offset = 0.0022
     obj = bpy.data.objects.new(name, td)
     obj.location = location
     obj.data.materials.append(mat)
@@ -513,7 +604,10 @@ def animate_pulse_along_cubic(name, p0, p1, p2, p3, f_start, f_end, radius, hex_
     return obj
 
 
-def build_scene():
+def build_scene(theme_name="dark", out_blend=None):
+    global ACTIVE_THEME, PALETTE
+    ACTIVE_THEME = THEMES[theme_name]
+    PALETTE = ACTIVE_THEME["palette"]
     clear_scene()
     scene = bpy.context.scene
     scene.frame_start = FRAME_START
@@ -566,12 +660,14 @@ def build_scene():
         obj.rotation_euler = Euler(tuple(math.radians(a) for a in rot_deg), "XYZ")
         return link_obj(obj, col_lights)
 
-    add_area_light("KeyLight", (13.0, -4.0, 21.0), (10, -4, 0), 1100, 46, 22, "#DCE8FF")
-    add_area_light("RimLightViolet", (13.0, 9.0, 14.0), (-26, 0, 0), 580, 46, 12, "#9E86FF")
-    add_area_light("FillLightCool", (24.0, -7.0, 15.0), (20, 6, 0), 520, 28, 14, "#4CC9C0")
+    for lname, lloc, lrot, lenergy, lsx, lsy, lhex in ACTIVE_THEME["lights"]:
+        add_area_light(lname, lloc, lrot, lenergy, lsx, lsy, lhex)
 
     # Floor Backdrop + Precision Dot Grid
-    floor_mat = make_card_mat("FloorMat", PALETTE["bg"], roughness=0.88, metallic=0.05)
+    if ACTIVE_THEME["is_light"]:
+        floor_mat = make_emissive_mat("FloorMat", PALETTE["bg"], strength=1.0)
+    else:
+        floor_mat = make_card_mat("FloorMat", PALETTE["bg"], roughness=0.88, metallic=0.05, is_floor=True)
     bm = bmesh.new()
     bmesh.ops.create_grid(bm, x_segments=1, y_segments=1, size=56.0)
     fmesh = bpy.data.meshes.new("BackdropFloor_Mesh")
@@ -582,7 +678,7 @@ def build_scene():
     floor.data.materials.append(floor_mat)
     link_obj(floor, col_stage)
 
-    dot_mat = make_emissive_mat("GridDotMat", PALETTE["grid_dot"], strength=0.75)
+    dot_mat = make_emissive_mat("GridDotMat", PALETTE["grid_dot"], strength=ACTIVE_THEME["dot_strength"])
     bm = bmesh.new()
     for gx in range(-10, 44):
         for gy in range(-8, 9):
@@ -866,8 +962,8 @@ def build_scene():
     beam_root.location = (-1.15, 0.0, 0.0)
     beam_root.keyframe_insert("location", frame=112)
     key_mat_alpha(beam_mat, 50, 0.0)
-    key_mat_alpha(beam_mat, 58, 0.22)
-    key_mat_alpha(beam_mat, 104, 0.22)
+    key_mat_alpha(beam_mat, 58, ACTIVE_THEME["scan_alpha"])
+    key_mat_alpha(beam_mat, 104, ACTIVE_THEME["scan_alpha"])
     key_mat_alpha(beam_mat, 114, 0.0)
     key_mat_alpha(beam_edge_mat, 50, 0.0)
     key_mat_alpha(beam_edge_mat, 56, 0.95)
@@ -991,24 +1087,29 @@ def build_scene():
         ("app",    (11.75, 0.0), 1.80, 1.65, 220),
     ]
     for zname, (zx, zy), zw, zh, f_in in blueprint_zones:
-        z_bg_mat = make_emissive_mat(f"ZoneBg_{zname}", PALETTE["accent"], strength=0.45, alpha=0.0)
+        z_bg_mat = make_emissive_mat(f"ZoneBg_{zname}", PALETTE["zone_bg"], strength=0.45, alpha=0.0)
         z_rim_mat = make_emissive_mat(f"ZoneRim_{zname}", PALETTE["accent"], strength=1.35, alpha=0.0)
-        z_lbl_mat = make_emissive_mat(f"ZoneLbl_{zname}", PALETTE["accent"], strength=1.2, alpha=0.0)
+        z_lbl_mat = make_emissive_mat(f"ZoneLbl_{zname}", PALETTE["accent"], strength=1.2, alpha=1.0)
 
         z_bg = create_rounded_slab(f"ZoneBg_{zname}", zw, zh, 0.16, 0.02, col_s2, z_bg_mat, (zx, zy, -0.05), bevel_w=0.0)
         z_rim = create_rounded_frame(f"ZoneRim_{zname}", zw, zh, 0.16, 0.015, col_s2, z_rim_mat, (zx, zy, -0.02))
-        z_lbl = create_text(f"ZoneLbl_{zname}", zname.upper(), 0.145, font_bold, col_s2, z_lbl_mat, (zx, zy + zh * 0.5 - 0.20, 0.02))
+        z_lbl = create_text(f"ZoneLbl_{zname}", zname.upper(), 0.145, font_bold, col_s2, z_lbl_mat, (zx, zy + zh * 0.5 - 0.20, 0.06))
 
         key_mat_alpha(z_bg_mat, f_in, 0.0)
-        key_mat_alpha(z_bg_mat, f_in + 16, 0.10)
-        key_mat_alpha(z_bg_mat, 348, 0.10)
+        key_mat_alpha(z_bg_mat, f_in + 16, ACTIVE_THEME["zone_bg_alpha"])
+        key_mat_alpha(z_bg_mat, 348, ACTIVE_THEME["zone_bg_alpha"])
         key_mat_alpha(z_bg_mat, 370, 0.0)
 
-        for m in (z_rim_mat, z_lbl_mat):
-            key_mat_alpha(m, f_in, 0.0)
-            key_mat_alpha(m, f_in + 16, 0.92)
-            key_mat_alpha(m, 348, 0.92)
-            key_mat_alpha(m, 370, 0.0)
+        key_mat_alpha(z_rim_mat, f_in, 0.0)
+        key_mat_alpha(z_rim_mat, f_in + 16, 0.92)
+        key_mat_alpha(z_rim_mat, 348, 0.92)
+        key_mat_alpha(z_rim_mat, 370, 0.0)
+
+        key_pop_scale(z_lbl, f_in, f_in + 14, overshoot=1.06)
+        z_lbl.scale = (1.0, 1.0, 1.0)
+        z_lbl.keyframe_insert("scale", frame=350)
+        z_lbl.scale = (0.001, 0.001, 0.001)
+        z_lbl.keyframe_insert("scale", frame=368)
         for o in (z_bg, z_rim, z_lbl):
             key_visibility(o, f_in, 372)
 
@@ -1072,13 +1173,13 @@ def build_scene():
     key_visibility(dag_header, 380, None)
 
     for li, lx in enumerate(dag_layers_x):
-        l_bg_mat = make_emissive_mat(f"LayerBand_{li}", PALETTE["card_border"], strength=0.5, alpha=0.0)
+        l_bg_mat = make_emissive_mat(f"LayerBand_{li}", PALETTE["band_tint"], strength=0.5, alpha=0.0)
         l_lbl_mat = make_emissive_mat(f"LayerLbl_{li}", PALETTE["muted"], strength=1.0, alpha=0.0)
         band = create_rounded_slab(f"LayerBand_{li}", 1.88, 3.25, 0.14, 0.015, col_dag, l_bg_mat, (lx, 0.0, -0.06), bevel_w=0.0)
         llbl = create_text(f"LayerLbl_{li}", f"L{li + 1}", 0.14, font_mono, col_dag, l_lbl_mat, (lx, -1.78, 0.02))
         f_in = 382 + li * 6
         key_mat_alpha(l_bg_mat, f_in, 0.0)
-        key_mat_alpha(l_bg_mat, f_in + 16, 0.14)
+        key_mat_alpha(l_bg_mat, f_in + 16, ACTIVE_THEME["band_alpha"])
         key_mat_alpha(l_lbl_mat, f_in, 0.0)
         key_mat_alpha(l_lbl_mat, f_in + 16, 0.85)
         key_visibility(band, f_in, None)
@@ -1338,7 +1439,7 @@ def build_scene():
     tgt_root.location = (tgt_x, tgt_y, 0.04)
     link_obj(tgt_root, col_oracle)
 
-    tgt_bg_mat = make_emissive_mat("TgtBoxBg", PALETTE["done"], strength=0.35, alpha=0.08, blended=True)
+    tgt_bg_mat = make_emissive_mat("TgtBoxBg", PALETTE["tgt_bg"], strength=0.35, alpha=ACTIVE_THEME["tgt_bg_alpha"], blended=True)
     tgt_rim_mat = make_emissive_mat("TgtBoxRim", PALETTE["done"], strength=1.55)
     tgt_box_bg = create_rounded_slab("TgtBoxBg", 3.00, 3.22, 0.18, 0.025, col_oracle, tgt_bg_mat, (0, 0, -0.04), bevel_w=0.0)
     tgt_box_bg.parent = tgt_root
@@ -1593,10 +1694,13 @@ def build_scene():
     smooth_all_keyframes("BEZIER")
 
     # Save .blend file
-    out_blend = os.path.join(os.path.dirname(os.path.abspath(__file__)), "aamf_demo.blend")
+    if out_blend is None:
+        suffix = "" if theme_name == "dark" else f"_{theme_name}"
+        out_blend = os.path.join(os.path.dirname(os.path.abspath(__file__)), f"aamf_demo{suffix}.blend")
     bpy.ops.wm.save_as_mainfile(filepath=out_blend)
-    print(f"Saved Blender project: {out_blend}")
+    print(f"Saved Blender project ({theme_name}): {out_blend}")
 
 
 if __name__ == "__main__":
-    build_scene()
+    args = parse_cli_args()
+    build_scene(theme_name=args.theme, out_blend=args.out)
