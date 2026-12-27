@@ -41,20 +41,20 @@ html, body, #app { margin: 0; height: 100%; background: #0d1117; color: #e6edf3;
 .timeline-toolbar { display: flex; justify-content: space-between; align-items: center; padding: 8px 12px; border-bottom: 1px solid #21262d; font-size: 12px; color: #8b949e; }
 .timeline-scroll { flex: 1; overflow: auto; background: #0d1117; }
 .timeline-grid { display: flex; flex-direction: column; min-width: 100%; }
-.timeline-header { position: sticky; top: 0; z-index: 3; display: flex; background: #0d1117; border-bottom: 1px solid #21262d; }
+.timeline-header { position: sticky; top: 0; z-index: 3; display: flex; height: 28px; background: #0d1117; border-bottom: 1px solid #21262d; }
 .timeline-corner { position: sticky; left: 0; z-index: 4; flex-shrink: 0; display: flex; align-items: center; padding: 0 10px; font-size: 11px; color: #8b949e; text-transform: uppercase; letter-spacing: 0.04em; background: #161b22; border-right: 1px solid #30363d; }
 .timeline-axis { position: relative; flex-shrink: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: #8b949e; }
 .timeline-tick { position: absolute; top: 7px; padding-left: 4px; white-space: nowrap; }
 .timeline-tick.last { transform: translateX(-100%); padding-left: 0; padding-right: 4px; }
 .timeline-body { display: flex; }
 .timeline-labels { position: sticky; left: 0; z-index: 2; flex-shrink: 0; background: #0d1117; border-right: 1px solid #30363d; }
-.timeline-label { display: flex; align-items: center; padding: 0 10px; font-size: 12px; color: #c9d1d9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; background: #0d1117; }
+.timeline-label { display: flex; align-items: center; height: 28px; padding: 0 10px; font-size: 12px; color: #c9d1d9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; background: #0d1117; }
 .timeline-label.alt { background: #121821; }
 .timeline-tracks { position: relative; flex-shrink: 0; background: #0d1117; }
 .timeline-gridline { position: absolute; top: 0; bottom: 0; width: 1px; background: #21262d; pointer-events: none; }
-.timeline-row { position: relative; background: #0d1117; }
+.timeline-row { position: relative; height: 28px; background: #0d1117; }
 .timeline-row.alt { background: #121821; }
-.timeline-bar { position: absolute; top: 5px; height: 18px; padding: 0; border: 0; border-radius: 3px; cursor: pointer; }
+.timeline-bar { position: absolute; top: 5px; bottom: 5px; padding: 0; border: 0; border-radius: 3px; cursor: pointer; }
 .timeline-bar:hover { outline: 1px solid #c9d1d9; z-index: 1; }
 .timeline-bar.selected { outline: 2px solid #ffffff; z-index: 2; }
 .ledger-pane { display: flex; flex-direction: column; height: 100%; overflow: auto; padding: 12px; gap: 10px; }

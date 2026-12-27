@@ -1,5 +1,5 @@
 import type { AttemptRecord } from '../../state/store.ts';
-import { attemptDurationMs, formatAttemptLane } from './format.ts';
+import { attemptDurationMs, formatAttemptTarget } from './format.ts';
 
 export const MIN_ZOOM = 0.5;
 export const MAX_ZOOM = 12;
@@ -43,7 +43,7 @@ export function buildTimelineModel(attempts: readonly AttemptRecord[]): Timeline
   let minT = Number.POSITIVE_INFINITY;
   let maxT = Number.NEGATIVE_INFINITY;
   for (const attempt of attempts) {
-    const lane = formatAttemptLane(attempt);
+    const lane = formatAttemptTarget(attempt, attempt.kind);
     const bucket = byLane.get(lane);
     if (bucket) bucket.push(attempt);
     else {
@@ -51,7 +51,7 @@ export function buildTimelineModel(attempts: readonly AttemptRecord[]): Timeline
       byLane.set(lane, [attempt]);
     }
     if (attempt.startedAt < minT) minT = attempt.startedAt;
-    const end = attempt.startedAt + attemptDurationMs(attempt);
+    const end = attempt.startedAt + (attemptDurationMs(attempt) ?? 0);
     if (end > maxT) maxT = end;
   }
   const clampedMaxT = Math.max(maxT, minT + 1000);
@@ -77,17 +77,16 @@ export function buildTimelineTicks(chartWidth: number, span: number): readonly T
 export interface AttemptBarMetrics {
   readonly left: number;
   readonly width: number;
-  readonly durationMs: number;
+  readonly durationMs: number | null;
 }
 
 export function attemptBarMetrics(
   attempt: Pick<AttemptRecord, 'startedAt' | 'endedAt' | 'durationMs'>,
-  minT: number,
-  span: number,
+  model: Pick<TimelineModel, 'minT' | 'span'>,
   chartWidth: number,
 ): AttemptBarMetrics {
   const durationMs = attemptDurationMs(attempt);
-  const left = ((attempt.startedAt - minT) / span) * chartWidth;
-  const rawWidth = (durationMs / span) * chartWidth;
+  const left = ((attempt.startedAt - model.minT) / model.span) * chartWidth;
+  const rawWidth = ((durationMs ?? 0) / model.span) * chartWidth;
   return { left, width: Math.max(MIN_BAR_WIDTH, rawWidth), durationMs };
 }

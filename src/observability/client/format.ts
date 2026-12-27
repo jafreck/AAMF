@@ -17,27 +17,22 @@ export function formatAttemptKind(kind: string): string {
   return kindLabels[kind] ?? kind;
 }
 
-export function formatAttemptTarget(attempt: Pick<AttemptRecord, 'unitId' | 'taskId'>): string {
+export function formatAttemptTarget(
+  attempt: Pick<AttemptRecord, 'unitId' | 'taskId'>,
+  fallback = 'workspace',
+): string {
   if (attempt.taskId && attempt.unitId) return `${attempt.unitId}/${attempt.taskId}`;
-  if (attempt.taskId) return attempt.taskId;
-  if (attempt.unitId) return attempt.unitId;
-  return 'workspace';
+  return attempt.taskId ?? attempt.unitId ?? fallback;
 }
 
 export function formatAttemptLabel(attempt: Pick<AttemptRecord, 'kind' | 'unitId' | 'taskId'>): string {
   return `${formatAttemptTarget(attempt)} · ${formatAttemptKind(attempt.kind)}`;
 }
 
-export function formatAttemptLane(attempt: Pick<AttemptRecord, 'kind' | 'unitId' | 'taskId'>): string {
-  if (attempt.taskId && attempt.unitId) return `${attempt.unitId}/${attempt.taskId}`;
-  if (attempt.taskId) return attempt.taskId;
-  if (attempt.unitId) return attempt.unitId;
-  return attempt.kind;
-}
-
-export function attemptDurationMs(attempt: Pick<AttemptRecord, 'startedAt' | 'endedAt' | 'durationMs'>): number {
+export function attemptDurationMs(attempt: Pick<AttemptRecord, 'startedAt' | 'endedAt' | 'durationMs'>): number | null {
   if (attempt.endedAt !== null) return Math.max(0, attempt.endedAt - attempt.startedAt);
-  return Math.max(0, attempt.durationMs ?? 0);
+  if (attempt.durationMs !== null) return Math.max(0, attempt.durationMs);
+  return null;
 }
 
 export function formatDuration(durationMs: number | null): string {

@@ -17,7 +17,6 @@ export interface TimelineViewProps {
 
 const ROW_HEIGHT = 28;
 const LABEL_WIDTH = 210;
-const HEADER_HEIGHT = 28;
 const CHART_RIGHT_PAD = 24;
 
 const kindColors: Record<string, string> = {
@@ -69,7 +68,7 @@ export function TimelineView({ attempts, selectedAttemptId, onSelectAttempt }: T
       el.scrollLeft = pendingScrollRef.current;
       pendingScrollRef.current = null;
     }
-  }, [zoom]);
+  }, [trackWidth]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -109,7 +108,7 @@ export function TimelineView({ attempts, selectedAttemptId, onSelectAttempt }: T
       </div>
       <div className="timeline-scroll" ref={scrollRef}>
         <div className="timeline-grid" style={{ width: LABEL_WIDTH + trackWidth }}>
-          <div className="timeline-header" style={{ height: HEADER_HEIGHT }}>
+          <div className="timeline-header">
             <div className="timeline-corner" style={{ width: LABEL_WIDTH }}>Lane</div>
             <div className="timeline-axis" style={{ width: trackWidth }}>
               {ticks.map((tick, index) => (
@@ -129,7 +128,6 @@ export function TimelineView({ attempts, selectedAttemptId, onSelectAttempt }: T
                 <div
                   key={lane}
                   className={rowIndex % 2 === 1 ? 'timeline-label alt' : 'timeline-label'}
-                  style={{ height: ROW_HEIGHT }}
                   title={lane}
                 >
                   {lane}
@@ -144,14 +142,15 @@ export function TimelineView({ attempts, selectedAttemptId, onSelectAttempt }: T
                 <div
                   key={lane}
                   className={rowIndex % 2 === 1 ? 'timeline-row alt' : 'timeline-row'}
-                  style={{ height: ROW_HEIGHT }}
                 >
                   {(model.byLane.get(lane) ?? []).map(attempt => {
-                    const { left, width, durationMs } = attemptBarMetrics(attempt, model.minT, model.span, chartWidth);
+                    const { left, width, durationMs } = attemptBarMetrics(attempt, model, chartWidth);
                     const bg = attempt.status === 'failed' ? '#f85149' : (kindColors[attempt.kind] ?? '#58a6ff');
                     const label = formatAttemptLabel(attempt);
-                    const durationText = formatDuration(attempt.durationMs ?? durationMs);
-                    const tooltip = `${label} (${durationText}, ${attempt.status})`;
+                    const elapsed = attempt.durationMs ?? durationMs;
+                    const tooltip = elapsed !== null
+                      ? `${label} (${formatDuration(elapsed)}, ${attempt.status})`
+                      : `${label} (${attempt.status})`;
                     return (
                       <button
                         key={attempt.id}
