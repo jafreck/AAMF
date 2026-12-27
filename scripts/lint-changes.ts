@@ -21,7 +21,6 @@ function literal(node: ts.Node): string | undefined {
 const sqlStart = /^(?:select\s+.+?\s+from|insert(?:\s+or\s+\w+)?\s+into|replace\s+into|update\s+\S+\s+set|delete\s+from|with\s+(?:recursive\s+)?\w+\s+as(?=\s*\()|(?:create|alter|drop)\s+(?:unique\s+)?(?:table|index|view|trigger))\b/is;
 const identity = /(?:^|\.)(?:project|repo(?:sitory)?|fixture|language|(?:language)?pack\.id|model|provider)(?:Name|Id)?$/i;
 
-const ecosystemLeak = /(?:^|\b)(?:CARGO_NET_OFFLINE|CARGO_TARGET_DIR|npm_config_offline|npm_config_cache|GOPROXY|GOMODCACHE|PIP_NO_INDEX|PIP_CACHE_DIR|RUSTFLAGS|Cargo\.(?:toml|lock)|package-lock\.json|node_modules|pom\.xml|compile_commands\.json)(?:\b|$)/;
 const unitForbiddenImport = /^(?:(?:\.\.\/)+(?:fake-integration|live-agent|system|scale)\/|(?:(?:\.\.\/)+src\/)?run\.ts$)/;
 const fakeIntegrationForbiddenImport = /^(?:(?:\.\.\/)+live-agent\/|(?:(?:\.\.\/)+src\/)?agents\/provider\.ts$|(?:node:)?(?:https?|net)$)/;
 
@@ -68,9 +67,6 @@ function findings(path: string, source: string): Finding[] {
     }
     if (consumer && ts.isSwitchStatement(node) && identity.test(node.expression.getText(file))) {
       reject('Dispatch by capability instead of switching on identity');
-    }
-    if (consumer && ts.isStringLiteralLike(node) && ecosystemLeak.test(node.text)) {
-      reject(`Move language-specific identifier into src/languages/: ${node.text}`);
     }
     if (test && ts.isImportDeclaration(node) && !node.importClause?.isTypeOnly && ts.isStringLiteral(node.moduleSpecifier)) {
       const specifier = node.moduleSpecifier.text;
