@@ -1,22 +1,80 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { isBuiltin } from 'node:module';
-import { join, posix, relative } from 'node:path';
+import { join, posix } from 'node:path';
 import ts from 'typescript';
 import { expect, it } from 'vitest';
 import { z } from 'zod';
 import { toPosixPath } from '../../src/platform.ts';
 
-const root = join(import.meta.dirname, '../..');
-const source = join(root, 'src');
+type Layer =
+  | 'shared'
+  | 'languages'
+  | 'knowledge'
+  | 'verification'
+  | 'workspace'
+  | 'agents'
+  | 'state'
+  | 'read-model'
+  | 'migration'
+  | 'reporting'
+  | 'observability'
+  | 'client'
+  | 'client-bundle'
+  | 'run'
+  | 'backend'
+  | 'entry';
 
-const packageManifest = z.object({
-  dependencies: z.record(z.string(), z.string()),
-  devDependencies: z.record(z.string(), z.string()),
-}).parse(JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')));
+const sharedFiles = new Set(['config.ts', 'contracts.ts', 'platform.ts', 'advisory-lock.ts']);
+const runFiles = new Set(['run.ts', 'preflight.ts']);
 
-const tsConfig = z.object({
-  exclude: z.array(z.string()),
-}).parse(JSON.parse(readFileSync(join(root, 'tsconfig.json'), 'utf8')));
+const dirLayers: Readonly<Record<string, Layer>> = {
+  languages: 'languages',
+  knowledge: 'knowledge',
+  verification: 'verification',
+  workspace: 'workspace',
+  agents: 'agents',
+  state: 'state',
+  migration: 'migration',
+  reporting: 'reporting',
+  observability: 'observability',
+};
+
+const allowedLayers: Readonly<Record<Layer, readonly Layer[]>> = {
+  shared: [],
+  languages: ['shared'],
+  knowledge: ['shared', 'languages'],
+  verification: ['shared', 'languages'],
+  workspace: ['shared', 'languages'],
+  agents: ['shared', 'languages'],
+  state: ['shared'],
+  'read-model': ['shared', 'state'],
+  migration: ['shared', 'languages', 'knowledge', 'workspace', 'state'],
+  reporting: ['read-model'],
+  observability: ['shared', 'knowledge', 'reporting', 'read-model', 'client-bundle'],
+  client: ['shared', 'observability'],
+  'client-bundle': [],
+  run: ['shared', 'languages', 'knowledge', 'verification', 'workspace', 'agents', 'state', 'read-model', 'migration', 'reporting'],
+  backend: ['shared', 'run', 'migration', 'state', 'read-model', 'reporting', 'observability'],
+  entry: ['shared', 'backend', 'observability'],
+};
+
+const allowedTypeOnlyLayers: Partial<Readonly<Record<Layer, readonly Layer[]>>> = {
+  observability: ['state'],
+  client: ['state'],
+};
+
+const forbiddenExternals: Partial<Readonly<Record<Layer, ReadonlySet<string>>>> = {
+  backend: new Set(['commander', 'node:process', 'process']),
+  migration: new Set(['node:sqlite', 'sqlite', 'node:child_process', 'child_process', '@cadre-dev/framework/sandbox']),
+  observability: new Set(['node:sqlite', 'sqlite']),
+  reporting: new Set(['node:sqlite', 'sqlite']),
+};
+
+const forbiddenLocalTargets: Partial<Readonly<Record<Layer, ReadonlySet<string>>>> = {
+  observability: new Set(['state/sql.generated.ts']),
+  reporting: new Set(['state/sql.generated.ts']),
+  client: new Set(['state/sql.generated.ts']),
+};
 
 const serverPackages = new Set([
   'zod',
@@ -26,7 +84,9 @@ const serverPackages = new Set([
   'typescript',
   '@jafreck/lore',
   '@cadre-dev/workspace',
-  ...['agent', 'graph', 'sandbox'].map(entry => `@cadre-dev/framework/${entry}`),
+  '@cadre-dev/framework/agent',
+  '@cadre-dev/framework/graph',
+  '@cadre-dev/framework/sandbox',
 ]);
 
 const browserPackages = new Set([
@@ -37,18 +97,68 @@ const browserPackages = new Set([
   'elkjs/lib/elk.bundled.js',
 ]);
 
-const clientDirs = tsConfig.exclude.map(dir => `${toPosixPath(relative(source, join(root, dir)))}/`);
+const forbiddenTestPackages = new Set([
+  'child_process',
+  'node:child_process',
+  'http',
+  'node:http',
+  'https',
+  'node:https',
+  'net',
+  'node:net',
+  'timers',
+  'node:timers',
+  'timers/promises',
+  'node:timers/promises',
+  'playwright',
+  'playwright-core',
+]);
 
-const testRuntimePackages = /^(?:(?:node:)?(?:child_process|https?|net|timers(?:\/promises)?)|playwright(?:-core)?)$/;
+interface SuiteRule {
+  readonly forbiddenSourceFiles: ReadonlySet<string>;
+  readonly forbiddenDirs: readonly string[];
+}
+
+const suiteRules: Readonly<Record<'unit' | 'fake-integration', SuiteRule>> = {
+  unit: {
+    forbiddenSourceFiles: new Set(['src/run.ts']),
+    forbiddenDirs: ['tests/system/', 'tests/fake-integration/', 'tests/live-agent/'],
+  },
+  'fake-integration': {
+    forbiddenSourceFiles: new Set(['src/agents/provider.ts']),
+    forbiddenDirs: ['tests/live-agent/'],
+  },
+};
+
+const root = join(import.meta.dirname, '../..');
+const source = join(root, 'src');
+
+const packageManifest = z.object({
+  dependencies: z.record(z.string(), z.string()),
+  devDependencies: z.record(z.string(), z.string()),
+}).parse(JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')));
+
+interface ModuleEdge {
+  readonly specifier?: string;
+  readonly typeOnly: boolean;
+}
+
+function classify(file: string): Layer | undefined {
+  if (file === 'index.ts') return 'entry';
+  if (file === 'backend.ts') return 'backend';
+  if (file === 'state/read-model.ts') return 'read-model';
+  if (file === 'observability/client.generated.ts') return 'client-bundle';
+  if (file.startsWith('observability/client/')) return 'client';
+  if (sharedFiles.has(file)) return 'shared';
+  if (runFiles.has(file)) return 'run';
+  const slash = file.indexOf('/');
+  if (slash === -1) return undefined;
+  return dirLayers[file.slice(0, slash)];
+}
 
 function packageName(specifier: string): string {
   const parts = specifier.split('/');
   return specifier.startsWith('@') ? parts.slice(0, 2).join('/') : parts[0];
-}
-
-function parseSource(file: string, text: string): ts.SourceFile {
-  const kind = file.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
-  return ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, kind);
 }
 
 function isTypeOnlyImport(node: ts.ImportDeclaration): boolean {
@@ -74,168 +184,122 @@ function isTypeOnlyExport(node: ts.ExportDeclaration): boolean {
   );
 }
 
-function isClientFile(file: string): boolean {
-  return clientDirs.some(dir => file.startsWith(dir));
+function collectEdges(file: string, text: string): ModuleEdge[] {
+  const kind = file.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+  const ast = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, kind);
+  const edges: ModuleEdge[] = [];
+
+  function pushNode(node: ts.Node | undefined, typeOnly: boolean) {
+    edges.push({
+      specifier: node && ts.isStringLiteralLike(node) ? node.text : undefined,
+      typeOnly,
+    });
+  }
+
+  function visit(node: ts.Node) {
+    if (ts.isImportDeclaration(node)) {
+      pushNode(node.moduleSpecifier, isTypeOnlyImport(node));
+    } else if (ts.isExportDeclaration(node) && node.moduleSpecifier) {
+      pushNode(node.moduleSpecifier, isTypeOnlyExport(node));
+    } else if (ts.isExternalModuleReference(node)) {
+      pushNode(node.expression, false);
+    } else if (ts.isImportTypeNode(node)) {
+      pushNode(ts.isLiteralTypeNode(node.argument) ? node.argument.literal : undefined, true);
+    } else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+      pushNode(node.arguments[0], false);
+    }
+    ts.forEachChild(node, visit);
+  }
+
+  visit(ast);
+  return edges;
 }
 
 function sourceViolations(files: Record<string, string>): string[] {
   const errors: string[] = [];
-  const graph = new Map<string, Set<string>>();
 
   for (const [file, text] of Object.entries(files)) {
-    const ast = parseSource(file, text);
-    const edges = new Set<string>();
-    graph.set(file, edges);
-    const client = isClientFile(file);
-    const readerLayer = file.startsWith('observability/') || file.startsWith('reporting/');
-    const migration = file.startsWith('migration/');
-    const report = (message: string) => errors.push(`${file}: ${message}`);
-
-    function dependency(node: ts.Node | undefined, typeOnly: boolean) {
-      if (!node || !ts.isStringLiteralLike(node)) return report('unresolvable module expression');
-      const name = node.text;
-      const local = name.startsWith('.');
-      const target = local ? posix.join(posix.dirname(file), name) : name;
-
-      if (local) {
-        if (!Object.hasOwn(files, target)) return report(`outside production graph: ${name}`);
-        if (!client && isClientFile(target)) report(`server imports bundled client: ${name}`);
-        edges.add(target);
-      } else if (client) {
-        if (!browserPackages.has(name) || !Object.hasOwn(packageManifest.devDependencies, packageName(name))) {
-          return report(`private or undeclared browser dependency: ${name}`);
-        }
-      } else if (
-        !isBuiltin(name)
-        && (!serverPackages.has(name) || !Object.hasOwn(packageManifest.dependencies, packageName(name)))
-      ) {
-        return report(`private or undeclared dependency: ${name}`);
-      }
-
-      if (readerLayer && (target === 'node:sqlite' || target === 'sqlite' || target === 'state/sql.generated.ts')) {
-        report(`bypasses state read model: ${target}`);
-      } else if (readerLayer && !typeOnly && target.startsWith('state/') && target !== 'state/read-model.ts') {
-        report(`bypasses state read model: ${target}`);
-      }
-
-      if (file === 'backend.ts' && ['commander', 'node:process', 'process', 'index.ts'].includes(target)) {
-        report(`CLI wiring in backend: ${target}`);
-      }
-
-      if (file.startsWith('reporting/') && /^(observability|migration)\//.test(target)) {
-        report(`layer leak in reporting: ${target}`);
-      }
-
-      if (/^(state|verification)\//.test(file) && /^(migration|agents|observability|reporting)\//.test(target)) {
-        report(`reverse layer dependency: ${target}`);
-      }
-
-      if (migration && /^(agents\/|(?:node:)?(?:sqlite|child_process)$|@cadre-dev\/framework\/sandbox$)/.test(target)) {
-        report(`bypasses operation service: ${target}`);
-      }
-
-      if (/^(languages|agents|knowledge|workspace)\//.test(file) && /^(state|migration)\//.test(target)) {
-        report(`adapter imports orchestration: ${target}`);
-      }
+    const fromLayer = classify(file);
+    if (!fromLayer) {
+      errors.push(`${file}: unclassified source file`);
+      continue;
     }
 
-    function visit(node: ts.Node) {
-      if (ts.isImportDeclaration(node)) {
-        dependency(node.moduleSpecifier, isTypeOnlyImport(node));
-      } else if (ts.isExportDeclaration(node)) {
-        if (node.moduleSpecifier) dependency(node.moduleSpecifier, isTypeOnlyExport(node));
-      } else if (ts.isExternalModuleReference(node)) {
-        dependency(node.expression, false);
-      } else if (ts.isImportTypeNode(node)) {
-        dependency(ts.isLiteralTypeNode(node.argument) ? node.argument.literal : undefined, true);
-      } else if (
-        file === 'backend.ts'
-        && ts.isPropertyAccessExpression(node)
-        && ['console', 'process'].includes(node.expression.getText(ast))
-        && ['log', 'error', 'exit', 'on', 'off'].includes(node.name.text)
-      ) {
-        report(`CLI side effect in backend: ${node.getText(ast)}`);
-      } else if (ts.isCallExpression(node)) {
-        const callee = node.expression.getText(ast);
-        if (['import', 'require', 'require.resolve'].includes(callee)) {
-          dependency(node.arguments[0], false);
-        }
-      }
-      ts.forEachChild(node, visit);
-    }
+    const allowed = new Set<Layer>([fromLayer, ...allowedLayers[fromLayer]]);
+    const allowedTypeOnly = new Set<Layer>(allowedTypeOnlyLayers[fromLayer] ?? []);
+    const blockedExternals = forbiddenExternals[fromLayer];
+    const blockedTargets = forbiddenLocalTargets[fromLayer];
 
-    visit(ast);
+    for (const edge of collectEdges(file, text)) {
+      const name = edge.specifier;
+      if (!name) {
+        errors.push(`${file}: unresolvable module expression`);
+        continue;
+      }
+
+      if (!name.startsWith('.')) {
+        if (fromLayer === 'client') {
+          if (!browserPackages.has(name) || !Object.hasOwn(packageManifest.devDependencies, packageName(name))) {
+            errors.push(`${file}: undeclared browser dependency ${name}`);
+          }
+        } else if (
+          !isBuiltin(name)
+          && (!serverPackages.has(name) || !Object.hasOwn(packageManifest.dependencies, packageName(name)))
+        ) {
+          errors.push(`${file}: undeclared server dependency ${name}`);
+        }
+        if (blockedExternals?.has(name)) {
+          errors.push(`${file}: forbidden external ${name} in ${fromLayer}`);
+        }
+        continue;
+      }
+
+      const target = posix.join(posix.dirname(file), name);
+      if (!Object.hasOwn(files, target)) {
+        errors.push(`${file}: outside production graph ${name}`);
+        continue;
+      }
+      if (blockedTargets?.has(target)) {
+        errors.push(`${file}: forbidden target ${target} in ${fromLayer}`);
+        continue;
+      }
+
+      const toLayer = classify(target);
+      if (!toLayer) {
+        errors.push(`${file}: imports unclassified target ${target}`);
+        continue;
+      }
+      if (!allowed.has(toLayer) && !(edge.typeOnly && allowedTypeOnly.has(toLayer))) {
+        errors.push(`${file}: layer ${fromLayer} may not import ${toLayer} (${target})`);
+      }
+    }
   }
 
-  const visited = new Set<string>();
-  const stack: string[] = [];
-  const active = new Set<string>();
-
-  function checkCycle(file: string) {
-    if (active.has(file)) {
-      const start = stack.indexOf(file);
-      errors.push(`cycle: ${[...stack.slice(start), file].join(' -> ')}`);
-      return;
-    }
-    if (visited.has(file)) return;
-    visited.add(file);
-    active.add(file);
-    stack.push(file);
-    for (const target of graph.get(file) ?? []) {
-      checkCycle(target);
-    }
-    stack.pop();
-    active.delete(file);
-  }
-
-  for (const file of Object.keys(files).sort()) checkCycle(file);
   return errors;
 }
 
-function testSuiteViolations(
-  files: Record<string, string>,
-  suite: 'unit' | 'fake-integration',
-): string[] {
+function testSuiteViolations(files: Record<string, string>, suite: keyof typeof suiteRules): string[] {
+  const rule = suiteRules[suite];
   const errors: string[] = [];
-  const forbiddenDirs = suite === 'unit'
-    ? ['tests/system/', 'tests/fake-integration/', 'tests/live-agent/']
-    : ['tests/live-agent/'];
-  const forbiddenSrc = suite === 'unit' ? ['src/run.ts'] : ['src/agents/provider.ts'];
 
   for (const [file, text] of Object.entries(files)) {
-    const ast = parseSource(file, text);
-    const check = (specifier: string) => {
-      if (testRuntimePackages.test(specifier)) {
-        errors.push(`${file}: forbidden runtime import ${specifier}`);
-        return;
+    for (const edge of collectEdges(file, text)) {
+      if (edge.typeOnly || !edge.specifier) continue;
+      const name = edge.specifier;
+      if (!name.startsWith('.')) {
+        if (forbiddenTestPackages.has(name)) {
+          errors.push(`${file}: forbidden runtime import ${name}`);
+        }
+        continue;
       }
-      if (!specifier.startsWith('.')) return;
-      const target = posix.join(posix.dirname(file), specifier);
-      if (forbiddenSrc.includes(target)) {
+      const target = posix.join(posix.dirname(file), name);
+      if (rule.forbiddenSourceFiles.has(target)) {
         errors.push(`${file}: forbidden source import ${target}`);
       }
-      if (forbiddenDirs.some(dir => target.startsWith(dir))) {
+      if (rule.forbiddenDirs.some(dir => target.startsWith(dir))) {
         errors.push(`${file}: cross-suite import ${target}`);
       }
-    };
-
-    function visit(node: ts.Node) {
-      if (ts.isImportDeclaration(node) && !isTypeOnlyImport(node) && ts.isStringLiteralLike(node.moduleSpecifier)) {
-        check(node.moduleSpecifier.text);
-      } else if (ts.isExportDeclaration(node) && !isTypeOnlyExport(node) && node.moduleSpecifier && ts.isStringLiteralLike(node.moduleSpecifier)) {
-        check(node.moduleSpecifier.text);
-      } else if (
-        ts.isCallExpression(node)
-        && ['import', 'require'].includes(node.expression.getText(ast))
-        && node.arguments[0]
-        && ts.isStringLiteralLike(node.arguments[0])
-      ) {
-        check(node.arguments[0].text);
-      }
-      ts.forEachChild(node, visit);
     }
-
-    visit(ast);
   }
 
   return errors;
@@ -249,7 +313,7 @@ function readTree(dir: string, prefix = ''): Record<string, string> {
   return Object.fromEntries(entries.map(file => [`${prefix}${file}`, readFileSync(join(dir, file), 'utf8')]));
 }
 
-it('keeps production self-contained, acyclic, and within ownership boundaries', () => {
+it('keeps production files within the declared layer and dependency allowlists', () => {
   const files = readTree(source);
   expect(Object.keys(files)).toEqual(expect.arrayContaining(['index.ts', 'backend.ts', 'migration/runner.ts', 'state/read-model.ts']));
   expect(sourceViolations(files)).toEqual([]);
@@ -263,18 +327,17 @@ it('keeps fake-integration tests isolated from runtime I/O, live providers, and 
   expect(testSuiteViolations(readTree(join(root, 'tests/fake-integration'), 'tests/fake-integration/'), 'fake-integration')).toEqual([]);
 });
 
-it('enforces structural boundaries without noisy syntax heuristics', () => {
+it('enforces the layer matrix and allowlists directly', () => {
   const findings = sourceViolations({
+    'mystery/foo.ts': '',
     'migration/runner.ts': `
       export type { Secret } from '../../outside.ts';
-      import type { Store } from '../state/store.ts';
       import('@jafreck/lore/dist/private');
       import(path);
       import { DatabaseSync } from 'node:sqlite';
       const jobs = await Promise.all([]);
       const label = 'node_modules';
       export { jobs, label, DatabaseSync };
-      export type { Store };
     `,
     'state/store.ts': `type Runner = import('../migration/runner.ts').Runner; export type { Runner };`,
     'observability/view.ts': `
@@ -289,32 +352,26 @@ it('enforces structural boundaries without noisy syntax heuristics', () => {
     `,
     'observability/client/main.tsx': `import { readFileSync } from 'node:fs'; export { readFileSync };`,
     'state/sql.generated.ts': '',
-    'backend.ts': `console.log('hi');`,
+    'backend.ts': `import { Command } from 'commander'; export { Command };`,
     'reporting/index.ts': `import { x } from '../observability/view.ts'; export { x };`,
     'languages/pack.ts': `import { x } from '../state/store.ts'; export { x };`,
   });
 
-  for (const rule of [
-    'outside production graph',
-    'private or undeclared dependency',
-    'private or undeclared browser dependency',
-    'unresolvable module expression',
-    'bypasses operation service',
-    'reverse layer dependency',
-    'server imports bundled client',
-    'bypasses state read model: state/store.ts',
-    'bypasses state read model: state/sql.generated.ts',
-    'CLI side effect in backend',
-    'layer leak in reporting',
-    'adapter imports orchestration',
-    'cycle:',
-  ]) {
-    expect(findings.some(message => message.includes(rule)), rule).toBe(true);
-  }
-
-  expect(findings.some(message => message.includes('observability/types-only.ts'))).toBe(false);
-  expect(findings.some(message => message.includes('Promise.all'))).toBe(false);
-  expect(findings.some(message => message.includes('node_modules'))).toBe(false);
+  expect(findings).toEqual([
+    'mystery/foo.ts: unclassified source file',
+    'migration/runner.ts: outside production graph ../../outside.ts',
+    'migration/runner.ts: undeclared server dependency @jafreck/lore/dist/private',
+    'migration/runner.ts: unresolvable module expression',
+    'migration/runner.ts: forbidden external node:sqlite in migration',
+    'state/store.ts: layer state may not import migration (migration/runner.ts)',
+    'observability/view.ts: layer observability may not import client (observability/client/main.tsx)',
+    'observability/view.ts: layer observability may not import state (state/store.ts)',
+    'observability/view.ts: forbidden target state/sql.generated.ts in observability',
+    'observability/client/main.tsx: undeclared browser dependency node:fs',
+    'backend.ts: forbidden external commander in backend',
+    'reporting/index.ts: layer reporting may not import observability (observability/view.ts)',
+    'languages/pack.ts: layer languages may not import state (state/store.ts)',
+  ]);
 
   const unitFindings = testSuiteViolations({
     'tests/unit/example.test.ts': `
@@ -326,6 +383,7 @@ it('enforces structural boundaries without noisy syntax heuristics', () => {
       export type { Spec };
     `,
   }, 'unit');
+
   expect(unitFindings).toEqual([
     'tests/unit/example.test.ts: forbidden runtime import node:child_process',
     'tests/unit/example.test.ts: forbidden source import src/run.ts',

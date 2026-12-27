@@ -1,5 +1,7 @@
 {
+  "plugins": ["typescript", "unicorn", "oxc", "import"],
   "rules": {
+    "import/no-cycle": "error",
     "typescript/ban-ts-comment": "error",
     "typescript/no-non-null-asserted-optional-chain": "error",
     "no-constant-binary-expression": "error",
