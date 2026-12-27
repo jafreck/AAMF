@@ -4,13 +4,40 @@ import {
   Controls,
   MarkerType,
   MiniMap,
+  Position,
   ReactFlow,
   useReactFlow,
   type Edge,
   type Node,
 } from '@xyflow/react';
-import type { DashboardSnapshot } from '../model.ts';
+import type { DashboardSnapshot, DashboardTask, DashboardUnit } from '../model.ts';
 import { layoutGraph } from './layout.ts';
+
+const TASK_W = 210;
+const TASK_H = 68;
+const UNIT_PAD_X = 16;
+const UNIT_HEADER_H = 44;
+const UNIT_PAD_BOTTOM = 16;
+const UNIT_MIN_W = 242;
+const UNIT_MIN_H = 128;
+
+function groupNodeId(unitId: string): string {
+  return `group:${unitId}`;
+}
+
+interface PositionedUnitGroup {
+  readonly unit: DashboardUnit;
+  readonly tasks: readonly DashboardTask[];
+  readonly width: number;
+  readonly height: number;
+  readonly taskPositions: ReadonlyMap<string, { readonly x: number; readonly y: number }>;
+}
+
+interface LayoutResult {
+  readonly key: string;
+  readonly positions: ReadonlyMap<string, { readonly x: number; readonly y: number }>;
+  readonly groups: ReadonlyMap<string, PositionedUnitGroup>;
+}
 
 function FitViewOnLayout({ layoutKey }: { readonly layoutKey: string }) {
   const { fitView } = useReactFlow();
@@ -46,31 +73,41 @@ const statusColors: Record<string, { bg: string; border: string; text: string }>
 };
 
 export function FlowGraph({ snapshot, mode, statusFilter, search, selectedId, onSelect }: FlowGraphProps) {
-  const [layoutState, setLayoutState] = useState<{
-    readonly key: string;
-    readonly positions: Map<string, { readonly x: number; readonly y: number }>;
-  }>({ key: '', positions: new Map() });
+  const [layoutState, setLayoutState] = useState<LayoutResult>({
+    key: '',
+    positions: new Map(),
+    groups: new Map(),
+  });
 
   const query = search.trim().toLowerCase();
 
   const rawGraph = useMemo(() => {
     if (mode === 'unit') {
-      const visible = snapshot.units.filter(u => {
+      const visibleUnits = snapshot.units.filter(u => {
         if (statusFilter.size && !statusFilter.has(u.status)) return false;
         if (query && !u.id.toLowerCase().includes(query) && !u.root.toLowerCase().includes(query)) return false;
         return true;
       });
-      const ids = new Set(visible.map(u => u.id));
-      const layoutNodes = visible.map(u => ({ id: u.id, width: 220, height: 76 }));
-      const layoutEdges = visible.flatMap(u =>
+      const ids = new Set(visibleUnits.map(u => u.id));
+      const layoutNodes = visibleUnits.map(u => ({ id: u.id, width: 220, height: 76 }));
+      const layoutEdges = visibleUnits.flatMap(u =>
         u.dependsOn
           .filter(dep => ids.has(dep))
           .map(dep => ({ id: `${dep}->${u.id}`, source: dep, target: u.id })),
       );
-      return { visibleUnits: visible, visibleTasks: [], layoutNodes, layoutEdges };
+      return {
+        visibleUnits,
+        visibleTasks: [] as DashboardTask[],
+        unitGroups: [] as { unit: DashboardUnit; tasks: DashboardTask[] }[],
+        layoutNodes,
+        layoutEdges,
+        unitEdges: layoutEdges,
+        intraTaskEdges: [] as { id: string; source: string; target: string }[],
+        crossTaskEdges: [] as { id: string; source: string; target: string }[],
+      };
     }
 
-    const visible = snapshot.tasks.filter(t => {
+    const visibleTasks = snapshot.tasks.filter(t => {
       if (statusFilter.size && !statusFilter.has(t.status)) return false;
       if (
         query
@@ -82,111 +119,258 @@ export function FlowGraph({ snapshot, mode, statusFilter, search, selectedId, on
       }
       return true;
     });
-    const ids = new Set(visible.map(t => t.id));
-    const layoutNodes = visible.map(t => ({ id: t.id, width: 230, height: 72 }));
-    const layoutEdges = visible.flatMap(t =>
-      t.dependsOn
-        .filter(dep => ids.has(dep))
-        .map(dep => ({ id: `${dep}->${t.id}`, source: dep, target: t.id })),
+    const taskById = new Map(visibleTasks.map(t => [t.id, t]));
+    const tasksByUnit = new Map<string, DashboardTask[]>();
+    for (const task of visibleTasks) {
+      const bucket = tasksByUnit.get(task.unitId);
+      if (bucket) bucket.push(task);
+      else tasksByUnit.set(task.unitId, [task]);
+    }
+    const visibleUnits = snapshot.units.filter(u => tasksByUnit.has(u.id));
+    const unitIds = new Set(visibleUnits.map(u => u.id));
+    const unitGroups = visibleUnits.map(unit => ({ unit, tasks: tasksByUnit.get(unit.id) ?? [] }));
+    const unitEdges = visibleUnits.flatMap(u =>
+      u.dependsOn
+        .filter(dep => unitIds.has(dep))
+        .map(dep => ({ id: `unit:${dep}->${u.id}`, source: groupNodeId(dep), target: groupNodeId(u.id) })),
     );
-    return { visibleUnits: [], visibleTasks: visible, layoutNodes, layoutEdges };
+    const intraTaskEdges: { id: string; source: string; target: string }[] = [];
+    const crossTaskEdges: { id: string; source: string; target: string }[] = [];
+    for (const task of visibleTasks) {
+      for (const dep of task.dependsOn) {
+        const source = taskById.get(dep);
+        if (!source) continue;
+        const edge = { id: `task:${dep}->${task.id}`, source: dep, target: task.id };
+        if (source.unitId === task.unitId) intraTaskEdges.push(edge);
+        else crossTaskEdges.push(edge);
+      }
+    }
+    return {
+      visibleUnits,
+      visibleTasks,
+      unitGroups,
+      layoutNodes: visibleTasks.map(t => ({ id: t.id, width: TASK_W, height: TASK_H })),
+      layoutEdges: [...unitEdges, ...intraTaskEdges, ...crossTaskEdges],
+      unitEdges,
+      intraTaskEdges,
+      crossTaskEdges,
+    };
   }, [snapshot.units, snapshot.tasks, mode, statusFilter, query]);
 
-  const topologyKey = `${mode}|${rawGraph.layoutNodes.map(n => `${n.id}:${n.width}x${n.height}`).join(',')}|${rawGraph.layoutEdges.map(e => e.id).join(',')}`;
-  const layoutNodesRef = useRef(rawGraph.layoutNodes);
-  const layoutEdgesRef = useRef(rawGraph.layoutEdges);
-  layoutNodesRef.current = rawGraph.layoutNodes;
-  layoutEdgesRef.current = rawGraph.layoutEdges;
+  const topologyKey = `${mode}|${rawGraph.visibleUnits.map(u => u.id).join(',')}|${rawGraph.layoutNodes.map(n => `${n.id}:${n.width}x${n.height}`).join(',')}|${rawGraph.layoutEdges.map(e => e.id).join(',')}`;
+  const rawGraphRef = useRef(rawGraph);
+  rawGraphRef.current = rawGraph;
 
   useEffect(() => {
     let active = true;
-    layoutGraph(layoutNodesRef.current, layoutEdgesRef.current, 'RIGHT').then(
-      next => { if (active) setLayoutState({ key: topologyKey, positions: next }); },
-      () => { if (active) setLayoutState({ key: topologyKey, positions: new Map() }); },
-    );
-    return () => { active = false; };
-  }, [topologyKey]);
+    const current = rawGraphRef.current;
+    if (mode === 'unit') {
+      layoutGraph(current.layoutNodes, current.layoutEdges, 'RIGHT').then(
+        next => { if (active) setLayoutState({ key: topologyKey, positions: next, groups: new Map() }); },
+        () => { if (active) setLayoutState({ key: topologyKey, positions: new Map(), groups: new Map() }); },
+      );
+      return () => { active = false; };
+    }
 
-  const { positions } = layoutState;
+    const computeGrouped = async () => {
+      const groupEntries = await Promise.all(current.unitGroups.map(async ({ unit, tasks }) => {
+        const taskIds = new Set(tasks.map(t => t.id));
+        const taskNodes = tasks.map(t => ({ id: t.id, width: TASK_W, height: TASK_H }));
+        const taskEdges = current.intraTaskEdges.filter(e => taskIds.has(e.source) && taskIds.has(e.target));
+        const taskPositions = await layoutGraph(taskNodes, taskEdges, 'RIGHT');
+        let maxRight = TASK_W;
+        let maxBottom = TASK_H;
+        for (const task of tasks) {
+          const pos = taskPositions.get(task.id) ?? { x: 0, y: 0 };
+          if (pos.x + TASK_W > maxRight) maxRight = pos.x + TASK_W;
+          if (pos.y + TASK_H > maxBottom) maxBottom = pos.y + TASK_H;
+        }
+        return [
+          unit.id,
+          {
+            unit,
+            tasks,
+            width: Math.max(UNIT_MIN_W, UNIT_PAD_X * 2 + maxRight),
+            height: Math.max(UNIT_MIN_H, UNIT_HEADER_H + maxBottom + UNIT_PAD_BOTTOM),
+            taskPositions,
+          } satisfies PositionedUnitGroup,
+        ] as const;
+      }));
+      const outerNodes = groupEntries.map(([unitId, group]) => ({
+        id: groupNodeId(unitId),
+        width: group.width,
+        height: group.height,
+      }));
+      const outerPositions = await layoutGraph(outerNodes, current.unitEdges, 'RIGHT');
+      if (active) {
+        setLayoutState({
+          key: topologyKey,
+          positions: outerPositions,
+          groups: new Map(groupEntries),
+        });
+      }
+    };
+
+    computeGrouped().catch(() => {
+      if (active) setLayoutState({ key: topologyKey, positions: new Map(), groups: new Map() });
+    });
+    return () => { active = false; };
+  }, [topologyKey, mode]);
+
+  const { positions, groups } = layoutState;
 
   const { nodes, edges } = useMemo(() => {
-    const computedNodes: Node[] = mode === 'unit'
-      ? rawGraph.visibleUnits.map(u => {
-          const palette = statusColors[u.status] ?? statusColors.pending;
-          const pos = positions.get(u.id) ?? { x: 0, y: 0 };
-          return {
-            id: u.id,
-            position: pos,
-            data: {
-              label: (
-                <div className="rf-node-body">
-                  <div className="rf-node-head">
-                    <strong>{u.id}</strong>
-                    <span className="badge" style={{ color: palette.text, borderColor: palette.border }}>{u.status}</span>
-                  </div>
-                  <div className="rf-node-meta">
-                    <span>{u.root}</span>
-                    <span>{u.taskDone}/{u.taskTotal} tasks</span>
-                  </div>
-                  {(u.repairAttempts > 0 || u.needsReverify) ? (
-                    <div className="rf-node-flags">
-                      {u.repairAttempts > 0 ? <span>repairs: {u.repairAttempts}</span> : null}
-                      {u.needsReverify ? <span>reverify</span> : null}
-                    </div>
-                  ) : null}
+    if (mode === 'unit') {
+      const computedNodes: Node[] = rawGraph.visibleUnits.map(u => {
+        const palette = statusColors[u.status] ?? statusColors.pending;
+        const pos = positions.get(u.id) ?? { x: 0, y: 0 };
+        return {
+          id: u.id,
+          position: pos,
+          sourcePosition: Position.Right,
+          targetPosition: Position.Left,
+          data: {
+            label: (
+              <div className="rf-node-body">
+                <div className="rf-node-head">
+                  <strong>{u.id}</strong>
+                  <span className="badge" style={{ color: palette.text, borderColor: palette.border }}>{u.status}</span>
                 </div>
-              ),
-            },
-            style: {
-              width: 220,
-              background: palette.bg,
-              border: `2px solid ${selectedId === u.id ? '#ffffff' : palette.border}`,
-              borderRadius: 8,
-              color: '#e6edf3',
-              padding: 8,
-            },
-          };
-        })
-      : rawGraph.visibleTasks.map(t => {
-          const palette = statusColors[t.status] ?? statusColors.pending;
-          const pos = positions.get(t.id) ?? { x: 0, y: 0 };
-          return {
-            id: t.id,
-            position: pos,
-            data: {
-              label: (
-                <div className="rf-node-body">
-                  <div className="rf-node-head">
-                    <strong>{t.id}</strong>
-                    <span className="badge" style={{ color: palette.text, borderColor: palette.border }}>{t.status}</span>
-                  </div>
-                  <div className="rf-node-meta">
-                    <span>{t.unitId}</span>
-                    <span>{t.commitSha ? t.commitSha.slice(0, 7) : `att ${t.attempts}`}</span>
-                  </div>
+                <div className="rf-node-meta">
+                  <span>{u.root}</span>
+                  <span>{u.taskDone}/{u.taskTotal} tasks</span>
                 </div>
-              ),
-            },
-            style: {
-              width: 230,
-              background: palette.bg,
-              border: `2px solid ${selectedId === t.id ? '#ffffff' : palette.border}`,
-              borderRadius: 8,
-              color: '#e6edf3',
-              padding: 8,
-            },
-          };
+                {(u.repairAttempts > 0 || u.needsReverify) ? (
+                  <div className="rf-node-flags">
+                    {u.repairAttempts > 0 ? <span>repairs: {u.repairAttempts}</span> : null}
+                    {u.needsReverify ? <span>reverify</span> : null}
+                  </div>
+                ) : null}
+              </div>
+            ),
+          },
+          style: {
+            width: 220,
+            background: palette.bg,
+            border: `2px solid ${selectedId === u.id ? '#ffffff' : palette.border}`,
+            borderRadius: 8,
+            color: '#e6edf3',
+            padding: 8,
+          },
+        };
+      });
+      const computedEdges: Edge[] = rawGraph.unitEdges.map(edge => ({
+        id: edge.id,
+        source: edge.source,
+        target: edge.target,
+        markerEnd: { type: MarkerType.ArrowClosed, color: '#6e7681' },
+        style: { stroke: '#6e7681', strokeWidth: 1.6 },
+      }));
+      return { nodes: computedNodes, edges: computedEdges };
+    }
+
+    const computedNodes: Node[] = [];
+    for (const { unit, tasks } of rawGraph.unitGroups) {
+      const palette = statusColors[unit.status] ?? statusColors.pending;
+      const group = groups.get(unit.id);
+      const gid = groupNodeId(unit.id);
+      const outerPos = positions.get(gid) ?? { x: 0, y: 0 };
+      const width = group?.width ?? UNIT_MIN_W;
+      const height = group?.height ?? UNIT_MIN_H;
+      computedNodes.push({
+        id: gid,
+        position: outerPos,
+        sourcePosition: Position.Right,
+        targetPosition: Position.Left,
+        className: 'rf-unit-group',
+        data: {
+          label: (
+            <div className="rf-unit-group-head">
+              <div className="rf-unit-group-title">
+                <strong>{unit.id}</strong>
+                <span className="rf-unit-group-root">{unit.root}</span>
+              </div>
+              <div className="rf-unit-group-meta">
+                <span>{unit.taskDone}/{unit.taskTotal}</span>
+                <span className="badge" style={{ color: palette.text, borderColor: palette.border }}>{unit.status}</span>
+              </div>
+            </div>
+          ),
+        },
+        style: {
+          width,
+          height,
+          background: 'rgba(22, 27, 34, 0.72)',
+          border: `1.5px solid ${selectedId === unit.id ? '#ffffff' : palette.border}`,
+          borderRadius: 10,
+          color: '#e6edf3',
+        },
+      });
+      for (const task of tasks) {
+        const taskPalette = statusColors[task.status] ?? statusColors.pending;
+        const localPos = group?.taskPositions.get(task.id) ?? { x: 0, y: 0 };
+        computedNodes.push({
+          id: task.id,
+          parentId: gid,
+          extent: 'parent',
+          position: { x: UNIT_PAD_X + localPos.x, y: UNIT_HEADER_H + localPos.y },
+          sourcePosition: Position.Right,
+          targetPosition: Position.Left,
+          data: {
+            label: (
+              <div className="rf-node-body">
+                <div className="rf-node-head">
+                  <strong>{task.id}</strong>
+                  <span className="badge" style={{ color: taskPalette.text, borderColor: taskPalette.border }}>{task.status}</span>
+                </div>
+                <div className="rf-node-meta">
+                  <span>{task.commitSha ? task.commitSha.slice(0, 7) : `att ${task.attempts}`}</span>
+                  <span>{task.sources.length} src</span>
+                </div>
+              </div>
+            ),
+          },
+          style: {
+            width: TASK_W,
+            height: TASK_H,
+            background: taskPalette.bg,
+            border: `2px solid ${selectedId === task.id ? '#ffffff' : taskPalette.border}`,
+            borderRadius: 8,
+            color: '#e6edf3',
+            padding: 8,
+          },
         });
-    const computedEdges: Edge[] = rawGraph.layoutEdges.map(edge => ({
-      id: edge.id,
-      source: edge.source,
-      target: edge.target,
-      animated: false,
-      markerEnd: { type: MarkerType.ArrowClosed, color: '#6e7681' },
-      style: { stroke: '#6e7681', strokeWidth: 1.6 },
-    }));
+      }
+    }
+
+    const computedEdges: Edge[] = [
+      ...rawGraph.unitEdges.map(edge => ({
+        id: edge.id,
+        source: edge.source,
+        target: edge.target,
+        zIndex: 1,
+        markerEnd: { type: MarkerType.ArrowClosed, color: '#6e7681' },
+        style: { stroke: '#6e7681', strokeWidth: 2 },
+      })),
+      ...rawGraph.intraTaskEdges.map(edge => ({
+        id: edge.id,
+        source: edge.source,
+        target: edge.target,
+        zIndex: 10,
+        markerEnd: { type: MarkerType.ArrowClosed, color: '#58a6ff' },
+        style: { stroke: '#58a6ff', strokeWidth: 1.6 },
+      })),
+      ...rawGraph.crossTaskEdges.map(edge => ({
+        id: edge.id,
+        source: edge.source,
+        target: edge.target,
+        zIndex: 10,
+        markerEnd: { type: MarkerType.ArrowClosed, color: '#d29922' },
+        style: { stroke: '#d29922', strokeWidth: 1.4, strokeDasharray: '4 3' },
+      })),
+    ];
     return { nodes: computedNodes, edges: computedEdges };
-  }, [rawGraph, mode, positions, selectedId]);
+  }, [rawGraph, mode, positions, groups, selectedId]);
 
   if (!rawGraph.layoutNodes.length) {
     return <div className="empty-pane">No {mode === 'unit' ? 'units' : 'tasks'} match the current view.</div>;
@@ -198,7 +382,10 @@ export function FlowGraph({ snapshot, mode, statusFilter, search, selectedId, on
         nodes={nodes}
         edges={edges}
         fitView
-        onNodeClick={(_event, node) => onSelect(mode, node.id)}
+        onNodeClick={(_event, node) => {
+          if (node.id.startsWith('group:')) onSelect('unit', node.id.slice(6));
+          else onSelect(mode, node.id);
+        }}
         proOptions={{ hideAttribution: true }}
       >
         <FitViewOnLayout layoutKey={layoutState.key} />
