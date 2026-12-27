@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { SourceOverview } from '../../contracts.ts';
 import type { DashboardSnapshot } from '../model.ts';
-import { FlowGraph, type GraphMode } from './FlowGraph.tsx';
+import { FlowGraph } from './FlowGraph.tsx';
 import { Inspector, type Selection } from './Inspector.tsx';
 import { Ledger } from './Ledger.tsx';
 import { LoreGraph, type LoreViewMode } from './LoreGraph.tsx';
@@ -24,11 +24,11 @@ export function App({ initialRun, initialLore, live }: AppProps) {
   hasLore.current = Boolean(lore);
   const [connected, setConnected] = useState(false);
   const [view, setView] = useState<View>('graph');
-  const [graphMode, setGraphMode] = useState<GraphMode>('unit');
   const [loreMode, setLoreMode] = useState<LoreViewMode>('modules');
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<ReadonlySet<string>>(new Set());
   const [selection, setSelection] = useState<Selection>(null);
+  const [expandAction, setExpandAction] = useState<{ readonly kind: 'expand' | 'collapse'; readonly seq: number } | null>(null);
 
   useEffect(() => {
     if (!live) return;
@@ -111,8 +111,18 @@ export function App({ initialRun, initialLore, live }: AppProps) {
 
         {view === 'graph' ? (
           <div className="seg">
-            <button type="button" className={graphMode === 'unit' ? 'on' : ''} onClick={() => setGraphMode('unit')}>Units</button>
-            <button type="button" className={graphMode === 'task' ? 'on' : ''} onClick={() => setGraphMode('task')}>Tasks</button>
+            <button
+              type="button"
+              onClick={() => setExpandAction(prev => ({ kind: 'expand', seq: (prev?.seq ?? 0) + 1 }))}
+            >
+              Expand all
+            </button>
+            <button
+              type="button"
+              onClick={() => setExpandAction(prev => ({ kind: 'collapse', seq: (prev?.seq ?? 0) + 1 }))}
+            >
+              Collapse all
+            </button>
           </div>
         ) : null}
 
@@ -152,10 +162,10 @@ export function App({ initialRun, initialLore, live }: AppProps) {
           {view === 'graph' ? (
             <FlowGraph
               snapshot={snapshot}
-              mode={graphMode}
               statusFilter={statusFilter}
               search={search}
               selectedId={selection && selection.kind !== 'attempt' ? selection.id : null}
+              expandAction={expandAction}
               onSelect={(kind, id) => setSelection({ kind, id })}
             />
           ) : null}

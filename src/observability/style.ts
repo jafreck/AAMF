@@ -26,10 +26,12 @@ html, body, #app { margin: 0; height: 100%; background: #0d1117; color: #e6edf3;
 .rf-node-flags { display: flex; gap: 6px; font-size: 10px; color: #ffa657; }
 .rf-unit-group { display: flex; align-items: flex-start; justify-content: flex-start; text-align: left; padding: 0 !important; }
 .rf-unit-group-head { width: 100%; display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid rgba(139, 148, 158, 0.25); font-size: 12px; }
-.rf-unit-group-title { display: flex; align-items: baseline; gap: 6px; min-width: 0; overflow: hidden; }
+.rf-unit-group-title { display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; }
 .rf-unit-group-title strong { white-space: nowrap; }
 .rf-unit-group-root { font-size: 10px; color: #8b949e; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rf-unit-group-meta { display: flex; align-items: center; gap: 6px; flex-shrink: 0; font-size: 11px; color: #8b949e; }
+.rf-unit-toggle { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: #8b949e; cursor: pointer; font-size: 12px; line-height: 1; flex-shrink: 0; }
+.rf-unit-toggle:hover { background: rgba(139, 148, 158, 0.2); color: #e6edf3; }
 .badge { font-size: 10px; padding: 1px 6px; border: 1px solid; border-radius: 999px; }
 .inspector { width: 340px; border-left: 1px solid #30363d; background: #161b22; padding: 14px; overflow-y: auto; font-size: 12px; }
 .inspector-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; margin-bottom: 10px; }
