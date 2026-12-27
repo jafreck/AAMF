@@ -62,4 +62,9 @@ html, body, #app { margin: 0; height: 100%; background: #0d1117; color: #e6edf3;
 .pill-paused { color: #ffa657; background: #331d0c; }
 .pill-running { color: #79c0ff; background: #0c2640; }
 .react-flow__controls button { background: #161b22; color: #e6edf3; border-color: #30363d; }
+.flow-pane .react-flow__handle { opacity: 0; pointer-events: none; width: 1px; height: 1px; border: 0; background: transparent; }
+.flow-pane .react-flow__node { cursor: pointer; }
+.flow-pane .react-flow__edge { pointer-events: none; }
+.flow-pane .react-flow__edge-path { stroke-linecap: round; stroke-linejoin: round; }
+.flow-pane .react-flow__minimap { background: #161b22; border: 1px solid #30363d; border-radius: 6px; }
 `;

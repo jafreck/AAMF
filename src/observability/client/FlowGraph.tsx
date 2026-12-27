@@ -12,6 +12,7 @@ import {
   type Edge,
   type EdgeProps,
   type Node,
+  type Rect,
 } from '@xyflow/react';
 import type { DashboardSnapshot, DashboardTask, DashboardUnit } from '../model.ts';
 import { layoutGraphWithRoutes, type Point } from './layout.ts';
@@ -38,13 +39,16 @@ function OrthogonalEdge(props: EdgeProps<Edge<{ readonly points?: readonly Point
 
 const edgeTypes = { orthogonal: OrthogonalEdge };
 
-const TASK_W = 210;
+const TASK_W = 216;
 const TASK_H = 68;
-const UNIT_PAD_X = 16;
-const UNIT_HEADER_H = 44;
-const UNIT_PAD_BOTTOM = 16;
-const UNIT_MIN_W = 242;
-const UNIT_MIN_H = 128;
+const UNIT_PAD_X = 20;
+const UNIT_HEADER_H = 48;
+const UNIT_PAD_BOTTOM = 20;
+const UNIT_MIN_W = 256;
+const UNIT_MIN_H = 136;
+
+const OUTER_LAYOUT = { layerGap: 96, nodeGap: 48, edgeNodeGap: 24, edgeLayerGap: 28, edgeEdgeGap: 16 };
+const INNER_LAYOUT = { layerGap: 72, nodeGap: 32, edgeNodeGap: 20, edgeLayerGap: 24, edgeEdgeGap: 12 };
 
 function groupNodeId(unitId: string): string {
   return `group:${unitId}`;
@@ -64,17 +68,52 @@ interface LayoutResult {
   readonly positions: ReadonlyMap<string, Point>;
   readonly routes: ReadonlyMap<string, readonly Point[]>;
   readonly groups: ReadonlyMap<string, PositionedUnitGroup>;
+  readonly bounds: Rect | null;
 }
 
-function FitViewOnLayout({ layoutKey }: { readonly layoutKey: string }) {
-  const { fitView } = useReactFlow();
+function computeBounds(
+  nodes: readonly { readonly id: string; readonly width: number; readonly height: number }[],
+  positions: ReadonlyMap<string, Point>,
+  routes: ReadonlyMap<string, readonly Point[]>,
+): Rect | null {
+  if (!nodes.length) return null;
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  for (const node of nodes) {
+    const pos = positions.get(node.id) ?? { x: 0, y: 0 };
+    minX = Math.min(minX, pos.x);
+    minY = Math.min(minY, pos.y);
+    maxX = Math.max(maxX, pos.x + node.width);
+    maxY = Math.max(maxY, pos.y + node.height);
+  }
+  for (const pts of routes.values()) {
+    for (const pt of pts) {
+      minX = Math.min(minX, pt.x);
+      minY = Math.min(minY, pt.y);
+      maxX = Math.max(maxX, pt.x);
+      maxY = Math.max(maxY, pt.y);
+    }
+  }
+  const width = Math.max(1, maxX - minX);
+  const height = Math.max(1, maxY - minY);
+  const padX = Math.max(48, Math.round(width * 0.06));
+  const padY = Math.max(48, Math.round(height * 0.1));
+  return { x: minX - padX, y: minY - padY, width: width + padX * 2, height: height + padY * 2 };
+}
+
+function FitViewOnLayout({ layoutKey, bounds }: { readonly layoutKey: string; readonly bounds: Rect | null }) {
+  const { fitBounds } = useReactFlow();
+  const appliedRef = useRef('');
   useEffect(() => {
-    if (!layoutKey) return;
+    if (!layoutKey || !bounds || appliedRef.current === layoutKey) return;
+    appliedRef.current = layoutKey;
     const frame = requestAnimationFrame(() => {
-      void fitView({ padding: 0.15 });
+      void fitBounds(bounds, { padding: 0 });
     });
     return () => cancelAnimationFrame(frame);
-  }, [fitView, layoutKey]);
+  }, [fitBounds, layoutKey, bounds]);
   return null;
 }
 
@@ -105,6 +144,7 @@ export function FlowGraph({ snapshot, mode, statusFilter, search, selectedId, on
     positions: new Map(),
     routes: new Map(),
     groups: new Map(),
+    bounds: null,
   });
 
   const query = search.trim().toLowerCase();
@@ -193,13 +233,23 @@ export function FlowGraph({ snapshot, mode, statusFilter, search, selectedId, on
     let active = true;
     const current = rawGraphRef.current;
     if (mode === 'unit') {
-      layoutGraphWithRoutes(current.layoutNodes, current.layoutEdges, 'RIGHT').then(
+      layoutGraphWithRoutes(current.layoutNodes, current.layoutEdges, 'RIGHT', OUTER_LAYOUT).then(
         next => {
           if (active) {
-            setLayoutState({ key: topologyKey, positions: next.positions, routes: next.routes, groups: new Map() });
+            setLayoutState({
+              key: topologyKey,
+              positions: next.positions,
+              routes: next.routes,
+              groups: new Map(),
+              bounds: computeBounds(current.layoutNodes, next.positions, next.routes),
+            });
           }
         },
-        () => { if (active) setLayoutState({ key: topologyKey, positions: new Map(), routes: new Map(), groups: new Map() }); },
+        () => {
+          if (active) {
+            setLayoutState({ key: topologyKey, positions: new Map(), routes: new Map(), groups: new Map(), bounds: null });
+          }
+        },
       );
       return () => { active = false; };
     }
@@ -209,7 +259,7 @@ export function FlowGraph({ snapshot, mode, statusFilter, search, selectedId, on
         const taskIds = new Set(tasks.map(t => t.id));
         const taskNodes = tasks.map(t => ({ id: t.id, width: TASK_W, height: TASK_H }));
         const taskEdges = current.intraTaskEdges.filter(e => taskIds.has(e.source) && taskIds.has(e.target));
-        const inner = await layoutGraphWithRoutes(taskNodes, taskEdges, 'RIGHT');
+        const inner = await layoutGraphWithRoutes(taskNodes, taskEdges, 'RIGHT', INNER_LAYOUT);
         let maxRight = TASK_W;
         let maxBottom = TASK_H;
         for (const task of tasks) {
@@ -234,24 +284,27 @@ export function FlowGraph({ snapshot, mode, statusFilter, search, selectedId, on
         width: group.width,
         height: group.height,
       }));
-      const outer = await layoutGraphWithRoutes(outerNodes, current.unitEdges, 'RIGHT');
+      const outer = await layoutGraphWithRoutes(outerNodes, current.unitEdges, 'RIGHT', OUTER_LAYOUT);
       if (active) {
         setLayoutState({
           key: topologyKey,
           positions: outer.positions,
           routes: outer.routes,
           groups: new Map(groupEntries),
+          bounds: computeBounds(outerNodes, outer.positions, outer.routes),
         });
       }
     };
 
     computeGrouped().catch(() => {
-      if (active) setLayoutState({ key: topologyKey, positions: new Map(), routes: new Map(), groups: new Map() });
+      if (active) {
+        setLayoutState({ key: topologyKey, positions: new Map(), routes: new Map(), groups: new Map(), bounds: null });
+      }
     });
     return () => { active = false; };
   }, [topologyKey, mode]);
 
-  const { positions, routes, groups } = layoutState;
+  const { positions, routes, groups, bounds } = layoutState;
 
   const { nodes, edges } = useMemo(() => {
     if (mode === 'unit') {
@@ -299,7 +352,7 @@ export function FlowGraph({ snapshot, mode, statusFilter, search, selectedId, on
         target: edge.target,
         type: 'orthogonal',
         data: { points: routes.get(edge.id) },
-        markerEnd: { type: MarkerType.ArrowClosed, color: '#6e7681' },
+        markerEnd: { type: MarkerType.ArrowClosed, color: '#8b949e', width: 14, height: 14 },
         style: { stroke: '#6e7681', strokeWidth: 1.6 },
       }));
       return { nodes: computedNodes, edges: computedEdges };
@@ -395,8 +448,8 @@ export function FlowGraph({ snapshot, mode, statusFilter, search, selectedId, on
         type: 'orthogonal',
         data: { points: routes.get(edge.id) },
         zIndex: 1,
-        markerEnd: { type: MarkerType.ArrowClosed, color: '#6e7681' },
-        style: { stroke: '#6e7681', strokeWidth: 2 },
+        markerEnd: { type: MarkerType.ArrowClosed, color: '#8b949e', width: 14, height: 14 },
+        style: { stroke: '#6e7681', strokeWidth: 1.75 },
       })),
       ...rawGraph.intraTaskEdges.map(edge => ({
         id: edge.id,
@@ -405,7 +458,7 @@ export function FlowGraph({ snapshot, mode, statusFilter, search, selectedId, on
         type: 'orthogonal',
         data: { points: intraPointsByEdge.get(edge.id) },
         zIndex: 10,
-        markerEnd: { type: MarkerType.ArrowClosed, color: '#58a6ff' },
+        markerEnd: { type: MarkerType.ArrowClosed, color: '#58a6ff', width: 14, height: 14 },
         style: { stroke: '#58a6ff', strokeWidth: 1.6 },
       })),
       ...rawGraph.crossTaskEdges.map(edge => ({
@@ -414,7 +467,7 @@ export function FlowGraph({ snapshot, mode, statusFilter, search, selectedId, on
         target: edge.target,
         type: 'orthogonal',
         zIndex: 10,
-        markerEnd: { type: MarkerType.ArrowClosed, color: '#d29922' },
+        markerEnd: { type: MarkerType.ArrowClosed, color: '#d29922', width: 14, height: 14 },
         style: { stroke: '#d29922', strokeWidth: 1.4, strokeDasharray: '4 3' },
       })),
     ];
@@ -431,15 +484,18 @@ export function FlowGraph({ snapshot, mode, statusFilter, search, selectedId, on
         nodes={nodes}
         edges={edges}
         edgeTypes={edgeTypes}
-        fitView
-        fitViewOptions={{ padding: 0.15 }}
+        nodesDraggable={false}
+        nodesConnectable={false}
+        edgesReconnectable={false}
+        minZoom={0.1}
+        fitViewOptions={{ padding: 0.14 }}
         onNodeClick={(_event, node) => {
           if (node.id.startsWith('group:')) onSelect('unit', node.id.slice(6));
           else onSelect(mode, node.id);
         }}
         proOptions={{ hideAttribution: true }}
       >
-        <FitViewOnLayout layoutKey={layoutState.key} />
+        <FitViewOnLayout layoutKey={layoutState.key} bounds={bounds} />
         <Background color="#30363d" gap={20} />
         <Controls />
         <MiniMap nodeStrokeWidth={2} maskColor="rgba(13, 17, 23, 0.7)" />

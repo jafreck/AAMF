@@ -29,10 +29,19 @@ function createElk(): ElkInstance {
 
 const elk = createElk();
 
+export interface GraphLayoutOptions {
+  readonly layerGap?: number;
+  readonly nodeGap?: number;
+  readonly edgeNodeGap?: number;
+  readonly edgeLayerGap?: number;
+  readonly edgeEdgeGap?: number;
+}
+
 export async function layoutGraphWithRoutes(
   nodes: readonly LayoutNodeInput[],
   edges: readonly LayoutEdgeInput[],
   direction: 'RIGHT' | 'DOWN' = 'RIGHT',
+  options: GraphLayoutOptions = {},
 ): Promise<GraphLayout> {
   if (!nodes.length) return { positions: new Map(), routes: new Map() };
   const elkEdges: ElkExtendedEdge[] = edges.map(edge => ({
@@ -47,8 +56,12 @@ export async function layoutGraphWithRoutes(
       'elk.direction': direction,
       'elk.edgeRouting': 'ORTHOGONAL',
       'elk.layered.nodePlacement.bk.fixedAlignment': 'BALANCED',
-      'elk.spacing.nodeNode': '28',
-      'elk.layered.spacing.nodeNodeBetweenLayers': '64',
+      'elk.spacing.nodeNode': String(options.nodeGap ?? 40),
+      'elk.layered.spacing.nodeNodeBetweenLayers': String(options.layerGap ?? 84),
+      'elk.spacing.edgeNode': String(options.edgeNodeGap ?? 22),
+      'elk.layered.spacing.edgeNodeBetweenLayers': String(options.edgeLayerGap ?? 26),
+      'elk.spacing.edgeEdge': String(options.edgeEdgeGap ?? 14),
+      'elk.layered.spacing.edgeEdgeBetweenLayers': String(options.edgeEdgeGap ?? 14),
     },
     children: nodes.map(node => ({ id: node.id, width: node.width, height: node.height })),
     edges: elkEdges,
