@@ -117,6 +117,22 @@ describe('non-JS language packs under OS confinement', () => {
       expect(recoveredLock).not.toContain('<<<<<<<');
       expect(recoveredLock).toContain('name = "app"');
 
+      const onlineConfigSpec = parseConfig({
+        name: 'rust-pack-online-reconcile',
+        stateDir: join(root, 'state'),
+        source: { path: sourceDir, languages: ['typescript'] },
+        target: { path: targetDir, language: 'rust' },
+        checks: { lint: 'hard', autoFormat: true, offline: false },
+      }, root);
+      const onlineReconciler = createReconciler(onlineConfigSpec);
+      await writeFile(
+        join(targetDir, 'Cargo.lock'),
+        '<<<<<<< HEAD\nversion = 3\n=======\nversion = 4\n>>>>>>> branch\n',
+        'utf8',
+      );
+      expect(await onlineReconciler!(targetDir, new AbortController().signal)).toEqual(['Cargo.lock']);
+      expect(await readFile(join(targetDir, 'Cargo.lock'), 'utf8')).toContain('name = "app"');
+
       const checker = createChecker(spec);
       const workspaceResults = await checker({
         cwd: targetDir,

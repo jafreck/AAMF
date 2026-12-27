@@ -226,6 +226,7 @@ export function createChecker(spec: Spec): CheckRunner {
         );
         results.push(buildResult);
         if (!buildResult.passed) return;
+        await job.publishBuildCache();
       }
 
       if (request.scope === 'scaffold') return;

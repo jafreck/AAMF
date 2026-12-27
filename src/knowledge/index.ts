@@ -555,7 +555,10 @@ export async function cleanupOrphans(stateDir: string): Promise<void> {
     root,
     name => name.startsWith('source-') || name.startsWith('aamf-input-') || name.startsWith('aamf-stage-'),
   );
-  await sweepEntries(join(root, 'sandbox'), name => name.startsWith('agent-cache-'));
+  await sweepEntries(
+    join(root, 'sandbox'),
+    name => name.startsWith('agent-cache-') || name.startsWith('build-cache-tmp-') || name.startsWith('build-cache-old-'),
+  );
   await sweepEntries(join(root, 'checks'), () => true);
 }
 

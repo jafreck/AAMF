@@ -10,7 +10,9 @@ import {
   isIgnoredPath,
   isLockfile,
   language,
+  publishBuildCache,
   resolveCommands,
+  seedBuildCache,
 } from '../../src/languages/index.ts';
 
 describe('unified LanguageAdapter registry', () => {
@@ -272,5 +274,29 @@ describe('unified LanguageAdapter registry', () => {
     expect(isLockfile(adapter, 'Cargo.lock')).toBe(true);
     expect(isLockfile(adapter, 'sub/Cargo.lock')).toBe(true);
     expect(isLockfile(adapter, 'src/lib.rs')).toBe(false);
+  });
+
+  it('publishes and seeds CoW build caches across scratch roots', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aamf-rust-build-cache-'));
+    try {
+      const spec = parseConfig({
+        name: 'rust-build-cache',
+        stateDir: join(root, 'state'),
+        source: { path: root, languages: ['c'] },
+        target: { path: root, language: 'rust' },
+      }, root);
+      const rust = language(spec, 'rust');
+      const srcScratch = join(root, 'src-scratch');
+      const dstScratch = join(root, 'dst-scratch');
+      await mkdir(join(srcScratch, 'target/debug'), { recursive: true });
+      await mkdir(dstScratch, { recursive: true });
+      await writeFile(join(srcScratch, 'target/debug/dep.rlib'), 'cached-artifact', 'utf8');
+      await publishBuildCache(spec.stateDir, rust, srcScratch);
+      const seeded = await seedBuildCache(spec.stateDir, rust, dstScratch);
+      expect(seeded).toBe(true);
+      expect(await readFile(join(dstScratch, 'target/debug/dep.rlib'), 'utf8')).toBe('cached-artifact');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

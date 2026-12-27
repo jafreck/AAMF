@@ -22,6 +22,8 @@ import {
   cacheEnvironment,
   isIgnoredPath,
   language,
+  publishBuildCache,
+  seedBuildCache,
   sharedCacheEnvironment,
   type CommandOutput,
   type LanguageAdapter,
@@ -249,6 +251,7 @@ export interface SandboxJob {
   readonly cwd: string;
   readonly files: readonly string[];
   readonly adapter: LanguageAdapter;
+  publishBuildCache(): Promise<void>;
   exec(
     command: string,
     vars?: Record<string, string | undefined>,
@@ -283,7 +286,11 @@ async function withSandbox<T>(
   prefix: string,
   sourceCwd: string,
   signal: AbortSignal,
-  options: { readonly sharedCache?: boolean; readonly beforeClone?: (root: string) => Promise<void> },
+  options: {
+    readonly sharedCache?: boolean;
+    readonly seedCache?: boolean;
+    readonly beforeClone?: (root: string) => Promise<void>;
+  },
   fn: (ctx: SandboxContext) => Promise<T>,
 ): Promise<T> {
   signal.throwIfAborted();
@@ -298,6 +305,9 @@ async function withSandbox<T>(
     await mkdir(scratch);
     await options.beforeClone?.(root);
     const adapter = language(spec, spec.target.language);
+    if (options.seedCache) {
+      await seedBuildCache(state, adapter, scratch);
+    }
     await cloneDirectory(
       resolve(sourceCwd),
       cwd,
@@ -338,7 +348,7 @@ async function withSandbox<T>(
       cwd,
       scratch,
       adapter,
-      offline,
+      offline: true,
       async exec(command, execOptions = {}) {
         signal.throwIfAborted();
         const direct = directCommand(command);
@@ -366,7 +376,7 @@ async function withSandbox<T>(
               dirname(process.execPath),
               process.env.PATH ?? '',
             ].join(delimiter),
-            ...(offline && adapter.env.offline),
+            ...adapter.env.offline,
             ...execOptions.vars,
           },
         });
@@ -388,6 +398,7 @@ export async function runInSandbox<T>(
   let oracleNetworkDir: string | undefined;
   return withSandbox(spec, 'check-', env.cwd, env.signal, {
     sharedCache: true,
+    seedCache: true,
     beforeClone: async root => {
       oracleNetworkDir = oracleNetwork ? join(root, 'oracle-network') : undefined;
       oracleSocketDir = oracleNetworkDir && join(oracleNetworkDir, 'sockets');
@@ -399,6 +410,7 @@ export async function runInSandbox<T>(
       cwd: ctx.cwd,
       files,
       adapter: ctx.adapter,
+      publishBuildCache: () => publishBuildCache(spec.stateDir, ctx.adapter, ctx.scratch),
       exec(command, vars, options = {}) {
         return ctx.exec(command, {
           writableRoots: [
