@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { mkdir, rm } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import {
   AgentRunner,
   antigravity,
@@ -20,9 +20,11 @@ import { Sandbox } from '@cadre-dev/framework/sandbox';
 import type { ModelRoute, Spec } from '../config.ts';
 import type { AgentAssignment, DispatchEnvironment } from '../contracts.ts';
 import { cacheEnvironment, language, sharedCacheEnvironment } from '../languages/index.ts';
-import { makeWritableRecursive } from '../platform.ts';
+import { makeWritableRecursive, verifyConfinement } from '../platform.ts';
 import type { BuiltPrompt } from './prompt.ts';
-import { ROLES } from './roles.ts';
+import { ROLES, type RoleGrants } from './roles.ts';
+
+export type CliRuntime = Exclude<Spec['agents']['runtime'], 'replay'>;
 
 export class ProviderFailure extends Error {}
 export class TransportFailure extends ProviderFailure {
@@ -52,75 +54,107 @@ export function createEventLogger(logDir: string): LoggerLike {
   };
 }
 
-const verifiedConfinement = new Map<string, Promise<void>>();
-
-function ensureConfinement(sandbox: Sandbox, stateDir: string): Promise<void> {
-  const key = resolve(stateDir);
-  let check = verifiedConfinement.get(key);
-  if (!check) {
-    check = sandbox.verify().then(result => {
-      if (!result.confined || !result.ok) {
-        verifiedConfinement.delete(key);
-        throw new Error('OS confinement is required');
-      }
-    }, error => {
-      verifiedConfinement.delete(key);
-      throw error;
-    });
-    verifiedConfinement.set(key, check);
-  }
-  return check;
+interface RuntimeDescriptor {
+  readonly defaultCli: string;
+  readonly perWriteModeAdapter: boolean;
+  readonly createAdapter: (agents: Spec['agents'], grants: RoleGrants) => AgentAdapter;
+  readonly buildOptions: (
+    grants: RoleGrants,
+    hasRetrieval: boolean,
+    contextTier?: string | null,
+  ) => { readonly tools: ToolPolicy; readonly providerOptions?: Readonly<Record<string, unknown>> };
 }
 
-function createAdapter(spec: Spec): AgentAdapter {
-  const { runtime, cliCommand, extraArgs, timeoutMs } = spec.agents;
-  const common = { cliCommand, structuredUsageOnly: true, timeoutMs, extraArgs };
-  if (runtime === 'claude-code') return claude({ ...common, strictMcpConfig: true });
-  if (runtime === 'copilot') {
-    return copilot({ ...common, noCustomInstructions: true, disableBuiltinMcps: true, promptTransport: 'stdin' });
-  }
-  if (runtime === 'deepseek') return deepseek({ ...common, approvalPolicy: 'never', permissionMode: 'workspace-write' });
-  if (runtime === 'antigravity') {
-    return antigravity({
-      ...common,
+function commonAdapterOptions(agents: Spec['agents']) {
+  return {
+    cliCommand: agents.cliCommand,
+    structuredUsageOnly: true,
+    timeoutMs: agents.timeoutMs,
+    extraArgs: agents.extraArgs,
+  };
+}
+
+function baseToolPolicy(grants: RoleGrants): ToolPolicy {
+  return { shell: grants.shell, write: grants.write, delegate: false };
+}
+
+const RUNTIMES: Record<CliRuntime, RuntimeDescriptor> = {
+  'claude-code': {
+    defaultCli: 'claude',
+    perWriteModeAdapter: false,
+    createAdapter: agents => claude({ ...commonAdapterOptions(agents), strictMcpConfig: true }),
+    buildOptions: (grants, hasRetrieval) => {
+      const builtInTools = [
+        'Read',
+        'Grep',
+        'Glob',
+        ...(grants.write ? ['Write', 'Edit'] : []),
+        ...(grants.shell ? ['Bash'] : []),
+      ];
+      return {
+        tools: { ...baseToolPolicy(grants), allow: [...builtInTools, ...(hasRetrieval ? ['mcp__lore__*'] : [])] },
+        providerOptions: { builtInTools },
+      };
+    },
+  },
+  copilot: {
+    defaultCli: 'copilot',
+    perWriteModeAdapter: false,
+    createAdapter: agents => copilot({
+      ...commonAdapterOptions(agents),
+      noCustomInstructions: true,
+      disableBuiltinMcps: true,
+      promptTransport: 'stdin',
+    }),
+    buildOptions: (grants, hasRetrieval, contextTier) => ({
+      tools: {
+        ...baseToolPolicy(grants),
+        allow: [
+          'read',
+          ...(grants.write ? ['write'] : []),
+          ...(grants.shell ? ['shell'] : []),
+          ...(hasRetrieval ? ['lore'] : []),
+        ],
+      },
+      providerOptions: contextTier ? { contextTier } : undefined,
+    }),
+  },
+  deepseek: {
+    defaultCli: 'dsh',
+    perWriteModeAdapter: true,
+    createAdapter: (agents, grants) => deepseek({
+      ...commonAdapterOptions(agents),
+      approvalPolicy: 'never',
+      permissionMode: grants.write ? 'workspace-write' : 'read-only',
+    }),
+    buildOptions: grants => ({ tools: baseToolPolicy(grants) }),
+  },
+  antigravity: {
+    defaultCli: 'agy',
+    perWriteModeAdapter: false,
+    createAdapter: agents => antigravity({
+      ...commonAdapterOptions(agents),
       outputFormat: 'stream-json',
       useCliSandbox: false,
       dangerouslySkipPermissions: true,
       disableSlashCommands: true,
       noServer: true,
-    });
-  }
-  throw new Error('Cannot create CLI launcher for replay runtime');
-}
+    }),
+    buildOptions: grants => ({ tools: baseToolPolicy(grants) }),
+  },
+};
 
-function buildRuntimeOptions(
-  runtime: Exclude<Spec['agents']['runtime'], 'replay'>,
-  grants: { readonly write: boolean; readonly shell: boolean },
-  hasRetrieval: boolean,
-  contextTier?: string | null,
-): { readonly tools: ToolPolicy; readonly providerOptions?: Readonly<Record<string, unknown>> } {
-  const base: ToolPolicy = { shell: grants.shell, write: grants.write, delegate: false };
-  if (runtime === 'claude-code') {
-    const builtInTools = ['Read', 'Grep', 'Glob', ...(grants.write ? ['Write', 'Edit'] : []), ...(grants.shell ? ['Bash'] : [])];
-    return {
-      tools: { ...base, allow: [...builtInTools, ...(hasRetrieval ? ['mcp__lore__*'] : [])] },
-      providerOptions: { builtInTools },
-    };
-  }
-  if (runtime === 'copilot') {
-    return {
-      tools: { ...base, allow: ['read', ...(grants.write ? ['write'] : []), ...(grants.shell ? ['shell'] : []), ...(hasRetrieval ? ['lore'] : [])] },
-      providerOptions: contextTier ? { contextTier } : undefined,
-    };
-  }
-  return { tools: base };
+export function defaultCliForRuntime(runtime: CliRuntime): string {
+  return RUNTIMES[runtime].defaultCli;
 }
 
 export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, logger: LoggerLike) {
   const { agents, stateDir } = spec;
   const { runtime, env: agentEnv, timeoutMs, inactivityTimeoutMs, progressTimeoutMs } = agents;
   if (runtime === 'replay') throw new Error('Cannot create CLI launcher for replay runtime');
-  const adapter = createAdapter(spec);
+  const descriptor = RUNTIMES[runtime];
+  const adapters = new Map<boolean, AgentAdapter>();
+  const readyByAdapter = new WeakMap<AgentAdapter, Promise<void>>();
   const adapterPack = language(spec, spec.target.language);
   const hasCache = Object.keys(adapterPack.env.cache).length > 0;
   const hasSharedCache = Object.keys(adapterPack.env.sharedCache).length > 0;
@@ -129,19 +163,35 @@ export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, 
     mode: 'auto',
     scratchBaseDir: join(stateDir, 'sandbox'),
     protectedRoots: {
-      readOnlyRoots: [spec.source.path],
       defaultDenyParentRoots: [stateDir],
-      deniedWriteRoots: [spec.target.path],
+      deniedWriteRoots: [spec.target.path, spec.source.path],
     },
   });
-  let ready: Promise<void> | undefined;
-  const ensureReady = () => (ready ??= Promise.all([
-    ensureConfinement(sandbox, stateDir),
-    adapter.init?.(),
-  ]).then(() => undefined, error => {
-    ready = undefined;
-    throw error;
-  }));
+
+  function adapterFor(grants: RoleGrants): AgentAdapter {
+    const key = descriptor.perWriteModeAdapter ? grants.write : true;
+    let adapter = adapters.get(key);
+    if (!adapter) {
+      adapter = descriptor.createAdapter(agents, grants);
+      adapters.set(key, adapter);
+    }
+    return adapter;
+  }
+
+  function ensureReady(adapter: AgentAdapter): Promise<void> {
+    let ready = readyByAdapter.get(adapter);
+    if (!ready) {
+      ready = Promise.all([
+        verifyConfinement(sandbox, stateDir),
+        adapter.init?.(),
+      ]).then(() => undefined, error => {
+        readyByAdapter.delete(adapter);
+        throw error;
+      });
+      readyByAdapter.set(adapter, ready);
+    }
+    return ready;
+  }
 
   return async (
     assignment: AgentAssignment,
@@ -154,6 +204,7 @@ export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, 
   ): Promise<AgentResponse> => {
     const { cwd, sourceRoot, signal, retrieval } = env;
     const grants = ROLES[assignment.role].grants;
+    const adapter = adapterFor(grants);
     const writableRoots = grants.write ? [cwd] : [];
     const cacheRoot = grants.shell && hasCache ? join(stateDir, 'sandbox', `agent-cache-${randomUUID()}`) : undefined;
     if (cacheRoot) {
@@ -169,7 +220,7 @@ export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, 
       writableRoots.push(sharedCacheRoot);
     }
     try {
-      await ensureReady();
+      await ensureReady(adapter);
       signal.throwIfAborted();
 
       const runner = new AgentRunner({
@@ -187,7 +238,7 @@ export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, 
         cwd,
         model: route.model,
         effort: route.effort,
-        ...buildRuntimeOptions(runtime, grants, Boolean(retrieval), route.context),
+        ...descriptor.buildOptions(grants, Boolean(retrieval), route.context),
         mcpServers: retrieval
           ? { lore: { transport: 'stdio', command: retrieval.command, args: [...retrieval.args] } }
           : undefined,
@@ -216,23 +267,41 @@ export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, 
       });
     } finally {
       if (cacheRoot) {
-        await makeWritableRecursive(cacheRoot);
-        await rm(cacheRoot, { recursive: true, force: true });
+        try {
+          await makeWritableRecursive(cacheRoot);
+        } catch (error) {
+          logger.warn('Failed to relax permissions before removing agent cache', {
+            cacheRoot,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+        try {
+          await rm(cacheRoot, { recursive: true, force: true });
+        } catch (error) {
+          logger.warn('Failed to remove agent cache directory', {
+            cacheRoot,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
       }
     }
   };
 }
 
 export function extractTerminalContent(response: AgentResponse): string {
-  if (response.status === 'cancelled') throw new ProviderFailure('Agent invocation cancelled');
-  if (response.status === 'timed-out') throw new ProviderFailure(`Agent invocation timed out (${response.timeoutAxis ?? 'total'})`);
+  const detail = response.error?.message?.trim();
+  const suffix = detail ? `: ${detail}` : '';
+  if (response.status === 'cancelled') throw new ProviderFailure(`Agent invocation cancelled${suffix}`);
+  if (response.status === 'timed-out') {
+    throw new ProviderFailure(`Agent invocation timed out (${response.timeoutAxis ?? 'total'})${suffix}`);
+  }
   if (!response.ok || response.exitCode !== 0) {
     const kind = response.error?.kind;
     if (kind === 'rate-limit' || kind === 'transport') {
-      throw new TransportFailure(`Agent ${kind} failure`, response.error?.retryAfterMs);
+      throw new TransportFailure(`Agent ${kind} failure${suffix}`, response.error?.retryAfterMs);
     }
-    throw new ProviderFailure(`Agent invocation failed (exit ${response.exitCode})`);
+    throw new ProviderFailure(`Agent invocation failed (exit ${response.exitCode})${suffix}`);
   }
-  if (!response.text) throw new ProviderFailure('Incomplete agent terminal result');
+  if (!response.text || !response.text.trim()) throw new ProviderFailure('Incomplete agent terminal result');
   return response.text;
 }

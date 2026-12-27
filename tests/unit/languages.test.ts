@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -55,7 +55,7 @@ describe('unified LanguageAdapter registry', () => {
     expect(commands.build?.workspace).toBe('cargo build --workspace');
   });
 
-  it('supports defining a brand new custom language via config', () => {
+  it('supports defining a brand new custom language via config and preserves XDG_CACHE_HOME', () => {
     const spec = parseConfig({
       name: 'ocaml-port',
       source: { path: './src', languages: ['python'] },
@@ -66,13 +66,57 @@ describe('unified LanguageAdapter registry', () => {
           ignorePatterns: ['_build/'],
           build: 'dune build',
           test: 'dune runtest',
+          cacheEnv: { DUNE_CACHE_DIR: 'dune' },
         },
       },
     }, '/workspace');
     const adapter = language(spec, 'ocaml');
+    expect(adapter).toEqual(language(spec, 'ocaml'));
     expect(adapter.extensions).toEqual(['.ml', '.mli']);
+    expect(adapter.env.cache).toEqual({ XDG_CACHE_HOME: 'cache', DUNE_CACHE_DIR: 'dune' });
     expect(isIgnoredPath(adapter, '_build/default/main.exe')).toBe(true);
     expect(resolveCommands(spec).test?.workspace).toBe('dune runtest');
+  });
+
+  it('merges custom overrides keyed by built-in alias and rejects duplicate alias configurations', () => {
+    const spec = parseConfig({
+      name: 'alias-override',
+      source: { path: './src', languages: ['c'] },
+      target: { path: './out', language: 'rust' },
+      languages: {
+        rs: { build: 'cargo build --release' },
+      },
+    }, '/workspace');
+    const adapter = language(spec, 'rust');
+    expect(adapter.id).toBe('rust');
+    expect(adapter.build?.workspace).toBe('cargo build --release');
+    expect(language(spec, 'rs')).toEqual(adapter);
+
+    const dupSpec = parseConfig({
+      name: 'dup-alias',
+      source: { path: './src', languages: ['c'] },
+      target: { path: './out', language: 'rust' },
+      languages: {
+        rust: { build: 'cargo build' },
+        rs: { test: 'cargo test' },
+      },
+    }, '/workspace');
+    expect(() => language(dupSpec, 'rust')).toThrow(/Duplicate language configuration/);
+  });
+
+  it('does not match trailing-slash directory patterns against regular files', () => {
+    const spec = parseConfig({
+      name: 'ignore-check',
+      source: { path: './src', languages: ['c'] },
+      target: { path: './out', language: 'rust' },
+    }, '/workspace');
+    const rust = language(spec, 'rust');
+    expect(isIgnoredPath(rust, 'src/target')).toBe(false);
+    expect(isIgnoredPath(rust, 'target')).toBe(false);
+    expect(isIgnoredPath(rust, 'target/debug/app')).toBe(true);
+    expect(isIgnoredPath(rust, 'crates/app/target/release/lib.rlib')).toBe(true);
+    expect(isIgnoredPath(rust, 'target', true)).toBe(true);
+    expect(isIgnoredPath(rust, 'target/')).toBe(true);
   });
 
   it('does not inherit built-in unit or format.check commands when overridden with a string', () => {
@@ -93,6 +137,33 @@ describe('unified LanguageAdapter registry', () => {
     expect(commands.build).toEqual({ workspace: 'cargo build', unit: undefined });
     expect(commands.test).toEqual({ workspace: 'cargo nextest run', unit: undefined });
     expect(commands.format).toEqual({ fix: 'rustfmt --edition 2024', check: undefined });
+  });
+
+  it('fails closed when dependency policy is enabled on a language without a dependency parser', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aamf-lang-fail-closed-'));
+    try {
+      const noExtSpec = parseConfig({
+        name: 'zig-no-ext',
+        source: { path: root, languages: ['typescript'] },
+        target: { path: root, language: 'zig' },
+        policy: { allowExternalDependencies: false },
+      }, root);
+      const res1 = await checkDependencyPolicy(noExtSpec, language(noExtSpec, 'zig'), root, []);
+      expect(res1.ok).toBe(false);
+      expect(res1.output).toMatch(/does not declare a dependency parser/i);
+
+      const prohibitedSpec = parseConfig({
+        name: 'zig-prohibited',
+        source: { path: root, languages: ['typescript'] },
+        target: { path: root, language: 'zig' },
+        policy: { allowExternalDependencies: true, prohibitedDependencies: ['evil'] },
+      }, root);
+      const res2 = await checkDependencyPolicy(prohibitedSpec, language(prohibitedSpec, 'zig'), root, []);
+      expect(res2.ok).toBe(false);
+      expect(res2.output).toMatch(/does not declare a dependency parser/i);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it('allows Cargo workspace-local crates and ignores pip flag lines in requirements.txt', async () => {
@@ -145,6 +216,52 @@ describe('unified LanguageAdapter registry', () => {
     }
   });
 
+  it('reconciles nested and conflicted Cargo.lock files by removing conflict markers before regeneration', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aamf-rust-lock-unit-'));
+    try {
+      await mkdir(join(root, 'sub'), { recursive: true });
+      await writeFile(join(root, 'sub/Cargo.toml'), '[package]\nname = "sub"\nversion = "0.1.0"\n');
+      await writeFile(
+        join(root, 'sub/Cargo.lock'),
+        '<<<<<<< HEAD\nversion = 3\n=======\nversion = 4\n>>>>>>> branch\n',
+      );
+      const spec = parseConfig({
+        name: 'rust-reconcile',
+        source: { path: root, languages: ['c'] },
+        target: { path: root, language: 'rust' },
+      }, root);
+      const rust = language(spec, 'rust');
+      const commands: string[] = [];
+      let lockExistedDuringRun = true;
+      const updated = await rust.lockfile!.reconcile!(
+        root,
+        ['sub/Cargo.toml', 'sub/Cargo.lock'],
+        async cmd => {
+          commands.push(cmd);
+          lockExistedDuringRun = await readFile(join(root, 'sub/Cargo.lock'), 'utf8')
+            .then(() => true, () => false);
+          await writeFile(join(root, 'sub/Cargo.lock'), 'version = 4\n');
+          return { stdout: '{}', stderr: '', exitCode: 0 };
+        },
+        true,
+      );
+      expect(lockExistedDuringRun).toBe(false);
+      expect(commands).toEqual(['cargo metadata --format-version 1 --manifest-path "sub/Cargo.toml" --offline']);
+      expect(updated).toEqual(['sub/Cargo.lock']);
+
+      await expect(
+        rust.lockfile!.reconcile!(
+          root,
+          ['sub/$(whoami)/Cargo.toml', 'sub/$(whoami)/Cargo.lock'],
+          async () => ({ stdout: '{}', stderr: '', exitCode: 0 }),
+          true,
+        ),
+      ).rejects.toThrow(/Unsafe Cargo manifest path/);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('identifies lockfiles cleanly', () => {
     const spec = parseConfig({
       name: 'shared-check',
@@ -153,6 +270,7 @@ describe('unified LanguageAdapter registry', () => {
     }, '/workspace');
     const adapter = language(spec, 'rust');
     expect(isLockfile(adapter, 'Cargo.lock')).toBe(true);
+    expect(isLockfile(adapter, 'sub/Cargo.lock')).toBe(true);
     expect(isLockfile(adapter, 'src/lib.rs')).toBe(false);
   });
 });

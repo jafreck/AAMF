@@ -19,11 +19,10 @@ export const attributes = z.record(z.string(), z.unknown());
 export const envReference = (name: string) => (preservesPosixMode() ? `$${name}` : `%${name}%`);
 
 export const defaultEnv = (overrides: Partial<LanguageEnv> = {}): LanguageEnv => ({
-  cache: { XDG_CACHE_HOME: 'cache' },
-  sharedCache: {},
-  offline: {},
-  localBinDirs: [],
-  ...overrides,
+  cache: { XDG_CACHE_HOME: 'cache', ...overrides.cache },
+  sharedCache: overrides.sharedCache ?? {},
+  offline: overrides.offline ?? {},
+  localBinDirs: overrides.localBinDirs ?? [],
 });
 
 export interface AdapterOptions {

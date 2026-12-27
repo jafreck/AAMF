@@ -53,16 +53,36 @@ function mergeFormat(
   return { fix: override.fix, check: override.check };
 }
 
-export function language(spec: Pick<Spec, 'languages'>, id: string): LanguageAdapter {
+const builtinByName = new Map<string, LanguageAdapter>();
+const builtinAliasToId = new Map<string, string>();
+for (const item of builtins) {
+  for (const alias of [item.id, ...item.aliases]) {
+    const key = alias.toLowerCase();
+    builtinByName.set(key, item);
+    builtinAliasToId.set(key, item.id);
+  }
+}
+
+function buildRegistry(customLanguages: Spec['languages']): Map<string, LanguageAdapter> {
+  const entries = Object.entries(customLanguages);
+  if (!entries.length) return builtinByName;
+
   const byName = new Map<string, LanguageAdapter>();
   const adapters = new Map<string, LanguageAdapter>(builtins.map(item => [item.id, item]));
-  for (const [rawName, custom] of Object.entries(spec.languages)) {
-    const key = rawName.toLowerCase();
+  const seenKeys = new Set<string>();
+
+  for (const [rawName, custom] of entries) {
+    const rawKey = rawName.toLowerCase();
+    const key = builtinAliasToId.get(rawKey) ?? rawKey;
+    if (seenKeys.has(key)) {
+      throw new Error(`Duplicate language configuration for ${key}: ${rawName}`);
+    }
+    seenKeys.add(key);
     const base = adapters.get(key);
     if (!base && !custom.extensions?.length) {
       throw new Error(`Custom language ${rawName} requires extensions`);
     }
-    const cache = { ...base?.env.cache, ...custom.cacheEnv };
+    const cache = { ...(base?.env.cache ?? { XDG_CACHE_HOME: 'cache' }), ...custom.cacheEnv };
     for (const file of [...(custom.lockfiles ?? []), ...Object.values(cache)]) path.parse(file);
     for (const variable of Object.keys(cache)) {
       if (
@@ -72,9 +92,13 @@ export function language(spec: Pick<Spec, 'languages'>, id: string): LanguageAda
         throw new Error(`Invalid cache variable: ${variable}`);
       }
     }
+    const aliases = [...new Set([
+      ...(base?.aliases ?? []),
+      ...custom.aliases.map(alias => alias.toLowerCase()),
+    ])].filter(alias => alias !== key);
     const merged: LanguageAdapter = {
       id: key,
-      aliases: [...(base?.aliases ?? []), ...custom.aliases],
+      aliases,
       extensions: custom.extensions
         ? [...new Set(custom.extensions.map(normalizeExtension))]
         : base!.extensions,
@@ -106,7 +130,11 @@ export function language(spec: Pick<Spec, 'languages'>, id: string): LanguageAda
       byName.set(key, item);
     }
   }
-  const selected = byName.get(id.toLowerCase());
+  return byName;
+}
+
+export function language(spec: Pick<Spec, 'languages'>, id: string): LanguageAdapter {
+  const selected = buildRegistry(spec.languages).get(id.toLowerCase());
   if (!selected) throw new Error(`Unknown language: ${id}; define it under languages.${id}`);
   return selected;
 }
@@ -127,17 +155,28 @@ export function resolveCommands(spec: Pick<Spec, 'target' | 'languages'>): Resol
   };
 }
 
-export function isIgnoredPath(adapter: LanguageAdapter, file: string): boolean {
-  const parts = file.split('/');
+export function isIgnoredPath(adapter: LanguageAdapter, file: string, isDirectory = false): boolean {
+  const dirEntry = isDirectory || file.endsWith('/');
+  const trimmed = file.replace(/\/+$/, '');
+  if (!trimmed) return false;
+  const parts = trimmed.split('/');
+  const dirParts = dirEntry ? parts : parts.slice(0, -1);
   return adapter.ignorePatterns.some(pattern => {
     const directory = pattern.endsWith('/');
     const glob = pattern.replace(/\/$/, '');
     if (!glob.includes('/')) {
-      return directory ? parts.some(part => matchesGlob(part, glob)) : matchesGlob(basename(file), glob);
+      return directory
+        ? dirParts.some(part => matchesGlob(part, glob))
+        : matchesGlob(basename(trimmed), glob);
     }
     const rooted = glob.startsWith('/');
-    const match = (value: string) => (rooted ? matchesGlob(value, glob.slice(1)) : matchesGlob(value, `**/${glob}`));
-    return directory ? parts.some((_, i) => match(parts.slice(0, i + 1).join('/'))) : match(file);
+    const body = rooted ? glob.slice(1) : glob;
+    const match = (value: string) => (
+      rooted ? matchesGlob(value, body) : matchesGlob(value, body) || matchesGlob(value, `**/${body}`)
+    );
+    return directory
+      ? dirParts.some((_, i) => match(dirParts.slice(0, i + 1).join('/')))
+      : match(trimmed);
   });
 }
 
@@ -193,19 +232,27 @@ export async function checkDependencyPolicy(
   adapter: LanguageAdapter,
   cwd: string,
   files: readonly string[],
+  preparsed?: Map<string, ParsedPackageManifest>,
 ): Promise<{ ok: boolean; output: string }> {
   const { allowExternalDependencies, allowedDependencies, prohibitedDependencies } = spec.policy;
   if (allowExternalDependencies && !prohibitedDependencies.length) {
     return { ok: true, output: 'No dependency restrictions configured' };
   }
   if (!adapter.dependencies) {
-    return { ok: true, output: `Adapter ${adapter.id} does not declare a dependency parser; skipping` };
+    return {
+      ok: false,
+      output: `Cannot enforce dependency policy: adapter ${adapter.id} does not declare a dependency parser`,
+    };
   }
   let parsed: Map<string, ParsedPackageManifest>;
-  try {
-    parsed = await readManifests(adapter, cwd, files);
-  } catch (error) {
-    return { ok: false, output: error instanceof Error ? error.message : String(error) };
+  if (preparsed) {
+    parsed = preparsed;
+  } else {
+    try {
+      parsed = await readManifests(adapter, cwd, files);
+    } catch (error) {
+      return { ok: false, output: error instanceof Error ? error.message : String(error) };
+    }
   }
   const normalizeDep = (name: string) => (adapter.dependencies?.normalizeName ? adapter.dependencies.normalizeName(name) : name.toLowerCase());
   const forbidden = new Set(prohibitedDependencies.map(normalizeDep));

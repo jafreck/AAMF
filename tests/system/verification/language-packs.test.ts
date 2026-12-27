@@ -106,6 +106,17 @@ describe('non-JS language packs under OS confinement', () => {
       expect(updatedLockfiles).toEqual(['Cargo.lock']);
       expect(await readFile(join(targetDir, 'Cargo.lock'), 'utf8')).toContain('name = "app"');
 
+      await writeFile(
+        join(targetDir, 'Cargo.lock'),
+        '<<<<<<< HEAD\nversion = 3\n=======\nversion = 4\n>>>>>>> branch\n',
+        'utf8',
+      );
+      const recoveredLockfiles = await reconciler!(targetDir, new AbortController().signal);
+      expect(recoveredLockfiles).toEqual(['Cargo.lock']);
+      const recoveredLock = await readFile(join(targetDir, 'Cargo.lock'), 'utf8');
+      expect(recoveredLock).not.toContain('<<<<<<<');
+      expect(recoveredLock).toContain('name = "app"');
+
       const checker = createChecker(spec);
       const workspaceResults = await checker({
         cwd: targetDir,

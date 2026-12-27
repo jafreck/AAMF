@@ -1,6 +1,13 @@
 import { accessSync, constants, statSync } from 'node:fs';
 import { chmod, lstat, readdir } from 'node:fs/promises';
-import { extname, isAbsolute, join, resolve, sep } from 'node:path';
+import { join, posix, resolve, sep, win32 } from 'node:path';
+import type { ConfinementCheckResult, Sandbox } from '@cadre-dev/framework/sandbox';
+
+export function errorCode(error: unknown): string | undefined {
+  return error instanceof Error && 'code' in error && typeof error.code === 'string'
+    ? error.code
+    : undefined;
+}
 
 export function nullDevice(platform: NodeJS.Platform = process.platform): string {
   return platform === 'win32' ? 'NUL' : '/dev/null';
@@ -10,19 +17,25 @@ export function preservesPosixMode(platform: NodeJS.Platform = process.platform)
   return platform !== 'win32';
 }
 
-export function defaultShell(
-  platform: NodeJS.Platform = process.platform,
-  env: Readonly<Record<string, string | undefined>> = process.env,
-): string {
-  return platform === 'win32' ? env.ComSpec || env.COMSPEC || 'cmd.exe' : '/bin/sh';
+function envValue(
+  env: Readonly<Record<string, string | undefined>>,
+  key: string,
+  platform: NodeJS.Platform,
+): string | undefined {
+  if (platform !== 'win32') return env[key];
+  const target = key.toLowerCase();
+  for (const [entryKey, value] of Object.entries(env)) {
+    if (entryKey.toLowerCase() === target && value !== undefined) return value;
+  }
+  return undefined;
 }
 
-export function executableExtensions(
+function executableExtensions(
   env: Readonly<Record<string, string | undefined>> = process.env,
   platform: NodeJS.Platform = process.platform,
 ): string[] {
   if (platform !== 'win32') return [''];
-  const configured = (env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD')
+  const configured = (envValue(env, 'PATHEXT', platform) ?? '.COM;.EXE;.BAT;.CMD')
     .split(';')
     .map(ext => ext.trim())
     .filter(Boolean);
@@ -34,12 +47,17 @@ export function resolveExecutable(
   env: Readonly<Record<string, string | undefined>> = process.env,
   platform: NodeJS.Platform = process.platform,
 ): string | null {
+  const pathApi = platform === 'win32' ? win32 : posix;
   const pathDelimiter = platform === 'win32' ? ';' : ':';
-  const hasExt = platform === 'win32' && extname(name) !== '';
+  const hasExt = platform === 'win32' && pathApi.extname(name) !== '';
   const exts = hasExt ? ['', ...executableExtensions(env, platform)] : executableExtensions(env, platform);
-  const bases = isAbsolute(name)
+  const pathEnv = envValue(env, 'PATH', platform) ?? '';
+  const bases = pathApi.isAbsolute(name)
     ? [name]
-    : (env.PATH ?? '').split(pathDelimiter).filter(isAbsolute).map(dir => join(dir, name));
+    : pathEnv
+        .split(pathDelimiter)
+        .filter(dir => dir && pathApi.isAbsolute(dir))
+        .map(dir => join(dir, name));
   const mode = platform === 'win32' ? constants.R_OK : constants.X_OK;
   for (const base of bases) {
     for (const ext of exts) {
@@ -48,16 +66,12 @@ export function resolveExecutable(
         accessSync(candidate, mode);
         if (statSync(candidate).isFile()) return candidate;
       } catch (error) {
-        if (!['ENOENT', 'ENOTDIR', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+        const code = errorCode(error);
+        if (code !== 'ENOENT' && code !== 'ENOTDIR' && code !== 'EACCES') throw error;
       }
     }
   }
   return null;
-}
-
-export function stripExecutableExtension(name: string, platform: NodeJS.Platform = process.platform): string {
-  if (platform !== 'win32') return name;
-  return name.replace(/\.(?:exe|cmd|bat|com)$/i, '');
 }
 
 export function toPosixPath(value: string): string {
@@ -65,31 +79,74 @@ export function toPosixPath(value: string): string {
 }
 
 export function normalizeComparablePath(value: string, platform: NodeJS.Platform = process.platform): string {
-  const normalized = resolve(value);
+  const pathApi = platform === 'win32' ? win32 : posix;
+  const normalized = platform === process.platform ? resolve(value) : pathApi.resolve(value);
   return platform === 'win32' ? normalized.toLowerCase() : normalized;
 }
 
-export function samePath(a: string, b: string, platform: NodeJS.Platform = process.platform): boolean {
-  return normalizeComparablePath(a, platform) === normalizeComparablePath(b, platform);
-}
-
 export function containsPath(parent: string, child: string, platform: NodeJS.Platform = process.platform): boolean {
+  const separator = platform === 'win32' ? win32.sep : posix.sep;
   const root = normalizeComparablePath(parent, platform);
   const target = normalizeComparablePath(child, platform);
-  return root === target || target.startsWith(root.endsWith(sep) ? root : root + sep);
+  return root === target || target.startsWith(root.endsWith(separator) ? root : root + separator);
+}
+
+const verifiedConfinement = new Map<string, Promise<ConfinementCheckResult>>();
+
+export function verifyConfinement(
+  sandbox: Pick<Sandbox, 'verify'>,
+  keyDir: string,
+): Promise<ConfinementCheckResult> {
+  const key = normalizeComparablePath(keyDir);
+  const cached = verifiedConfinement.get(key);
+  if (cached) return cached;
+  const check = sandbox.verify().then(result => {
+    if (!result.confined || !result.ok) {
+      verifiedConfinement.delete(key);
+      throw new Error('OS confinement is required');
+    }
+    return result;
+  }, error => {
+    verifiedConfinement.delete(key);
+    throw error;
+  });
+  verifiedConfinement.set(key, check);
+  return check;
 }
 
 export async function makeWritableRecursive(root: string): Promise<void> {
-  const info = await lstat(root).catch(() => undefined);
-  if (!info || info.isSymbolicLink()) return;
+  let info;
+  try {
+    info = await lstat(root);
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') return;
+    throw error;
+  }
+  if (info.isSymbolicLink()) return;
   if (!info.isDirectory()) {
     if (info.isFile() && (info.mode & 0o200) === 0) {
-      await chmod(root, info.mode | 0o200).catch(() => undefined);
+      try {
+        await chmod(root, info.mode | 0o200);
+      } catch (error) {
+        if (errorCode(error) !== 'ENOENT') throw error;
+      }
     }
     return;
   }
-  await chmod(root, 0o700).catch(() => undefined);
-  for (const name of await readdir(root).catch(() => [])) {
+  try {
+    await chmod(root, 0o700);
+  } catch (error) {
+    if (errorCode(error) !== 'ENOENT') throw error;
+    return;
+  }
+  let entries: string[];
+  try {
+    entries = await readdir(root);
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') return;
+    throw error;
+  }
+  for (const name of entries) {
     await makeWritableRecursive(join(root, name));
   }
 }

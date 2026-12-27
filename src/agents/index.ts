@@ -6,7 +6,6 @@ import { executeWithRetry } from '@cadre-dev/framework/graph';
 import { z } from 'zod';
 import type { Spec } from '../config.ts';
 import {
-  immutable,
   ResponseCorrection,
   SemanticCorrection,
   type Accounting,
@@ -49,13 +48,11 @@ async function withAttachments<T>(
   }
 }
 
-function balancedJsonObjects(text: string): string[] {
-  const candidates: string[] = [];
+function extractBalancedObjectAt(text: string, start: number): { readonly json: string; readonly end: number } | undefined {
   let depth = 0;
-  let start = -1;
   let inString = false;
   let escaped = false;
-  for (let i = 0; i < text.length; i++) {
+  for (let i = start; i < text.length; i++) {
     const ch = text[i];
     if (inString) {
       if (escaped) escaped = false;
@@ -64,21 +61,42 @@ function balancedJsonObjects(text: string): string[] {
       continue;
     }
     if (ch === '"') {
-      if (depth > 0) inString = true;
+      inString = true;
       continue;
     }
     if (ch === '{') {
-      if (depth === 0) start = i;
       depth += 1;
-    } else if (ch === '}' && depth > 0) {
+    } else if (ch === '}') {
       depth -= 1;
-      if (depth === 0 && start >= 0) {
-        candidates.push(text.slice(start, i + 1));
-        start = -1;
-      }
+      if (depth === 0) return { json: text.slice(start, i + 1), end: i };
     }
   }
-  return candidates;
+  return undefined;
+}
+
+function parseLastBalancedJsonObject(text: string): { readonly found: true; readonly value: unknown } | { readonly found: false } {
+  let lastValid: { readonly found: true; readonly value: unknown } | { readonly found: false } = { found: false };
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] !== '{') continue;
+    const span = extractBalancedObjectAt(text, i);
+    if (!span) continue;
+    try {
+      lastValid = { found: true, value: JSON.parse(span.json) };
+      i = span.end;
+    } catch {
+      continue;
+    }
+  }
+  return lastValid;
+}
+
+function extractFencedBlocks(text: string): string[] {
+  const blocks: string[] = [];
+  const pattern = /^[ \t]*```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*```[ \t]*$/gim;
+  for (const match of text.matchAll(pattern)) {
+    blocks.push(match[1].trim());
+  }
+  return blocks;
 }
 
 export function parseJsonResponse(text: string): unknown {
@@ -87,7 +105,7 @@ export function parseJsonResponse(text: string): unknown {
   try {
     return JSON.parse(trimmed);
   } catch {
-    const blocks = [...trimmed.matchAll(/```(?:json)?\s*([\s\S]*?)\s*```/gi)].map(match => match[1].trim());
+    const blocks = extractFencedBlocks(trimmed);
     for (let i = blocks.length - 1; i >= 0; i--) {
       try {
         return JSON.parse(blocks[i]);
@@ -95,14 +113,8 @@ export function parseJsonResponse(text: string): unknown {
         continue;
       }
     }
-    const objects = balancedJsonObjects(trimmed);
-    for (let i = objects.length - 1; i >= 0; i--) {
-      try {
-        return JSON.parse(objects[i]);
-      } catch {
-        continue;
-      }
-    }
+    const balanced = parseLastBalancedJsonObject(trimmed);
+    if (balanced.found) return balanced.value;
     throw new ResponseCorrection('Invalid agent response JSON');
   }
 }
@@ -127,12 +139,14 @@ function invocationDiagnostics(result: AgentResponse): InvocationDiagnostics {
   };
 }
 
-export function createDispatch(configuration: Spec, options?: DispatchOptions): Dispatch {
-  const spec = immutable(structuredClone(configuration));
+export function createDispatch(spec: Spec, options?: DispatchOptions): Dispatch {
   const { agents } = spec;
-  const eventLogger = createEventLogger(join(spec.stateDir, '.aamf-agent-logs'));
-  const gate = new RateLimitGate({ logger: eventLogger, sleep: options?.sleep });
-  const launch = agents.runtime === 'replay' ? undefined : createRuntimeLauncher(spec, gate, eventLogger);
+  let launch: ReturnType<typeof createRuntimeLauncher> | undefined;
+  if (agents.runtime !== 'replay') {
+    const eventLogger = createEventLogger(join(spec.stateDir, '.aamf-agent-logs'));
+    const gate = new RateLimitGate({ logger: eventLogger, sleep: options?.sleep });
+    launch = createRuntimeLauncher(spec, gate, eventLogger);
+  }
 
   return async (
     assignment: AgentAssignment,
@@ -171,14 +185,22 @@ export function createDispatch(configuration: Spec, options?: DispatchOptions): 
 
       try {
         if (!launch) {
+          if (!agents.replayDir) throw new Error('Missing replay directory');
           activeId = accounting.start(modelLabel, built.promptHash);
-          const fixture = await loadReplay(agents.replayDir!, built.promptHash);
+          const fixture = await loadReplay(agents.replayDir, built.promptHash);
           usage = simulated(fixture.usage);
           if (!ROLES[assignment.role].grants.write && Object.keys(fixture.files).length > 0) {
             throw new Error(`Read-only role ${assignment.role} cannot write replay files`);
           }
-          const parsed = built.schema.parse(fixture.result);
-          await env.validateResponse?.(parsed);
+          let parsed: AgentResult;
+          try {
+            parsed = built.schema.parse(fixture.result);
+            await env.validateResponse?.(parsed);
+          } catch (error) {
+            const corr = asCorrection(error);
+            schemaError = corr.message;
+            throw corr;
+          }
           await applyReplay(env, spec, fixture.files);
           return parsed;
         }
