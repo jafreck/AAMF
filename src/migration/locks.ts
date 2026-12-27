@@ -1,6 +1,4 @@
-export function pathsOverlap(a: string, b: string): boolean {
-  return a === '.' || b === '.' || a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
-}
+import { pathsOverlap } from '../contracts.ts';
 
 function abortReason(signal: AbortSignal): Error {
   if (signal.reason instanceof Error) return signal.reason;

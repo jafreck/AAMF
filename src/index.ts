@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { Command, CommanderError } from 'commander';
 import { z } from 'zod';
-import { createBackend, database, inspectViews } from './backend.ts';
+import { createBackend, database, inspectViews, runAvailability } from './backend.ts';
 import { ConfigurationError, load } from './config.ts';
 import { id, type Stop } from './contracts.ts';
 import { serve } from './observability/server.ts';
@@ -30,7 +30,6 @@ export async function main(argv: string[]): Promise<number> {
     .description('Autonomous Agent Migration Framework')
     .version(version)
     .exitOverride()
-    .option('--json', 'machine-readable JSON output')
     .option('-c, --config <path>', 'migration configuration file', 'migration.config.json');
 
   const config = () => load(cli.opts().config);
@@ -72,7 +71,10 @@ export async function main(argv: string[]): Promise<number> {
     .action(opts => controlled(async signal => {
       const spec = config();
       const until = parseStop(opts.until);
-      if (!opts.dryRun) await backend.preflight(spec, { signal });
+      if (!opts.dryRun) {
+        if (runAvailability(database(spec)) === 'ready') throw new Error('Run exists; use resume');
+        await backend.preflight(spec, { signal });
+      }
       return backend.open(spec).run({ until, dryRun: Boolean(opts.dryRun), signal });
     }));
 
@@ -137,7 +139,7 @@ export async function main(argv: string[]): Promise<number> {
     .action(rawId => controlled(() => backend.open(config()).setGuidanceActive(z.coerce.number().int().positive().parse(rawId), true)));
 
   cli.command('export [source]')
-    .description('Export head, safe:<name>, or unit:<id> to a Git ref')
+    .description('Export head, a checkpoint name, or unit:<id> to a Git ref')
     .requiredOption('--ref <ref>', 'full destination ref under refs/heads/ or refs/tags/')
     .option('--expect <oid>', 'expected current destination commit OID')
     .action((source, opts) => controlled(signal =>
@@ -170,7 +172,7 @@ export async function main(argv: string[]): Promise<number> {
     .option('--json', 'output JSON report')
     .action(opts => {
       const observations = backend.inspect(database(config()));
-      if (opts.json || cli.opts().json) {
+      if (opts.json) {
         print(observations.report('json'));
       } else {
         console.log(observations.report('markdown'));

@@ -127,7 +127,6 @@ export const agentJobSchema = z.enum([
   'repair',
   'conflict',
   'review',
-  'finalize',
 ]);
 export type AgentJob = z.infer<typeof agentJobSchema>;
 
