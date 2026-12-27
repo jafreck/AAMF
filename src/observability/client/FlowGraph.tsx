@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Background,
   BaseEdge,
@@ -15,7 +15,7 @@ import {
   type Rect,
 } from '@xyflow/react';
 import type { DashboardSnapshot, DashboardTask, DashboardUnit } from '../model.ts';
-import { layoutGraphWithRoutes, type GraphLayout, type Point } from './layout.ts';
+import { layoutGraphWithRoutes, type GraphLayout, type LayoutEdgeInput, type Point } from './layout.ts';
 
 function orthogonalPath(points: readonly Point[]): string {
   return points.map((pt, i) => `${i === 0 ? 'M' : 'L'} ${pt.x} ${pt.y}`).join(' ');
@@ -49,20 +49,17 @@ const UNIT_HEADER_H = 48;
 const UNIT_PAD_BOTTOM = 20;
 const UNIT_MIN_W = 256;
 const UNIT_MIN_H = 136;
-const AUTO_EXPAND_TASK_LIMIT = 20;
 
 const OUTER_LAYOUT = { layerGap: 96, nodeGap: 48, edgeNodeGap: 24, edgeLayerGap: 28, edgeEdgeGap: 16 };
 const INNER_LAYOUT = { layerGap: 72, nodeGap: 32, edgeNodeGap: 20, edgeLayerGap: 24, edgeEdgeGap: 12 };
-
-const ACTIVE_UNIT_STATES = new Set(['running', 'verifying', 'reviewing', 'paused', 'failed']);
 
 function groupNodeId(unitId: string): string {
   return `group:${unitId}`;
 }
 
 interface PositionedUnit {
-  readonly unit: DashboardUnit;
-  readonly tasks: readonly DashboardTask[];
+  readonly unitId: string;
+  readonly taskIds: readonly string[];
   readonly expanded: boolean;
   readonly width: number;
   readonly height: number;
@@ -74,9 +71,23 @@ interface LayoutResult {
   readonly key: string;
   readonly positions: ReadonlyMap<string, Point>;
   readonly routes: ReadonlyMap<string, readonly Point[]>;
-  readonly units: ReadonlyMap<string, PositionedUnit>;
+  readonly units: readonly PositionedUnit[];
+  readonly unitEdges: readonly LayoutEdgeInput[];
+  readonly intraTaskEdges: readonly LayoutEdgeInput[];
+  readonly crossTaskEdges: readonly LayoutEdgeInput[];
   readonly bounds: Rect | null;
 }
+
+const EMPTY_LAYOUT: LayoutResult = {
+  key: '',
+  positions: new Map(),
+  routes: new Map(),
+  units: [],
+  unitEdges: [],
+  intraTaskEdges: [],
+  crossTaskEdges: [],
+  bounds: null,
+};
 
 function computeBounds(
   nodes: readonly { readonly id: string; readonly width: number; readonly height: number }[],
@@ -129,7 +140,8 @@ export interface FlowGraphProps {
   readonly statusFilter: ReadonlySet<string>;
   readonly search: string;
   readonly selectedId: string | null;
-  readonly expandAction?: { readonly kind: 'expand' | 'collapse'; readonly seq: number } | null;
+  readonly expandedUnits: ReadonlySet<string>;
+  readonly onToggleUnit: (unitId: string) => void;
   readonly onSelect: (kind: 'unit' | 'task', id: string) => void;
 }
 
@@ -143,52 +155,28 @@ const statusColors: Record<string, { bg: string; border: string; text: string }>
   pending: { bg: '#1c2128', border: '#444c56', text: '#adbac7' },
 };
 
-export function FlowGraph({ snapshot, statusFilter, search, selectedId, expandAction, onSelect }: FlowGraphProps) {
-  const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
-  const initializedRef = useRef(false);
-  const lastActionSeqRef = useRef(0);
+export function FlowGraph({
+  snapshot,
+  statusFilter,
+  search,
+  selectedId,
+  expandedUnits,
+  onToggleUnit,
+  onSelect,
+}: FlowGraphProps) {
   const innerCacheRef = useRef(new Map<string, { key: string; layout: GraphLayout }>());
-  const [layoutState, setLayoutState] = useState<LayoutResult>({
-    key: '',
-    positions: new Map(),
-    routes: new Map(),
-    units: new Map(),
-    bounds: null,
-  });
-
-  useEffect(() => {
-    if (initializedRef.current || !snapshot.units.length) return;
-    initializedRef.current = true;
-    const expandAll = snapshot.tasks.length <= AUTO_EXPAND_TASK_LIMIT;
-    const initial = new Set<string>();
-    for (const unit of snapshot.units) {
-      if (expandAll || ACTIVE_UNIT_STATES.has(unit.status)) {
-        if (unit.taskTotal > 0) initial.add(unit.id);
-      }
-    }
-    setExpanded(initial);
-  }, [snapshot.units, snapshot.tasks.length]);
-
-  useEffect(() => {
-    if (!expandAction || expandAction.seq === lastActionSeqRef.current) return;
-    lastActionSeqRef.current = expandAction.seq;
-    if (expandAction.kind === 'collapse') {
-      setExpanded(new Set());
-    } else {
-      setExpanded(new Set(snapshot.units.filter(u => u.taskTotal > 0).map(u => u.id)));
-    }
-  }, [expandAction, snapshot.units]);
-
-  const toggleUnit = useCallback((unitId: string) => {
-    setExpanded(prev => {
-      const next = new Set(prev);
-      if (next.has(unitId)) next.delete(unitId);
-      else next.add(unitId);
-      return next;
-    });
-  }, []);
+  const [layoutState, setLayoutState] = useState<LayoutResult>(EMPTY_LAYOUT);
 
   const query = search.trim().toLowerCase();
+
+  const unitById = useMemo(
+    () => new Map<string, DashboardUnit>(snapshot.units.map(u => [u.id, u])),
+    [snapshot.units],
+  );
+  const taskById = useMemo(
+    () => new Map<string, DashboardTask>(snapshot.tasks.map(t => [t.id, t])),
+    [snapshot.tasks],
+  );
 
   const rawGraph = useMemo(() => {
     const tasksByUnit = new Map<string, DashboardTask[]>();
@@ -222,7 +210,7 @@ export function FlowGraph({ snapshot, statusFilter, search, selectedId, expandAc
         || (statusFilter.size > 0 && !unitStatusMatch && matchingTasks.length > 0);
       if (!((unitTextMatch && unitStatusMatch) || matchingTasks.length > 0)) continue;
 
-      const isExpanded = allTasks.length > 0 && (expanded.has(unit.id) || matchedOnlyViaTasks);
+      const isExpanded = allTasks.length > 0 && (expandedUnits.has(unit.id) || matchedOnlyViaTasks);
       const shownTasks = isExpanded
         ? (query && !unitTextMatch) || (statusFilter.size > 0 && !unitStatusMatch)
           ? matchingTasks
@@ -236,32 +224,36 @@ export function FlowGraph({ snapshot, statusFilter, search, selectedId, expandAc
     }
 
     const visibleUnitIds = new Set(entries.map(e => e.unit.id));
-    const unitEdges = entries.flatMap(({ unit }) =>
+    const unitEdges: LayoutEdgeInput[] = entries.flatMap(({ unit }) =>
       unit.dependsOn
         .filter(dep => visibleUnitIds.has(dep))
         .map(dep => ({ id: `unit:${dep}->${unit.id}`, source: groupNodeId(dep), target: groupNodeId(unit.id) })),
     );
 
-    const intraTaskEdges: { id: string; source: string; target: string }[] = [];
-    const crossTaskEdges: { id: string; source: string; target: string }[] = [];
+    const intraTaskEdges: LayoutEdgeInput[] = [];
+    const crossTaskEdges: LayoutEdgeInput[] = [];
     for (const task of visibleTaskById.values()) {
       for (const dep of task.dependsOn) {
         const source = visibleTaskById.get(dep);
         if (!source) continue;
         if (!expandedUnitIds.has(source.unitId) || !expandedUnitIds.has(task.unitId)) continue;
-        const edge = { id: `task:${dep}->${task.id}`, source: dep, target: task.id };
+        const edge: LayoutEdgeInput = { id: `task:${dep}->${task.id}`, source: dep, target: task.id };
         if (source.unitId === task.unitId) intraTaskEdges.push(edge);
         else crossTaskEdges.push(edge);
       }
     }
 
     return { entries, unitEdges, intraTaskEdges, crossTaskEdges };
-  }, [snapshot.units, snapshot.tasks, expanded, statusFilter, query]);
+  }, [snapshot.units, snapshot.tasks, expandedUnits, statusFilter, query]);
 
   const topologyKey = [
-    rawGraph.entries.map(e => `${e.unit.id}:${e.expanded ? 'E' : 'C'}:${e.tasks.map(t => t.id).join('/')}`).join(','),
+    rawGraph.entries.map(e => {
+      const flags = e.unit.repairAttempts > 0 || e.unit.needsReverify ? 'F' : '';
+      return `${e.unit.id}:${e.expanded ? 'E' : 'C'}${flags}:${e.tasks.map(t => t.id).join('/')}`;
+    }).join(','),
     rawGraph.unitEdges.map(e => e.id).join(','),
     rawGraph.intraTaskEdges.map(e => e.id).join(','),
+    rawGraph.crossTaskEdges.map(e => e.id).join(','),
   ].join('|');
 
   const rawGraphRef = useRef(rawGraph);
@@ -271,22 +263,24 @@ export function FlowGraph({ snapshot, statusFilter, search, selectedId, expandAc
     let active = true;
     const current = rawGraphRef.current;
 
+    if (!current.entries.length) {
+      setLayoutState({ ...EMPTY_LAYOUT, key: topologyKey });
+      return () => { active = false; };
+    }
+
     const compute = async () => {
-      const unitEntries = await Promise.all(current.entries.map(async ({ unit, tasks, expanded: isExpanded }) => {
-        if (!isExpanded || !tasks.length) {
+      const unitEntries: PositionedUnit[] = await Promise.all(current.entries.map(async ({ unit, tasks, expanded }) => {
+        if (!expanded || !tasks.length) {
           const hasFlags = unit.repairAttempts > 0 || unit.needsReverify;
-          return [
-            unit.id,
-            {
-              unit,
-              tasks: [],
-              expanded: false,
-              width: COLLAPSED_W,
-              height: hasFlags ? COLLAPSED_FLAGS_H : COLLAPSED_H,
-              taskPositions: new Map(),
-              taskRoutes: new Map(),
-            } satisfies PositionedUnit,
-          ] as const;
+          return {
+            unitId: unit.id,
+            taskIds: [],
+            expanded: false,
+            width: COLLAPSED_W,
+            height: hasFlags ? COLLAPSED_FLAGS_H : COLLAPSED_H,
+            taskPositions: new Map<string, Point>(),
+            taskRoutes: new Map<string, readonly Point[]>(),
+          } satisfies PositionedUnit;
         }
         const taskIds = new Set(tasks.map(t => t.id));
         const taskNodes = tasks.map(t => ({ id: t.id, width: TASK_W, height: TASK_H }));
@@ -307,21 +301,18 @@ export function FlowGraph({ snapshot, statusFilter, search, selectedId, expandAc
           if (pos.x + TASK_W > maxRight) maxRight = pos.x + TASK_W;
           if (pos.y + TASK_H > maxBottom) maxBottom = pos.y + TASK_H;
         }
-        return [
-          unit.id,
-          {
-            unit,
-            tasks,
-            expanded: true,
-            width: Math.max(UNIT_MIN_W, UNIT_PAD_X * 2 + maxRight),
-            height: Math.max(UNIT_MIN_H, UNIT_HEADER_H + maxBottom + UNIT_PAD_BOTTOM),
-            taskPositions: inner.positions,
-            taskRoutes: inner.routes,
-          } satisfies PositionedUnit,
-        ] as const;
+        return {
+          unitId: unit.id,
+          taskIds: tasks.map(t => t.id),
+          expanded: true,
+          width: Math.max(UNIT_MIN_W, UNIT_PAD_X * 2 + maxRight),
+          height: Math.max(UNIT_MIN_H, UNIT_HEADER_H + maxBottom + UNIT_PAD_BOTTOM),
+          taskPositions: inner.positions,
+          taskRoutes: inner.routes,
+        } satisfies PositionedUnit;
       }));
-      const outerNodes = unitEntries.map(([unitId, entry]) => ({
-        id: groupNodeId(unitId),
+      const outerNodes = unitEntries.map(entry => ({
+        id: groupNodeId(entry.unitId),
         width: entry.width,
         height: entry.height,
       }));
@@ -331,59 +322,49 @@ export function FlowGraph({ snapshot, statusFilter, search, selectedId, expandAc
           key: topologyKey,
           positions: outer.positions,
           routes: outer.routes,
-          units: new Map<string, PositionedUnit>(unitEntries),
+          units: unitEntries,
+          unitEdges: current.unitEdges,
+          intraTaskEdges: current.intraTaskEdges,
+          crossTaskEdges: current.crossTaskEdges,
           bounds: computeBounds(outerNodes, outer.positions, outer.routes),
         });
       }
     };
 
     compute().catch(() => {
-      if (active) {
-        setLayoutState({ key: topologyKey, positions: new Map(), routes: new Map(), units: new Map(), bounds: null });
-      }
+      if (active) setLayoutState({ ...EMPTY_LAYOUT, key: topologyKey });
     });
     return () => { active = false; };
   }, [topologyKey]);
-
-  const { positions, routes, units, bounds } = layoutState;
 
   const { nodes, edges } = useMemo(() => {
     const computedNodes: Node[] = [];
     const intraPointsByEdge = new Map<string, readonly Point[]>();
 
-    for (const { unit, tasks, expanded: isExpanded } of rawGraph.entries) {
+    for (const entry of layoutState.units) {
+      const unit = unitById.get(entry.unitId);
+      if (!unit) continue;
       const palette = statusColors[unit.status] ?? statusColors.pending;
-      const entry = units.get(unit.id);
       const gid = groupNodeId(unit.id);
-      const outerPos = positions.get(gid) ?? { x: 0, y: 0 };
-      const width = entry?.width ?? (isExpanded ? UNIT_MIN_W : COLLAPSED_W);
-      const height = entry?.height ?? (isExpanded ? UNIT_MIN_H : COLLAPSED_H);
+      const outerPos = layoutState.positions.get(gid) ?? { x: 0, y: 0 };
       const hasTasks = unit.taskTotal > 0;
-
-      if (isExpanded && entry) {
-        const offsetX = outerPos.x + UNIT_PAD_X;
-        const offsetY = outerPos.y + UNIT_HEADER_H;
-        for (const [edgeId, pts] of entry.taskRoutes) {
-          intraPointsByEdge.set(edgeId, pts.map(pt => ({ x: pt.x + offsetX, y: pt.y + offsetY })));
-        }
-      }
 
       const toggleButton = hasTasks ? (
         <button
           type="button"
           className="rf-unit-toggle"
-          aria-label={isExpanded ? `Collapse unit ${unit.id}` : `Expand unit ${unit.id}`}
-          title={isExpanded ? 'Collapse tasks' : 'Expand tasks'}
+          aria-label={entry.expanded ? `Collapse unit ${unit.id}` : `Expand unit ${unit.id}`}
+          title={entry.expanded ? 'Collapse tasks' : 'Expand tasks'}
           onClick={event => {
             event.stopPropagation();
-            toggleUnit(unit.id);
+            onToggleUnit(unit.id);
           }}
         >
-          {isExpanded ? '▾' : '▸'}
+          {entry.expanded ? '▾' : '▸'}
         </button>
       ) : null;
 
-      if (!isExpanded) {
+      if (!entry.expanded) {
         computedNodes.push({
           id: gid,
           position: outerPos,
@@ -413,8 +394,8 @@ export function FlowGraph({ snapshot, statusFilter, search, selectedId, expandAc
             ),
           },
           style: {
-            width,
-            height,
+            width: entry.width,
+            height: entry.height,
             background: palette.bg,
             border: `2px solid ${selectedId === unit.id ? '#ffffff' : palette.border}`,
             borderRadius: 8,
@@ -423,6 +404,12 @@ export function FlowGraph({ snapshot, statusFilter, search, selectedId, expandAc
           },
         });
         continue;
+      }
+
+      const offsetX = outerPos.x + UNIT_PAD_X;
+      const offsetY = outerPos.y + UNIT_HEADER_H;
+      for (const [edgeId, pts] of entry.taskRoutes) {
+        intraPointsByEdge.set(edgeId, pts.map(pt => ({ x: pt.x + offsetX, y: pt.y + offsetY })));
       }
 
       computedNodes.push({
@@ -447,8 +434,8 @@ export function FlowGraph({ snapshot, statusFilter, search, selectedId, expandAc
           ),
         },
         style: {
-          width,
-          height,
+          width: entry.width,
+          height: entry.height,
           background: 'rgba(22, 27, 34, 0.72)',
           border: `1.5px solid ${selectedId === unit.id ? '#ffffff' : palette.border}`,
           borderRadius: 10,
@@ -456,9 +443,11 @@ export function FlowGraph({ snapshot, statusFilter, search, selectedId, expandAc
         },
       });
 
-      for (const task of tasks) {
+      for (const taskId of entry.taskIds) {
+        const task = taskById.get(taskId);
+        if (!task) continue;
         const taskPalette = statusColors[task.status] ?? statusColors.pending;
-        const localPos = entry?.taskPositions.get(task.id) ?? { x: 0, y: 0 };
+        const localPos = entry.taskPositions.get(task.id) ?? { x: 0, y: 0 };
         computedNodes.push({
           id: task.id,
           parentId: gid,
@@ -494,17 +483,17 @@ export function FlowGraph({ snapshot, statusFilter, search, selectedId, expandAc
     }
 
     const computedEdges: Edge[] = [
-      ...rawGraph.unitEdges.map(edge => ({
+      ...layoutState.unitEdges.map(edge => ({
         id: edge.id,
         source: edge.source,
         target: edge.target,
         type: 'orthogonal',
-        data: { points: routes.get(edge.id) },
+        data: { points: layoutState.routes.get(edge.id) },
         zIndex: 1,
         markerEnd: { type: MarkerType.ArrowClosed, color: '#8b949e', width: 14, height: 14 },
         style: { stroke: '#6e7681', strokeWidth: 1.75 },
       })),
-      ...rawGraph.intraTaskEdges.map(edge => ({
+      ...layoutState.intraTaskEdges.map(edge => ({
         id: edge.id,
         source: edge.source,
         target: edge.target,
@@ -514,7 +503,7 @@ export function FlowGraph({ snapshot, statusFilter, search, selectedId, expandAc
         markerEnd: { type: MarkerType.ArrowClosed, color: '#58a6ff', width: 14, height: 14 },
         style: { stroke: '#58a6ff', strokeWidth: 1.6 },
       })),
-      ...rawGraph.crossTaskEdges.map(edge => ({
+      ...layoutState.crossTaskEdges.map(edge => ({
         id: edge.id,
         source: edge.source,
         target: edge.target,
@@ -525,7 +514,7 @@ export function FlowGraph({ snapshot, statusFilter, search, selectedId, expandAc
       })),
     ];
     return { nodes: computedNodes, edges: computedEdges };
-  }, [rawGraph, positions, routes, units, selectedId, toggleUnit]);
+  }, [layoutState, unitById, taskById, selectedId, onToggleUnit]);
 
   if (!rawGraph.entries.length) {
     return <div className="empty-pane">No units or tasks match the current view.</div>;
@@ -548,7 +537,7 @@ export function FlowGraph({ snapshot, statusFilter, search, selectedId, expandAc
         }}
         proOptions={{ hideAttribution: true }}
       >
-        <FitViewOnLayout layoutKey={layoutState.key} bounds={bounds} />
+        <FitViewOnLayout layoutKey={layoutState.key} bounds={layoutState.bounds} />
         <Background color="#30363d" gap={20} />
         <Controls />
         <MiniMap nodeStrokeWidth={2} maskColor="rgba(13, 17, 23, 0.7)" />

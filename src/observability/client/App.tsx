@@ -16,6 +16,8 @@ export interface AppProps {
 }
 
 const statusOptions = ['running', 'verifying', 'reviewing', 'done', 'paused', 'failed', 'pending'] as const;
+const ACTIVE_UNIT_STATES = new Set(['running', 'verifying', 'reviewing', 'paused', 'failed']);
+const AUTO_EXPAND_TASK_LIMIT = 20;
 
 export function App({ initialRun, initialLore, live }: AppProps) {
   const [snapshot, setSnapshot] = useState<DashboardSnapshot>(initialRun);
@@ -28,7 +30,21 @@ export function App({ initialRun, initialLore, live }: AppProps) {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<ReadonlySet<string>>(new Set());
   const [selection, setSelection] = useState<Selection>(null);
-  const [expandAction, setExpandAction] = useState<{ readonly kind: 'expand' | 'collapse'; readonly seq: number } | null>(null);
+  const [expandedUnits, setExpandedUnits] = useState<ReadonlySet<string>>(new Set());
+  const expandedInitRef = useRef(false);
+
+  useEffect(() => {
+    if (expandedInitRef.current || !snapshot.units.length) return;
+    expandedInitRef.current = true;
+    const expandAll = snapshot.tasks.length <= AUTO_EXPAND_TASK_LIMIT;
+    const initial = new Set<string>();
+    for (const unit of snapshot.units) {
+      if (unit.taskTotal > 0 && (expandAll || ACTIVE_UNIT_STATES.has(unit.status))) {
+        initial.add(unit.id);
+      }
+    }
+    setExpandedUnits(initial);
+  }, [snapshot.units, snapshot.tasks.length]);
 
   useEffect(() => {
     if (!live) return;
@@ -79,6 +95,18 @@ export function App({ initialRun, initialLore, live }: AppProps) {
   const unitsDone = snapshot.units.filter(u => u.status === 'done').length;
   const tasksDone = snapshot.tasks.filter(t => t.status === 'done').length;
   const activeGuidanceCount = snapshot.guidance.filter(g => g.active).length;
+  const expandableUnitIds = snapshot.units.filter(u => u.taskTotal > 0).map(u => u.id);
+  const expandedCount = expandableUnitIds.filter(id => expandedUnits.has(id)).length;
+  const allUnitsCollapsed = expandableUnitIds.length > 0 && expandedCount === 0;
+  const allUnitsExpanded = expandableUnitIds.length > 0 && expandedCount === expandableUnitIds.length;
+  const toggleUnitExpanded = (unitId: string) => {
+    setExpandedUnits(prev => {
+      const next = new Set(prev);
+      if (next.has(unitId)) next.delete(unitId);
+      else next.add(unitId);
+      return next;
+    });
+  };
 
   return (
     <div className="shell">
@@ -113,15 +141,17 @@ export function App({ initialRun, initialLore, live }: AppProps) {
           <div className="seg">
             <button
               type="button"
-              onClick={() => setExpandAction(prev => ({ kind: 'expand', seq: (prev?.seq ?? 0) + 1 }))}
+              className={allUnitsCollapsed ? 'on' : ''}
+              onClick={() => setExpandedUnits(new Set())}
             >
-              Expand all
+              Units
             </button>
             <button
               type="button"
-              onClick={() => setExpandAction(prev => ({ kind: 'collapse', seq: (prev?.seq ?? 0) + 1 }))}
+              className={allUnitsExpanded ? 'on' : ''}
+              onClick={() => setExpandedUnits(new Set(expandableUnitIds))}
             >
-              Collapse all
+              Tasks
             </button>
           </div>
         ) : null}
@@ -165,7 +195,8 @@ export function App({ initialRun, initialLore, live }: AppProps) {
               statusFilter={statusFilter}
               search={search}
               selectedId={selection && selection.kind !== 'attempt' ? selection.id : null}
-              expandAction={expandAction}
+              expandedUnits={expandedUnits}
+              onToggleUnit={toggleUnitExpanded}
               onSelect={(kind, id) => setSelection({ kind, id })}
             />
           ) : null}
