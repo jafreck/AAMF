@@ -144,7 +144,6 @@ const targetSchema = z.strictObject({
 const dependenciesSchema = strings.transform(values => [...new Set(values)].sort());
 
 const policySchema = z.strictObject({
-  apiCompatibility: z.enum(['idiomatic', 'strict']).default('idiomatic'),
   allowExternalDependencies: z.boolean().default(true),
   allowedDependencies: dependenciesSchema,
   prohibitedDependencies: dependenciesSchema,
