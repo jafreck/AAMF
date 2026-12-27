@@ -1,5 +1,4 @@
 import { createServer } from 'node:net';
-import { createFdBridge } from './fd-bridge.mjs';
 import {
   FRAME_TYPE,
   MESSAGE_TYPE,
@@ -191,11 +190,6 @@ export async function startMockMasters(specs) {
     socket.write(encodeRpcFailureFrame(requestId, `Unsupported master message type ${messageType}`));
   }
 
-  const fdSpecs = specs.filter(spec => spec.fd !== undefined);
-  const directSpecs = specs.filter(spec => spec.fd === undefined);
-  const fdIndexByMaster = new Map();
-  let bridge = null;
-
   const attachSocket = (masterId, socket) => {
     if (state.disabledMasters.has(masterId)) {
       socket.resetAndDestroy();
@@ -209,34 +203,23 @@ export async function startMockMasters(specs) {
     attachFrameParser(socket, frame => handleRpc(masterId, socket, frame));
   };
 
-  if (fdSpecs.length > 0) {
-    bridge = await createFdBridge(fdSpecs.map(spec => spec.fd));
-    fdSpecs.forEach((spec, idx) => {
-      const masterId = spec.masterId;
-      if (!socketsByMaster.has(masterId)) socketsByMaster.set(masterId, new Set());
-      if (!fdIndexByMaster.has(masterId)) fdIndexByMaster.set(masterId, []);
-      fdIndexByMaster.get(masterId).push(idx);
-      bridge.onConnection(idx, socket => attachSocket(masterId, socket));
-      servers.set(spec.name, { server: null, masterId, port: spec.port });
-    });
-  }
-
-  for (const spec of directSpecs) {
+  for (const spec of specs) {
     const masterId = spec.masterId;
     if (!socketsByMaster.has(masterId)) socketsByMaster.set(masterId, new Set());
     const server = createServer(socket => attachSocket(masterId, socket));
     await new Promise((resolveListen, rejectListen) => {
       server.once('error', rejectListen);
-      server.listen(spec.port ?? 0, '127.0.0.1', resolveListen);
+      if (spec.fd !== undefined) {
+        server.listen({ fd: spec.fd }, resolveListen);
+      } else {
+        server.listen(spec.port ?? 0, '127.0.0.1', resolveListen);
+      }
     });
     servers.set(spec.name, { server, masterId, port: spec.port ?? server.address().port });
   }
 
   return {
     reset() {
-      for (const indices of fdIndexByMaster.values()) {
-        for (const idx of indices) bridge?.enableFd(idx);
-      }
       for (const sockets of socketsByMaster.values()) {
         for (const socket of sockets) socket.destroy();
         sockets.clear();
@@ -245,7 +228,6 @@ export async function startMockMasters(specs) {
     },
     disableMaster(masterId) {
       state.disabledMasters.add(masterId);
-      for (const idx of fdIndexByMaster.get(masterId) ?? []) bridge?.disableFd(idx);
       const sockets = socketsByMaster.get(masterId);
       if (sockets) {
         for (const socket of sockets) socket.resetAndDestroy();
@@ -300,11 +282,10 @@ export async function startMockMasters(specs) {
         for (const socket of sockets) socket.destroy();
         sockets.clear();
       }
-      if (bridge) await bridge.close();
       await Promise.all(
-        [...servers.values()]
-          .filter(item => item.server)
-          .map(({ server }) => new Promise(resolveClose => server.close(() => resolveClose()))),
+        [...servers.values()].map(
+          ({ server }) => new Promise(resolveClose => server.close(() => resolveClose())),
+        ),
       );
     },
   };

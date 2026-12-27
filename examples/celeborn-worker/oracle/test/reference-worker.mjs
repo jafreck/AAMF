@@ -3,10 +3,9 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, request as httpRequest } from 'node:http';
-import { connect as netConnect } from 'node:net';
+import { connect as netConnect, createServer as createNetServer } from 'node:net';
 import { dirname, join } from 'node:path';
 import { createServer as tlsCreateServer } from 'node:tls';
-import { createFdBridge } from '../fd-bridge.mjs';
 import {
   FRAME_TYPE,
   MESSAGE_TYPE,
@@ -1058,11 +1057,7 @@ async function main() {
     }
   }
 
-  const bridgeEntries = Object.entries(roleFds);
-  const bridge = await createFdBridge(bridgeEntries.map(([, fd]) => fd));
-  const roleBridgeIndex = Object.fromEntries(bridgeEntries.map(([role], idx) => [role, idx]));
-
-  function createTransportServer(role, handler) {
+  async function createTransportServer(role, handler) {
     const sslEnabled = props[`celeborn.ssl.${role}.enabled`] === 'true';
     const onSocket = socket => {
       socket.setNoDelay(true);
@@ -1088,6 +1083,7 @@ async function main() {
         }
       });
     };
+    let server;
     if (sslEnabled) {
       const trustStorePath = props[`celeborn.ssl.${role}.trustStore`];
       const trustStorePass = props[`celeborn.ssl.${role}.trustStorePassword`] ?? '';
@@ -1102,7 +1098,7 @@ async function main() {
         }
         caPem = extracted.stdout;
       }
-      const tlsServer = tlsCreateServer(
+      server = tlsCreateServer(
         {
           pfx: readFileSync(props[`celeborn.ssl.${role}.keyStore`]),
           passphrase: props[`celeborn.ssl.${role}.keyStorePassword`] ?? '',
@@ -1118,18 +1114,21 @@ async function main() {
         },
         onSocket,
       );
-      bridge.onConnection(roleBridgeIndex[role], socket => tlsServer.emit('connection', socket));
-      return tlsServer;
+    } else {
+      server = createNetServer(onSocket);
     }
-    bridge.onConnection(roleBridgeIndex[role], onSocket);
-    return null;
+    await new Promise((resolveListen, rejectListen) => {
+      server.once('error', rejectListen);
+      server.listen({ fd: roleFds[role] }, resolveListen);
+    });
+    return server;
   }
 
-  createTransportServer('rpc', handleRpcSocketFrame);
-  createTransportServer('push', handlePushFrame);
-  createTransportServer('replicate', handlePushFrame);
-  createTransportServer('fetch', handleFetchFrame);
-  if (roleFds.internal !== undefined) createTransportServer('internal', handleRpcSocketFrame);
+  await createTransportServer('rpc', handleRpcSocketFrame);
+  await createTransportServer('push', handlePushFrame);
+  await createTransportServer('replicate', handlePushFrame);
+  await createTransportServer('fetch', handleFetchFrame);
+  if (roleFds.internal !== undefined) await createTransportServer('internal', handleRpcSocketFrame);
 
   const httpServer = createHttpServer((req, res) => {
     const chunks = [];
@@ -1240,7 +1239,10 @@ async function main() {
       sendText(404, 'Not Found\n');
     });
   });
-  bridge.onConnection(roleBridgeIndex.http, socket => httpServer.emit('connection', socket));
+  await new Promise((resolveListen, rejectListen) => {
+    httpServer.once('error', rejectListen);
+    httpServer.listen({ fd: roleFds.http }, resolveListen);
+  });
 
   await registerWithMaster();
   const hbMs = Math.max(200, Math.min(1000, Math.floor(Number(props['celeborn.worker.heartbeat.timeout'] ?? 4000) / 4)));

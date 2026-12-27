@@ -1,12 +1,10 @@
 import { spawnSync } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { connect as netConnect, createServer as netCreateServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { parseConfig } from '../../../../src/config.ts';
 import { runInSandbox } from '../../../../src/verification/sandbox.ts';
-import { createFdBridge } from '../fd-bridge.mjs';
 import { startMockS3 } from '../mock-s3.mjs';
 import { lz4DecompressRawBlock } from '../protocol.mjs';
 
@@ -231,39 +229,6 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     expect(() => lz4DecompressRawBlock(Buffer.from([0xf0]), 16)).toThrow(/literal/i);
     expect(() => lz4DecompressRawBlock(Buffer.from([0x50, 0x41, 0x42]), 5)).toThrow(/literal/i);
     expect(() => lz4DecompressRawBlock(Buffer.from([0x30, 0x41, 0x42, 0x43]), 2)).toThrow(/overflow/i);
-  });
-
-  it('preserves in-flight responses across TCP half-close in fd-bridge', async () => {
-    const listener = netCreateServer();
-    await new Promise<void>((resolveListen, rejectListen) => {
-      listener.once('error', rejectListen);
-      listener.listen(0, '127.0.0.1', () => resolveListen());
-    });
-    const addr = listener.address();
-    if (!addr || typeof addr === 'string') throw new Error('Expected TCP listener address');
-    const fd = Reflect.get(Reflect.get(listener, '_handle') as object, 'fd') as number;
-    const bridge = await createFdBridge([fd]);
-    listener.close();
-    onTestFinished(() => bridge.close());
-
-    bridge.onConnection(0, socket => {
-      const reqChunks: Buffer[] = [];
-      socket.on('data', chunk => reqChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
-      socket.on('end', () => {
-        const reqText = Buffer.concat(reqChunks).toString('utf8');
-        socket.end(`echo:${reqText}`);
-      });
-    });
-
-    const response = await new Promise<string>((resolveResp, rejectResp) => {
-      const client = netConnect({ host: '127.0.0.1', port: addr.port });
-      const chunks: Buffer[] = [];
-      client.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
-      client.on('end', () => resolveResp(Buffer.concat(chunks).toString('utf8')));
-      client.on('error', rejectResp);
-      client.end('half-close-request');
-    });
-    expect(response).toBe('echo:half-close-request');
   });
 
   it('runs inside AAMF confined offline sandbox with inherited loopback listeners', async () => {
