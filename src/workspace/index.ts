@@ -169,14 +169,13 @@ export async function openGit(spec: Spec, runId: string): Promise<Git> {
     return value;
   };
 
-  const worktreeStateDir = join(workspaceDirectory(spec), id.parse(runId));
-  await rm(worktreeStateDir, { recursive: true, force: true });
   const worktrees = new WorktreeManager({
     gitDir: common,
-    stateDir: worktreeStateDir,
+    stateDir: workspaceDirectory(spec),
     runId: id.parse(runId),
     checkoutStrategy: 'auto',
   });
+  await worktrees.pruneOrphans();
 
   async function commitTree(
     tree: string,
@@ -393,10 +392,7 @@ export async function openGit(spec: Spec, runId: string): Promise<Git> {
   }
 
   return {
-    [Symbol.asyncDispose]: async () => {
-      await worktrees.dispose();
-      await rm(worktreeStateDir, { recursive: true, force: true });
-    },
+    [Symbol.asyncDispose]: () => worktrees.dispose({ removeSeeds: true }),
     format,
     runPrefix,
     async initial() {
@@ -413,11 +409,7 @@ export async function openGit(spec: Spec, runId: string): Promise<Git> {
     deleteRef,
     archiveRef,
     checkout(rev, fn) {
-      return worktrees.withPrivate(rev.commit, async lease => {
-        const result = await fn(lease.path);
-        await lease.validate();
-        return result;
-      });
+      return worktrees.withPrivate(rev.commit, lease => fn(lease.path));
     },
     commitWorktree,
     merge,

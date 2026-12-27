@@ -9,25 +9,20 @@ import {
   copilot,
   deepseek,
   FileAgentLogSink,
-  formatAgentEvent,
   type AgentAdapter,
-  type AgentLogSink,
   type AgentResponse,
   type LoggerLike,
+  type PhysicalExecMiddleware,
   type RateLimitGate,
   type ToolPolicy,
 } from '@cadre-dev/framework/agent';
-import { Sandbox, type SandboxExecutor, type TimeoutPolicy } from '@cadre-dev/framework/sandbox';
+import { Sandbox, type TimeoutPolicy } from '@cadre-dev/framework/sandbox';
 import type { ModelRoute, Spec } from '../config.ts';
 import type { AgentAssignment, DispatchEnvironment } from '../contracts.ts';
 import { cacheEnvironment, language, sharedCacheEnvironment } from '../languages/index.ts';
 import { makeWritableRecursive } from '../platform.ts';
 import type { BuiltPrompt } from './prompt.ts';
 import { ROLES } from './roles.ts';
-
-export type PhysicalInvocationEvent =
-  | { readonly phase: 'before' }
-  | { readonly phase: 'after'; readonly fallback?: { readonly message: string } };
 
 export class ProviderFailure extends Error {}
 export class TransportFailure extends ProviderFailure {
@@ -77,101 +72,115 @@ function ensureConfinement(sandbox: Sandbox, stateDir: string): Promise<void> {
   return check;
 }
 
-function buildToolPolicy(
+function createAdapter(spec: Spec): AgentAdapter {
+  const { runtime, cliCommand, extraArgs, timeoutMs } = spec.agents;
+  if (runtime === 'claude-code') {
+    return claude({ cliCommand, strictMcpConfig: true, structuredUsageOnly: true, timeoutMs, extraArgs });
+  }
+  if (runtime === 'copilot') {
+    return copilot({
+      cliCommand,
+      noCustomInstructions: true,
+      disableBuiltinMcps: true,
+      structuredUsageOnly: true,
+      promptTransport: 'stdin',
+      extraArgs,
+      timeoutMs,
+    });
+  }
+  if (runtime === 'deepseek') {
+    return deepseek({
+      cliCommand,
+      approvalPolicy: 'never',
+      permissionMode: 'workspace-write',
+      structuredUsageOnly: true,
+      extraArgs,
+      timeoutMs,
+    });
+  }
+  if (runtime === 'antigravity') {
+    return antigravity({
+      cliCommand,
+      outputFormat: 'stream-json',
+      useCliSandbox: false,
+      dangerouslySkipPermissions: true,
+      disableSlashCommands: true,
+      noServer: true,
+      extraArgs,
+      structuredUsageOnly: true,
+      timeoutMs,
+    });
+  }
+  throw new Error('Cannot create CLI launcher for replay runtime');
+}
+
+function buildRuntimeOptions(
   runtime: Exclude<Spec['agents']['runtime'], 'replay'>,
   grants: { readonly write: boolean; readonly shell: boolean },
   hasRetrieval: boolean,
-): ToolPolicy {
+  contextTier?: string | null,
+): { readonly tools: ToolPolicy; readonly providerOptions?: Readonly<Record<string, unknown>> } {
+  const base: ToolPolicy = { shell: grants.shell, write: grants.write, delegate: false };
   if (runtime === 'claude-code') {
-    const tools = ['Read', 'Grep', 'Glob', ...(grants.write ? ['Write', 'Edit'] : []), ...(grants.shell ? ['Bash'] : [])];
+    const builtInTools = ['Read', 'Grep', 'Glob', ...(grants.write ? ['Write', 'Edit'] : []), ...(grants.shell ? ['Bash'] : [])];
     return {
-      shell: grants.shell,
-      write: grants.write,
-      delegate: false,
-      allow: [...tools, ...(hasRetrieval ? ['mcp__lore__*'] : [])],
+      tools: { ...base, allow: [...builtInTools, ...(hasRetrieval ? ['mcp__lore__*'] : [])] },
+      providerOptions: { builtInTools },
     };
   }
   if (runtime === 'copilot') {
     return {
-      shell: grants.shell,
-      write: grants.write,
-      delegate: false,
-      allow: ['read', ...(grants.write ? ['write'] : []), ...(grants.shell ? ['shell'] : []), ...(hasRetrieval ? ['lore'] : [])],
+      tools: {
+        ...base,
+        allow: ['read', ...(grants.write ? ['write'] : []), ...(grants.shell ? ['shell'] : []), ...(hasRetrieval ? ['lore'] : [])],
+      },
+      ...(contextTier ? { providerOptions: { contextTier } } : {}),
     };
   }
-  return { shell: grants.shell, write: grants.write, delegate: false };
+  return { tools: base };
 }
 
 export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, logger: LoggerLike) {
   const { agents, stateDir } = spec;
-  const { runtime, cliCommand, extraArgs, env: agentEnv, timeoutMs, inactivityTimeoutMs, progressTimeoutMs } = agents;
+  const { runtime, env: agentEnv, timeoutMs, inactivityTimeoutMs, progressTimeoutMs } = agents;
   if (runtime === 'replay') throw new Error('Cannot create CLI launcher for replay runtime');
+  const adapter = createAdapter(spec);
   const adapterPack = language(spec, spec.target.language);
   const hasCache = Object.keys(adapterPack.env.cache).length > 0;
   const hasSharedCache = Object.keys(adapterPack.env.sharedCache).length > 0;
   const inlineSystem = runtime !== 'claude-code';
-  const baseLogSink = new FileAgentLogSink(join(stateDir, '.aamf-agent-logs'));
-
-  const copilotByContext = new Map<string, AgentAdapter>();
-  const fixedAdapter: AgentAdapter | undefined = runtime === 'claude-code'
-    ? claude({ cliCommand, strictMcpConfig: true, structuredUsageOnly: true, timeoutMs, extraArgs })
-    : runtime === 'deepseek'
-      ? deepseek({
-          cliCommand,
-          approvalPolicy: 'never',
-          permissionMode: 'workspace-write',
-          structuredUsageOnly: true,
-          extraArgs,
-          timeoutMs,
-        })
-      : runtime === 'antigravity'
-        ? antigravity({
-            cliCommand,
-            outputFormat: 'stream-json',
-            useCliSandbox: false,
-            dangerouslySkipPermissions: true,
-            disableSlashCommands: true,
-            noServer: true,
-            extraArgs,
-            structuredUsageOnly: true,
-            timeoutMs,
-          })
-        : undefined;
-
-  const getAdapter = (contextTier: string | undefined): AgentAdapter => {
-    if (runtime === 'copilot') {
-      const key = contextTier ?? '';
-      let existing = copilotByContext.get(key);
-      if (!existing) {
-        existing = copilot({
-          cliCommand,
-          noCustomInstructions: true,
-          disableBuiltinMcps: true,
-          structuredUsageOnly: true,
-          promptTransport: 'stdin',
-          extraArgs,
-          timeoutMs,
-          ...(contextTier ? { contextTier } : {}),
-        });
-        copilotByContext.set(key, existing);
-      }
-      return existing;
-    }
-    return fixedAdapter!;
-  };
+  const logSink = new FileAgentLogSink(join(stateDir, '.aamf-agent-logs'));
+  const sandbox = new Sandbox({
+    mode: 'auto',
+    scratchBaseDir: join(stateDir, 'sandbox'),
+    protectedRoots: {
+      readOnlyRoots: [spec.source.path],
+      defaultDenyParentRoots: [stateDir],
+      deniedWriteRoots: [spec.target.path],
+    },
+  });
+  let ready: Promise<void> | undefined;
+  const ensureReady = () => (ready ??= Promise.all([
+    ensureConfinement(sandbox, stateDir),
+    adapter.init?.(),
+  ]).then(() => undefined, error => {
+    ready = undefined;
+    throw error;
+  }));
 
   return async (
     assignment: AgentAssignment,
     built: BuiltPrompt,
     route: ModelRoute,
     env: DispatchEnvironment,
-    onInvocation: (event: PhysicalInvocationEvent) => void | Promise<void>,
+    wrapExec: PhysicalExecMiddleware,
     inputRoot?: string,
-    logInvocationId?: string,
+    invocationId?: string,
   ): Promise<AgentResponse> => {
     const { cwd, sourceRoot, signal, retrieval } = env;
     const grants = ROLES[assignment.role].grants;
-    const readableRoots = [sourceRoot, ...(inputRoot ? [inputRoot] : []), ...(retrieval?.readable ?? [])];
+    const addDirs = [sourceRoot, ...(inputRoot ? [inputRoot] : [])];
+    const readableRoots = retrieval?.readable;
     const writableRoots = grants.write ? [cwd] : [];
     const cacheRoot = grants.shell && hasCache ? join(stateDir, 'sandbox', `agent-cache-${randomUUID()}`) : undefined;
     if (cacheRoot) {
@@ -187,64 +196,21 @@ export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, 
       writableRoots.push(sharedCacheRoot);
     }
     try {
+      await ensureReady();
+      signal.throwIfAborted();
+
       const mcpServers = retrieval
         ? { lore: { transport: 'stdio' as const, command: retrieval.command, args: [...retrieval.args] } }
         : undefined;
-      const sandbox = new Sandbox({
-        mode: 'auto',
-        scratchBaseDir: join(stateDir, 'sandbox'),
-        protectedRoots: {
-          readOnlyRoots: readableRoots,
-          defaultDenyParentRoots: [stateDir],
-          deniedWriteRoots: [spec.target.path],
-        },
-      });
-      await ensureConfinement(sandbox, stateDir);
-
-      let physicalAttempt = 0;
-      const executor: SandboxExecutor = {
-        confined: sandbox.confined,
-        mechanism: sandbox.mechanism,
-        verify: () => sandbox.verify(),
-        checkHealth: () => sandbox.checkHealth(),
-        async exec(req) {
-          if (physicalAttempt > 0) {
-            await onInvocation({ phase: 'after', fallback: { message: 'Copilot CLI rejected --usage-output-file' } });
-          }
-          physicalAttempt += 1;
-          await onInvocation({ phase: 'before' });
-          return sandbox.exec(req);
-        },
-      };
-
-      const logSink: AgentLogSink = {
-        async start(generatedId, adapterName, request) {
-          const handle = await baseLogSink.start(logInvocationId ?? generatedId, adapterName, request);
-          let wrote = false;
-          return {
-            onEvent(event) {
-              if (formatAgentEvent(event)) wrote = true;
-              handle.onEvent(event);
-            },
-            async finish(response, error) {
-              if (!wrote && response?.text) handle.onEvent({ type: 'text', text: response.text });
-              await handle.finish(response, error);
-            },
-          };
-        },
-      };
-
-      const agentAdapter = getAdapter(route.context ?? undefined);
+      const { tools, providerOptions } = buildRuntimeOptions(runtime, grants, Boolean(retrieval), route.context);
       const runner = new AgentRunner({
-        adapters: { [agentAdapter.name]: agentAdapter },
-        defaultAdapter: agentAdapter.name,
-        sandbox: executor,
+        adapters: { [adapter.name]: adapter },
+        sandbox,
         rateLimitGate,
         logSink,
+        wrapExec,
         logger,
       });
-      await runner.init();
-      signal.throwIfAborted();
 
       const promptText = inlineSystem ? `${built.system}\n\n${built.prompt}` : built.prompt;
       const timeout: TimeoutPolicy = {
@@ -253,14 +219,20 @@ export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, 
         ...(progressTimeoutMs !== undefined ? { progressMs: progressTimeoutMs } : {}),
       };
       return await runner.run({
+        ...(invocationId ? { invocationId } : {}),
         prompt: promptText,
         ...(inlineSystem ? {} : { systemPrompt: built.system }),
         cwd,
         ...(route.model ? { model: route.model } : {}),
         ...(route.effort ? { effort: route.effort } : {}),
-        tools: buildToolPolicy(runtime, grants, Boolean(retrieval)),
+        tools,
+        ...(providerOptions ? { providerOptions } : {}),
         ...(mcpServers ? { mcpServers } : {}),
-        filesystem: { writableRoots, readableRoots },
+        filesystem: {
+          writableRoots,
+          addDirs,
+          ...(readableRoots?.length ? { readableRoots } : {}),
+        },
         timeout,
         signal,
         tags: {
@@ -288,51 +260,6 @@ export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, 
   };
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function copilotTerminal(rawStdout: string): string {
-  let lastMessage: string | undefined;
-  let resultExitCode: number | undefined;
-  let sawResult = false;
-  for (const line of rawStdout.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(trimmed);
-    } catch {
-      throw new ProviderFailure('Incomplete agent terminal result');
-    }
-    if (!isRecord(parsed) || typeof parsed['type'] !== 'string') {
-      throw new ProviderFailure('Incomplete agent terminal result');
-    }
-    const type = parsed['type'];
-    if (type === 'error' || type === 'session.error') {
-      throw new ProviderFailure('Incomplete agent terminal result');
-    }
-    if (type === 'assistant.message') {
-      const data = parsed['data'];
-      if (isRecord(data) && typeof data['content'] === 'string') {
-        lastMessage = data['content'];
-      }
-    } else if (type === 'result') {
-      sawResult = true;
-      const data = parsed['data'];
-      if (typeof parsed['exitCode'] === 'number') {
-        resultExitCode = parsed['exitCode'];
-      } else if (isRecord(data) && typeof data['exitCode'] === 'number') {
-        resultExitCode = data['exitCode'];
-      }
-    }
-  }
-  if (!sawResult || (resultExitCode !== undefined && resultExitCode !== 0) || lastMessage === undefined) {
-    throw new ProviderFailure('Incomplete agent terminal result');
-  }
-  return lastMessage;
-}
-
 export function extractTerminalContent(response: AgentResponse): string {
   if (response.status === 'cancelled') throw new ProviderFailure('Agent invocation cancelled');
   if (response.status === 'timed-out') throw new ProviderFailure(`Agent invocation timed out (${response.timeoutAxis ?? 'total'})`);
@@ -342,9 +269,6 @@ export function extractTerminalContent(response: AgentResponse): string {
       throw new TransportFailure(`Agent ${kind} failure`, response.error?.retryAfterMs);
     }
     throw new ProviderFailure(`Agent invocation failed (exit ${response.exitCode})`);
-  }
-  if (response.adapter === 'copilot' && response.rawStdout !== undefined) {
-    return copilotTerminal(response.rawStdout);
   }
   if (!response.text) throw new ProviderFailure('Incomplete agent terminal result');
   return response.text;

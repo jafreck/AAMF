@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { RateLimitGate } from '@cadre-dev/framework/agent';
+import { RateLimitGate, type AgentResponse, type PhysicalExecMiddleware } from '@cadre-dev/framework/agent';
 import { executeWithRetry } from '@cadre-dev/framework/graph';
 import { z } from 'zod';
 import type { Spec } from '../config.ts';
@@ -22,7 +22,6 @@ import {
   createRuntimeLauncher,
   extractTerminalContent,
   TransportFailure,
-  type PhysicalInvocationEvent,
 } from './provider.ts';
 import { applyReplay, loadReplay } from './replay.ts';
 import { resolveModelRoute, ROLES } from './roles.ts';
@@ -117,6 +116,22 @@ function asCorrection(error: unknown): ResponseCorrection {
   throw error;
 }
 
+function invocationDiagnostics(result: AgentResponse): InvocationDiagnostics {
+  const failureKind = result.error?.kind === 'rate-limit' || result.error?.kind === 'transport'
+    ? result.error.kind
+    : undefined;
+  const retryAfterMs = result.error?.retryAfterMs;
+  const premiumRequests = typeof result.providerMeta?.premiumRequests === 'number'
+    ? result.providerMeta.premiumRequests
+    : undefined;
+  return {
+    ...(result.exitCode !== null && result.exitCode !== 0 && result.status !== 'cancelled' ? { exitCode: result.exitCode } : {}),
+    ...(failureKind !== undefined ? { failureKind } : {}),
+    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+    ...(premiumRequests !== undefined ? { premiumRequests } : {}),
+  };
+}
+
 export function createDispatch(configuration: Spec, options?: DispatchOptions): Dispatch {
   const spec = immutable(structuredClone(configuration));
   const { agents } = spec;
@@ -136,19 +151,28 @@ export function createDispatch(configuration: Spec, options?: DispatchOptions): 
 
     const runAttempt = async (): Promise<AgentResult> => {
       let activeId: string | undefined;
+      let lastResponse: AgentResponse | undefined;
       let usage: Receipt = { coverage: 'unknown' };
       let failure: string | undefined;
       let diagnostics: InvocationDiagnostics | undefined;
       const modelLabel = route.model ?? `${agents.runtime}:default`;
 
-      const onInvocation = (event: PhysicalInvocationEvent) => {
-        if (event.phase === 'before') {
-          env.signal.throwIfAborted();
-          activeId = accounting.start(modelLabel, built.promptHash);
-        } else if (event.phase === 'after' && event.fallback && activeId) {
-          accounting.finish(activeId, { coverage: 'unknown' }, event.fallback.message);
+      const wrapExec: PhysicalExecMiddleware = async (_ctx, next) => {
+        if (activeId) {
+          accounting.finish(
+            activeId,
+            lastResponse ? measured(lastResponse, agents.costOverrides) : { coverage: 'unknown' },
+            lastResponse?.error?.message ?? 'Agent fallback retry',
+            lastResponse ? invocationDiagnostics(lastResponse) : undefined,
+          );
           activeId = undefined;
+          lastResponse = undefined;
         }
+        env.signal.throwIfAborted();
+        activeId = accounting.start(modelLabel, built.promptHash);
+        const response = await next();
+        lastResponse = response;
+        return response;
       };
 
       try {
@@ -166,22 +190,10 @@ export function createDispatch(configuration: Spec, options?: DispatchOptions): 
         }
 
         const result = await withAttachments(spec.stateDir, built.attachments, inputDir =>
-          launch(assignment, built, route, env, onInvocation, inputDir, randomUUID()),
+          launch(assignment, built, route, env, wrapExec, inputDir, randomUUID()),
         );
         usage = measured(result, agents.costOverrides);
-        const failureKind = result.error?.kind === 'rate-limit' || result.error?.kind === 'transport'
-          ? result.error.kind
-          : undefined;
-        const retryAfterMs = result.error?.retryAfterMs;
-        const premiumRequests = typeof result.providerMeta?.premiumRequests === 'number'
-          ? result.providerMeta.premiumRequests
-          : undefined;
-        diagnostics = {
-          ...(result.exitCode !== null && result.exitCode !== 0 && result.status !== 'cancelled' ? { exitCode: result.exitCode } : {}),
-          ...(failureKind !== undefined ? { failureKind } : {}),
-          ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
-          ...(premiumRequests !== undefined ? { premiumRequests } : {}),
-        };
+        diagnostics = invocationDiagnostics(result);
         env.signal.throwIfAborted();
         const raw = extractTerminalContent(result);
         try {
@@ -203,24 +215,16 @@ export function createDispatch(configuration: Spec, options?: DispatchOptions): 
       }
     };
 
-    const customSleep = options?.sleep;
     const outcome = await executeWithRetry(runAttempt, {
       maxAttempts: 1 + agents.schemaRetries,
       maxInfraRetries: agents.transportRetries,
-      ...(customSleep ? { baseDelayMs: 0, maxDelayMs: 0 } : {}),
       isTransient: cause => Boolean(launch) && cause instanceof TransportFailure,
       retryAfterMs: cause => cause instanceof TransportFailure ? cause.retryAfterMs : undefined,
       shouldRetry: cause => cause instanceof ResponseCorrection && !(cause instanceof SemanticCorrection),
-      onRetry: async event => {
-        if (!event.infra) {
-          built = buildPrompt(spec, assignment, schemaError);
-        }
-        if (customSleep) {
-          const fallbackDelay = Math.min(500 * 2 ** (event.attempt - 1), 30_000);
-          const hinted = event.error instanceof TransportFailure ? event.error.retryAfterMs : undefined;
-          await customSleep(hinted ?? fallbackDelay, env.signal);
-        }
+      onRetry: event => {
+        if (!event.infra) built = buildPrompt(spec, assignment, schemaError);
       },
+      sleep: options?.sleep,
     }, env.signal);
     env.signal.throwIfAborted();
     return outcome.value;
