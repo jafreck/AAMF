@@ -1,4 +1,4 @@
-import type { AgentResult, TokenUsageDetail } from '@cadre-dev/framework/runtime';
+import type { AgentResponse, TokenUsage } from '@cadre-dev/framework/agent';
 import type { Spec } from '../config.ts';
 import type { Usage, UsageCoverage } from '../contracts.ts';
 
@@ -34,7 +34,7 @@ function unpriced(
     || (tokens.cacheWriteInput === undefined && (price.cacheWrite ?? price.input) !== price.input);
 }
 
-function modelUsage(rows: NonNullable<TokenUsageDetail['byModel']>): NonNullable<Receipt['byModel']> {
+function modelUsage(rows: NonNullable<TokenUsage['byModel']>): NonNullable<Receipt['byModel']> {
   return Object.fromEntries(Object.entries(rows).map(([name, row]) => [name, {
     input: row.input,
     output: row.output,
@@ -43,19 +43,19 @@ function modelUsage(rows: NonNullable<TokenUsageDetail['byModel']>): NonNullable
   }]));
 }
 
-export function measured(response: AgentResult, overrides: Spec['agents']['costOverrides']): Receipt {
+export function measured(response: AgentResponse, overrides: Spec['agents']['costOverrides']): Receipt {
   const usage: Receipt = {
-    durationMs: Math.max(0, response.duration),
+    durationMs: Math.max(0, response.durationMs),
     queueMs: Math.max(0, response.queueDelayMs ?? 0),
     coverage: 'unknown',
   };
-  const tokens = response.tokenUsage;
-  if (response.observedModel) usage.observedModel = response.observedModel;
-  else if (tokens && typeof tokens === 'object' && tokens.byModel) {
+  const tokens = response.usage;
+  if (response.model) usage.observedModel = response.model;
+  else if (tokens?.byModel) {
     const models = Object.keys(tokens.byModel).filter(m => m !== 'unknown');
     if (models.length === 1) usage.observedModel = models[0];
   }
-  if (tokens && typeof tokens === 'object') {
+  if (tokens) {
     usage.coverage = tokens.status ?? 'partial';
     if (tokens.byModel) usage.byModel = modelUsage(tokens.byModel);
     if (usage.coverage !== 'estimated') {
@@ -67,8 +67,8 @@ export function measured(response: AgentResult, overrides: Spec['agents']['costO
     if (overrides && tokens.status === 'complete') {
       let total = 0;
       const prices: NonNullable<typeof overrides> = {};
-      const fallbackModel = !Object.hasOwn(overrides, tokens.model) && response.observedModel
-        ? response.observedModel
+      const fallbackModel = !Object.hasOwn(overrides, tokens.model) && response.model
+        ? response.model
         : tokens.model;
       for (const [name, row] of Object.entries(tokens.byModel ?? { [fallbackModel]: tokens })) {
         if (unpriced(row, name, overrides)) {
@@ -90,11 +90,11 @@ export function measured(response: AgentResult, overrides: Spec['agents']['costO
       }
     }
   }
-  if (usage.cost === undefined && response.providerCostUsd !== undefined) {
-    usage.cost = response.providerCostUsd;
+  if (usage.cost === undefined && response.costUsd !== undefined) {
+    usage.cost = response.costUsd;
     usage.costSource = 'provider';
   }
-  if (usage.coverage !== 'estimated' && (response.cancelled || response.timedOut)) {
+  if (usage.coverage !== 'estimated' && (response.status === 'cancelled' || response.status === 'timed-out')) {
     usage.coverage = usage.input === undefined && usage.output === undefined ? 'unknown' : 'partial';
   }
   return usage;

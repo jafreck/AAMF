@@ -1,9 +1,10 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { PriorityWorkerPool } from '@cadre-dev/framework/flow';
+import { Scheduler } from '@cadre-dev/framework/graph';
 import { parseConfig, type Spec } from '../../src/config.ts';
 import type { Plan, Revision, Source } from '../../src/contracts.ts';
 import { indexSource, releaseSource, sourceManifest } from '../../src/knowledge/index.ts';
+import { migrationLanes } from '../../src/migration/graph.ts';
 import { CommitQueue, FileLockManager } from '../../src/migration/locks.ts';
 import type { Services } from '../../src/migration/services.ts';
 import { database } from '../../src/run.ts';
@@ -259,7 +260,7 @@ export async function openSeededScenario(
     format: createFormatter(session.spec),
     reconcile: createReconciler(session.spec),
     dispatch: session.dispatch,
-    pool: new PriorityWorkerPool(1),
+    scheduler: new Scheduler(migrationLanes(1)),
     locks: new FileLockManager(),
     mainQueue: new CommitQueue(),
   };

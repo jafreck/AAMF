@@ -1,4 +1,4 @@
-import { planDag, step, type DagPlan, type FlowNode } from '@cadre-dev/framework/flow';
+import { planDag, task, type DagPlan, type GraphNode } from '@cadre-dev/framework/graph';
 import {
   blockingFinding,
   pathsOverlap,
@@ -112,8 +112,7 @@ async function runCheckAndRepair(
     });
     let checks: CheckResult[];
     try {
-      checks = await s.git.checkout(current, cwd => s.pool.run(
-        params.priority ?? 0,
+      checks = await s.git.checkout(current, cwd => s.scheduler.runSlot(
         () => s.check({
           cwd,
           sourceRoot: s.source.root,
@@ -124,7 +123,7 @@ async function runCheckAndRepair(
           includeFormatCheck: params.includeFormatCheck,
           includeOracle: params.includeOracle,
         }),
-        signal,
+        { lane: 'work', weight: params.priority ?? 1, signal },
       ));
     } catch (error) {
       finishAttempt(s.writer, checkAttemptId, {
@@ -761,7 +760,7 @@ async function runUnit(
   if (state?.status === 'done' && !state.needsReverify && getCheckpoint(s.writer.db, `unit:${unit.id}`)) return;
 
   const unitNode = unitDag.nodes.get(unit.id)!;
-  const unitPriority = -unitNode.criticalPathTail;
+  const unitPriority = unitNode.criticalPathTail;
 
   if (state?.status === 'done' && state.needsReverify) {
     await s.mainQueue.run(async () => {
@@ -851,15 +850,16 @@ async function runUnit(
     if (remaining.length) {
       updateUnit(s.writer, unit.id, { status: 'running', branch: branchTip });
       const remainingSet = new Set(remaining);
-      const nodes: FlowNode<Services>[] = remaining.map(taskId => {
-        const task = taskById.get(taskId)!;
+      const nodes: GraphNode<Services>[] = remaining.map(taskId => {
+        const member = taskById.get(taskId)!;
         const taskTail = taskDag.nodes.get(taskId)!.criticalPathTail;
-        const priority = -(unitNode.criticalPathTail - unitNode.weight + taskTail);
-        return step<Services>({
+        const priority = unitNode.criticalPathTail - unitNode.weight + taskTail;
+        return task<Services>({
           id: taskId,
-          dependsOn: task.dependsOn.filter(dep => remainingSet.has(dep)),
-          priority,
-          run: ctx => runTask(s, plan, unit, task, unitBranch, priority, ctx.signal),
+          lane: 'task',
+          dependsOn: member.dependsOn.filter(dep => remainingSet.has(dep)),
+          weight: priority,
+          run: ctx => runTask(s, plan, unit, member, unitBranch, priority, ctx.signal),
         });
       });
       await runGraph(`tasks:${unit.id}`, nodes, s, signal, true);
@@ -1032,10 +1032,11 @@ export async function migrateUnits(s: Services, stop: Stop, signal: AbortSignal)
     signal.addEventListener('abort', onAbort, { once: true });
 
     try {
-      const nodes: FlowNode<Services>[] = needed.map(unit => step<Services>({
+      const nodes: GraphNode<Services>[] = needed.map(unit => task<Services>({
         id: unit.id,
+        lane: 'unit',
         dependsOn: unit.dependsOn.filter(dep => remainingIds.has(dep)),
-        priority: -dag.nodes.get(unit.id)!.criticalPathTail,
+        weight: dag.nodes.get(unit.id)!.criticalPathTail,
         run: async ctx => {
           try {
             await runUnit(s, plan, unit, dag, ctx.signal);

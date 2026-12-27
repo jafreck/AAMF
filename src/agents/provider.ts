@@ -3,15 +3,20 @@ import { appendFileSync, mkdirSync } from 'node:fs';
 import { mkdir, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import {
-  AgentLauncher,
-  createJsonlProgressTracker,
-  getAgentBackendDescriptor,
-  SandboxService,
-  type AgentInvocationOptions,
-  type AgentResult,
+  AgentRunner,
+  antigravity,
+  claude,
+  copilot,
+  deepseek,
+  FileAgentLogSink,
+  type AgentAdapter,
+  type AgentResponse,
   type LoggerLike,
+  type PhysicalExecMiddleware,
   type RateLimitGate,
-} from '@cadre-dev/framework/runtime';
+  type ToolPolicy,
+} from '@cadre-dev/framework/agent';
+import { Sandbox } from '@cadre-dev/framework/sandbox';
 import type { ModelRoute, Spec } from '../config.ts';
 import type { AgentAssignment, DispatchEnvironment } from '../contracts.ts';
 import { cacheEnvironment, language, sharedCacheEnvironment } from '../languages/index.ts';
@@ -20,7 +25,14 @@ import type { BuiltPrompt } from './prompt.ts';
 import { ROLES } from './roles.ts';
 
 export class ProviderFailure extends Error {}
-export class TransportFailure extends ProviderFailure {}
+export class TransportFailure extends ProviderFailure {
+  readonly retryAfterMs?: number;
+
+  constructor(message: string, retryAfterMs?: number) {
+    super(message);
+    this.retryAfterMs = retryAfterMs;
+  }
+}
 
 export function createEventLogger(logDir: string): LoggerLike {
   let ready = false;
@@ -40,21 +52,13 @@ export function createEventLogger(logDir: string): LoggerLike {
   };
 }
 
-const backendByRuntime = {
-  copilot: 'copilot',
-  'claude-code': 'claude',
-  deepseek: 'deepseek',
-  antigravity: 'antigravity',
-} as const;
-
-const inlineSystemRuntimes = new Set<string>(['deepseek', 'antigravity']);
 const verifiedConfinement = new Map<string, Promise<void>>();
 
-function ensureConfinement(sandbox: SandboxService, stateDir: string): Promise<void> {
+function ensureConfinement(sandbox: Sandbox, stateDir: string): Promise<void> {
   const key = resolve(stateDir);
   let check = verifiedConfinement.get(key);
   if (!check) {
-    check = sandbox.verifyConfinement().then(result => {
+    check = sandbox.verify().then(result => {
       if (!result.confined || !result.ok) {
         verifiedConfinement.delete(key);
         throw new Error('OS confinement is required');
@@ -68,63 +72,88 @@ function ensureConfinement(sandbox: SandboxService, stateDir: string): Promise<v
   return check;
 }
 
-export function progressTrackerFor(backend: string, progressTimeoutMs?: number) {
-  if (!progressTimeoutMs) return undefined;
-  const predicate = getAgentBackendDescriptor(backend)?.isProgressEvent;
-  return predicate ? createJsonlProgressTracker(predicate) : undefined;
+function createAdapter(spec: Spec): AgentAdapter {
+  const { runtime, cliCommand, extraArgs, timeoutMs } = spec.agents;
+  const common = { cliCommand, structuredUsageOnly: true, timeoutMs, extraArgs };
+  if (runtime === 'claude-code') return claude({ ...common, strictMcpConfig: true });
+  if (runtime === 'copilot') {
+    return copilot({ ...common, noCustomInstructions: true, disableBuiltinMcps: true, promptTransport: 'stdin' });
+  }
+  if (runtime === 'deepseek') return deepseek({ ...common, approvalPolicy: 'never', permissionMode: 'workspace-write' });
+  if (runtime === 'antigravity') {
+    return antigravity({
+      ...common,
+      outputFormat: 'stream-json',
+      useCliSandbox: false,
+      dangerouslySkipPermissions: true,
+      disableSlashCommands: true,
+      noServer: true,
+    });
+  }
+  throw new Error('Cannot create CLI launcher for replay runtime');
+}
+
+function buildRuntimeOptions(
+  runtime: Exclude<Spec['agents']['runtime'], 'replay'>,
+  grants: { readonly write: boolean; readonly shell: boolean },
+  hasRetrieval: boolean,
+  contextTier?: string | null,
+): { readonly tools: ToolPolicy; readonly providerOptions?: Readonly<Record<string, unknown>> } {
+  const base: ToolPolicy = { shell: grants.shell, write: grants.write, delegate: false };
+  if (runtime === 'claude-code') {
+    const builtInTools = ['Read', 'Grep', 'Glob', ...(grants.write ? ['Write', 'Edit'] : []), ...(grants.shell ? ['Bash'] : [])];
+    return {
+      tools: { ...base, allow: [...builtInTools, ...(hasRetrieval ? ['mcp__lore__*'] : [])] },
+      providerOptions: { builtInTools },
+    };
+  }
+  if (runtime === 'copilot') {
+    return {
+      tools: { ...base, allow: ['read', ...(grants.write ? ['write'] : []), ...(grants.shell ? ['shell'] : []), ...(hasRetrieval ? ['lore'] : [])] },
+      providerOptions: contextTier ? { contextTier } : undefined,
+    };
+  }
+  return { tools: base };
 }
 
 export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, logger: LoggerLike) {
   const { agents, stateDir } = spec;
-  const { runtime, cliCommand, extraArgs, env: agentEnv, timeoutMs, inactivityTimeoutMs, progressTimeoutMs } = agents;
+  const { runtime, env: agentEnv, timeoutMs, inactivityTimeoutMs, progressTimeoutMs } = agents;
   if (runtime === 'replay') throw new Error('Cannot create CLI launcher for replay runtime');
-  const backend = backendByRuntime[runtime];
-  const adapter = language(spec, spec.target.language);
-  const hasCache = Object.keys(adapter.env.cache).length > 0;
-  const hasSharedCache = Object.keys(adapter.env.sharedCache).length > 0;
-  const inlineSystem = inlineSystemRuntimes.has(runtime);
-
-  const launcher = new AgentLauncher({
-    agent: {
-      backend,
-      timeout: timeoutMs,
-      copilot: { cliCommand, noCustomInstructions: true, disableBuiltinMcps: true, structuredUsageOnly: true },
-      claude: { cliCommand, strictMcpConfig: true, structuredUsageOnly: true },
-      deepseek: {
-        cliCommand,
-        agentDir: join(stateDir, '.aamf-agent-instructions'),
-        approvalPolicy: 'never',
-        permissionMode: 'workspace-write',
-        structuredUsageOnly: true,
-        extraArgs,
-      },
-      antigravity: {
-        cliCommand,
-        agentDir: join(stateDir, '.aamf-agent-instructions'),
-        outputFormat: 'stream-json',
-        sandbox: false,
-        dangerouslySkipPermissions: true,
-        disableSlashCommands: true,
-        noServer: true,
-        extraArgs,
-        structuredUsageOnly: true,
-      },
+  const adapter = createAdapter(spec);
+  const adapterPack = language(spec, spec.target.language);
+  const hasCache = Object.keys(adapterPack.env.cache).length > 0;
+  const hasSharedCache = Object.keys(adapterPack.env.sharedCache).length > 0;
+  const logSink = new FileAgentLogSink(join(stateDir, '.aamf-agent-logs'));
+  const sandbox = new Sandbox({
+    mode: 'auto',
+    scratchBaseDir: join(stateDir, 'sandbox'),
+    protectedRoots: {
+      readOnlyRoots: [spec.source.path],
+      defaultDenyParentRoots: [stateDir],
+      deniedWriteRoots: [spec.target.path],
     },
-    environment: { extraPath: [] },
-  }, logger, { rateLimitGate, agentLogDir: join(stateDir, '.aamf-agent-logs') });
+  });
+  let ready: Promise<void> | undefined;
+  const ensureReady = () => (ready ??= Promise.all([
+    ensureConfinement(sandbox, stateDir),
+    adapter.init?.(),
+  ]).then(() => undefined, error => {
+    ready = undefined;
+    throw error;
+  }));
 
   return async (
     assignment: AgentAssignment,
     built: BuiltPrompt,
     route: ModelRoute,
     env: DispatchEnvironment,
-    onInvocation: NonNullable<AgentInvocationOptions['onInvocation']>,
+    wrapExec: PhysicalExecMiddleware,
     inputRoot?: string,
-    logInvocationId?: string,
-  ): Promise<AgentResult> => {
+    invocationId?: string,
+  ): Promise<AgentResponse> => {
     const { cwd, sourceRoot, signal, retrieval } = env;
     const grants = ROLES[assignment.role].grants;
-    const readableRoots = [sourceRoot, ...(inputRoot ? [inputRoot] : []), ...(retrieval?.readable ?? [])];
     const writableRoots = grants.write ? [cwd] : [];
     const cacheRoot = grants.shell && hasCache ? join(stateDir, 'sandbox', `agent-cache-${randomUUID()}`) : undefined;
     if (cacheRoot) {
@@ -134,75 +163,55 @@ export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, 
     const sharedCacheRoot = grants.shell && !spec.checks.offline && hasSharedCache
       ? join(stateDir, 'sandbox', 'shared-cache')
       : undefined;
-    const sharedCache = sharedCacheRoot ? sharedCacheEnvironment(adapter, sharedCacheRoot) : undefined;
+    const sharedCache = sharedCacheRoot ? sharedCacheEnvironment(adapterPack, sharedCacheRoot) : undefined;
     if (sharedCacheRoot && sharedCache) {
       await Promise.all(Object.values(sharedCache).map(dir => mkdir(dir, { recursive: true, mode: 0o700 })));
       writableRoots.push(sharedCacheRoot);
     }
     try {
-      const mcpServers = retrieval ? { lore: { command: retrieval.command, args: [...retrieval.args] } } : undefined;
-      const sandbox = new SandboxService({
-        confinementEnabled: true,
-        scratchBaseDir: join(stateDir, 'sandbox'),
-        extraAuthEnvKeys: ['DEEPSEEK_API_KEY'],
-        protectedRoots: {
-          readOnlyRoots: readableRoots,
-          defaultDenyParentRoots: [stateDir],
-          deniedWriteRoots: [spec.target.path],
-        },
-      });
-      await ensureConfinement(sandbox, stateDir);
-      await launcher.init();
+      await ensureReady();
       signal.throwIfAborted();
-      const tools = ['Read', 'Grep', 'Glob', ...(grants.write ? ['Write', 'Edit'] : []), ...(grants.shell ? ['Bash'] : [])];
-      const promptText = inlineSystem ? `${built.system}\n\n${built.prompt}` : built.prompt;
-      return await launcher.launchAgent({
-        agent: assignment.role,
-        workItemId: assignment.workId,
-        phase: 0,
-        contextPath: '',
-        outputPath: '',
-        systemPrompt: inlineSystem ? undefined : built.system,
-        promptSeparator: '',
-        prompt: promptText,
-        modelOverride: route.model,
+
+      const runner = new AgentRunner({
+        adapters: { [adapter.name]: adapter },
+        sandbox,
+        rateLimitGate,
+        logSink,
+        wrapExec,
+        logger,
+      });
+      return await runner.run({
+        invocationId,
+        prompt: built.prompt,
+        systemPrompt: built.system,
+        cwd,
+        model: route.model,
         effort: route.effort,
-        addDirs: readableRoots,
-        mcpServers,
-        copilot: {
-          promptTransport: 'stdin',
-          context: route.context ?? undefined,
-          availableTools: ['view', 'grep', 'glob', ...(grants.write ? ['edit', 'create'] : []), ...(grants.shell ? ['bash'] : [])],
-          allowTools: ['read', ...(grants.write ? ['write'] : []), ...(grants.shell ? ['shell'] : []), ...(retrieval ? ['lore'] : [])],
+        ...buildRuntimeOptions(runtime, grants, Boolean(retrieval), route.context),
+        mcpServers: retrieval
+          ? { lore: { transport: 'stdio', command: retrieval.command, args: [...retrieval.args] } }
+          : undefined,
+        filesystem: {
+          writableRoots,
+          addDirs: [sourceRoot, ...(inputRoot ? [inputRoot] : [])],
+          readableRoots: retrieval?.readable,
         },
-        builtInTools: tools,
-        allowedTools: [...tools, ...(retrieval ? ['mcp__lore__*'] : [])],
-        excludedTools: ['task'],
-        denyTools: [...(grants.shell ? [] : ['shell']), ...(grants.write ? [] : ['write'])],
-      }, cwd, {
+        timeout: { totalMs: timeoutMs, inactivityMs: inactivityTimeoutMs, progressMs: progressTimeoutMs },
         signal,
-        inactivityTimeoutMs,
-        progressTimeoutMs,
-        onInvocation,
-        logInvocationId,
-        logMeta: {
+        tags: {
           stage: assignment.job,
           role: assignment.role,
           model: route.model ?? `${runtime}:default`,
-          attempt: assignment.attempt,
+          attempt: String(assignment.attempt),
           taskId: assignment.workId,
         },
-        isProgressChunk: progressTrackerFor(backend, progressTimeoutMs),
-        sandbox,
-        writableRoots,
-        readableRoots,
         env: {
           ...agentEnv,
           AAMF_SOURCE_PATH: sourceRoot,
           AAMF_INPUT_PATH: inputRoot,
-          ...(cacheRoot ? cacheEnvironment(adapter, cacheRoot) : {}),
+          ...(cacheRoot ? cacheEnvironment(adapterPack, cacheRoot) : {}),
           ...sharedCache,
-          ...(grants.shell && spec.checks.offline ? adapter.env.offline : {}),
+          ...(grants.shell && spec.checks.offline ? adapterPack.env.offline : {}),
         },
       });
     } finally {
@@ -214,15 +223,16 @@ export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, 
   };
 }
 
-export function extractTerminalContent(response: AgentResult): string {
-  if (response.cancelled) throw new ProviderFailure('Agent invocation cancelled');
-  if (response.timedOut) throw new ProviderFailure(`Agent invocation timed out (${response.timeoutAxis ?? 'total'})`);
-  if (!response.success || response.exitCode !== 0) {
-    if (response.failureKind) throw new TransportFailure(`Agent ${response.failureKind} failure`);
+export function extractTerminalContent(response: AgentResponse): string {
+  if (response.status === 'cancelled') throw new ProviderFailure('Agent invocation cancelled');
+  if (response.status === 'timed-out') throw new ProviderFailure(`Agent invocation timed out (${response.timeoutAxis ?? 'total'})`);
+  if (!response.ok || response.exitCode !== 0) {
+    const kind = response.error?.kind;
+    if (kind === 'rate-limit' || kind === 'transport') {
+      throw new TransportFailure(`Agent ${kind} failure`, response.error?.retryAfterMs);
+    }
     throw new ProviderFailure(`Agent invocation failed (exit ${response.exitCode})`);
   }
-  if (response.terminal?.status !== 'complete') {
-    throw new ProviderFailure('Incomplete agent terminal result');
-  }
-  return response.terminal.content;
+  if (!response.text) throw new ProviderFailure('Incomplete agent terminal result');
+  return response.text;
 }

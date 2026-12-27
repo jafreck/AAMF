@@ -144,8 +144,7 @@ export async function dispatchAttempt(
   };
 
   try {
-    const output = await s.pool.run(
-      params.priority ?? 0,
+    const output = await s.scheduler.runSlot(
       () => s.dispatch(
         params.assignment,
         {
@@ -157,7 +156,7 @@ export async function dispatchAttempt(
         },
         accounting,
       ),
-      signal,
+      { lane: 'work', weight: params.priority ?? 1, signal },
     );
     finishAttempt(s.writer, attemptId, {
       status: output.status === 'pass' ? 'passed' : 'failed',

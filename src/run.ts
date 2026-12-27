@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { mkdir, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { PriorityWorkerPool } from '@cadre-dev/framework/flow';
+import { Scheduler } from '@cadre-dev/framework/graph';
 import { createDispatch } from './agents/index.ts';
 import type { Spec } from './config.ts';
 import {
@@ -23,6 +23,7 @@ import {
   validatePlan,
 } from './knowledge/index.ts';
 import { checkCapabilities } from './languages/index.ts';
+import { migrationLanes } from './migration/graph.ts';
 import { CommitQueue, FileLockManager } from './migration/locks.ts';
 import { replanUnit, rewindTarget, undoTarget, type RewindResult, type UndoResult } from './migration/recovery.ts';
 import { execute } from './migration/runner.ts';
@@ -195,7 +196,7 @@ async function withServices<T>(
           reconcile: adapters.reconcile ?? (adapters.check ? undefined : createReconciler(spec)),
           validatePlan: adapters.validatePlan,
           dispatch: adapters.dispatch ?? createDispatch(spec),
-          pool: new PriorityWorkerPool(spec.agents.concurrency),
+          scheduler: new Scheduler(migrationLanes(spec.agents.concurrency)),
           locks: new FileLockManager(),
           mainQueue: new CommitQueue(),
           onPhase: (phase, detail) => liveSession.report({ phase, detail }),

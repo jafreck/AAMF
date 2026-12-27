@@ -1,4 +1,4 @@
-import type { PriorityWorkerPool } from '@cadre-dev/framework/flow';
+import type { Scheduler } from '@cadre-dev/framework/graph';
 import type { Spec } from '../config.ts';
 import type { CheckRunner, Dispatch, Revision, Source } from '../contracts.ts';
 import type { validatePlan } from '../knowledge/index.ts';
@@ -17,7 +17,7 @@ export interface Services {
   readonly reconcile?: (cwd: string, signal: AbortSignal) => Promise<readonly string[]>;
   readonly validatePlan?: typeof validatePlan;
   readonly dispatch: Dispatch;
-  readonly pool: PriorityWorkerPool;
+  readonly scheduler: Scheduler;
   readonly locks: FileLockManager;
   readonly mainQueue: CommitQueue;
   readonly onPhase?: (phase: LivePhase, detail?: string) => void;

@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { RateLimitGate, RetryExecutor, type PhysicalInvocationEvent } from '@cadre-dev/framework/runtime';
+import { RateLimitGate, type AgentResponse, type PhysicalExecMiddleware } from '@cadre-dev/framework/agent';
+import { executeWithRetry } from '@cadre-dev/framework/graph';
 import { z } from 'zod';
 import type { Spec } from '../config.ts';
 import {
@@ -115,12 +116,22 @@ function asCorrection(error: unknown): ResponseCorrection {
   throw error;
 }
 
+function invocationDiagnostics(result: AgentResponse): InvocationDiagnostics {
+  const failureKind = result.error?.kind === 'rate-limit' || result.error?.kind === 'transport' ? result.error.kind : undefined;
+  const premiumRequests = typeof result.providerMeta?.premiumRequests === 'number' ? result.providerMeta.premiumRequests : undefined;
+  return {
+    ...(result.exitCode && result.status !== 'cancelled' ? { exitCode: result.exitCode } : {}),
+    ...(failureKind ? { failureKind } : {}),
+    ...(result.error?.retryAfterMs !== undefined ? { retryAfterMs: result.error.retryAfterMs } : {}),
+    ...(premiumRequests !== undefined ? { premiumRequests } : {}),
+  };
+}
+
 export function createDispatch(configuration: Spec, options?: DispatchOptions): Dispatch {
   const spec = immutable(structuredClone(configuration));
   const { agents } = spec;
-  const gate = new RateLimitGate();
   const eventLogger = createEventLogger(join(spec.stateDir, '.aamf-agent-logs'));
-  const executor = new RetryExecutor(eventLogger);
+  const gate = new RateLimitGate({ logger: eventLogger, sleep: options?.sleep });
   const launch = agents.runtime === 'replay' ? undefined : createRuntimeLauncher(spec, gate, eventLogger);
 
   return async (
@@ -135,19 +146,27 @@ export function createDispatch(configuration: Spec, options?: DispatchOptions): 
 
     const runAttempt = async (): Promise<AgentResult> => {
       let activeId: string | undefined;
+      let lastResponse: AgentResponse | undefined;
       let usage: Receipt = { coverage: 'unknown' };
       let failure: string | undefined;
       let diagnostics: InvocationDiagnostics | undefined;
       const modelLabel = route.model ?? `${agents.runtime}:default`;
 
-      const onInvocation = (event: PhysicalInvocationEvent) => {
-        if (event.phase === 'before') {
-          env.signal.throwIfAborted();
-          activeId = accounting.start(modelLabel, built.promptHash);
-        } else if (event.phase === 'after' && event.fallback && activeId) {
-          accounting.finish(activeId, { coverage: 'unknown' }, event.fallback.message);
+      const wrapExec: PhysicalExecMiddleware = async (_ctx, next) => {
+        if (activeId) {
+          accounting.finish(
+            activeId,
+            lastResponse ? measured(lastResponse, agents.costOverrides) : { coverage: 'unknown' },
+            lastResponse?.error?.message ?? 'Agent fallback retry',
+            lastResponse && invocationDiagnostics(lastResponse),
+          );
           activeId = undefined;
+          lastResponse = undefined;
         }
+        env.signal.throwIfAborted();
+        activeId = accounting.start(modelLabel, built.promptHash);
+        lastResponse = await next();
+        return lastResponse;
       };
 
       try {
@@ -165,15 +184,10 @@ export function createDispatch(configuration: Spec, options?: DispatchOptions): 
         }
 
         const result = await withAttachments(spec.stateDir, built.attachments, inputDir =>
-          launch(assignment, built, route, env, onInvocation, inputDir, randomUUID()),
+          launch(assignment, built, route, env, wrapExec, inputDir, randomUUID()),
         );
         usage = measured(result, agents.costOverrides);
-        diagnostics = {
-          ...(result.exitCode !== null && result.exitCode !== 0 && !result.cancelled ? { exitCode: result.exitCode } : {}),
-          ...(result.failureKind !== undefined ? { failureKind: result.failureKind } : {}),
-          ...(result.retryAfterMs !== undefined ? { retryAfterMs: result.retryAfterMs } : {}),
-          ...(result.premiumRequests !== undefined ? { premiumRequests: result.premiumRequests } : {}),
-        };
+        diagnostics = invocationDiagnostics(result);
         env.signal.throwIfAborted();
         const raw = extractTerminalContent(result);
         try {
@@ -195,21 +209,18 @@ export function createDispatch(configuration: Spec, options?: DispatchOptions): 
       }
     };
 
-    const outcome = await executor.execute({
-      signal: env.signal,
-      rateLimitGate: gate,
+    const outcome = await executeWithRetry(runAttempt, {
       maxAttempts: 1 + agents.schemaRetries,
       maxInfraRetries: agents.transportRetries,
-      sleep: options?.sleep,
-      fn: runAttempt,
-      isInfraFailure: cause => Boolean(launch) && cause instanceof TransportFailure,
+      isTransient: cause => Boolean(launch) && cause instanceof TransportFailure,
+      retryAfterMs: cause => cause instanceof TransportFailure ? cause.retryAfterMs : undefined,
       shouldRetry: cause => cause instanceof ResponseCorrection && !(cause instanceof SemanticCorrection),
-      onRetry() {
-        built = buildPrompt(spec, assignment, schemaError);
+      onRetry: event => {
+        if (!event.infra) built = buildPrompt(spec, assignment, schemaError);
       },
-    });
+      sleep: options?.sleep,
+    }, env.signal);
     env.signal.throwIfAborted();
-    if (!outcome.result) throw outcome.cause;
-    return outcome.result;
+    return outcome.value;
   };
 }
