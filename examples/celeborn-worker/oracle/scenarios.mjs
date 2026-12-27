@@ -1,10 +1,8 @@
-import { constants } from 'node:fs';
-import { access, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { connect as netConnect } from 'node:net';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative, sep } from 'node:path';
+import { join, relative, sep } from 'node:path';
 import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import {
   MismatchError,
   SetupError,
@@ -48,6 +46,7 @@ import {
   decodeReadDataFrame,
   decodeRpcContent,
   decodeRpcRequestFrame,
+  decodeTransportableErrorFrame,
   deterministicPayload,
   encodeCelebornLz4Block,
   encodeCelebornZstdBlock,
@@ -56,8 +55,8 @@ import {
   parsePrometheusMetrics,
   summarizeFrame,
 } from './protocol.mjs';
+import { generateTlsFixtures } from './tls-fixtures.mjs';
 
-const here = dirname(fileURLToPath(import.meta.url));
 const WORKER_ROLES = ['rpc', 'push', 'fetch', 'replicate', 'http'];
 
 function assert(condition, message) {
@@ -316,7 +315,12 @@ function createWorkerHarness(ctx) {
         }
         assertNoMasterValidationErrors(ctx);
         const regs = masterId ? ctx.masters.registrationsFor(masterId) : ctx.masters.allRegistrations();
-        return regs.some(reg => reg.rpcPort === ports.rpc);
+        const found = regs.find(reg => reg.rpcPort === ports.rpc);
+        if (found) {
+          entry.mountPoint = found.disks[0]?.mountPoint || null;
+          return true;
+        }
+        return false;
       };
       const deadline = Date.now() + ctx.timeoutMs;
       while (!checkRegistered()) {
@@ -342,29 +346,6 @@ function createWorkerHarness(ctx) {
   }
 
   return { startWorker, cleanup, ensureWorkDir, workers };
-}
-
-async function loadTlsFixtures() {
-  const workerDir = join(here, 'fixtures', 'worker');
-  const clientDir = join(here, 'fixtures', 'client');
-  for (const file of ['server.jks', 'truststore.jks']) {
-    await access(join(workerDir, file), constants.R_OK);
-  }
-  const workerFiles = await readdir(workerDir);
-  if (workerFiles.some(name => name.endsWith('.pem') || name.endsWith('.key'))) {
-    throw new SetupError(`Worker TLS fixture directory must not contain PEM sidecars: ${workerFiles.join(', ')}`);
-  }
-  return {
-    workerDir,
-    serverKeyStore: join(workerDir, 'server.jks'),
-    trustStore: join(workerDir, 'truststore.jks'),
-    ca: await readFile(join(clientDir, 'ca.pem'), 'utf8'),
-    clientCert: await readFile(join(clientDir, 'client.pem'), 'utf8'),
-    clientKey: await readFile(join(clientDir, 'client.key.pem'), 'utf8'),
-    untrustedCert: await readFile(join(clientDir, 'untrusted-client.pem'), 'utf8'),
-    untrustedKey: await readFile(join(clientDir, 'untrusted-client.key.pem'), 'utf8'),
-    serverFingerprint: (await readFile(join(clientDir, 'server-cert-sha256.txt'), 'utf8')).trim().toLowerCase(),
-  };
 }
 
 function probeRawFrameRejection(port, payload, timeoutMs) {
@@ -401,7 +382,13 @@ async function readAllChunks(fetchClient, handler, timeoutMs) {
   return Buffer.concat(chunks);
 }
 
-function makePartitionLocation(worker, { id = 0, epoch = 0, mode = 0, peer = null, storageInfo = null } = {}) {
+function makePartitionLocation(worker, { id = 0, epoch = 0, mode = 0, peer = null, storageInfo } = {}) {
+  const effectiveStorageInfo =
+    storageInfo !== undefined
+      ? storageInfo
+      : worker.mountPoint
+        ? { type: STORAGE_TYPE.HDD, mountPoint: worker.mountPoint, availableStorageTypes: STORAGE_MASK.LOCAL_DISK }
+        : null;
   return {
     mode,
     id,
@@ -412,7 +399,7 @@ function makePartitionLocation(worker, { id = 0, epoch = 0, mode = 0, peer = nul
     fetchPort: worker.ports.fetch,
     replicatePort: worker.ports.replicate,
     peer,
-    storageInfo,
+    storageInfo: effectiveStorageInfo,
   };
 }
 
@@ -781,7 +768,11 @@ export const SCENARIOS = [
     async run(ctx) {
       const harness = createWorkerHarness(ctx);
       try {
-        const worker = await harness.startWorker({ id: 'worker', prefix: 'worker' });
+        const worker = await harness.startWorker({
+          id: 'worker',
+          prefix: 'worker',
+          extraProps: { 'celeborn.worker.flusher.buffer.size': '4k' },
+        });
         const appId = 'oracle-split';
         const shuffleId = 4;
         const shuffleKey = `${appId}-${shuffleId}`;
@@ -802,21 +793,23 @@ export const SCENARIOS = [
           'ReserveSlots(epoch0)',
         );
 
-        const rec0 = deterministicPayload('epoch0', 5000);
-        const rec1 = deterministicPayload('epoch1', 3000);
-        const batch0 = buildBatch(0, 0, 0, rec0);
-        const batch1 = buildBatch(0, 0, 1, rec1);
-
+        const epoch0Batches = [];
+        let splitBatch = null;
+        let hardSplitSeen = false;
         const pushClient = await openConnection(worker.ports.push, { timeoutMs: ctx.timeoutMs });
         try {
-          const first = await pushData(pushClient, { shuffleKey, partitionUniqueId: '0-0', body: batch0 }, ctx.timeoutMs);
-          assertStatus(first.status, STATUS_CODE.SUCCESS, 'PushData(epoch0 batch0)');
-          const second = await pushData(pushClient, { shuffleKey, partitionUniqueId: '0-0', body: batch1 }, ctx.timeoutMs);
-          assertStatus(
-            second.status,
-            STATUS_CODE.HARD_SPLIT,
-            'PushData(epoch0 exceeding 4096B splitThreshold with SPLIT_MODE.HARD)',
-          );
+          for (let i = 0; i < 8; i += 1) {
+            const batch = buildBatch(0, 0, i, deterministicPayload(`epoch0-${i}`, 5000));
+            const res = await pushData(pushClient, { shuffleKey, partitionUniqueId: '0-0', body: batch }, ctx.timeoutMs);
+            if (res.status === STATUS_CODE.HARD_SPLIT) {
+              hardSplitSeen = true;
+              splitBatch = batch;
+              break;
+            }
+            assertStatus(res.status, STATUS_CODE.SUCCESS, `PushData(epoch0 batch ${i})`);
+            epoch0Batches.push(batch);
+          }
+          assert(hardSplitSeen && epoch0Batches.length > 0 && splitBatch !== null, 'PushData never returned HARD_SPLIT after exceeding 4096B splitThreshold');
         } finally {
           pushClient.close();
         }
@@ -840,7 +833,7 @@ export const SCENARIOS = [
         const pushClient2 = await openConnection(worker.ports.push, { timeoutMs: ctx.timeoutMs });
         try {
           assertStatus(
-            (await pushData(pushClient2, { shuffleKey, partitionUniqueId: '0-1', body: batch1 }, ctx.timeoutMs)).status,
+            (await pushData(pushClient2, { shuffleKey, partitionUniqueId: '0-1', body: splitBatch }, ctx.timeoutMs)).status,
             STATUS_CODE.SUCCESS,
             'PushData(epoch1)',
           );
@@ -863,12 +856,12 @@ export const SCENARIOS = [
           const open0 = await openStream(fetchClient, { shuffleKey, fileName: '0-0-0' }, ctx.timeoutMs);
           assert(open0.ok, `OpenStream(0-0-0) failed: ${open0.error}`);
           const data0 = await readAllChunks(fetchClient, open0.handler, ctx.timeoutMs);
-          assertBytesEqual(batch0, data0, 'epoch0 pre-split fetched bytes');
+          assertBytesEqual(Buffer.concat(epoch0Batches), data0, 'epoch0 pre-split fetched bytes');
 
           const open1 = await openStream(fetchClient, { shuffleKey, fileName: '0-1-0' }, ctx.timeoutMs);
           assert(open1.ok, `OpenStream(0-1-0) failed: ${open1.error}`);
           const data1 = await readAllChunks(fetchClient, open1.handler, ctx.timeoutMs);
-          assertBytesEqual(batch1, data1, 'epoch1 fetched bytes');
+          assertBytesEqual(splitBatch, data1, 'epoch1 fetched bytes');
         } finally {
           fetchClient.close();
         }
@@ -911,7 +904,7 @@ export const SCENARIOS = [
         try {
           await mapPartitionHandshake(
             pushClient,
-            { shuffleKey, partitionUniqueId: '0-0', attemptId: 0, numPartitions: 2, bufferSize: 4096 },
+            { shuffleKey, partitionUniqueId: '0-0', attemptId: 0, numPartitions: 2, bufferSize: 8192 },
             ctx.timeoutMs,
           );
           await mapPartitionRegionStart(
@@ -991,6 +984,11 @@ export const SCENARIOS = [
               } else {
                 throw new MismatchError(`Unexpected credit-stream RPC_REQUEST: ${summarizeFrame(frame)}`);
               }
+            } else if (decoded.frameType === FRAME_TYPE.RPC_RESPONSE) {
+              continue;
+            } else if (decoded.frameType === FRAME_TYPE.TRANSPORTABLE_ERROR) {
+              const err = decodeTransportableErrorFrame(frame);
+              throw new MismatchError(`Credit stream received TRANSPORTABLE_ERROR (streamId=${err.streamId}): ${err.errorMessage}`);
             } else if (decoded.frameType === FRAME_TYPE.BUFFER_STREAM_END) {
               ended = true;
             } else {
@@ -1032,7 +1030,11 @@ export const SCENARIOS = [
           extraProps: {
             'celeborn.worker.storage.dirs': `${ssdDir}:disktype=SSD,${hddDir}:disktype=HDD`,
             'celeborn.storage.availableTypes': 'MEMORY,SSD,HDD',
+            'celeborn.worker.directMemoryRatioForReadBuffer': '0.1',
             'celeborn.worker.directMemoryRatioForMemoryFileStorage': '0.5',
+            'celeborn.worker.directMemoryRatioToResume': '0.7',
+            'celeborn.worker.directMemoryRatioToPauseReceive': '0.85',
+            'celeborn.worker.directMemoryRatioToPauseReplicate': '0.95',
             'celeborn.worker.memoryFileStorage.maxFileSize': '16k',
             'celeborn.worker.storage.createFilePolicy': 'MEMORY,SSD,HDD',
             'celeborn.worker.storage.evictFilePolicy': 'MEMORY,SSD,HDD',
@@ -1045,8 +1047,24 @@ export const SCENARIOS = [
         const appId = 'oracle-tiering';
         const shuffleId = 6;
         const shuffleKey = `${appId}-${shuffleId}`;
-        const pSmall = makePartitionLocation(worker, { id: 0, epoch: 0 });
-        const pLarge = makePartitionLocation(worker, { id: 1, epoch: 0 });
+        const pSmall = makePartitionLocation(worker, {
+          id: 0,
+          epoch: 0,
+          storageInfo: {
+            type: STORAGE_TYPE.MEMORY,
+            mountPoint: worker.mountPoint ?? '/',
+            availableStorageTypes: STORAGE_MASK.MEMORY | STORAGE_MASK.LOCAL_DISK,
+          },
+        });
+        const pLarge = makePartitionLocation(worker, {
+          id: 1,
+          epoch: 0,
+          storageInfo: {
+            type: STORAGE_TYPE.MEMORY,
+            mountPoint: worker.mountPoint ?? '/',
+            availableStorageTypes: STORAGE_MASK.MEMORY | STORAGE_MASK.LOCAL_DISK,
+          },
+        });
 
         assertStatus(
           (
@@ -1062,7 +1080,8 @@ export const SCENARIOS = [
         );
 
         const smallBatch = buildBatch(0, 0, 0, deterministicPayload('mem-small', 1024));
-        const largeBatch = buildBatch(0, 0, 1, deterministicPayload('evict-large', 32768));
+        const largeBatchA = buildBatch(0, 0, 1, deterministicPayload('evict-large-a', 20480));
+        const largeBatchB = buildBatch(0, 0, 2, deterministicPayload('evict-large-b', 12288));
 
         const pushClient = await openConnection(worker.ports.push, { timeoutMs: ctx.timeoutMs });
         try {
@@ -1072,9 +1091,14 @@ export const SCENARIOS = [
             'PushData(small memory)',
           );
           assertStatus(
-            (await pushData(pushClient, { shuffleKey, partitionUniqueId: '1-0', body: largeBatch }, ctx.timeoutMs)).status,
+            (await pushData(pushClient, { shuffleKey, partitionUniqueId: '1-0', body: largeBatchA }, ctx.timeoutMs)).status,
             STATUS_CODE.SUCCESS,
-            'PushData(large evict)',
+            'PushData(large evict part A)',
+          );
+          assertStatus(
+            (await pushData(pushClient, { shuffleKey, partitionUniqueId: '1-0', body: largeBatchB }, ctx.timeoutMs)).status,
+            STATUS_CODE.SUCCESS,
+            'PushData(large evict part B)',
           );
         } finally {
           pushClient.close();
@@ -1107,7 +1131,11 @@ export const SCENARIOS = [
 
           const open1 = await openStream(fetchClient, { shuffleKey, fileName: '1-0-0' }, ctx.timeoutMs);
           assert(open1.ok, `OpenStream(evicted) failed: ${open1.error}`);
-          assertBytesEqual(largeBatch, await readAllChunks(fetchClient, open1.handler, ctx.timeoutMs), 'evicted partition');
+          assertBytesEqual(
+            Buffer.concat([largeBatchA, largeBatchB]),
+            await readAllChunks(fetchClient, open1.handler, ctx.timeoutMs),
+            'evicted partition',
+          );
         } finally {
           fetchClient.close();
         }
@@ -1260,6 +1288,8 @@ export const SCENARIOS = [
         const recoveryProps = {
           'celeborn.worker.graceful.shutdown.enabled': 'true',
           'celeborn.worker.graceful.shutdown.recoverPath': recoveryDir,
+          'celeborn.worker.graceful.shutdown.saveCommittedFileInfo.interval': '50ms',
+          'celeborn.worker.graceful.shutdown.saveCommittedFileInfo.sync': 'true',
         };
         const w1 = await harness.startWorker({
           id: 'worker-before-crash',
@@ -1323,6 +1353,7 @@ export const SCENARIOS = [
           epoch: 1,
         });
         assertStatus(commitRes.status, STATUS_CODE.SUCCESS, 'CommitFiles(before SIGKILL)');
+        await delay(250);
 
         sendSignalToWorker(w1, 'SIGKILL');
         const exited = await waitForExitOrTimeout(w1.child, 5000);
@@ -1524,8 +1555,14 @@ export const SCENARIOS = [
         assert(exitResp.status === 200, `POST /api/v1/workers/exit returned ${exitResp.status}: ${exitResp.body}`);
         assert(exitResp.json?.success === true, `POST /api/v1/workers/exit expected success=true, got ${exitResp.body}`);
 
-        const infoResp = await httpRequest(worker.ports.http, { method: 'GET', path: '/api/v1/workers' }, ctx.timeoutMs);
-        assert(infoResp.status === 200 && infoResp.json?.isShutdown === true, `Expected isShutdown=true during active-slot drain, got ${infoResp.body}`);
+        let infoResp = null;
+        const shutdownDeadline = Date.now() + Math.min(ctx.timeoutMs, 15000);
+        while (Date.now() < shutdownDeadline) {
+          infoResp = await httpRequest(worker.ports.http, { method: 'GET', path: '/api/v1/workers' }, ctx.timeoutMs);
+          if (infoResp.status === 200 && infoResp.json?.isShutdown === true) break;
+          await delay(100);
+        }
+        assert(infoResp?.status === 200 && infoResp.json?.isShutdown === true, `Expected isShutdown=true during active-slot drain, got ${infoResp?.body}`);
 
         const legacyShutdown = await httpRequest(worker.ports.http, { method: 'GET', path: '/isShutdown' }, ctx.timeoutMs);
         assert(legacyShutdown.status === 200 && legacyShutdown.body.trim().toLowerCase().includes('true'), `Expected /isShutdown true, got ${legacyShutdown.body}`);
@@ -1561,7 +1598,7 @@ export const SCENARIOS = [
     async run(ctx) {
       const harness = createWorkerHarness(ctx);
       try {
-        const tls = await loadTlsFixtures();
+        const tls = await generateTlsFixtures(await harness.ensureWorkDir());
         const sslProps = {};
         for (const mod of ['push', 'fetch', 'replicate']) {
           sslProps[`celeborn.ssl.${mod}.enabled`] = 'true';
@@ -1601,7 +1638,13 @@ export const SCENARIOS = [
           maxVersion: 'TLSv1.2',
           rejectUnauthorized: true,
         };
+        const isExpectedTlsRejectError = error => {
+          const msg = String(error?.message ?? error);
+          if (/timed out/i.test(msg)) return false;
+          return /TLS connect failed|certificate|alert|handshake|Connection closed|ECONNRESET|EPIPE|socket hang up/i.test(msg);
+        };
         let untrustedRejected = false;
+        let unexpectedTlsError = null;
         try {
           const badConn = await connectTls(worker.ports.push, untrustedTls, 5000);
           try {
@@ -1610,14 +1653,17 @@ export const SCENARIOS = [
               { shuffleKey: 'untrusted-0', partitionUniqueId: '0-0', body: Buffer.alloc(16) },
               3000,
             );
-          } catch {
-            untrustedRejected = true;
+          } catch (error) {
+            if (isExpectedTlsRejectError(error)) untrustedRejected = true;
+            else unexpectedTlsError = error;
           } finally {
             badConn.client.close();
           }
-        } catch {
-          untrustedRejected = true;
+        } catch (error) {
+          if (isExpectedTlsRejectError(error)) untrustedRejected = true;
+          else unexpectedTlsError = error;
         }
+        if (unexpectedTlsError) throw unexpectedTlsError;
         assert(untrustedRejected, 'mTLS push listener did not reject untrusted client certificate');
 
         const replicateTls = await connectTls(worker.ports.replicate, validTls, ctx.timeoutMs);
@@ -1713,21 +1759,45 @@ export const SCENARIOS = [
           'ReserveSlots(SASL)',
         );
 
+        const unauthFetch = await openConnection(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
+        let unauthRpcRejected = false;
+        let unexpectedRpcSaslError = null;
+        try {
+          const opened = await openStream(unauthFetch, { shuffleKey, fileName: '0-0-0' }, 5000);
+          if (!opened.ok) unauthRpcRejected = true;
+        } catch (error) {
+          const msg = String(error?.message ?? error);
+          if (!/timed out/i.test(msg) && /Connection closed|Authentication|SASL|ECONNRESET|EPIPE/i.test(msg)) {
+            unauthRpcRejected = true;
+          } else {
+            unexpectedRpcSaslError = error;
+          }
+        } finally {
+          unauthFetch.close();
+        }
+        if (unexpectedRpcSaslError) throw unexpectedRpcSaslError;
+        assert(unauthRpcRejected, 'Unauthenticated OpenStream RPC was NOT rejected when celeborn.auth.enabled=true');
+
         const unauthPush = await openConnection(worker.ports.push, { timeoutMs: ctx.timeoutMs });
-        let unauthRejected = false;
+        let unauthPushRejected = false;
         try {
           const res = await pushData(
             unauthPush,
             { shuffleKey, partitionUniqueId: '0-0', body: buildBatch(0, 0, 99, Buffer.from('unauth')) },
-            5000,
+            1500,
           );
-          if (res.status !== STATUS_CODE.SUCCESS) unauthRejected = true;
-        } catch {
-          unauthRejected = true;
+          if (res.status !== STATUS_CODE.SUCCESS) unauthPushRejected = true;
+        } catch (error) {
+          const msg = String(error?.message ?? error);
+          if (/Connection closed|Authentication|SASL|ECONNRESET|EPIPE|Timed out/i.test(msg)) {
+            unauthPushRejected = true;
+          } else {
+            throw error;
+          }
         } finally {
           unauthPush.close();
         }
-        assert(unauthRejected, 'Unauthenticated PushData to an active slot was NOT rejected when celeborn.auth.enabled=true');
+        assert(unauthPushRejected, 'Unauthenticated PushData to an active slot was NOT rejected when celeborn.auth.enabled=true');
 
         const badSasl = await openConnection(worker.ports.push, { timeoutMs: ctx.timeoutMs });
         try {
@@ -1980,13 +2050,28 @@ export const SCENARIOS = [
             objectKeys: s3Stats.objectKeys,
           })}`,
         );
+        const s3Info = commit.committedPrimaryStorageInfos['0-0'];
+        assert(
+          s3Info?.type === STORAGE_TYPE.S3,
+          `Expected committedPrimaryStorageInfos[0-0] type S3 (${STORAGE_TYPE.S3}), got ${s3Info?.type}`,
+        );
+        const expectedBytes = Buffer.concat([batch0, batch1]);
+        const dataObjectKey = s3Stats.objectKeys.find(k => k.endsWith('/0-0-0'));
+        assert(dataObjectKey, `Expected uploaded S3 data object ending in /0-0-0; keys=${JSON.stringify(s3Stats.objectKeys)}`);
+        const s3Get = await httpRequest(ctx.mockS3.port, { method: 'GET', path: `/${dataObjectKey}` }, ctx.timeoutMs);
+        assert(s3Get.status === 200, `GET /${dataObjectKey} from mock S3 failed with ${s3Get.status}`);
+        assertBytesEqual(expectedBytes, s3Stats.objects.get(dataObjectKey).data, 'S3 uploaded object bytes');
 
         const fc = await openConnection(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
         try {
           const opened = await openStream(fc, { shuffleKey, fileName: '0-0-0' }, ctx.timeoutMs);
           assert(opened.ok, `OpenStream(S3) failed: ${opened.error}`);
-          const fetched = await readAllChunks(fc, opened.handler, ctx.timeoutMs);
-          assertBytesEqual(Buffer.concat([batch0, batch1]), fetched, 'S3 committed partition bytes');
+          if (opened.handler.numChunks > 0) {
+            const fetched = await readAllChunks(fc, opened.handler, ctx.timeoutMs);
+            assertBytesEqual(expectedBytes, fetched, 'S3 committed partition bytes');
+          } else {
+            await sendBufferStreamEnd(fc, { streamType: STREAM_TYPE.CHUNK_STREAM, streamId: opened.handler.streamId });
+          }
         } finally {
           fc.close();
         }

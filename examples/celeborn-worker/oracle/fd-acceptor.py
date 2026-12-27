@@ -15,6 +15,7 @@ next_conn_id = 1
 stdout_fd = sys.stdout.fileno()
 stdin_fd = sys.stdin.fileno()
 CLOSE_SENTINEL = object()
+SHUTDOWN_WR_SENTINEL = object()
 
 MSG_OPEN = 1
 MSG_DATA = 2
@@ -24,6 +25,7 @@ CMD_CLOSE = 2
 CMD_RST = 3
 CMD_DISABLE_FD = 4
 CMD_ENABLE_FD = 5
+CMD_SHUTDOWN_WR = 6
 
 
 def write_all(fd, data):
@@ -57,8 +59,8 @@ def close_conn(conn_id, rst=False):
         entry = conns.pop(conn_id, None)
     if entry is None:
         return
-    sock, _, out_q = entry
-    out_q.put(None)
+    sock = entry['sock']
+    entry['out_q'].put(None)
     if rst:
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
@@ -70,7 +72,9 @@ def close_conn(conn_id, rst=False):
         pass
 
 
-def write_pump(conn_id, sock, out_q):
+def write_pump(conn_id, entry):
+    sock = entry['sock']
+    out_q = entry['out_q']
     try:
         while True:
             item = out_q.get()
@@ -79,13 +83,25 @@ def write_pump(conn_id, sock, out_q):
             if item is CLOSE_SENTINEL:
                 close_conn(conn_id, False)
                 break
+            if item is SHUTDOWN_WR_SENTINEL:
+                try:
+                    sock.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+                with state_lock:
+                    entry['write_closed'] = True
+                    both_closed = entry['read_closed']
+                if both_closed:
+                    close_conn(conn_id, False)
+                break
             sock.sendall(item)
     except OSError:
         close_conn(conn_id, False)
         send_msg(MSG_CLOSE, conn_id)
 
 
-def pump_conn(conn_id, sock):
+def pump_conn(conn_id, entry):
+    sock = entry['sock']
     try:
         while True:
             data = sock.recv(65536)
@@ -95,8 +111,16 @@ def pump_conn(conn_id, sock):
     except OSError:
         pass
     finally:
-        close_conn(conn_id, False)
+        try:
+            sock.shutdown(socket.SHUT_RD)
+        except OSError:
+            pass
+        with state_lock:
+            entry['read_closed'] = True
+            both_closed = entry['write_closed']
         send_msg(MSG_CLOSE, conn_id)
+        if both_closed:
+            close_conn(conn_id, False)
 
 
 def accept_loop(fd_index, fd_num):
@@ -118,8 +142,14 @@ def accept_loop(fd_index, fd_num):
                 global next_conn_id
                 conn_id = next_conn_id
                 next_conn_id += 1
-                out_q = queue.Queue()
-                conns[conn_id] = (conn, fd_index, out_q)
+                entry = {
+                    'sock': conn,
+                    'fd_index': fd_index,
+                    'out_q': queue.Queue(),
+                    'read_closed': False,
+                    'write_closed': False,
+                }
+                conns[conn_id] = entry
         if is_disabled:
             try:
                 conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
@@ -131,8 +161,8 @@ def accept_loop(fd_index, fd_num):
                 pass
             continue
         send_msg(MSG_OPEN, fd_index, struct.pack('>I', conn_id))
-        reader = threading.Thread(target=pump_conn, args=(conn_id, conn), daemon=True)
-        writer = threading.Thread(target=write_pump, args=(conn_id, conn, out_q), daemon=True)
+        reader = threading.Thread(target=pump_conn, args=(conn_id, entry), daemon=True)
+        writer = threading.Thread(target=write_pump, args=(conn_id, entry), daemon=True)
         reader.start()
         writer.start()
 
@@ -150,20 +180,25 @@ def command_loop():
             with state_lock:
                 entry = conns.get(target)
             if entry is not None:
-                entry[2].put(payload)
+                entry['out_q'].put(payload)
         elif cmd == CMD_CLOSE:
             with state_lock:
                 entry = conns.get(target)
             if entry is not None:
-                entry[2].put(CLOSE_SENTINEL)
+                entry['out_q'].put(CLOSE_SENTINEL)
+        elif cmd == CMD_SHUTDOWN_WR:
+            with state_lock:
+                entry = conns.get(target)
+            if entry is not None:
+                entry['out_q'].put(SHUTDOWN_WR_SENTINEL)
         elif cmd == CMD_RST:
             close_conn(target, True)
         elif cmd == CMD_DISABLE_FD:
             to_close = []
             with state_lock:
                 disabled.add(target)
-                for cid, (_, fidx, _) in list(conns.items()):
-                    if fidx == target:
+                for cid, entry in list(conns.items()):
+                    if entry['fd_index'] == target:
                         to_close.append(cid)
             for cid in to_close:
                 close_conn(cid, True)

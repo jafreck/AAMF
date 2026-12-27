@@ -51,10 +51,31 @@ const child = spawn(process.execPath, argv.slice(2), {
   stdio: ['ignore', 'inherit', 'inherit', ...fds],
 });
 for (const server of servers) server.close();
+const forwardSignal = signal => {
+  if (child.pid) {
+    try {
+      process.kill(-child.pid, signal);
+      return;
+    } catch {
+      void 0;
+    }
+  }
+  try {
+    child.kill(signal);
+  } catch {
+    void 0;
+  }
+};
+process.on('SIGTERM', () => forwardSignal('SIGTERM'));
+process.on('SIGINT', () => forwardSignal('SIGINT'));
 child.on('error', error => {
   console.error(error.message);
   exit(2);
 });
-child.on('exit', code => {
+child.on('exit', (code, signal) => {
+  if (signal) {
+    process.kill(process.pid, signal);
+    return;
+  }
   exit(code ?? 2);
 });

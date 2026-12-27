@@ -177,6 +177,17 @@ export async function startMockMasters(specs) {
       return;
     }
 
+    if (
+      messageType === MESSAGE_TYPE.REPORT_WORKER_FAILURE ||
+      messageType === MESSAGE_TYPE.REPORT_WORKER_DECOMMISSION
+    ) {
+      socket.write(
+        encodeRpcResponseFrame(requestId, wrapReply(serdeVersion, MESSAGE_TYPE.ONE_WAY_MESSAGE_RESPONSE, Buffer.alloc(0))),
+      );
+      notifyWaiters();
+      return;
+    }
+
     socket.write(encodeRpcFailureFrame(requestId, `Unsupported master message type ${messageType}`));
   }
 

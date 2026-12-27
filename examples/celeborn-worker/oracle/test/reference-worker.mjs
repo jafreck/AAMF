@@ -17,6 +17,7 @@ import {
   STORAGE_MASK,
   STORAGE_TYPE,
   STREAM_TYPE,
+  buildBatch,
   decodeChunkFetchRequestFrame,
   decodeFrame,
   decodeNettyRpcRequest,
@@ -99,12 +100,19 @@ const KNOWN_WORKER_PROPS = new Set([
   'celeborn.worker.disk.monitor.enabled',
   'celeborn.worker.register.timeout',
   'celeborn.worker.heartbeat.timeout',
+  'celeborn.worker.flusher.buffer.size',
+  'celeborn.worker.directMemoryRatioForReadBuffer',
   'celeborn.worker.directMemoryRatioForMemoryFileStorage',
+  'celeborn.worker.directMemoryRatioToResume',
+  'celeborn.worker.directMemoryRatioToPauseReceive',
+  'celeborn.worker.directMemoryRatioToPauseReplicate',
   'celeborn.worker.memoryFileStorage.maxFileSize',
   'celeborn.worker.storage.createFilePolicy',
   'celeborn.worker.storage.evictFilePolicy',
   'celeborn.worker.graceful.shutdown.enabled',
   'celeborn.worker.graceful.shutdown.recoverPath',
+  'celeborn.worker.graceful.shutdown.saveCommittedFileInfo.interval',
+  'celeborn.worker.graceful.shutdown.saveCommittedFileInfo.sync',
   'celeborn.worker.graceful.shutdown.checkSlotsFinished.interval',
   'celeborn.worker.graceful.shutdown.checkSlotsFinished.timeout',
   'celeborn.worker.graceful.shutdown.timeout',
@@ -695,7 +703,12 @@ async function main() {
           });
           activeSlots.delete(key);
           outIds.push(uid);
-          outInfos[uid] = { type: storageType, finalResult: true, filePath: diskPath ?? '', fileSize: combined.length };
+          outInfos[uid] = {
+            type: storageType,
+            finalResult: true,
+            filePath: s3Object ? `s3a://${s3Object.bucket}/${s3Object.key}` : (diskPath ?? ''),
+            fileSize: combined.length,
+          };
         }
       };
 
@@ -879,12 +892,7 @@ async function main() {
           .sort((a, b) => a.mapId - b.mapId || a.batchId - b.batchId);
     const parts = [];
     for (const b of filtered) {
-      const h = Buffer.alloc(16);
-      h.writeInt32BE(b.mapId, 0);
-      h.writeInt32BE(b.attemptId, 4);
-      h.writeInt32BE(b.batchId, 8);
-      h.writeInt32BE(b.payload.length, 12);
-      parts.push(h, b.payload);
+      parts.push(buildBatch(b.mapId, b.attemptId, b.batchId, b.payload));
     }
     return Buffer.concat(parts);
   }
@@ -1039,6 +1047,7 @@ async function main() {
       const stream = streams.get(sid);
       if (stream) {
         stream.credit += credit;
+        socket.write(encodeRpcResponseFrame(rpc.requestId, Buffer.alloc(0)));
         deliverCreditStream(socket, stream);
       }
       return;

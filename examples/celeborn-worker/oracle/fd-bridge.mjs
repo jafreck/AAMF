@@ -14,6 +14,7 @@ const CMD_CLOSE = 2;
 const CMD_RST = 3;
 const CMD_DISABLE_FD = 4;
 const CMD_ENABLE_FD = 5;
+const CMD_SHUTDOWN_WR = 6;
 const MAX_STDERR_BYTES = 8192;
 
 function packCmd(cmd, target, payload = Buffer.alloc(0)) {
@@ -25,12 +26,15 @@ function packCmd(cmd, target, payload = Buffer.alloc(0)) {
 }
 
 class BridgedSocket extends Duplex {
-  constructor(connId, sendCommand) {
+  constructor(connId, sendCommand, onReleased) {
     super();
     this.connId = connId;
     this.sendCommand = sendCommand;
+    this.onReleased = onReleased;
     this.remoteAddress = '127.0.0.1';
     this.remotePort = 0;
+    this.remoteEnded = false;
+    this.localEnded = false;
     this.isClosed = false;
   }
 
@@ -41,7 +45,7 @@ class BridgedSocket extends Duplex {
   _read() {}
 
   _write(chunk, _encoding, callback) {
-    if (this.isClosed) {
+    if (this.isClosed || this.localEnded) {
       callback(new Error('Socket closed'));
       return;
     }
@@ -51,9 +55,13 @@ class BridgedSocket extends Duplex {
   }
 
   _final(callback) {
-    if (!this.isClosed) {
-      this.isClosed = true;
-      this.sendCommand(CMD_CLOSE, this.connId);
+    if (!this.localEnded && !this.isClosed) {
+      this.localEnded = true;
+      this.sendCommand(this.remoteEnded ? CMD_CLOSE : CMD_SHUTDOWN_WR, this.connId);
+      if (this.remoteEnded) {
+        this.isClosed = true;
+        this.onReleased?.(this.connId);
+      }
     }
     callback();
   }
@@ -61,7 +69,10 @@ class BridgedSocket extends Duplex {
   _destroy(error, callback) {
     if (!this.isClosed) {
       this.isClosed = true;
+      this.localEnded = true;
+      this.remoteEnded = true;
       this.sendCommand(CMD_CLOSE, this.connId);
+      this.onReleased?.(this.connId);
     }
     callback(error);
   }
@@ -69,19 +80,38 @@ class BridgedSocket extends Duplex {
   resetAndDestroy() {
     if (!this.isClosed) {
       this.isClosed = true;
+      this.localEnded = true;
+      this.remoteEnded = true;
       this.sendCommand(CMD_RST, this.connId);
+      this.onReleased?.(this.connId);
     }
     this.destroy();
   }
 
   pushIncoming(chunk) {
-    if (!this.isClosed) this.push(chunk);
+    if (!this.remoteEnded && !this.isClosed) this.push(chunk);
   }
 
   notifyRemoteClose() {
+    if (!this.remoteEnded) {
+      this.remoteEnded = true;
+      this.push(null);
+      if (this.localEnded && !this.isClosed) {
+        this.isClosed = true;
+        this.onReleased?.(this.connId);
+      }
+    }
+  }
+
+  notifyBridgeShutdown() {
     if (!this.isClosed) {
       this.isClosed = true;
-      this.push(null);
+      this.localEnded = true;
+      if (!this.remoteEnded) {
+        this.remoteEnded = true;
+        this.push(null);
+      }
+      this.onReleased?.(this.connId);
       this.destroy();
     }
   }
@@ -121,12 +151,12 @@ export async function createFdBridge(fds) {
 
   child.on('error', () => {
     childExited = true;
-    for (const socket of sockets.values()) socket.notifyRemoteClose();
+    for (const socket of sockets.values()) socket.notifyBridgeShutdown();
     sockets.clear();
   });
   child.on('exit', () => {
     childExited = true;
-    for (const socket of sockets.values()) socket.notifyRemoteClose();
+    for (const socket of sockets.values()) socket.notifyBridgeShutdown();
     sockets.clear();
   });
 
@@ -148,7 +178,7 @@ export async function createFdBridge(fds) {
       pending = pending.subarray(9 + length);
       if (kind === MSG_OPEN) {
         const connId = payload.readUInt32BE(0);
-        const socket = new BridgedSocket(connId, sendCommand);
+        const socket = new BridgedSocket(connId, sendCommand, id => sockets.delete(id));
         sockets.set(connId, socket);
         const handler = handlers.get(arg);
         if (handler) {
@@ -166,10 +196,7 @@ export async function createFdBridge(fds) {
         if (socket) socket.pushIncoming(payload);
       } else if (kind === MSG_CLOSE) {
         const socket = sockets.get(arg);
-        if (socket) {
-          sockets.delete(arg);
-          socket.notifyRemoteClose();
-        }
+        if (socket) socket.notifyRemoteClose();
       }
     }
   });
@@ -199,7 +226,7 @@ export async function createFdBridge(fds) {
       try {
         child.stdin.end();
       } catch {
-        return;
+        void 0;
       }
       await new Promise(resolveClose => {
         if (child.exitCode !== null || child.signalCode !== null) {

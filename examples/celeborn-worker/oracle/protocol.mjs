@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { endianness } from 'node:os';
 import { crc32, zstdCompressSync, zstdDecompressSync } from 'node:zlib';
 
 export const FRAME_TYPE = Object.freeze({
@@ -37,6 +38,7 @@ export const MESSAGE_TYPE = Object.freeze({
   REGISTER_WORKER: 1,
   HEARTBEAT_FROM_WORKER: 2,
   HEARTBEAT_FROM_WORKER_RESPONSE: 3,
+  REPORT_WORKER_FAILURE: 25,
   REGISTER_WORKER_RESPONSE: 26,
   RESERVE_SLOTS: 28,
   RESERVE_SLOTS_RESPONSE: 29,
@@ -66,6 +68,7 @@ export const MESSAGE_TYPE = Object.freeze({
   APPLICATION_META_REQUEST: 79,
   BATCH_OPEN_STREAM: 80,
   BATCH_OPEN_STREAM_RESPONSE: 81,
+  REPORT_WORKER_DECOMMISSION: 82,
   PUSH_MERGED_DATA_SPLIT_PARTITION_INFO: 91,
 });
 
@@ -129,8 +132,8 @@ export const PARTITION_TYPE = Object.freeze({
 });
 
 export const SPLIT_MODE = Object.freeze({
-  HARD: 0,
-  SOFT: 1,
+  SOFT: 0,
+  HARD: 1,
 });
 
 export const STREAM_TYPE = Object.freeze({
@@ -519,6 +522,17 @@ export function decodeBacklogAnnouncementFrame(frameBytes) {
     throw new Error(`Expected BACKLOG_ANNOUNCEMENT, got ${decoded.frameName}`);
   }
   return { streamId: decoded.message.readBigInt64BE(0), backlog: decoded.message.readInt32BE(8) };
+}
+
+export function decodeTransportableErrorFrame(frameBytes) {
+  const decoded = decodeFrame(frameBytes);
+  if (decoded.frameType !== FRAME_TYPE.TRANSPORTABLE_ERROR) {
+    throw new Error(`Expected TRANSPORTABLE_ERROR, got ${decoded.frameName}`);
+  }
+  const streamId = decoded.message.readBigInt64BE(0);
+  const msgLen = decoded.message.readInt32BE(8);
+  const errorMessage = decoded.message.subarray(12, 12 + Math.max(0, msgLen)).toString('utf8');
+  return { streamId, errorMessage };
 }
 
 export function encodeTransportMessage(messageType, payload) {
@@ -1526,12 +1540,21 @@ export function encodePbApplicationMeta(appId, secret) {
   return Buffer.concat([pbString(1, appId), pbString(2, secret)]);
 }
 
+const HOST_IS_BE = endianness() === 'BE';
+
 export function buildBatch(mapId, attemptId, batchId, payload) {
   const header = Buffer.alloc(16);
-  header.writeInt32BE(mapId, 0);
-  header.writeInt32BE(attemptId, 4);
-  header.writeInt32BE(batchId, 8);
-  header.writeInt32BE(payload.length, 12);
+  if (HOST_IS_BE) {
+    header.writeInt32BE(mapId, 0);
+    header.writeInt32BE(attemptId, 4);
+    header.writeInt32BE(batchId, 8);
+    header.writeInt32BE(payload.length, 12);
+  } else {
+    header.writeInt32LE(mapId, 0);
+    header.writeInt32LE(attemptId, 4);
+    header.writeInt32LE(batchId, 8);
+    header.writeInt32LE(payload.length, 12);
+  }
   return Buffer.concat([header, payload]);
 }
 
@@ -1542,10 +1565,10 @@ export function parseBatches(buffer) {
     if (offset + 16 > buffer.length) {
       throw new Error(`Truncated Celeborn batch header at offset ${offset}/${buffer.length}`);
     }
-    const mapId = buffer.readInt32BE(offset);
-    const attemptId = buffer.readInt32BE(offset + 4);
-    const batchId = buffer.readInt32BE(offset + 8);
-    const length = buffer.readInt32BE(offset + 12);
+    const mapId = HOST_IS_BE ? buffer.readInt32BE(offset) : buffer.readInt32LE(offset);
+    const attemptId = HOST_IS_BE ? buffer.readInt32BE(offset + 4) : buffer.readInt32LE(offset + 4);
+    const batchId = HOST_IS_BE ? buffer.readInt32BE(offset + 8) : buffer.readInt32LE(offset + 8);
+    const length = HOST_IS_BE ? buffer.readInt32BE(offset + 12) : buffer.readInt32LE(offset + 12);
     offset += 16;
     if (length < 0 || offset + length > buffer.length) {
       throw new Error(`Invalid Celeborn batch length ${length} at offset ${offset}/${buffer.length}`);
@@ -1557,7 +1580,12 @@ export function parseBatches(buffer) {
 }
 
 export function buildMapRecord(partitionId, attemptId, batchId, payload) {
-  return buildBatch(partitionId, attemptId, batchId, payload);
+  const header = Buffer.alloc(16);
+  header.writeInt32BE(partitionId, 0);
+  header.writeInt32BE(attemptId, 4);
+  header.writeInt32BE(batchId, 8);
+  header.writeInt32BE(payload.length, 12);
+  return Buffer.concat([header, payload]);
 }
 
 export function deterministicPayload(tag, length) {
@@ -1666,6 +1694,9 @@ export function lz4CompressRawBlock(input) {
 }
 
 export function lz4DecompressRawBlock(input, expectedLen) {
+  if (!Number.isInteger(expectedLen) || expectedLen < 0) {
+    throw new Error(`Invalid LZ4 expected length: ${expectedLen}`);
+  }
   const out = Buffer.alloc(expectedLen);
   let ip = 0;
   let op = 0;
@@ -1676,25 +1707,40 @@ export function lz4DecompressRawBlock(input, expectedLen) {
     if (literalLen === 15) {
       let add;
       do {
+        if (ip >= input.length) throw new Error('Truncated LZ4 literal length');
         add = input[ip];
         ip += 1;
         literalLen += add;
       } while (add === 255);
     }
+    if (ip + literalLen > input.length) {
+      throw new Error(`LZ4 literal extends past input (${ip + literalLen} > ${input.length})`);
+    }
+    if (op + literalLen > expectedLen) {
+      throw new Error(`LZ4 literal overflows output (${op + literalLen} > ${expectedLen})`);
+    }
     input.copy(out, op, ip, ip + literalLen);
     ip += literalLen;
     op += literalLen;
     if (ip >= input.length) break;
+    if (ip + 2 > input.length) throw new Error('Truncated LZ4 match offset');
     const offset = input[ip] | (input[ip + 1] << 8);
     ip += 2;
+    if (offset === 0 || offset > op) {
+      throw new Error(`Invalid LZ4 match offset ${offset} at output position ${op}`);
+    }
     let matchLen = (token & 0x0f) + 4;
     if ((token & 0x0f) === 15) {
       let add;
       do {
+        if (ip >= input.length) throw new Error('Truncated LZ4 match length');
         add = input[ip];
         ip += 1;
         matchLen += add;
       } while (add === 255);
+    }
+    if (op + matchLen > expectedLen) {
+      throw new Error(`LZ4 match overflows output (${op + matchLen} > ${expectedLen})`);
     }
     for (let i = 0; i < matchLen; i += 1) {
       out[op] = out[op - offset];

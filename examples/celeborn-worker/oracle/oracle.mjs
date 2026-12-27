@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { constants } from 'node:fs';
-import { access, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -149,16 +149,17 @@ async function runVerify(options) {
   const binary = await resolveCandidateBinary(target, options.binary, 'debug');
   const selected = selectScenarios(options.case);
 
-  const masters = await startMockMasters(masterSpecsFromListeners(listeners));
-  const s3Index = listeners.names.indexOf('remote-storage');
-  const mockS3 =
-    s3Index >= 0 ? await startMockS3({ fd: 3 + s3Index, port: listeners.ports['remote-storage'] }) : null;
-
+  let masters = null;
+  let mockS3 = null;
   try {
+    masters = await startMockMasters(masterSpecsFromListeners(listeners));
+    const s3Index = listeners.names.indexOf('remote-storage');
+    mockS3 =
+      s3Index >= 0 ? await startMockS3({ fd: 3 + s3Index, port: listeners.ports['remote-storage'] }) : null;
     await runSuite(selected, { target, binary, listeners, masters, mockS3, timeoutMs });
   } finally {
-    await masters.close();
     if (mockS3) await mockS3.close();
+    if (masters) await masters.close();
   }
 }
 
@@ -248,14 +249,6 @@ async function runCertifyJvm(options) {
   for (const name of allListenerNames) ports[name] = await allocateFreePort();
   const listeners = { count: allListenerNames.length, names: allListenerNames, ports };
 
-  const masters = await startMockMasters([
-    { name: 'master-rpc', masterId: 'master', port: ports['master-rpc'] },
-    { name: 'master-internal-rpc', masterId: 'master', port: ports['master-internal-rpc'] },
-    { name: 'master1-rpc', masterId: 'master1', port: ports['master1-rpc'] },
-    { name: 'master2-rpc', masterId: 'master2', port: ports['master2-rpc'] },
-  ]);
-  const mockS3 = await startMockS3({ port: ports['remote-storage'] });
-
   const selected = selectScenarios(options.case).filter(s => s.id !== 'settings-validation');
   const workerLauncher = (workerArgs, env) => ({
     command: 'java',
@@ -264,12 +257,69 @@ async function runCertifyJvm(options) {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
+  let masters = null;
+  let mockS3 = null;
   try {
+    masters = await startMockMasters([
+      { name: 'master-rpc', masterId: 'master', port: ports['master-rpc'] },
+      { name: 'master-internal-rpc', masterId: 'master', port: ports['master-internal-rpc'] },
+      { name: 'master1-rpc', masterId: 'master1', port: ports['master1-rpc'] },
+      { name: 'master2-rpc', masterId: 'master2', port: ports['master2-rpc'] },
+    ]);
+    mockS3 = await startMockS3({ port: ports['remote-storage'] });
     await runSuite(selected, { target: source, binary: 'java', listeners, masters, mockS3, timeoutMs, workerLauncher });
   } finally {
-    await masters.close();
-    await mockS3.close();
+    if (mockS3) await mockS3.close();
+    if (masters) await masters.close();
   }
+}
+
+const MAX_CAPTURED_LOG_BYTES = 16384;
+
+function spawnTrackedProcess(label, command, args, options) {
+  const child = spawn(command, args, options);
+  const tracked = {
+    label,
+    child,
+    output: '',
+    exited: false,
+    exitCode: null,
+    signalCode: null,
+    spawnError: null,
+  };
+  const collect = chunk => {
+    tracked.output = `${tracked.output}${chunk.toString('utf8')}`.slice(-MAX_CAPTURED_LOG_BYTES);
+  };
+  child.stdout?.on('data', collect);
+  child.stderr?.on('data', collect);
+  child.once('error', error => {
+    tracked.spawnError = error;
+    tracked.exited = true;
+  });
+  tracked.exitPromise = new Promise(resolveExit => {
+    child.once('exit', (code, signal) => {
+      tracked.exited = true;
+      tracked.exitCode = code;
+      tracked.signalCode = signal;
+      resolveExit();
+    });
+  });
+  return tracked;
+}
+
+async function stopTrackedProcess(tracked) {
+  const { child } = tracked;
+  if (!tracked.exited && child.exitCode === null && child.signalCode === null) {
+    try {
+      child.kill('SIGKILL');
+    } catch {
+      void 0;
+    }
+  }
+  await Promise.race([
+    tracked.exitPromise,
+    new Promise(resolveTimeout => setTimeout(resolveTimeout, 5000)),
+  ]);
 }
 
 async function runQualifyLive(options) {
@@ -311,15 +361,18 @@ async function runQualifyLive(options) {
         'celeborn.metrics.enabled=false',
       ].join('\n') + '\n',
     );
-    const masterProc = spawn(
+    const masterProc = spawnTrackedProcess(
+      'JVM Master',
       'java',
       [...JVM_FLAGS, '-cp', classpath, 'org.apache.celeborn.service.deploy.master.Master', '--host', '127.0.0.1', '--properties-file', masterConf],
-      { cwd: source, env: { ...process.env, CELEBORN_LOCAL_HOSTNAME: '127.0.0.1' }, stdio: 'pipe' },
+      { cwd: source, env: { ...process.env, CELEBORN_LOCAL_HOSTNAME: '127.0.0.1' }, stdio: ['ignore', 'pipe', 'pipe'] },
     );
     children.push(masterProc);
 
     const jvmStorage = join(work, 'jvm-storage');
     const rustStorage = join(work, 'rust-storage');
+    await mkdir(jvmStorage, { recursive: true });
+    await mkdir(rustStorage, { recursive: true });
     const jvmConf = join(work, 'jvm-worker.conf');
     const rustConf = join(work, 'rust-worker.conf');
     const makeWorkerConf = (ports, storage) =>
@@ -338,20 +391,36 @@ async function runQualifyLive(options) {
     await writeFile(jvmConf, makeWorkerConf(jvmPorts, jvmStorage));
     await writeFile(rustConf, makeWorkerConf(rustPorts, rustStorage));
 
-    const jvmWorker = spawn(
+    const jvmWorker = spawnTrackedProcess(
+      'JVM Worker',
       'java',
       [...JVM_FLAGS, '-cp', classpath, 'org.apache.celeborn.service.deploy.worker.Worker', '--host', '127.0.0.1', '--properties-file', jvmConf],
-      { cwd: source, env: { ...process.env, CELEBORN_LOCAL_HOSTNAME: '127.0.0.1' }, stdio: 'pipe' },
+      { cwd: source, env: { ...process.env, CELEBORN_LOCAL_HOSTNAME: '127.0.0.1' }, stdio: ['ignore', 'pipe', 'pipe'] },
     );
-    const rustWorker = spawn(releaseBin, ['--host', '127.0.0.1', '--properties-file', rustConf], {
-      cwd: target,
-      stdio: 'pipe',
-    });
+    const rustWorker = spawnTrackedProcess(
+      'Rust --release Worker',
+      releaseBin,
+      ['--host', '127.0.0.1', '--properties-file', rustConf],
+      { cwd: target, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
     children.push(jvmWorker, rustWorker);
 
-    const waitReady = async (port, label) => {
+    const checkAlive = proc => {
+      if (proc.spawnError) {
+        throw new SetupError(`${proc.label} failed to spawn: ${proc.spawnError.message}`);
+      }
+      if (proc.exited) {
+        throw new MismatchError(
+          `${proc.label} exited prematurely (code=${proc.exitCode}, signal=${proc.signalCode})\n${proc.output}`,
+        );
+      }
+    };
+
+    const waitReady = async (port, workerProc) => {
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
+        checkAlive(masterProc);
+        checkAlive(workerProc);
         try {
           const res = await fetch(`http://127.0.0.1:${port}/isRegistered`);
           const text = await res.text();
@@ -361,10 +430,12 @@ async function runQualifyLive(options) {
         }
         await new Promise(r => setTimeout(r, 200));
       }
-      throw new MismatchError(`${label} did not register with live JVM Master within ${timeoutMs}ms`);
+      throw new MismatchError(
+        `${workerProc.label} did not register with live JVM Master within ${timeoutMs}ms\n--- ${workerProc.label} ---\n${workerProc.output}\n--- JVM Master ---\n${masterProc.output}`,
+      );
     };
-    await waitReady(jvmPorts.http, 'JVM Worker');
-    await waitReady(rustPorts.http, 'Rust --release Worker');
+    await waitReady(jvmPorts.http, jvmWorker);
+    await waitReady(rustPorts.http, rustWorker);
 
     const runMixedReplication = async (label, primary, replica, shuffleId) => {
       const appId = 'qualify-mixed-cluster';
@@ -428,13 +499,7 @@ async function runQualifyLive(options) {
     await runMixedReplication('jvm-primary-to-rust-replica', jvmPorts, rustPorts, 100);
     await runMixedReplication('rust-primary-to-jvm-replica', rustPorts, jvmPorts, 101);
   } finally {
-    for (const child of children) {
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        void 0;
-      }
-    }
+    await Promise.all(children.map(stopTrackedProcess));
     await rm(work, { recursive: true, force: true });
   }
 }

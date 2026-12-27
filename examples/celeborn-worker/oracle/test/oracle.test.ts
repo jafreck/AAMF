@@ -1,11 +1,14 @@
 import { spawnSync } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { connect as netConnect, createServer as netCreateServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { parseConfig } from '../../../../src/config.ts';
 import { runInSandbox } from '../../../../src/verification/sandbox.ts';
+import { createFdBridge } from '../fd-bridge.mjs';
 import { startMockS3 } from '../mock-s3.mjs';
+import { lz4DecompressRawBlock } from '../protocol.mjs';
 
 const celebornRoot = resolve('examples/celeborn-worker');
 const oracleScript = join(celebornRoot, 'oracle', 'oracle.mjs');
@@ -187,6 +190,81 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     expect(delXml).toContain('<Deleted><Key>prefix/obj-a</Key></Deleted>');
     expect(delXml).toContain('<Deleted><Key>prefix/obj-b</Key></Deleted>');
     expect(s3.stats().objectKeys).toEqual([]);
+
+    const mismatchInit = await fetch(`${base}/bucket/prefix/obj-c?uploads`, { method: 'POST' });
+    const mismatchUploadId = /<UploadId>([^<]+)<\/UploadId>/.exec(await mismatchInit.text())?.[1];
+    expect(mismatchUploadId).toBeTruthy();
+    const wrongKeyPut = await fetch(
+      `${base}/bucket/prefix/other-key?partNumber=1&uploadId=${mismatchUploadId}`,
+      { method: 'PUT', body: 'x' },
+    );
+    expect(wrongKeyPut.status).toBe(404);
+    const wrongKeyList = await fetch(`${base}/bucket/prefix/other-key?uploadId=${mismatchUploadId}`);
+    expect(wrongKeyList.status).toBe(404);
+    const wrongKeyAbort = await fetch(`${base}/bucket/prefix/other-key?uploadId=${mismatchUploadId}`, {
+      method: 'DELETE',
+    });
+    expect(wrongKeyAbort.status).toBe(404);
+
+    const chunkedBody = '5;chunk-signature=0000\r\nhello\r\n0;chunk-signature=0000\r\n\r\n';
+    const chunkedPut = await fetch(`${base}/bucket/prefix/chunked`, {
+      method: 'PUT',
+      headers: { 'x-amz-content-sha256': 'STREAMING-AWS4-HMAC-SHA256-PAYLOAD' },
+      body: chunkedBody,
+    });
+    expect(chunkedPut.status).toBe(200);
+    const chunkedGet = await fetch(`${base}/bucket/prefix/chunked`);
+    expect(await chunkedGet.text()).toBe('hello');
+
+    const badRange = await fetch(`${base}/bucket/prefix/chunked`, {
+      headers: { range: 'bytes=10-20' },
+    });
+    expect(badRange.status).toBe(416);
+    const invertedRange = await fetch(`${base}/bucket/prefix/chunked`, {
+      headers: { range: 'bytes=4-2' },
+    });
+    expect(invertedRange.status).toBe(416);
+  });
+
+  it('rejects corrupt LZ4 raw blocks cleanly with bounds checks', () => {
+    expect(() => lz4DecompressRawBlock(Buffer.from([0x10, 0x41, 0x00, 0x00]), 5)).toThrow(/offset/i);
+    expect(() => lz4DecompressRawBlock(Buffer.from([0x10, 0x41, 0x05, 0x00]), 5)).toThrow(/offset/i);
+    expect(() => lz4DecompressRawBlock(Buffer.from([0xf0]), 16)).toThrow(/literal/i);
+    expect(() => lz4DecompressRawBlock(Buffer.from([0x50, 0x41, 0x42]), 5)).toThrow(/literal/i);
+    expect(() => lz4DecompressRawBlock(Buffer.from([0x30, 0x41, 0x42, 0x43]), 2)).toThrow(/overflow/i);
+  });
+
+  it('preserves in-flight responses across TCP half-close in fd-bridge', async () => {
+    const listener = netCreateServer();
+    await new Promise<void>((resolveListen, rejectListen) => {
+      listener.once('error', rejectListen);
+      listener.listen(0, '127.0.0.1', () => resolveListen());
+    });
+    const addr = listener.address();
+    if (!addr || typeof addr === 'string') throw new Error('Expected TCP listener address');
+    const fd = Reflect.get(Reflect.get(listener, '_handle') as object, 'fd') as number;
+    const bridge = await createFdBridge([fd]);
+    listener.close();
+    onTestFinished(() => bridge.close());
+
+    bridge.onConnection(0, socket => {
+      const reqChunks: Buffer[] = [];
+      socket.on('data', chunk => reqChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+      socket.on('end', () => {
+        const reqText = Buffer.concat(reqChunks).toString('utf8');
+        socket.end(`echo:${reqText}`);
+      });
+    });
+
+    const response = await new Promise<string>((resolveResp, rejectResp) => {
+      const client = netConnect({ host: '127.0.0.1', port: addr.port });
+      const chunks: Buffer[] = [];
+      client.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+      client.on('end', () => resolveResp(Buffer.concat(chunks).toString('utf8')));
+      client.on('error', rejectResp);
+      client.end('half-close-request');
+    });
+    expect(response).toBe('echo:half-close-request');
   });
 
   it('runs inside AAMF confined offline sandbox with inherited loopback listeners', async () => {
@@ -208,6 +286,7 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
           language: 'rust',
           oracle: {
             command,
+            timeoutMs: 15000,
             assetsPath: 'oracle',
             loopbackListeners: [
               { name: 'master-rpc', host: '127.0.0.1' },
@@ -233,7 +312,7 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     await chmod(workerBin, 0o755);
 
     await runInSandbox(spec, { cwd, sourceRoot, signal: new AbortController().signal }, async job => {
-      const result = await job.exec(command, {}, { oracle: true, timeoutMs: 15000 });
+      const result = await job.exec(command, {}, { oracle: true });
       expect(result.exitCode, `${result.stdout}\n${result.stderr}`).toBe(0);
       expect(result.stdout).toContain('PASS [remote-storage-s3-multipart]');
     });

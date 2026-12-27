@@ -56,6 +56,37 @@ function parseDeleteObjectsKeys(xmlText) {
   return keys;
 }
 
+function decodeAwsChunkedPayload(raw) {
+  const parts = [];
+  let offset = 0;
+  while (offset < raw.length) {
+    const crlf = raw.indexOf('\r\n', offset);
+    if (crlf < 0) return raw;
+    const headerLine = raw.subarray(offset, crlf).toString('ascii');
+    const semi = headerLine.indexOf(';');
+    const sizeHex = (semi >= 0 ? headerLine.slice(0, semi) : headerLine).trim();
+    const size = Number.parseInt(sizeHex, 16);
+    if (!Number.isInteger(size) || size < 0) return raw;
+    offset = crlf + 2;
+    if (size === 0) break;
+    if (offset + size > raw.length) return raw;
+    parts.push(raw.subarray(offset, offset + size));
+    offset += size;
+    if (raw[offset] === 0x0d && raw[offset + 1] === 0x0a) offset += 2;
+  }
+  return Buffer.concat(parts);
+}
+
+async function readPayload(req) {
+  const raw = await readBody(req);
+  const shaHeader = String(req.headers['x-amz-content-sha256'] ?? '');
+  const contentEncoding = String(req.headers['content-encoding'] ?? '').toLowerCase();
+  if (shaHeader.startsWith('STREAMING-AWS4-HMAC-SHA256-PAYLOAD') || contentEncoding.includes('aws-chunked')) {
+    return decodeAwsChunkedPayload(raw);
+  }
+  return raw;
+}
+
 function readBody(req) {
   return new Promise((resolveBody, rejectBody) => {
     const chunks = [];
@@ -207,12 +238,12 @@ export async function startMockS3(spec) {
         const uploadId = searchParams.get('uploadId');
         const partNumber = Number(searchParams.get('partNumber'));
         const upload = state.uploads.get(uploadId);
-        if (!upload || !Number.isInteger(partNumber) || partNumber < 1) {
+        if (!upload || upload.bucket !== bucket || upload.key !== key || !Number.isInteger(partNumber) || partNumber < 1) {
           res.writeHead(404, { 'content-type': 'application/xml' });
           res.end('<Error><Code>NoSuchUpload</Code></Error>');
           return;
         }
-        const data = await readBody(req);
+        const data = await readPayload(req);
         const etag = md5Hex(data);
         upload.parts.set(partNumber, { data, etag });
         state.partsUploaded += 1;
@@ -224,7 +255,7 @@ export async function startMockS3(spec) {
       if (method === 'GET' && searchParams.has('uploadId')) {
         const uploadId = searchParams.get('uploadId');
         const upload = state.uploads.get(uploadId);
-        if (!upload) {
+        if (!upload || upload.bucket !== bucket || upload.key !== key) {
           res.writeHead(404, { 'content-type': 'application/xml' });
           res.end('<Error><Code>NoSuchUpload</Code></Error>');
           return;
@@ -247,10 +278,10 @@ export async function startMockS3(spec) {
       }
 
       if (method === 'POST' && searchParams.has('uploadId')) {
-        const bodyText = (await readBody(req)).toString('utf8');
+        const bodyText = (await readPayload(req)).toString('utf8');
         const uploadId = searchParams.get('uploadId');
         const upload = state.uploads.get(uploadId);
-        if (!upload) {
+        if (!upload || upload.bucket !== bucket || upload.key !== key) {
           res.writeHead(404, { 'content-type': 'application/xml' });
           res.end('<Error><Code>NoSuchUpload</Code></Error>');
           return;
@@ -296,6 +327,12 @@ export async function startMockS3(spec) {
 
       if (method === 'DELETE' && searchParams.has('uploadId')) {
         const uploadId = searchParams.get('uploadId');
+        const upload = state.uploads.get(uploadId);
+        if (!upload || upload.bucket !== bucket || upload.key !== key) {
+          res.writeHead(404, { 'content-type': 'application/xml' });
+          res.end('<Error><Code>NoSuchUpload</Code></Error>');
+          return;
+        }
         state.uploads.delete(uploadId);
         state.multipartAborted += 1;
         res.writeHead(204);
@@ -304,7 +341,7 @@ export async function startMockS3(spec) {
       }
 
       if (method === 'PUT') {
-        const data = await readBody(req);
+        const data = await readPayload(req);
         const etag = md5Hex(data);
         state.objects.set(fullKey, { data, etag, lastModified: new Date().toISOString() });
         state.singlePuts += 1;
@@ -343,6 +380,14 @@ export async function startMockS3(spec) {
           if (match) {
             const start = Number(match[1]);
             const end = match[2] ? Math.min(Number(match[2]), obj.data.length - 1) : obj.data.length - 1;
+            if (obj.data.length === 0 || start >= obj.data.length || start > end) {
+              res.writeHead(416, {
+                'content-range': `bytes */${obj.data.length}`,
+                'content-type': 'application/xml',
+              });
+              res.end('<Error><Code>InvalidRange</Code></Error>');
+              return;
+            }
             const slice = obj.data.subarray(start, end + 1);
             res.writeHead(206, {
               'content-length': String(slice.length),
