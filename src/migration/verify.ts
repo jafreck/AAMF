@@ -22,7 +22,10 @@ import { MigrationPausedError, type Services } from './services.ts';
 function formatCheckDiagnostics(checks: readonly CheckResult[]): string {
   return checks
     .filter(item => !item.passed)
-    .map(item => `[${item.name} (${item.severity}, exit ${item.exitCode ?? 'n/a'})]\n${item.output}`)
+    .map(item => {
+      const logHint = item.logDir ? `\nLogs: ${item.logDir}` : '';
+      return `[${item.name} (${item.severity}, exit ${item.exitCode ?? 'n/a'})]${logHint}\n${item.output}`;
+    })
     .join('\n\n');
 }
 
@@ -172,6 +175,8 @@ export async function runCheckAndRepair(
       ? [...new Set(params.unit.tasks.flatMap(t => t.sources))]
       : [];
     const sourceContext = sourceFiles.length ? await s.source.context(sourceFiles) : undefined;
+    const oracleLogDirs = [...new Set(checks.filter(item => !item.passed && item.logDir).map(item => item.logDir!))];
+    const oracleLogDir = oracleLogDirs.at(-1);
 
     current = await s.git.checkout(current, async cwd => {
       const { attemptId } = await dispatchAttempt(s, {
@@ -180,6 +185,8 @@ export async function runCheckAndRepair(
         base: current,
         cwd,
         priority: params.priority,
+        readableRoots: oracleLogDirs.length ? oracleLogDirs : undefined,
+        oracleLogDir,
         signal,
         assignment: {
           role: 'worker',
@@ -194,6 +201,7 @@ export async function runCheckAndRepair(
           sourceContext,
           targetDiff: diff,
           diagnostics,
+          ...(oracleLogDir ? { details: { oracleLogDir, oracleLogDirs } } : {}),
         },
       });
       const { revision } = await s.git.commitWorktree(cwd, current, `${params.name}:repair:${round + 1}`, {

@@ -202,10 +202,15 @@ export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, 
     inputRoot?: string,
     invocationId?: string,
   ): Promise<AgentResponse> => {
-    const { cwd, sourceRoot, signal, retrieval } = env;
+    const { cwd, sourceRoot, signal, retrieval, readableRoots, oracleLogDir } = env;
     const grants = ROLES[assignment.role].grants;
     const adapter = adapterFor(grants);
     const writableRoots = grants.write ? [cwd] : [];
+    const extraReadableRoots = [...new Set([
+      ...(retrieval?.readable ?? []),
+      ...(readableRoots ?? []),
+      ...(oracleLogDir ? [oracleLogDir] : []),
+    ])];
     const cacheRoot = grants.shell && hasCache ? join(stateDir, 'sandbox', `agent-cache-${randomUUID()}`) : undefined;
     if (cacheRoot) {
       await mkdir(cacheRoot, { recursive: true, mode: 0o700 });
@@ -244,8 +249,8 @@ export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, 
           : undefined,
         filesystem: {
           writableRoots,
-          addDirs: [sourceRoot, ...(inputRoot ? [inputRoot] : [])],
-          readableRoots: retrieval?.readable,
+          addDirs: [sourceRoot, ...(inputRoot ? [inputRoot] : []), ...(readableRoots ?? []), ...(oracleLogDir && !readableRoots?.includes(oracleLogDir) ? [oracleLogDir] : [])],
+          readableRoots: extraReadableRoots.length ? extraReadableRoots : undefined,
         },
         timeout: { totalMs: timeoutMs, inactivityMs: inactivityTimeoutMs, progressMs: progressTimeoutMs },
         signal,
@@ -260,6 +265,7 @@ export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, 
           ...agentEnv,
           RAA_SOURCE_PATH: sourceRoot,
           RAA_INPUT_PATH: inputRoot,
+          ...(oracleLogDir ? { RAA_ORACLE_LOG_DIR: oracleLogDir } : {}),
           ...(cacheRoot ? cacheEnvironment(adapterPack, cacheRoot) : {}),
           ...sharedCache,
           ...(grants.shell && spec.checks.offline ? adapterPack.env.offline : {}),
