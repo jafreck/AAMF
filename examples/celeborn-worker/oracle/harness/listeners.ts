@@ -18,11 +18,13 @@ export const ALL_LISTENER_NAMES: readonly string[] = Object.freeze([
   'worker1-fetch',
   'worker1-replicate',
   'worker1-http',
+  'worker1-internal',
   'worker2-rpc',
   'worker2-push',
   'worker2-fetch',
   'worker2-replicate',
   'worker2-http',
+  'worker2-internal',
 ]);
 
 export const HDFS_LISTENER_NAMES: readonly string[] = Object.freeze([
@@ -38,11 +40,13 @@ export const HDFS_LISTENER_NAMES: readonly string[] = Object.freeze([
   'worker1-fetch',
   'worker1-replicate',
   'worker1-http',
+  'worker1-internal',
   'worker2-rpc',
   'worker2-push',
   'worker2-fetch',
   'worker2-replicate',
   'worker2-http',
+  'worker2-internal',
 ]);
 
 export interface InheritedListeners {

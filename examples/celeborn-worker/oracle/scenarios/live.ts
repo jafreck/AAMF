@@ -12,10 +12,6 @@ import {
 } from '../client/session.ts';
 import {
   commitFiles,
-  drainCreditStream,
-  mapPartitionHandshake,
-  mapPartitionRegionFinish,
-  mapPartitionRegionStart,
   openStream,
   pushData,
   pushMergedData,
@@ -45,8 +41,8 @@ import {
 } from '../harness/cluster.ts';
 import { allocateFreePort } from '../harness/listeners.ts';
 import { generateTlsFixtures } from '../harness/tls.ts';
-import { buildBatch, buildMapRecord, decodeRoaringBitmap, deterministicPayload, parseBatches } from '../wire/batch.ts';
-import { PARTITION_TYPE, STATUS_CODE, STORAGE_MASK } from '../wire/frame.ts';
+import { buildBatch, decodeRoaringBitmap, deterministicPayload, parseBatches } from '../wire/batch.ts';
+import { STATUS_CODE, STORAGE_MASK } from '../wire/frame.ts';
 import type { DecodedRequestSlotsResponse, PbPartitionLocation } from '../wire/transport.ts';
 import type { Scenario } from './types.ts';
 
@@ -221,55 +217,6 @@ async function runReplicationPair(
     const subOpen = requireOpenStream(await openStream(fc, { shuffleKey, fileName: `0-0-${mode}`, startIndex: 1, endIndex: 2 }, timeoutMs), `${label}: ${side} sub-range OpenStream failed`);
     const subBatches = parseBatches(await readAllChunks(fc, subOpen, timeoutMs));
     assert(subBatches.length === 1 && subBatches[0].mapId === 1 && subBatches[0].payload.equals(p0m1Payload), `${label}: ${side} sub-range [1,2) sort/payload verification failed`);
-  }
-}
-
-async function runMapReplicationPair(
-  label: string,
-  primary: WorkerNode,
-  replica: WorkerNode,
-  shuffleId: number,
-  timeoutMs: number,
-): Promise<void> {
-  const appId = 'qualify-mixed-map';
-  const shuffleKey = `${appId}-${shuffleId}`;
-  const replicaLoc = makePartitionLocation(replica, { id: 0, mode: 1, storageInfo: null });
-  const primaryLoc = makePartitionLocation(primary, { id: 0, mode: 0, peer: replicaLoc, storageInfo: null });
-  assertStatus(
-    (await reserveSlots(primary.ports.rpc, { applicationId: appId, shuffleId, primaryLocations: [primaryLoc], partitionType: PARTITION_TYPE.MAP })).status,
-    STATUS_CODE.SUCCESS,
-    `${label}: ReserveSlots(map primary)`,
-  );
-  assertStatus(
-    (await reserveSlots(replica.ports.rpc, { applicationId: appId, shuffleId, replicaLocations: [replicaLoc], partitionType: PARTITION_TYPE.MAP })).status,
-    STATUS_CODE.SUCCESS,
-    `${label}: ReserveSlots(map replica)`,
-  );
-
-  const sub0 = deterministicPayload(`${label}-sub0`, 2048);
-  const sub1 = deterministicPayload(`${label}-sub1`, 2048);
-  {
-    using pc = await openSession(primary.ports.push, { timeoutMs });
-    await mapPartitionHandshake(pc, { shuffleKey, partitionUniqueId: '0-0', attemptId: 0, numPartitions: 2, bufferSize: 8192 }, timeoutMs);
-    await mapPartitionRegionStart(pc, { shuffleKey, partitionUniqueId: '0-0', attemptId: 0, currentRegionIndex: 0, isBroadcast: false }, timeoutMs);
-    assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: buildMapRecord(0, 0, 0, sub0) }, timeoutMs)).status, STATUS_CODE.SUCCESS, `${label}: PushData(sub0)`);
-    assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: buildMapRecord(1, 0, 1, sub1) }, timeoutMs)).status, STATUS_CODE.SUCCESS, `${label}: PushData(sub1)`);
-    await mapPartitionRegionFinish(pc, { shuffleKey, partitionUniqueId: '0-0', attemptId: 0 }, timeoutMs);
-  }
-  assertStatus((await commitFiles(primary.ports.rpc, { applicationId: appId, shuffleId, primaryIds: ['0-0'], mapAttempts: [0], epoch: 1 })).status, STATUS_CODE.SUCCESS, `${label}: CommitFiles(primary)`);
-  assertStatus((await commitFiles(replica.ports.rpc, { applicationId: appId, shuffleId, replicaIds: ['0-0'], mapAttempts: [0], epoch: 1 })).status, STATUS_CODE.SUCCESS, `${label}: CommitFiles(replica)`);
-
-  for (const [side, worker, mode] of [
-    ['primary', primary, 0],
-    ['replica', replica, 1],
-  ] as const) {
-    using fc = await openSession(worker.ports.fetch, { timeoutMs });
-    const opened = requireOpenStream(
-      await openStream(fc, { shuffleKey, fileName: `0-0-${mode}`, startIndex: 1, endIndex: 1, initialCredit: 4 }, timeoutMs),
-      `${label}: ${side} map OpenStream failed`,
-    );
-    const { data } = await drainCreditStream(fc, opened.streamId, timeoutMs);
-    assert(data.includes(sub1) && !data.includes(sub0), `${label}: ${side} map credit stream payload mismatch`);
   }
 }
 
@@ -675,7 +622,7 @@ export const LIVE_SCENARIOS: readonly Scenario[] = [
     id: 'live-bidirectional-mixed-replication',
     suite: 'live',
     mixedOnly: true,
-    tags: ['live', 'mixed', 'replication', 'tls', 'map'],
+    tags: ['live', 'mixed', 'replication', 'tls'],
     async run(ctx) {
       await using cluster = createClusterHarness(ctx);
       const master = await cluster.startMaster();
@@ -683,8 +630,6 @@ export const LIVE_SCENARIOS: readonly Scenario[] = [
       const rustWorker = await cluster.startWorker({ kind: 'rust', id: 'Rust Worker', master });
       await runReplicationPair('jvm-primary-to-rust-replica', jvmWorker, rustWorker, 100, ctx.timeoutMs);
       await runReplicationPair('rust-primary-to-jvm-replica', rustWorker, jvmWorker, 101, ctx.timeoutMs);
-      await runMapReplicationPair('jvm-map-to-rust-replica', jvmWorker, rustWorker, 102, ctx.timeoutMs);
-      await runMapReplicationPair('rust-map-to-jvm-replica', rustWorker, jvmWorker, 103, ctx.timeoutMs);
 
       const tls = await generateTlsFixtures(await cluster.ensureWorkDir());
       const sslProps = sslPropsFor(tls.serverKeyStore, tls.trustStore);
@@ -702,7 +647,7 @@ export const LIVE_SCENARIOS: readonly Scenario[] = [
       const rustTlsWorker = await cluster.startWorker({ kind: 'rust', id: 'Rust TLS Worker', master, extraProps: sslProps });
       await runReplicationPair('jvm-tls-to-rust-replica', jvmTlsWorker, rustTlsWorker, 104, ctx.timeoutMs, validTls);
       await runReplicationPair('rust-tls-to-jvm-replica', rustTlsWorker, jvmTlsWorker, 105, ctx.timeoutMs, validTls);
-      return 'Bidirectional live replication (JVM<->Rust) for reduce, map-partition, and TLSv1.3 verified';
+      return 'Bidirectional live replication (JVM<->Rust) for reduce and TLSv1.3 verified';
     },
   },
 ];

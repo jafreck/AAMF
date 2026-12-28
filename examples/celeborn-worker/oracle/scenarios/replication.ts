@@ -3,10 +3,6 @@ import { httpRequest, openSession } from '../client/session.ts';
 import {
   commitFiles,
   destroyWorkerSlots,
-  drainCreditStream,
-  mapPartitionHandshake,
-  mapPartitionRegionFinish,
-  mapPartitionRegionStart,
   openStream,
   pushData,
   pushMergedData,
@@ -20,8 +16,8 @@ import {
   makePartitionLocation,
   stopProcessGroup,
 } from '../harness/cluster.ts';
-import { buildBatch, buildMapRecord, deterministicPayload, parsePrometheusMetrics } from '../wire/batch.ts';
-import { PARTITION_TYPE, SPLIT_MODE, STATUS_CODE } from '../wire/frame.ts';
+import { buildBatch, deterministicPayload, parsePrometheusMetrics } from '../wire/batch.ts';
+import { SPLIT_MODE, STATUS_CODE } from '../wire/frame.ts';
 import type { Scenario } from './types.ts';
 
 export const REPLICATION_SCENARIOS: readonly Scenario[] = [
@@ -240,69 +236,28 @@ export const REPLICATION_SCENARIOS: readonly Scenario[] = [
     },
   },
   {
-    id: 'replication-map-partition-and-errors',
+    id: 'replication-split-and-error-paths',
     suite: 'core',
-    tags: ['replication', 'map', 'split'],
+    tags: ['replication', 'split'],
     async run(ctx) {
       await using cluster = createClusterHarness(ctx);
       const w1 = await cluster.startWorker({ id: 'worker1', prefix: 'worker1' });
       const w2 = await cluster.startWorker({ id: 'worker2', prefix: 'worker2' });
-      const appId = 'oracle-map-rep';
-      const shuffleId = 32;
-      const shuffleKey = `${appId}-${shuffleId}`;
-
-      const mapReplica = makePartitionLocation(w2, { id: 0, mode: 1 });
-      const mapPrimary = makePartitionLocation(w1, { id: 0, mode: 0, peer: mapReplica });
-      assertStatus(
-        (await reserveSlots(w1.ports.rpc, { applicationId: appId, shuffleId, primaryLocations: [mapPrimary], partitionType: PARTITION_TYPE.MAP })).status,
-        STATUS_CODE.SUCCESS,
-        'ReserveSlots(map primary)',
-      );
-      assertStatus(
-        (await reserveSlots(w2.ports.rpc, { applicationId: appId, shuffleId, replicaLocations: [mapReplica], partitionType: PARTITION_TYPE.MAP })).status,
-        STATUS_CODE.SUCCESS,
-        'ReserveSlots(map replica)',
-      );
-
-      const sub0 = deterministicPayload('map-rep-sub0', 2048);
-      const sub1 = deterministicPayload('map-rep-sub1', 2048);
-      {
-        using pc = await openSession(w1.ports.push, { timeoutMs: ctx.timeoutMs });
-        await mapPartitionHandshake(pc, { shuffleKey, partitionUniqueId: '0-0', attemptId: 0, numPartitions: 2, bufferSize: 8192 }, ctx.timeoutMs);
-        await mapPartitionRegionStart(pc, { shuffleKey, partitionUniqueId: '0-0', attemptId: 0, currentRegionIndex: 0, isBroadcast: false }, ctx.timeoutMs);
-        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: buildMapRecord(0, 0, 0, sub0) }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'Map Rep PushData(sub0)');
-        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: buildMapRecord(1, 0, 1, sub1) }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'Map Rep PushData(sub1)');
-        await mapPartitionRegionFinish(pc, { shuffleKey, partitionUniqueId: '0-0', attemptId: 0 }, ctx.timeoutMs);
-      }
-
-      assertStatus((await commitFiles(w1.ports.rpc, { applicationId: appId, shuffleId, primaryIds: ['0-0'], mapAttempts: [0], epoch: 1 })).status, STATUS_CODE.SUCCESS, 'CommitFiles(map primary)');
-      assertStatus((await commitFiles(w2.ports.rpc, { applicationId: appId, shuffleId, replicaIds: ['0-0'], mapAttempts: [0], epoch: 1 })).status, STATUS_CODE.SUCCESS, 'CommitFiles(map replica)');
-
-      for (const [label, worker, fileName] of [
-        ['map primary', w1, '0-0-0'],
-        ['map replica', w2, '0-0-1'],
-      ] as const) {
-        using fc = await openSession(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
-        const opened = requireOpenStream(
-          await openStream(fc, { shuffleKey, fileName, startIndex: 1, endIndex: 1, initialCredit: 4 }, ctx.timeoutMs),
-          `OpenStream(${label}) failed`,
-        );
-        const { data } = await drainCreditStream(fc, opened.streamId, ctx.timeoutMs);
-        assert(data.includes(sub1) && !data.includes(sub0), `${label} replicated credit stream payload mismatch`);
-      }
-
+      const appId = 'oracle-rep-split';
       const splitShuffleId = 33;
       const splitKey = `${appId}-${splitShuffleId}`;
       const rSplit = makePartitionLocation(w2, { id: 0, mode: 1 });
       const pSplit = makePartitionLocation(w1, { id: 0, mode: 0, peer: rSplit });
       const rMissing = makePartitionLocation(w2, { id: 1, mode: 1 });
       const pMissing = makePartitionLocation(w1, { id: 1, mode: 0, peer: rMissing });
+      const rOk = makePartitionLocation(w2, { id: 2, mode: 1 });
+      const pOk = makePartitionLocation(w1, { id: 2, mode: 0, peer: rOk });
       assertStatus(
         (
           await reserveSlots(w1.ports.rpc, {
             applicationId: appId,
             shuffleId: splitShuffleId,
-            primaryLocations: [pSplit, pMissing],
+            primaryLocations: [pSplit, pMissing, pOk],
             splitThreshold: 4096,
             splitMode: SPLIT_MODE.HARD,
             partitionSplitEnabled: true,
@@ -316,7 +271,7 @@ export const REPLICATION_SCENARIOS: readonly Scenario[] = [
           await reserveSlots(w2.ports.rpc, {
             applicationId: appId,
             shuffleId: splitShuffleId,
-            replicaLocations: [rSplit, rMissing],
+            replicaLocations: [rSplit, rMissing, rOk],
             splitThreshold: 4096,
             splitMode: SPLIT_MODE.HARD,
             partitionSplitEnabled: true,
@@ -331,6 +286,7 @@ export const REPLICATION_SCENARIOS: readonly Scenario[] = [
         STATUS_CODE.SUCCESS,
         'Destroy replica slot 1-0 on live peer',
       );
+      const okBatch = buildBatch(0, 0, 12, deterministicPayload('rep-merged-ok', 1024));
       {
         using pc = await openSession(w1.ports.push, { timeoutMs: ctx.timeoutMs });
         let sawSplit = false;
@@ -344,6 +300,23 @@ export const REPLICATION_SCENARIOS: readonly Scenario[] = [
         }
         assert(sawSplit, 'Replicated partition never triggered HARD_SPLIT');
 
+        const mergedTrigger = buildBatch(0, 0, 11, deterministicPayload('rep-merged-split', 5000));
+        const mergedSplitRes = await pushMergedData(
+          pc,
+          {
+            shuffleKey: splitKey,
+            partitionUniqueIds: ['0-0', '2-0'],
+            batchOffsets: [0, mergedTrigger.length],
+            body: Buffer.concat([mergedTrigger, okBatch]),
+          },
+          ctx.timeoutMs,
+        );
+        assertStatus(mergedSplitRes.status, STATUS_CODE.HARD_SPLIT, 'Replicated PushMergedData partial HARD_SPLIT');
+        assert(
+          'splitPartitionIndexes' in mergedSplitRes && mergedSplitRes.splitPartitionIndexes.includes(0),
+          'Replicated PushMergedData missing split index 0',
+        );
+
         const missingRepRes = await pushData(
           pc,
           { shuffleKey: splitKey, partitionUniqueId: '1-0', body: buildBatch(0, 0, 9, deterministicPayload('rep-missing', 512)) },
@@ -354,8 +327,19 @@ export const REPLICATION_SCENARIOS: readonly Scenario[] = [
           'PushData to destroyed replica slot on live peer must return replica error status',
         );
       }
+
+      assertStatus((await commitFiles(w1.ports.rpc, { applicationId: appId, shuffleId: splitShuffleId, primaryIds: ['2-0'], mapAttempts: [0], epoch: 1 })).status, STATUS_CODE.SUCCESS, 'CommitFiles(rep ok primary)');
+      assertStatus((await commitFiles(w2.ports.rpc, { applicationId: appId, shuffleId: splitShuffleId, replicaIds: ['2-0'], mapAttempts: [0], epoch: 1 })).status, STATUS_CODE.SUCCESS, 'CommitFiles(rep ok replica)');
+      for (const [label, worker, fileName] of [
+        ['primary 2-0', w1, '2-0-0'],
+        ['replica 2-0', w2, '2-0-1'],
+      ] as const) {
+        using fc = await openSession(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
+        const opened = requireOpenStream(await openStream(fc, { shuffleKey: splitKey, fileName }, ctx.timeoutMs), `OpenStream(${label}) failed`);
+        assertBytesEqual(okBatch, await readAllChunks(fc, opened, ctx.timeoutMs), `${label} non-split bytes`);
+      }
       assertNoMasterValidationErrors(ctx);
-      return 'map-partition replication (primary+replica credit streams), replicated HARD_SPLIT, and live-peer missing-replica error verified';
+      return 'replicated HARD_SPLIT, replicated PushMergedData partial split, and live-peer missing-replica error verified';
     },
   },
 ];

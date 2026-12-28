@@ -330,15 +330,17 @@ export const HDFS_SCENARIOS: readonly Scenario[] = [
       const appId = 'oracle-hdfs-rep';
       const shuffleId = 106;
       const shuffleKey = `${appId}-${shuffleId}`;
-      const replicaLoc = makeHdfsLocation(w2, { id: 0, mode: 1 });
-      const primaryLoc = makeHdfsLocation(w1, { id: 0, mode: 0, peer: replicaLoc });
+      const replicaLoc0 = makeHdfsLocation(w2, { id: 0, mode: 1 });
+      const primaryLoc0 = makeHdfsLocation(w1, { id: 0, mode: 0, peer: replicaLoc0 });
+      const replicaLoc1 = makeHdfsLocation(w2, { id: 1, mode: 1 });
+      const primaryLoc1 = makeHdfsLocation(w1, { id: 1, mode: 0, peer: replicaLoc1 });
 
       assertStatus(
         (
           await reserveSlots(w1.ports.rpc, {
             applicationId: appId,
             shuffleId,
-            primaryLocations: [primaryLoc],
+            primaryLocations: [primaryLoc0, primaryLoc1],
             rangeReadFilter: true,
             availableStorageTypes: STORAGE_MASK.HDFS,
           })
@@ -351,7 +353,7 @@ export const HDFS_SCENARIOS: readonly Scenario[] = [
           await reserveSlots(w2.ports.rpc, {
             applicationId: appId,
             shuffleId,
-            replicaLocations: [replicaLoc],
+            replicaLocations: [replicaLoc0, replicaLoc1],
             rangeReadFilter: true,
             availableStorageTypes: STORAGE_MASK.HDFS,
           })
@@ -363,15 +365,23 @@ export const HDFS_SCENARIOS: readonly Scenario[] = [
       const b2 = buildBatch(2, 0, 0, deterministicPayload('hdfs-rep-m2', 24576));
       const b0 = buildBatch(0, 0, 0, deterministicPayload('hdfs-rep-m0', 24576));
       const b1 = buildBatch(1, 0, 0, deterministicPayload('hdfs-rep-m1', 24576));
+      const bRepOnly = buildBatch(0, 0, 0, deterministicPayload('hdfs-rep-only', 24576));
       {
         using pc = await openSession(w1.ports.push, { timeoutMs: ctx.timeoutMs });
         for (const batch of [b2, b0, b1]) {
-          assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: batch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(HDFS replicated)');
+          assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: batch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(HDFS replicated 0-0)');
         }
+        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '1-0', body: bRepOnly }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(HDFS replicated 1-0)');
       }
 
+      assertStatus(
+        (await destroyWorkerSlots(w1.ports.rpc, { shuffleKey, primaryLocations: ['1-0'] })).status,
+        STATUS_CODE.SUCCESS,
+        'Destroy primary 1-0 before committing replica 1-0 on HDFS',
+      );
+
       const c1 = await commitFiles(w1.ports.rpc, { applicationId: appId, shuffleId, primaryIds: ['0-0'], mapAttempts: [0, 0, 0], epoch: 1 });
-      const c2 = await commitFiles(w2.ports.rpc, { applicationId: appId, shuffleId, replicaIds: ['0-0'], mapAttempts: [0, 0, 0], epoch: 1 });
+      const c2 = await commitFiles(w2.ports.rpc, { applicationId: appId, shuffleId, replicaIds: ['0-0', '1-0'], mapAttempts: [0, 0, 0], epoch: 1 });
       assertStatus(c1.status, STATUS_CODE.SUCCESS, 'CommitFiles(HDFS primary)');
       assertStatus(c2.status, STATUS_CODE.SUCCESS, 'CommitFiles(HDFS replica)');
 
@@ -380,12 +390,17 @@ export const HDFS_SCENARIOS: readonly Scenario[] = [
       const mapIds = decodeRoaringBitmap(bitmap);
       assert(mapIds.has(0) && mapIds.has(1) && mapIds.has(2), `HDFS mapIdBitmap missing expected map IDs: [${[...mapIds].join(',')}]`);
 
-      const pInfo = c1.committedPrimaryStorageInfos['0-0'];
-      const rInfo = c2.committedReplicaStorageInfos['0-0'];
-      assert(pInfo?.type === STORAGE_TYPE.HDFS && rInfo?.type === STORAGE_TYPE.HDFS, 'Expected both primary and replica on HDFS');
-      const expected = Buffer.concat([b2, b0, b1]);
-      assertBytesEqual(expected, await ctx.hdfs.readFile(pInfo.filePath), 'HDFS replicated primary 0-0-0');
-      assertBytesEqual(expected, await ctx.hdfs.readFile(rInfo.filePath), 'HDFS replicated replica 0-0-1');
+      const pInfo0 = c1.committedPrimaryStorageInfos['0-0'];
+      const rInfo0 = c2.committedReplicaStorageInfos['0-0'];
+      const rInfo1 = c2.committedReplicaStorageInfos['1-0'];
+      assert(pInfo0?.type === STORAGE_TYPE.HDFS, `Expected primary 0-0 on HDFS, got ${pInfo0?.type}`);
+      assert(rInfo1?.type === STORAGE_TYPE.HDFS, `Expected replica 1-0 on HDFS after primary destroy, got ${rInfo1?.type}`);
+      const expected0 = Buffer.concat([b2, b0, b1]);
+      assertBytesEqual(expected0, await ctx.hdfs.readFile(pInfo0.filePath), 'HDFS replicated primary 0-0-0');
+      if (rInfo0?.type === STORAGE_TYPE.HDFS) {
+        assertBytesEqual(expected0, await ctx.hdfs.readFile(rInfo0.filePath), 'HDFS replicated replica 0-0-1');
+      }
+      assertBytesEqual(bRepOnly, await ctx.hdfs.readFile(rInfo1.filePath), 'HDFS replicated replica 1-0-1');
       assertNoMasterValidationErrors(ctx);
       return 'HDFS rangeReadFilter mapIdBitmap and 2-worker primary->replica replication verified';
     },

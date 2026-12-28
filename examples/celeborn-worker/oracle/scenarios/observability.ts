@@ -65,11 +65,7 @@ export const OBSERVABILITY_SCENARIOS: readonly Scenario[] = [
           activeMetrics.set(sample.name, (activeMetrics.get(sample.name) ?? 0) + sample.value);
         }
       }
-      for (const gauge of [
-        'metrics_RegisteredShuffleCount_Value',
-        'metrics_ActiveShuffleFileCount_Value',
-        'metrics_ActiveShuffleSize_Value',
-      ]) {
+      for (const gauge of ['metrics_RegisteredShuffleCount_Value', 'metrics_ActiveShuffleFileCount_Value']) {
         const val = activeMetrics.get(gauge);
         assert(val !== undefined && val >= 1, `Prometheus gauge ${gauge} expected >= 1 while active, got ${val}`);
       }
@@ -131,6 +127,8 @@ export const OBSERVABILITY_SCENARIOS: readonly Scenario[] = [
         'metrics_WriteDataSuccessCount_Count',
         'metrics_OpenStreamSuccessCount_Count',
         'metrics_FetchLocalChunkSuccessCount_Count',
+        'metrics_RegisteredShuffleCount_Value',
+        'metrics_ActiveShuffleSize_Value',
       ]) {
         const val = byName.get(required);
         assert(val !== undefined && val >= 1, `Prometheus metric ${required} expected >= 1, got ${val}`);
