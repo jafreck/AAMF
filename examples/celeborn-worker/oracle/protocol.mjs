@@ -155,6 +155,16 @@ export const WORKER_EVENT_TYPE = Object.freeze({
   RECOMMISSION: 5,
 });
 
+export const WORKER_STATE = Object.freeze({
+  NORMAL: 0,
+  IDLE: 1,
+  EXIT: 2,
+  IN_DECOMMISSION_THEN_IDLE: 3,
+  IN_DECOMMISSION: 4,
+  IN_GRACEFUL: 5,
+  IN_EXIT: 6,
+});
+
 export const RPC_ENDPOINT = Object.freeze({
   VERIFIER: 'endpoint-verifier',
   MASTER: 'MasterEndpoint',
@@ -1148,6 +1158,48 @@ export function encodePbHeartbeatFromWorkerResponse({ expiredShuffleKeys = [], r
   if (registered) parts.push(pbBool(2, true));
   if (workerEventType) parts.push(pbVarint(3, workerEventType));
   return Buffer.concat(parts);
+}
+
+export function decodePbWorkerInfo(bytes) {
+  const result = {
+    host: '',
+    rpcPort: 0,
+    pushPort: 0,
+    fetchPort: 0,
+    replicatePort: 0,
+    disks: [],
+    internalPort: 0,
+    networkLocation: '',
+  };
+  for (const item of decodeProto(bytes)) {
+    if (item.field === 1 && item.wire === 2) result.host = item.bytes.toString('utf8');
+    else if (item.field === 2 && item.wire === 0) result.rpcPort = pbInt32(item.value);
+    else if (item.field === 3 && item.wire === 0) result.pushPort = pbInt32(item.value);
+    else if (item.field === 4 && item.wire === 0) result.fetchPort = pbInt32(item.value);
+    else if (item.field === 5 && item.wire === 0) result.replicatePort = pbInt32(item.value);
+    else if (item.field === 6 && item.wire === 2) result.disks.push(decodePbDiskInfo(item.bytes));
+    else if (item.field === 8 && item.wire === 0) result.internalPort = pbInt32(item.value);
+    else if (item.field === 9 && item.wire === 2) result.networkLocation = item.bytes.toString('utf8');
+  }
+  return result;
+}
+
+export function decodePbReportWorkerDecommission(bytes) {
+  const result = { workers: [], requestId: '' };
+  for (const item of decodeProto(bytes)) {
+    if (item.field === 1 && item.wire === 2) result.workers.push(decodePbWorkerInfo(item.bytes));
+    else if (item.field === 2 && item.wire === 2) result.requestId = item.bytes.toString('utf8');
+  }
+  return result;
+}
+
+export function decodePbReportWorkerUnavailable(bytes) {
+  const result = { unavailable: [], requestId: '' };
+  for (const item of decodeProto(bytes)) {
+    if (item.field === 1 && item.wire === 2) result.unavailable.push(decodePbWorkerInfo(item.bytes));
+    else if (item.field === 2 && item.wire === 2) result.requestId = item.bytes.toString('utf8');
+  }
+  return result;
 }
 
 export function encodePbPackedPartitionLocationsPair(inputLocations) {

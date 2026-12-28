@@ -329,8 +329,19 @@ export async function sendWorkerOneWayRpc(port, messageType, payload, options = 
       endpoint,
       content,
     });
-    client.write(encodeOneWayFrame(body));
-    await new Promise(resolveWait => setTimeout(resolveWait, 100));
+    await new Promise((resolveWrite, rejectWrite) => {
+      client.socket.write(encodeOneWayFrame(body), error => {
+        if (error) rejectWrite(error);
+        else resolveWrite();
+      });
+    });
+    await new Promise(resolveEnd => {
+      const timer = setTimeout(resolveEnd, 200);
+      client.socket.end(() => {
+        clearTimeout(timer);
+        resolveEnd();
+      });
+    });
   } finally {
     client.close();
   }
