@@ -36,8 +36,6 @@ export interface DependencyCapability {
   readonly matches: (file: string) => boolean;
   readonly normalizeName?: (name: string) => string;
   readonly parse: (text: string, file: string) => ParsedPackageManifest;
-  readonly matchesLockfile?: (file: string) => boolean;
-  readonly parseLockfile?: (text: string, file: string) => readonly DependencyEntry[];
 }
 
 export interface LockfileCapability {
