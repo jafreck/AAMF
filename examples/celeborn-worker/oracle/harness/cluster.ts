@@ -160,17 +160,14 @@ export function buildCelebornJvmClasspath(source: string, skipBuild: boolean | u
         '-pl',
         'worker,master,client,multipart-uploader/multipart-uploader-s3,multipart-uploader/multipart-uploader-oss',
         '-am',
-        'install',
+        'package',
+        'dependency:copy-dependencies',
+        '-DincludeScope=runtime',
+        '-DoutputDirectory=target/jars',
       ],
       { cwd: source, stdio: 'inherit' },
     );
     if (build.status !== 0) throw new SetupError('Maven build of pinned Celeborn 0.7.0 failed');
-    const clientDeps = spawnSync(
-      'mvn',
-      ['-q', '-pl', 'client', 'dependency:copy-dependencies', '-DincludeScope=runtime', '-DoutputDirectory=target/jars'],
-      { cwd: source, stdio: 'inherit' },
-    );
-    if (clientDeps.status !== 0) throw new SetupError('Maven copy-dependencies for Celeborn 0.7.0 client failed');
   }
   return [
     join(source, 'worker/target/classes'),
