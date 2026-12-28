@@ -64,7 +64,7 @@ jobs:
       - name: Build Celeborn 0.7.0 JVM Worker, Master, Client, and Uploaders
         working-directory: ${{ runner.temp }}/celeborn-0.7.0
         run: |
-          mvn -q -DskipTests -Paws,aliyun -pl worker,master,client,multipart-uploader/multipart-uploader-s3,multipart-uploader/multipart-uploader-oss -am package
+          mvn -q -DskipTests -Paws,aliyun -pl worker,master,client,multipart-uploader/multipart-uploader-s3,multipart-uploader/multipart-uploader-oss -am install
           mvn -q -pl client dependency:copy-dependencies -DincludeScope=runtime -DoutputDirectory=target/jars
       - name: Install dependencies and build Celeborn protobuf bundle
         run: npm ci && npm run build:celeborn-proto
