@@ -298,6 +298,21 @@ describe('observability graph model', () => {
 
     const enDashSearch = buildGraphModel(snapshot, new Set(), new Set(), 'Stages 0–2');
     expect(enDashSearch.setupEntry?.id).toBe(SETUP_NODE_ID);
+
+    const failedSetup = makeSetup({
+      status: 'failed',
+      steps: [
+        makeStep({ id: 'setup:init', stage: 'setup', kind: 'checkpoint', label: 'Init', status: 'done' }),
+        makeStep({ id: 'setup:check:1', stage: 'setup', kind: 'check', label: 'Build Check', status: 'failed' }),
+      ],
+    });
+    const combinedFilter = buildGraphModel(
+      { units, tasks, setup: failedSetup, finalization },
+      new Set([SETUP_NODE_ID]),
+      new Set(['failed']),
+      'setup',
+    );
+    expect(combinedFilter.setupEntry?.steps.map(s => s.id)).toEqual(['setup:check:1']);
   });
 
   it('reconciles container expansion transitions cleanly across plan, setup, finalization, and run switches', () => {
@@ -361,7 +376,7 @@ describe('observability graph model', () => {
 
   it('preserves mapped units when searching source files in Lore mapping mode', () => {
     const lore: SourceOverview = {
-      files: { 'src/parser/lexer.ts': 20, 'src/unused.ts': 10 },
+      files: { 'src/parser/lexer.ts': 20, 'src/common.ts': 15, 'src/unused.ts': 10 },
       entryPoints: [],
       declarations: {},
       modules: [],
@@ -369,8 +384,14 @@ describe('observability graph model', () => {
       seams: [],
       unresolved: [],
     };
-    const units = [makeUnit({ id: 'parser', root: 'out/parser', taskTotal: 1 })];
-    const tasks = [makeTask({ id: 't-lexer', unitId: 'parser', sources: ['src/parser/lexer.ts'] })];
+    const units = [
+      makeUnit({ id: 'lexer', root: 'out/lexer', taskTotal: 1 }),
+      makeUnit({ id: 'parser', root: 'out/parser', taskTotal: 1 }),
+    ];
+    const tasks = [
+      makeTask({ id: 't-shared-lexer', unitId: 'lexer', sources: ['src/common.ts'] }),
+      makeTask({ id: 't-lexer', unitId: 'parser', sources: ['src/parser/lexer.ts', 'src/common.ts'] }),
+    ];
 
     const searched = buildLoreModel(lore, { units, tasks }, 'mapping', 'lexer.ts');
     const srcNode = searched.items.find(item => item.id === 'src:src/parser/lexer.ts');
@@ -380,6 +401,10 @@ describe('observability graph model', () => {
     expect(searched.links).toEqual([
       { id: 'src:src/parser/lexer.ts->unit:parser', source: 'src:src/parser/lexer.ts', target: 'unit:parser' },
     ]);
+
+    const unitSearch = buildLoreModel(lore, { units, tasks }, 'mapping', 'parser');
+    const sharedSrc = unitSearch.items.find(item => item.id === 'src:src/common.ts');
+    expect(sharedSrc?.unitId).toBe('parser');
   });
 
   it('rounds orthogonal polyline bends while preserving 2-point and collinear paths', () => {

@@ -113,7 +113,7 @@ export function buildLoreModel(
       subtitle: `${lines} lines`,
       detail: owners.length ? `→ ${owners.join(', ')}` : 'unmapped / skipped',
       status: owners.length ? 'running' : 'pending',
-      unitId: owners[0] ?? null,
+      unitId: visibleOwners[0] ?? owners[0] ?? null,
     });
     for (const owner of visibleOwners) {
       links.push({ id: `src:${file}->unit:${owner}`, source: `src:${file}`, target: `unit:${owner}` });

@@ -85,11 +85,7 @@ export function Ledger({ snapshot, search, selectedAttemptId, onSelectAttempt }:
                   <td>{a.id}</td>
                   <td>{formatAttemptKind(a.kind)}</td>
                   <td>{formatAttemptTarget(a)}</td>
-                  <td>
-                    <span className="pill" data-status={a.status === 'passed' ? 'done' : a.status}>
-                      {a.status}
-                    </span>
-                  </td>
+                  <td><span className="pill" data-status={a.status}>{a.status}</span></td>
                   <td>{a.model ?? '-'}</td>
                   <td>{formatDuration(a.durationMs)}</td>
                   <td>{a.cost !== null ? `$${a.cost.toFixed(4)}` : '-'}</td>
@@ -98,11 +94,7 @@ export function Ledger({ snapshot, search, selectedAttemptId, onSelectAttempt }:
                     {highlights.length ? (
                       <span className="pill-row">
                         {highlights.map((tag, idx) => (
-                          <span
-                            key={`${tag.label}-${idx}`}
-                            className="pill"
-                            data-status={tag.status === 'passed' ? 'done' : tag.status}
-                          >
+                          <span key={`${tag.label}-${idx}`} className="pill" data-status={tag.status}>
                             {tag.label}
                           </span>
                         ))}

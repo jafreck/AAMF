@@ -65,7 +65,7 @@ export function TimelineView({ attempts, search = '', selectedAttemptId, onSelec
       el.scrollLeft = pendingScrollRef.current;
       pendingScrollRef.current = null;
     }
-  }, [trackWidth]);
+  }, [trackWidth, zoom]);
 
   useEffect(() => {
     if (!hasVisibleLanes) return;
@@ -82,12 +82,14 @@ export function TimelineView({ attempts, search = '', selectedAttemptId, onSelec
       const currentScrollLeft = pendingScrollRef.current ?? el.scrollLeft;
       const currentChartWidth = Math.round(baseWidth * currentZoom);
       const nextChartWidth = Math.round(baseWidth * nextZoom);
-      pendingScrollRef.current = computeAnchoredScrollLeft({
-        currentScrollLeft,
-        anchorOffsetX,
-        currentChartWidth,
-        nextChartWidth,
-      });
+      if (nextChartWidth !== currentChartWidth) {
+        pendingScrollRef.current = computeAnchoredScrollLeft({
+          currentScrollLeft,
+          anchorOffsetX,
+          currentChartWidth,
+          nextChartWidth,
+        });
+      }
       zoomStateRef.current = { zoom: nextZoom, baseChartWidth: baseWidth };
       setZoom(nextZoom);
     };

@@ -29,15 +29,7 @@ export function InspectorShell({
   );
 }
 
-export function MissingEntity({
-  title,
-  message,
-  onClose,
-}: {
-  readonly title: string;
-  readonly message: string;
-  readonly onClose: () => void;
-}) {
+export function MissingEntity({ title, message, onClose }: { readonly title: string; readonly message: string; readonly onClose: () => void }) {
   return (
     <InspectorShell title={title} actionLabel="Close" onAction={onClose}>
       <p className="prose">{message}</p>
@@ -45,28 +37,16 @@ export function MissingEntity({
   );
 }
 
-export function CheckMatrix({
-  title,
-  checks,
-}: {
-  readonly title: string;
-  readonly checks: readonly CheckResult[];
-}) {
+export function CheckMatrix({ title, checks }: { readonly title: string; readonly checks: readonly CheckResult[] }) {
   if (!checks.length) return null;
   return (
     <>
       <h4>{title}</h4>
       <div>
         {checks.map((check, index) => (
-          <details
-            key={`${check.name}-${index}`}
-            className="check-details"
-            open={!check.passed || check.name === 'oracle'}
-          >
+          <details key={`${check.name}-${index}`} className="check-details" open={!check.passed || check.name === 'oracle'}>
             <summary>
-              <span>
-                <strong>{check.name === 'oracle' ? '◆ oracle' : check.name}</strong> ({check.severity})
-              </span>
+              <span><strong>{check.name === 'oracle' ? '◆ oracle' : check.name}</strong> ({check.severity})</span>
               <span className="tabular-nums">
                 <span className="pill" data-status={check.passed ? 'done' : 'failed'}>
                   {check.passed ? 'pass' : `exit ${check.exitCode ?? 'err'}`}
@@ -82,32 +62,21 @@ export function CheckMatrix({
   );
 }
 
-export function FindingsList({
-  title,
-  findings,
-}: {
-  readonly title: string;
-  readonly findings: readonly Issue[];
-}) {
+export function FindingsList({ title, findings }: { readonly title: string; readonly findings: readonly Issue[] }) {
   if (!findings.length) return null;
   return (
     <>
       <h4>{title} ({findings.length})</h4>
       <div>
-        {findings.map((finding, index) => {
-          const blocking = isBlockingFinding(finding);
-          return (
-            <div key={`${finding.id}-${index}`} className="finding-card">
-              <div className="finding-head">
-                <span className="pill" data-status={blocking ? 'failed' : 'pending'}>
-                  {finding.severity}
-                </span>
-                <code>{finding.paths.join(', ')}</code>
-              </div>
-              <p className="prose">{finding.message}</p>
+        {findings.map((finding, index) => (
+          <div key={`${finding.id}-${index}`} className="finding-card">
+            <div className="finding-head">
+              <span className="pill" data-status={isBlockingFinding(finding) ? 'failed' : 'pending'}>{finding.severity}</span>
+              <code>{finding.paths.join(', ')}</code>
             </div>
-          );
-        })}
+            <p className="prose">{finding.message}</p>
+          </div>
+        ))}
       </div>
     </>
   );
@@ -136,7 +105,7 @@ export function AttemptList({
             <button type="button" className="link-btn" onClick={() => onSelect({ kind: 'attempt', id: a.id })}>
               {showTaskPrefix && a.taskId ? `${a.taskId} · ${formatAttemptKind(a.kind)}` : formatAttemptKind(a.kind)} (#{a.id})
             </button>{' '}
-            <span className="pill" data-status={a.status === 'passed' ? 'done' : a.status}>{a.status}</span>
+            <span className="pill" data-status={a.status}>{a.status}</span>
             {showDuration && a.durationMs !== null ? ` · ${formatDuration(a.durationMs)}` : ''}
           </li>
         ))}
@@ -165,11 +134,7 @@ export function StageStepList({
       <ul className="compact-list">
         {steps.map(step => (
           <li key={step.id}>
-            <button
-              type="button"
-              className="link-btn"
-              onClick={() => onSelect({ kind: 'stage-step', stage, id: step.id })}
-            >
+            <button type="button" className="link-btn" onClick={() => onSelect({ kind: 'stage-step', stage, id: step.id })}>
               {step.kind === 'oracle' ? '◆ ' : ''}{step.label}
             </button>{' '}
             <span className="pill" data-status={step.status}>{step.status}</span>
@@ -181,27 +146,15 @@ export function StageStepList({
   );
 }
 
-export function GuidanceList({
-  title = 'Active Guidance',
-  guidance,
-  showScope = false,
-}: {
-  readonly title?: string;
-  readonly guidance: readonly GuidanceRecord[];
-  readonly showScope?: boolean;
-}) {
+export function GuidanceList({ guidance, showScope = false }: { readonly guidance: readonly GuidanceRecord[]; readonly showScope?: boolean }) {
   if (!guidance.length) return null;
   return (
     <>
-      <h4>{title}</h4>
+      <h4>Active Guidance</h4>
       <ul className="compact-list">
         {guidance.map(g => (
           <li key={g.id}>
-            {showScope ? (
-              <>
-                <strong>[{g.scope}{g.targetId ? `:${g.targetId}` : ''}]</strong>{' '}
-              </>
-            ) : null}
+            {showScope ? <><strong>[{g.scope}{g.targetId ? `:${g.targetId}` : ''}]</strong> </> : null}
             {g.body}
           </li>
         ))}
@@ -210,13 +163,7 @@ export function GuidanceList({
   );
 }
 
-export function DiagnosticsBox({
-  title = 'Diagnostics',
-  text,
-}: {
-  readonly title?: string;
-  readonly text: string | null;
-}) {
+export function DiagnosticsBox({ title = 'Diagnostics', text }: { readonly title?: string; readonly text: string | null }) {
   if (!text) return null;
   return (
     <div className="diag-box">

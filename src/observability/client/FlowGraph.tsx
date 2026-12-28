@@ -1,4 +1,4 @@
-import { createContext, memo, useContext, useMemo } from 'react';
+import { createContext, useContext, useMemo } from 'react';
 import { Handle, Position, type Edge, type Node, type NodeProps, type NodeTypes } from '@xyflow/react';
 import type {
   DashboardSnapshot,
@@ -26,8 +26,6 @@ import {
 } from './graph-shared.tsx';
 import { layoutGraph, type NodeLayout, type Point } from './layout.ts';
 import type { GraphSelection } from './selection.ts';
-
-export type { GraphSelection };
 
 export interface FlowGraphProps {
   readonly snapshot: DashboardSnapshot;
@@ -57,15 +55,8 @@ const stepKindTags: Record<DashboardStageStep['kind'], string> = {
   review: 'reviewer',
 };
 
-interface FlagTag {
-  readonly text: string;
-  readonly tone: 'warn' | 'review';
-}
-
-interface OracleTag {
-  readonly status: StageStepStatus;
-  readonly label: string;
-}
+interface FlagTag { readonly text: string; readonly tone: 'warn' | 'review'; }
+interface OracleTag { readonly status: StageStepStatus; readonly label: string; }
 
 interface ContainerNodeData extends Record<string, unknown> {
   readonly selection: GraphSelection;
@@ -83,41 +74,25 @@ interface ContainerNodeData extends Record<string, unknown> {
   readonly isSelected: boolean;
 }
 
-interface StepNodeData extends Record<string, unknown> {
+interface LeafCardData extends Record<string, unknown> {
   readonly selection: GraphSelection;
-  readonly label: string;
-  readonly meta: string;
-  readonly status: StageStepStatus;
-  readonly kindTag: string;
-  readonly isOracle: boolean;
-  readonly isSelected: boolean;
-}
-
-interface TaskNodeData extends Record<string, unknown> {
-  readonly selection: GraphSelection;
-  readonly taskId: string;
+  readonly title: string;
   readonly status: string;
-  readonly primaryPath: string;
-  readonly commitLabel: string;
+  readonly statusLabel: string;
+  readonly metaLeft: string;
+  readonly metaRight: string;
+  readonly metaRightMono?: boolean;
+  readonly isOracle?: boolean;
   readonly isSelected: boolean;
 }
 
-type ToggleHandler = (containerId: string) => void;
-const ToggleContainerContext = createContext<ToggleHandler>(() => undefined);
+const ToggleContainerContext = createContext<(containerId: string) => void>(() => undefined);
 
 function isEntityData(data: Record<string, unknown>): data is { readonly selection: GraphSelection } {
   return typeof data.selection === 'object' && data.selection !== null && 'kind' in data.selection;
 }
 
-function ToggleButton({
-  containerId,
-  expanded,
-  label,
-}: {
-  readonly containerId: string;
-  readonly expanded: boolean;
-  readonly label: string;
-}) {
+function ToggleButton({ containerId, expanded, label }: { readonly containerId: string; readonly expanded: boolean; readonly label: string }) {
   const onToggle = useContext(ToggleContainerContext);
   return (
     <button
@@ -144,20 +119,14 @@ function StatusBadge({ status, label }: { readonly status: string; readonly labe
   );
 }
 
-const ContainerCardNode = memo(function ContainerCardNode({ data }: NodeProps<Node<ContainerNodeData>>) {
-  const hasFlags = Boolean(data.oracle) || data.flags.length > 0;
+function ContainerCardNode({ data }: NodeProps<Node<ContainerNodeData>>) {
   return (
-    <div
-      className={`rf-card${data.dashed ? ' rf-stage-dashed' : ''}${data.isSelected ? ' rf-selected' : ''}`}
-      data-status={data.status}
-    >
+    <div className={`rf-card${data.dashed ? ' rf-stage-dashed' : ''}${data.isSelected ? ' rf-selected' : ''}`} data-status={data.status}>
       <Handle type="target" position={Position.Left} />
       <div className="rf-node-body">
         <div className="rf-node-head">
           <div className="rf-unit-group-title">
-            {data.toggleable ? (
-              <ToggleButton containerId={data.containerId} expanded={false} label={data.title} />
-            ) : null}
+            {data.toggleable ? <ToggleButton containerId={data.containerId} expanded={false} label={data.title} /> : null}
             <strong>{data.title}</strong>
           </div>
           <StatusBadge status={data.status} />
@@ -166,15 +135,11 @@ const ContainerCardNode = memo(function ContainerCardNode({ data }: NodeProps<No
           <span className="rf-step-meta">{data.subtitle}</span>
           <span className={data.metaRightMono ? 'mono' : undefined}>{data.metaRight}</span>
         </div>
-        {hasFlags ? (
+        {data.oracle || data.flags.length ? (
           <div className="rf-node-flags">
-            {data.oracle ? (
-              <StatusBadge status={data.oracle.status} label={`◆ oracle: ${data.oracle.label}`} />
-            ) : null}
+            {data.oracle ? <StatusBadge status={data.oracle.status} label={`◆ oracle: ${data.oracle.label}`} /> : null}
             {data.flags.map(flag => (
-              <span key={flag.text} className={flag.tone === 'review' ? 'rf-flag-review' : 'rf-flag-warn'}>
-                {flag.text}
-              </span>
+              <span key={flag.text} className={flag.tone === 'review' ? 'rf-flag-review' : 'rf-flag-warn'}>{flag.text}</span>
             ))}
           </div>
         ) : null}
@@ -182,94 +147,55 @@ const ContainerCardNode = memo(function ContainerCardNode({ data }: NodeProps<No
       <Handle type="source" position={Position.Right} />
     </div>
   );
-});
+}
 
-const ContainerGroupNode = memo(function ContainerGroupNode({ data }: NodeProps<Node<ContainerNodeData>>) {
+function ContainerGroupNode({ data }: NodeProps<Node<ContainerNodeData>>) {
   return (
-    <div
-      className={`rf-group${data.dashed ? ' rf-stage-dashed' : ''}${data.isSelected ? ' rf-selected' : ''}`}
-      data-status={data.status}
-    >
+    <div className={`rf-group${data.dashed ? ' rf-stage-dashed' : ''}${data.isSelected ? ' rf-selected' : ''}`} data-status={data.status}>
       <Handle type="target" position={Position.Left} />
       <div className="rf-unit-group-head">
         <div className="rf-unit-group-title">
-          {data.toggleable ? (
-            <ToggleButton containerId={data.containerId} expanded={true} label={data.title} />
-          ) : null}
+          {data.toggleable ? <ToggleButton containerId={data.containerId} expanded={true} label={data.title} /> : null}
           <strong>{data.title}</strong>
           <span className="rf-unit-group-root">{data.subtitle}</span>
-          {data.oracle ? (
-            <StatusBadge status={data.oracle.status} label={`◆ oracle: ${data.oracle.label}`} />
-          ) : null}
+          {data.oracle ? <StatusBadge status={data.oracle.status} label={`◆ oracle: ${data.oracle.label}`} /> : null}
         </div>
         <div className="rf-unit-group-meta">
           {data.flags.map(flag => (
-            <span key={flag.text} className={flag.tone === 'review' ? 'rf-flag-review' : 'rf-flag-warn'}>
-              {flag.text}
-            </span>
+            <span key={flag.text} className={flag.tone === 'review' ? 'rf-flag-review' : 'rf-flag-warn'}>{flag.text}</span>
           ))}
-          {data.metaRight ? (
-            data.metaRightMono ? <code>{data.metaRight}</code> : <span>{data.metaRight}</span>
-          ) : null}
+          {data.metaRight ? (data.metaRightMono ? <code>{data.metaRight}</code> : <span>{data.metaRight}</span>) : null}
           <StatusBadge status={data.status} />
         </div>
       </div>
       <Handle type="source" position={Position.Right} />
     </div>
   );
-});
+}
 
-const StepCardNode = memo(function StepCardNode({ data }: NodeProps<Node<StepNodeData>>) {
+function LeafCardNode({ data }: NodeProps<Node<LeafCardData>>) {
   return (
-    <div
-      className={`rf-card${data.isOracle ? ' rf-oracle-card' : ''}${data.isSelected ? ' rf-selected' : ''}`}
-      data-status={data.status}
-    >
+    <div className={`rf-card${data.isOracle ? ' rf-oracle-card' : ''}${data.isSelected ? ' rf-selected' : ''}`} data-status={data.status}>
       <Handle type="target" position={Position.Left} />
       <div className="rf-node-body">
         <div className="rf-node-head">
-          <strong className="rf-step-title">
-            {data.isOracle ? '◆ ' : ''}{data.label}
-          </strong>
-          <StatusBadge status={data.status} label={formatStepStatus(data.status)} />
+          <strong className="rf-step-title">{data.title}</strong>
+          <StatusBadge status={data.status} label={data.statusLabel} />
         </div>
         <div className="rf-node-meta">
-          <span className="rf-step-meta">{data.meta}</span>
-          <span>{data.kindTag}</span>
+          <span className="rf-step-meta">{data.metaLeft}</span>
+          <span className={data.metaRightMono ? 'mono' : undefined}>{data.metaRight}</span>
         </div>
       </div>
       <Handle type="source" position={Position.Right} />
     </div>
   );
-});
-
-const TaskCardNode = memo(function TaskCardNode({ data }: NodeProps<Node<TaskNodeData>>) {
-  return (
-    <div
-      className={`rf-card${data.isSelected ? ' rf-selected' : ''}`}
-      data-status={data.status}
-    >
-      <Handle type="target" position={Position.Left} />
-      <div className="rf-node-body">
-        <div className="rf-node-head">
-          <strong className="rf-step-title">{data.taskId}</strong>
-          <StatusBadge status={data.status} />
-        </div>
-        <div className="rf-node-meta">
-          <span className="rf-step-meta">{data.primaryPath}</span>
-          <span className="mono">{data.commitLabel}</span>
-        </div>
-      </div>
-      <Handle type="source" position={Position.Right} />
-    </div>
-  );
-});
+}
 
 const flowNodeTypes: NodeTypes = {
   containerCard: ContainerCardNode,
   containerGroup: ContainerGroupNode,
-  stepCard: StepCardNode,
-  taskCard: TaskCardNode,
+  leafCard: LeafCardNode,
 };
 
 function buildContainerNode(box: NodeLayout, data: ContainerNodeData): Node<ContainerNodeData> {
@@ -286,60 +212,19 @@ function buildContainerNode(box: NodeLayout, data: ContainerNodeData): Node<Cont
   };
 }
 
-function buildStepNode(
-  step: DashboardStageStep,
-  parentId: string,
-  position: Point,
-  isSelected: boolean,
-): Node<StepNodeData> {
+function buildLeafNode(id: string, parentId: string, position: Point, width: number, height: number, data: LeafCardData): Node<LeafCardData> {
   return {
-    id: stageStepNodeId(step.id),
-    type: 'stepCard',
+    id,
+    type: 'leafCard',
     parentId,
     extent: 'parent',
     position,
-    width: GRAPH_GEOMETRY.stepWidth,
-    height: GRAPH_GEOMETRY.stepHeight,
-    style: { width: GRAPH_GEOMETRY.stepWidth, height: GRAPH_GEOMETRY.stepHeight },
+    width,
+    height,
+    style: { width, height },
     sourcePosition: Position.Right,
     targetPosition: Position.Left,
-    data: {
-      selection: { kind: 'stage-step', stage: step.stage, id: step.id },
-      label: step.label,
-      meta: step.meta,
-      status: step.status,
-      kindTag: stepKindTags[step.kind],
-      isOracle: step.kind === 'oracle',
-      isSelected,
-    },
-  };
-}
-
-function buildTaskNode(
-  task: DashboardTask,
-  parentId: string,
-  position: Point,
-  isSelected: boolean,
-): Node<TaskNodeData> {
-  return {
-    id: taskNodeId(task.id),
-    type: 'taskCard',
-    parentId,
-    extent: 'parent',
-    position,
-    width: GRAPH_GEOMETRY.taskWidth,
-    height: GRAPH_GEOMETRY.taskHeight,
-    style: { width: GRAPH_GEOMETRY.taskWidth, height: GRAPH_GEOMETRY.taskHeight },
-    sourcePosition: Position.Right,
-    targetPosition: Position.Left,
-    data: {
-      selection: { kind: 'task', id: task.id },
-      taskId: task.id,
-      status: task.status,
-      primaryPath: task.paths[0] ?? 'no files',
-      commitLabel: shortCommit(task.commitSha, 7),
-      isSelected,
-    },
+    data,
   };
 }
 
@@ -360,22 +245,10 @@ export function FlowGraph({
   onToggleContainer,
   onSelect,
 }: FlowGraphProps) {
-  const unitById = useMemo(
-    () => new Map<string, DashboardUnit>(snapshot.units.map(u => [u.id, u])),
-    [snapshot.units],
-  );
-  const taskById = useMemo(
-    () => new Map<string, DashboardTask>(snapshot.tasks.map(t => [t.id, t])),
-    [snapshot.tasks],
-  );
-  const setupStepById = useMemo(
-    () => new Map<string, DashboardStageStep>(snapshot.setup.steps.map(s => [s.id, s])),
-    [snapshot.setup.steps],
-  );
-  const finStepById = useMemo(
-    () => new Map<string, DashboardStageStep>(snapshot.finalization.steps.map(s => [s.id, s])),
-    [snapshot.finalization.steps],
-  );
+  const unitById = useMemo(() => new Map<string, DashboardUnit>(snapshot.units.map(u => [u.id, u])), [snapshot.units]);
+  const taskById = useMemo(() => new Map<string, DashboardTask>(snapshot.tasks.map(t => [t.id, t])), [snapshot.tasks]);
+  const setupStepById = useMemo(() => new Map<string, DashboardStageStep>(snapshot.setup.steps.map(s => [s.id, s])), [snapshot.setup.steps]);
+  const finStepById = useMemo(() => new Map<string, DashboardStageStep>(snapshot.finalization.steps.map(s => [s.id, s])), [snapshot.finalization.steps]);
 
   const model = useMemo(
     () => buildGraphModel(snapshot, expandedContainers, statusFilter, search),
@@ -397,64 +270,83 @@ export function FlowGraph({
     const computedNodes: Node[] = [];
     const fallbackPos: Point = { x: GRAPH_GEOMETRY.unitPadding.left, y: GRAPH_GEOMETRY.unitPadding.top };
 
+    const emitSteps = (
+      box: NodeLayout,
+      steps: readonly DashboardStageStep[],
+      byId: ReadonlyMap<string, DashboardStageStep>,
+      stage: 'setup' | 'finalization',
+    ) => {
+      for (const entryStep of steps) {
+        const step = byId.get(entryStep.id) ?? entryStep;
+        const pos = box.children.get(stageStepNodeId(step.id)) ?? fallbackPos;
+        const isOracle = step.kind === 'oracle';
+        computedNodes.push(buildLeafNode(stageStepNodeId(step.id), box.id, pos, GRAPH_GEOMETRY.stepWidth, GRAPH_GEOMETRY.stepHeight, {
+          selection: { kind: 'stage-step', stage, id: step.id },
+          title: `${isOracle ? '◆ ' : ''}${step.label}`,
+          status: step.status,
+          statusLabel: formatStepStatus(step.status),
+          metaLeft: step.meta,
+          metaRight: stepKindTags[step.kind],
+          isOracle,
+          isSelected: selected?.kind === 'stage-step' && selected.stage === stage && selected.id === step.id,
+        }));
+      }
+    };
+
     if (activeModel.setupEntry) {
       const box = committed.layout.nodes.get(SETUP_NODE_ID);
       if (box) {
         const setup = snapshot.setup;
         const expanded = activeModel.setupEntry.expanded;
-        computedNodes.push(
-          buildContainerNode(box, {
-            selection: { kind: 'setup' },
-            containerId: SETUP_NODE_ID,
-            title: 'Setup',
-            subtitle: 'Stages 0–2',
-            status: setup.status,
-            metaRight: expanded ? `${setup.doneCount}/${setup.totalCount}` : `${setup.doneCount}/${setup.totalCount} steps`,
-            flags: stageFlags(setup.repairCount),
-            toggleable: activeModel.setupEntry.toggleable,
-            expanded,
-            dashed: true,
-            isSelected: selected?.kind === 'setup',
-          }),
-        );
-        if (expanded) {
-          for (const entryStep of activeModel.setupEntry.steps) {
-            const step = setupStepById.get(entryStep.id) ?? entryStep;
-            const pos = box.children.get(stageStepNodeId(step.id)) ?? fallbackPos;
-            const isSelected = selected?.kind === 'stage-step' && selected.stage === 'setup' && selected.id === step.id;
-            computedNodes.push(buildStepNode(step, box.id, pos, isSelected));
-          }
-        }
+        computedNodes.push(buildContainerNode(box, {
+          selection: { kind: 'setup' },
+          containerId: SETUP_NODE_ID,
+          title: 'Setup',
+          subtitle: 'Stages 0–2',
+          status: setup.status,
+          metaRight: expanded ? `${setup.doneCount}/${setup.totalCount}` : `${setup.doneCount}/${setup.totalCount} steps`,
+          flags: stageFlags(setup.repairCount),
+          toggleable: activeModel.setupEntry.toggleable,
+          expanded,
+          dashed: true,
+          isSelected: selected?.kind === 'setup',
+        }));
+        if (expanded) emitSteps(box, activeModel.setupEntry.steps, setupStepById, 'setup');
       }
     }
 
     for (const entry of activeModel.entries) {
       const unit = unitById.get(entry.unit.id);
-      if (!unit) continue;
-      const box = committed.layout.nodes.get(unitNodeId(unit.id));
-      if (!box) continue;
-      computedNodes.push(
-        buildContainerNode(box, {
-          selection: { kind: 'unit', id: unit.id },
-          containerId: unit.id,
-          title: unit.id,
-          subtitle: unit.root,
-          status: unit.status,
-          metaRight: entry.expanded ? `${unit.taskDone}/${unit.taskTotal}` : `${unit.taskDone}/${unit.taskTotal} tasks`,
-          flags: stageFlags(unit.repairAttempts, unit.reviewRounds, unit.needsReverify),
-          toggleable: entry.toggleable,
-          expanded: entry.expanded,
-          dashed: false,
-          isSelected: selected?.kind === 'unit' && selected.id === unit.id,
-        }),
-      );
+      const box = unit ? committed.layout.nodes.get(unitNodeId(unit.id)) : undefined;
+      if (!unit || !box) continue;
+      computedNodes.push(buildContainerNode(box, {
+        selection: { kind: 'unit', id: unit.id },
+        containerId: unit.id,
+        title: unit.id,
+        subtitle: unit.root,
+        status: unit.status,
+        metaRight: entry.expanded ? `${unit.taskDone}/${unit.taskTotal}` : `${unit.taskDone}/${unit.taskTotal} tasks`,
+        flags: stageFlags(unit.repairAttempts, unit.reviewRounds, unit.needsReverify),
+        toggleable: entry.toggleable,
+        expanded: entry.expanded,
+        dashed: false,
+        isSelected: selected?.kind === 'unit' && selected.id === unit.id,
+      }));
       if (entry.expanded) {
         for (const entryTask of entry.tasks) {
           const task = taskById.get(entryTask.id);
           if (!task) continue;
           const pos = box.children.get(taskNodeId(task.id)) ?? fallbackPos;
-          const isSelected = selected?.kind === 'task' && selected.id === task.id;
-          computedNodes.push(buildTaskNode(task, box.id, pos, isSelected));
+          computedNodes.push(buildLeafNode(taskNodeId(task.id), box.id, pos, GRAPH_GEOMETRY.taskWidth, GRAPH_GEOMETRY.taskHeight, {
+            selection: { kind: 'task', id: task.id },
+            title: task.id,
+            status: task.status,
+            statusLabel: task.status,
+            metaLeft: task.paths[0] ?? 'no files',
+            metaRight: shortCommit(task.commitSha, 7),
+            metaRightMono: true,
+            isSelected: selected?.kind === 'task' && selected.id === task.id,
+          }));
         }
       }
     }
@@ -464,38 +356,25 @@ export function FlowGraph({
       if (box) {
         const fin = snapshot.finalization;
         const expanded = activeModel.finalizationEntry.expanded;
-        const oracle: OracleTag | null = fin.oracleConfigured && fin.oracleStatus
+        const oracle = fin.oracleConfigured && fin.oracleStatus
           ? { status: fin.oracleStatus, label: formatOracleStatus(fin.oracleStatus) }
           : null;
-        computedNodes.push(
-          buildContainerNode(box, {
-            selection: { kind: 'finalization' },
-            containerId: FINALIZATION_NODE_ID,
-            title: 'Finalization',
-            subtitle: 'Stage 4',
-            status: fin.status,
-            metaRight: fin.checkpointCommit
-              ? shortCommit(fin.checkpointCommit, 7)
-              : expanded
-                ? ''
-                : `${fin.steps.length} steps`,
-            metaRightMono: Boolean(fin.checkpointCommit),
-            flags: stageFlags(fin.repairCount, fin.reviewCount),
-            oracle,
-            toggleable: activeModel.finalizationEntry.toggleable,
-            expanded,
-            dashed: true,
-            isSelected: selected?.kind === 'finalization',
-          }),
-        );
-        if (expanded) {
-          for (const entryStep of activeModel.finalizationEntry.steps) {
-            const step = finStepById.get(entryStep.id) ?? entryStep;
-            const pos = box.children.get(stageStepNodeId(step.id)) ?? fallbackPos;
-            const isSelected = selected?.kind === 'stage-step' && selected.stage === 'finalization' && selected.id === step.id;
-            computedNodes.push(buildStepNode(step, box.id, pos, isSelected));
-          }
-        }
+        computedNodes.push(buildContainerNode(box, {
+          selection: { kind: 'finalization' },
+          containerId: FINALIZATION_NODE_ID,
+          title: 'Finalization',
+          subtitle: 'Stage 4',
+          status: fin.status,
+          metaRight: fin.checkpointCommit ? shortCommit(fin.checkpointCommit, 7) : expanded ? '' : `${fin.steps.length} steps`,
+          metaRightMono: Boolean(fin.checkpointCommit),
+          flags: stageFlags(fin.repairCount, fin.reviewCount),
+          oracle,
+          toggleable: activeModel.finalizationEntry.toggleable,
+          expanded,
+          dashed: true,
+          isSelected: selected?.kind === 'finalization',
+        }));
+        if (expanded) emitSteps(box, activeModel.finalizationEntry.steps, finStepById, 'finalization');
       }
     }
 
@@ -524,8 +403,7 @@ export function FlowGraph({
         nodes={nodes}
         edges={edges}
         nodeTypes={flowNodeTypes}
-        layoutKey={committed.key}
-        fitKey={committed.model?.fitKey ?? ''}
+        fitKey={committed.model?.fitKey ?? committed.key}
         bounds={committed.layout.bounds}
         layoutError={committed.error}
         onNodeClick={node => {

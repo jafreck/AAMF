@@ -164,7 +164,7 @@ describe('observability projection and reporting', () => {
     const html = renderDashboardPage(snapshot, null, true);
     expect(html).toContain('<title>RAA · demo &lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt; &amp; co</title>');
     expect(html).not.toContain('<title>RAA · demo <script>');
-    expect(html).toContain('.pill-verifying');
+    expect(html).toContain('[data-status="verifying"]');
   });
 
   it('projects setup, growing oracle/repair/review finalization chain, and live oracle status', () => {
@@ -420,5 +420,34 @@ describe('observability projection and reporting', () => {
       ['fin:review:1', 'review', 'Review #1', null],
       ['fin:fix:1', 'repair', 'Fix #1', 'review'],
     ]);
+  });
+
+  it('does not leak oracle failure diagnostics onto a passed workspace Checks step', () => {
+    const spec = makeSpec('/tmp/obs-oracle-only-fail', {
+      target: { path: '/tmp/obs-oracle-only-fail/target', language: 'rust', oracle: { command: 'echo oracle' } },
+      checks: { review: 'none' },
+    });
+    using db = open(':memory:');
+    const writer = claim(db, spec);
+    const rev = { commit: '1'.repeat(40), tree: '2'.repeat(40) };
+    setRunHead(writer, rev, 'running');
+    const checkId = startAttempt(writer, { scope: 'finalization', kind: 'check', baseCommit: rev.commit });
+    finishAttempt(writer, checkId, {
+      status: 'failed',
+      diagnostics: '[oracle (hard, exit 1)]\nscenario 4 failed',
+      checks: [
+        { name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 200, output: 'ok' },
+        { name: 'test', passed: true, severity: 'hard', exitCode: 0, durationMs: 300, output: 'ok' },
+        { name: 'oracle', passed: false, severity: 'hard', exitCode: 1, durationMs: 1200, output: 'scenario 4 failed' },
+      ],
+    });
+
+    const snap = projectFacts(readFacts(db)!, { active: false, status: null });
+    const checksStep = snap.finalization.steps.find(s => s.id === 'fin:check:1');
+    const oracleStep = snap.finalization.steps.find(s => s.id === 'fin:oracle:1');
+    expect(checksStep?.status).toBe('done');
+    expect(checksStep?.diagnostics).toBeNull();
+    expect(oracleStep?.status).toBe('failed');
+    expect(oracleStep?.checks[0]?.output).toBe('scenario 4 failed');
   });
 });

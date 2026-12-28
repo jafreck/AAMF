@@ -31,7 +31,6 @@ export const GRAPH_GEOMETRY = {
   unitPadding: { top: 48, right: 20, bottom: 20, left: 20 },
   containerMinWidth: 256,
   containerFlagsMinWidth: 344,
-  finalizationHeaderMinWidth: 388,
   containerMinHeight: 136,
   outerLayout: { layerGap: 96, nodeGap: 48, edgeNodeGap: 24, edgeLayerGap: 28, edgeEdgeGap: 16 },
   innerLayout: { layerGap: 60, nodeGap: 32, edgeNodeGap: 20, edgeLayerGap: 24, edgeEdgeGap: 12 },
@@ -235,7 +234,7 @@ function resolveContainerVisibility<T>(params: {
   const containerMatch = params.containerTextMatch && containerStatusMatch;
   const matchingItems = params.allItems.filter(item => {
     if (params.statusFilter.size > 0 && !params.statusFilter.has(params.itemStatus(item))) return false;
-    return params.itemMatchesQuery(item);
+    return params.containerTextMatch || params.itemMatchesQuery(item);
   });
 
   if (!containerMatch && matchingItems.length === 0) return null;
@@ -336,15 +335,14 @@ function containerLayoutInput(
   };
 }
 
-function finalizationCollapsedHeight(fin: DashboardFinalization | undefined): number {
-  if (!fin) return GRAPH_GEOMETRY.collapsedStageHeight;
-  let flags = 0;
-  if (fin.oracleConfigured && fin.oracleStatus) flags++;
-  if (fin.repairCount > 0) flags++;
-  if (fin.reviewCount > 0) flags++;
-  if (flags >= 3) return GRAPH_GEOMETRY.collapsedStageXTallHeight;
-  if (flags > 0) return GRAPH_GEOMETRY.collapsedStageTallHeight;
-  return GRAPH_GEOMETRY.collapsedStageHeight;
+function finalizationExpandedMinWidth(fin: DashboardFinalization | undefined): number {
+  if (!fin) return GRAPH_GEOMETRY.containerMinWidth;
+  let width = 260;
+  if (fin.oracleConfigured && fin.oracleStatus) width += 130;
+  if (fin.repairCount > 0) width += 76;
+  if (fin.reviewCount > 0) width += 76;
+  if (fin.checkpointCommit) width += 68;
+  return Math.max(GRAPH_GEOMETRY.containerMinWidth, width);
 }
 
 function buildLayoutInputs(
@@ -403,21 +401,16 @@ function buildLayoutInputs(
 
   if (finalizationEntry) {
     if (!finalizationEntry.expanded || !finalizationEntry.steps.length) {
-      inputs.push({
-        id: FINALIZATION_NODE_ID,
-        width: GRAPH_GEOMETRY.collapsedStageWidth,
-        height: finalizationCollapsedHeight(finalization),
-      });
+      const flags = Number(Boolean(finalization?.oracleConfigured && finalization?.oracleStatus))
+        + Number((finalization?.repairCount ?? 0) > 0)
+        + Number((finalization?.reviewCount ?? 0) > 0);
+      const height = flags >= 3
+        ? GRAPH_GEOMETRY.collapsedStageXTallHeight
+        : flags > 0
+          ? GRAPH_GEOMETRY.collapsedStageTallHeight
+          : GRAPH_GEOMETRY.collapsedStageHeight;
+      inputs.push({ id: FINALIZATION_NODE_ID, width: GRAPH_GEOMETRY.collapsedStageWidth, height });
     } else {
-      const hasRichHeader = Boolean(
-        finalization
-        && (
-          (finalization.oracleConfigured && finalization.oracleStatus)
-          || finalization.repairCount > 0
-          || finalization.reviewCount > 0
-          || finalization.checkpointCommit !== null
-        ),
-      );
       inputs.push(
         containerLayoutInput(
           FINALIZATION_NODE_ID,
@@ -425,7 +418,7 @@ function buildLayoutInputs(
           GRAPH_GEOMETRY.stepWidth,
           GRAPH_GEOMETRY.stepHeight,
           finalizationEntry.intraStepEdges,
-          hasRichHeader ? GRAPH_GEOMETRY.finalizationHeaderMinWidth : GRAPH_GEOMETRY.containerMinWidth,
+          finalizationExpandedMinWidth(finalization),
         ),
       );
     }

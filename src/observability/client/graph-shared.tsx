@@ -155,8 +155,7 @@ export interface GraphCanvasProps {
   readonly nodes: Node[];
   readonly edges: Edge[];
   readonly nodeTypes?: NodeTypes;
-  readonly layoutKey: string;
-  readonly fitKey?: string;
+  readonly fitKey: string;
   readonly bounds: Bounds | null;
   readonly layoutError?: string | null;
   readonly onNodeClick: (node: Node) => void;
@@ -166,7 +165,6 @@ export function GraphCanvas({
   nodes,
   edges,
   nodeTypes,
-  layoutKey,
   fitKey,
   bounds,
   layoutError,
@@ -192,7 +190,7 @@ export function GraphCanvas({
         onNodeClick={(_event, node) => onNodeClick(node)}
         proOptions={{ hideAttribution: true }}
       >
-        <FitViewOnLayout layoutKey={fitKey ?? layoutKey} bounds={bounds} />
+        <FitViewOnLayout layoutKey={fitKey} bounds={bounds} />
         <Background color="#30363d" gap={20} />
         <Controls />
         <MiniMap nodeColor={miniMapNodeColor} nodeStrokeWidth={2} maskColor="rgba(13, 17, 23, 0.72)" />

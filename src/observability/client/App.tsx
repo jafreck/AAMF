@@ -11,12 +11,11 @@ import {
 } from './graph-model.ts';
 import { Inspector } from './Inspector.tsx';
 import { Ledger } from './Ledger.tsx';
-import { LoreGraph, type LoreViewMode } from './LoreGraph.tsx';
+import { LoreGraph } from './LoreGraph.tsx';
+import type { LoreViewMode } from './lore-model.ts';
 import type { GraphSelection, Selection } from './selection.ts';
 import { TimelineView } from './TimelineView.tsx';
 import { isDashboardSnapshot, isSourceOverview } from './validation.ts';
-
-export { isDashboardSnapshot, isSourceOverview };
 
 type View = 'graph' | 'lore' | 'timeline' | 'ledger';
 
@@ -85,10 +84,6 @@ export function App({ initialRun, initialLore, live }: AppProps) {
   const [expansion, setExpansion] = useState(() => createContainerExpansionState(initialRun));
 
   useEffect(() => {
-    setExpansion(prev => reconcileContainerExpansion(prev, snapshot));
-  }, [snapshot]);
-
-  useEffect(() => {
     if (!live) return;
     let cancelled = false;
     const refresh = async () => {
@@ -107,6 +102,7 @@ export function App({ initialRun, initialLore, live }: AppProps) {
           return;
         }
         setSnapshot(parsed);
+        setExpansion(prev => reconcileContainerExpansion(prev, parsed));
         setFetchError(null);
       } catch (error) {
         if (!cancelled && seq === refreshSeqRef.current) {

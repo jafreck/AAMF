@@ -1,17 +1,10 @@
-import { memo, useMemo } from 'react';
+import { useMemo } from 'react';
 import { Handle, Position, type Edge, type Node, type NodeProps, type NodeTypes } from '@xyflow/react';
 import type { SourceOverview } from '../../contracts.ts';
 import type { DashboardSnapshot, DashboardUnit } from '../model.ts';
-import {
-  buildOrthogonalEdges,
-  GraphCanvas,
-  useAsyncLayout,
-  type EdgeStyleConfig,
-} from './graph-shared.tsx';
+import { buildOrthogonalEdges, GraphCanvas, useAsyncLayout, type EdgeStyleConfig } from './graph-shared.tsx';
 import { layoutGraph } from './layout.ts';
 import { buildLoreModel, type LoreViewMode } from './lore-model.ts';
-
-export type { LoreViewMode };
 
 export interface LoreGraphProps {
   readonly lore: SourceOverview | null;
@@ -23,12 +16,7 @@ export interface LoreGraphProps {
 
 const LORE_NODE_W = 244;
 const LORE_NODE_H = 76;
-
-const loreEdgeStyle: EdgeStyleConfig = {
-  color: '#6e7681',
-  marker: '#6e7681',
-  strokeWidth: 1.5,
-};
+const loreEdgeStyle: EdgeStyleConfig = { color: '#6e7681', marker: '#6e7681', strokeWidth: 1.5 };
 
 interface LoreCardData extends Record<string, unknown> {
   readonly title: string;
@@ -39,43 +27,30 @@ interface LoreCardData extends Record<string, unknown> {
   readonly unitId: string | null;
 }
 
-const LoreCardNode = memo(function LoreCardNode({ data }: NodeProps<Node<LoreCardData>>) {
+function LoreCardNode({ data }: NodeProps<Node<LoreCardData>>) {
+  const classes = [
+    'rf-card',
+    data.surface === 'neutral' ? 'rf-card-neutral' : '',
+    data.unitId === null ? 'rf-static' : '',
+  ].filter(Boolean).join(' ');
   return (
-    <div
-      className={`rf-card${data.surface === 'neutral' ? ' rf-card-neutral' : ''}`}
-      data-status={data.status}
-    >
+    <div className={classes} data-status={data.status}>
       <Handle type="target" position={Position.Left} />
       <div className="rf-node-body">
-        <div className="rf-node-head">
-          <strong className="rf-step-title">{data.title}</strong>
-        </div>
-        <div className="rf-node-meta">
-          <span className="rf-step-meta">{data.subtitle}</span>
-        </div>
-        <div className="rf-node-flags">
-          <span className="rf-step-meta">{data.detail}</span>
-        </div>
+        <div className="rf-node-head"><strong className="rf-step-title">{data.title}</strong></div>
+        <div className="rf-node-meta"><span className="rf-step-meta">{data.subtitle}</span></div>
+        <div className="rf-node-detail">{data.detail}</div>
       </div>
       <Handle type="source" position={Position.Right} />
     </div>
   );
-});
+}
 
-const loreNodeTypes: NodeTypes = {
-  loreCard: LoreCardNode,
-};
+const loreNodeTypes: NodeTypes = { loreCard: LoreCardNode };
 
 export function LoreGraph({ lore, snapshot, mode, search, onSelectUnit }: LoreGraphProps) {
-  const unitById = useMemo(
-    () => new Map<string, DashboardUnit>(snapshot.units.map(u => [u.id, u])),
-    [snapshot.units],
-  );
-
-  const model = useMemo(
-    () => buildLoreModel(lore, snapshot, mode, search),
-    [lore, snapshot, mode, search],
-  );
+  const unitById = useMemo(() => new Map<string, DashboardUnit>(snapshot.units.map(u => [u.id, u])), [snapshot.units]);
+  const model = useMemo(() => buildLoreModel(lore, snapshot, mode, search), [lore, snapshot, mode, search]);
 
   const topologyKey = `${mode}|${model.items.map(item => item.id).join(',')}|${model.links.map(link => link.id).join(',')}`;
   const committed = useAsyncLayout(topologyKey, model, current =>
@@ -129,7 +104,7 @@ export function LoreGraph({ lore, snapshot, mode, search, onSelectUnit }: LoreGr
       nodes={nodes}
       edges={edges}
       nodeTypes={loreNodeTypes}
-      layoutKey={committed.key}
+      fitKey={committed.key}
       bounds={committed.layout.bounds}
       layoutError={committed.error}
       onNodeClick={node => {
