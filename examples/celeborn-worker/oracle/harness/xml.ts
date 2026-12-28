@@ -1,14 +1,5 @@
 import { SaxesParser } from '../generated/vendor.mjs';
 
-export function escapeXml(text: string): string {
-  return text
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&apos;');
-}
-
 export function parseXmlRecords(xmlText: string, recordTag: string): Array<Record<string, string>> | null {
   const parser = new SaxesParser({ xmlns: false });
   const target = recordTag.toLowerCase();

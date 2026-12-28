@@ -16,7 +16,6 @@ import {
 } from './harness/cluster.ts';
 import { type HdfsBackend, startHdfsBackend } from './harness/hdfs-container.ts';
 import { type MockMastersHandle, startMockMasters } from './harness/mock-master.ts';
-import { type MockS3Handle, startMockS3 } from './harness/mock-s3.ts';
 import { type S3Backend, startGarageBackend } from './harness/s3-container.ts';
 import {
   type Scenario,
@@ -180,14 +179,11 @@ async function runSingleScenario(
   logDir: string | undefined,
 ): Promise<ScenarioOutcome> {
   const needsMockMasters = scenario.suite !== 'live';
-  const needsMockS3 = scenario.suite === 'core';
   let masters: MockMastersHandle | undefined;
-  let mockS3: MockS3Handle | null | undefined;
   const capturedLogs: ProcessLogSnapshot[] = [];
   const start = Date.now();
   try {
     if (needsMockMasters) masters = await startMockMasters();
-    if (needsMockS3) mockS3 = await startMockS3({ requireAuth: true });
     const workerLauncher =
       scenario.suite === 'hdfs'
         ? baseCtx.subjectKind === 'jvm'
@@ -197,7 +193,6 @@ async function runSingleScenario(
     const scenarioCtx: OracleContext = {
       ...baseCtx,
       masters,
-      mockS3,
       workerLauncher,
       recordProcessLogs: logs => {
         capturedLogs.push(...logs);
@@ -231,7 +226,6 @@ async function runSingleScenario(
       setup: error instanceof SetupError,
     };
   } finally {
-    if (mockS3) await mockS3.close();
     if (masters) await masters.close();
   }
 }
@@ -276,13 +270,29 @@ async function persistReport(logDir: string, outcomes: readonly ScenarioOutcome[
   return reportPath;
 }
 
+function resolveFilterSelection(
+  suiteRaw: string | undefined,
+  caseRaw: string | undefined,
+): { readonly suite?: ScenarioSuite; readonly caseId?: string } {
+  const explicitSuite = parseSuite(suiteRaw);
+  if (explicitSuite !== undefined || caseRaw !== undefined) {
+    return { suite: explicitSuite, caseId: caseRaw };
+  }
+  const envFilter = process.env.RAA_ORACLE_FILTER?.trim();
+  if (!envFilter) return {};
+  if ((VALID_SUITES as readonly string[]).includes(envFilter)) {
+    return { suite: envFilter as ScenarioSuite };
+  }
+  return { caseId: envFilter };
+}
+
 async function executeOracle(subjectKind: SubjectKind, options: CliOptions): Promise<void> {
   const timeoutMs = parseTimeout(options.timeout);
-  const suite = parseSuite(options.suite);
+  const { suite, caseId } = resolveFilterSelection(options.suite, options.case);
   const logDir = resolveLogDir(options['log-dir']);
   const selected = selectScenarios({
     suite,
-    caseId: options.case,
+    caseId,
     tag: options.tag,
     includeMixedOnly: subjectKind === 'rust',
   });
@@ -318,8 +328,8 @@ async function executeOracle(subjectKind: SubjectKind, options: CliOptions): Pro
       hdfs = await startHdfsBackend({
         preferredRuntime: options['container-runtime'],
         image: options['hdfs-image'],
-        hdfsUri: options['hdfs-uri'],
-        webHdfsUri: options['webhdfs-uri'],
+        hdfsUri: options['hdfs-uri'] ?? process.env.RAA_HDFS_URI,
+        webHdfsUri: options['webhdfs-uri'] ?? process.env.RAA_WEBHDFS_URI,
         timeoutMs: Math.max(timeoutMs, 90000),
       });
     }
@@ -327,11 +337,11 @@ async function executeOracle(subjectKind: SubjectKind, options: CliOptions): Pro
       s3 = await startGarageBackend({
         preferredRuntime: options['container-runtime'],
         image: options['garage-image'],
-        s3Endpoint: options['s3-endpoint'],
-        bucket: options['s3-bucket'],
-        region: options['s3-region'],
-        accessKey: options['s3-access-key'],
-        secretKey: options['s3-secret-key'],
+        s3Endpoint: options['s3-endpoint'] ?? process.env.RAA_S3_ENDPOINT,
+        bucket: options['s3-bucket'] ?? process.env.RAA_S3_BUCKET,
+        region: options['s3-region'] ?? process.env.RAA_S3_REGION,
+        accessKey: options['s3-access-key'] ?? process.env.RAA_S3_ACCESS_KEY,
+        secretKey: options['s3-secret-key'] ?? process.env.RAA_S3_SECRET_KEY,
         timeoutMs: Math.max(timeoutMs, 60000),
       });
     }
@@ -397,9 +407,10 @@ async function main(): Promise<void> {
     return;
   }
   if (command === 'list') {
-    const suite = parseSuite(values.suite);
+    const { suite, caseId } = resolveFilterSelection(values.suite, values.case);
     const scenarios = selectScenarios({
       suite,
+      caseId,
       tag: values.tag,
       includeMixedOnly: true,
     });
