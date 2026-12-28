@@ -1,4 +1,4 @@
-import { mkdir } from 'node:fs/promises';
+import { chmod, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { httpRequest, openSession } from '../client/session.ts';
 import {
@@ -275,16 +275,15 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = [
       const appId = 'oracle-oss';
       const shuffleId = 21;
       const shuffleKey = `${appId}-${shuffleId}`;
+      const ossStorage = { type: STORAGE_TYPE.OSS, availableStorageTypes: STORAGE_MASK.OSS };
       assertStatus(
         (
           await reserveSlots(worker.ports.rpc, {
             applicationId: appId,
             shuffleId,
             primaryLocations: [
-              makePartitionLocation(worker, {
-                id: 0,
-                storageInfo: { type: STORAGE_TYPE.OSS, availableStorageTypes: STORAGE_MASK.OSS },
-              }),
+              makePartitionLocation(worker, { id: 0, storageInfo: ossStorage }),
+              makePartitionLocation(worker, { id: 1, storageInfo: ossStorage }),
             ],
             availableStorageTypes: STORAGE_MASK.OSS,
           })
@@ -295,11 +294,19 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = [
 
       const batch0 = buildBatch(0, 0, 0, deterministicPayload('oss-part-0', 10240));
       const batch1 = buildBatch(0, 0, 1, deterministicPayload('oss-part-1', 10240));
+      const abortBatch = buildBatch(0, 0, 2, deterministicPayload('oss-abort-part', 10240));
       {
         using pc = await openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs });
         assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: batch0 }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(OSS batch0)');
         assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: batch1 }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(OSS batch1)');
+        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '1-0', body: abortBatch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(OSS abort target 1-0)');
       }
+
+      assertStatus(
+        (await destroyWorkerSlots(worker.ports.rpc, { shuffleKey, primaryLocations: ['1-0'] })).status,
+        STATUS_CODE.SUCCESS,
+        'DestroyWorkerSlots(OSS multipart abort)',
+      );
 
       const commit = await commitFiles(worker.ports.rpc, {
         applicationId: appId,
@@ -311,6 +318,16 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = [
       assertStatus(commit.status, STATUS_CODE.SUCCESS, 'CommitFiles(OSS)');
 
       const stats = ctx.mockS3.stats();
+      assert(
+        !stats.objectKeys.some(k => k.endsWith('/1-0-0')),
+        `Destroyed OSS slot 1-0 must not be finalized in remote storage (keys=${JSON.stringify(stats.objectKeys)})`,
+      );
+      if (ctx.subjectKind === 'rust') {
+        assert(
+          stats.multipartAborted >= 1,
+          `Expected DestroyWorkerSlots to abort OSS multipart upload for 1-0 (multipartAborted=${stats.multipartAborted})`,
+        );
+      }
       assert(
         stats.objectKeys.length > 0 && stats.multipartCompleted >= 1 && stats.partsUploaded >= 2,
         `Expected OSS multipart upload (>=1 completed, >=2 parts); stats=${JSON.stringify({
@@ -352,7 +369,183 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = [
         },
       );
       assertNoMasterValidationErrors(ctx);
-      return `OSS remote storage verified (multipart=${stats.multipartCompleted}, parts=${stats.partsUploaded}, expiry deleted)`;
+      return `OSS remote storage verified (multipart=${stats.multipartCompleted}, parts=${stats.partsUploaded}, aborted=${stats.multipartAborted}, expiry deleted)`;
+    },
+  },
+  {
+    id: 'storage-disk-monitor-and-routing',
+    suite: 'core',
+    tags: ['storage', 'disk'],
+    async run(ctx) {
+      assert(ctx.masters, 'Mock masters required');
+      await using cluster = createClusterHarness(ctx);
+      const baseDir = await cluster.ensureWorkDir();
+      const ssdDir = join(baseDir, 'disk-ssd');
+      const hddDir = join(baseDir, 'disk-hdd');
+      await mkdir(ssdDir, { recursive: true });
+      await mkdir(hddDir, { recursive: true });
+
+      const worker = await cluster.startWorker({
+        id: 'worker',
+        prefix: 'worker',
+        storageDir: ssdDir,
+        extraProps: {
+          'celeborn.worker.storage.dirs': `${ssdDir}:disktype=SSD,${hddDir}:disktype=HDD`,
+          'celeborn.worker.disk.monitor.enabled': 'true',
+          'celeborn.worker.disk.monitor.checkInterval': '100ms',
+          'celeborn.worker.heartbeat.timeout': '2000',
+        },
+      });
+
+      const reg = ctx.masters.registrationsFor('master').find(r => r.rpcPort === worker.ports.rpc);
+      assert(reg !== undefined && reg.disks.length >= 2, `Expected >=2 disks in PbRegisterWorker, got ${reg?.disks.length ?? 0}`);
+      const ssdMount = reg.disks.find(d => d.storageType === STORAGE_TYPE.SSD)?.mountPoint ?? ssdDir;
+      const hddMount = reg.disks.find(d => d.storageType === STORAGE_TYPE.HDD)?.mountPoint ?? hddDir;
+
+      const appId = 'oracle-disk-routing';
+      const shuffleId = 29;
+      const shuffleKey = `${appId}-${shuffleId}`;
+      assertStatus(
+        (
+          await reserveSlots(worker.ports.rpc, {
+            applicationId: appId,
+            shuffleId,
+            primaryLocations: [
+              makePartitionLocation(worker, {
+                id: 0,
+                storageInfo: { type: STORAGE_TYPE.SSD, mountPoint: ssdMount, availableStorageTypes: STORAGE_MASK.LOCAL_DISK },
+              }),
+              makePartitionLocation(worker, {
+                id: 1,
+                storageInfo: { type: STORAGE_TYPE.HDD, mountPoint: hddMount, availableStorageTypes: STORAGE_MASK.LOCAL_DISK },
+              }),
+            ],
+            availableStorageTypes: STORAGE_MASK.LOCAL_DISK,
+          })
+        ).status,
+        STATUS_CODE.SUCCESS,
+        'ReserveSlots(SSD + HDD mount routing)',
+      );
+
+      const ssdBatch = buildBatch(0, 0, 0, deterministicPayload('ssd-routed', 2048));
+      const hddBatch = buildBatch(0, 0, 0, deterministicPayload('hdd-routed', 2048));
+      {
+        using pc = await openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs });
+        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: ssdBatch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(SSD)');
+        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '1-0', body: hddBatch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(HDD)');
+      }
+      const commit = await commitFiles(worker.ports.rpc, {
+        applicationId: appId,
+        shuffleId,
+        primaryIds: ['0-0', '1-0'],
+        mapAttempts: [0],
+        epoch: 1,
+      });
+      assertStatus(commit.status, STATUS_CODE.SUCCESS, 'CommitFiles(SSD + HDD)');
+      assert(commit.committedPrimaryStorageInfos['0-0']?.type === STORAGE_TYPE.SSD, `Expected 0-0 on SSD, got ${commit.committedPrimaryStorageInfos['0-0']?.type}`);
+      assert(commit.committedPrimaryStorageInfos['1-0']?.type === STORAGE_TYPE.HDD, `Expected 1-0 on HDD, got ${commit.committedPrimaryStorageInfos['1-0']?.type}`);
+
+      await chmod(hddDir, 0o555);
+      try {
+        await ctx.masters.waitFor(
+          () =>
+            ctx.masters!
+              .heartbeatsFor('master')
+              .some(hb => hb.rpcPort === worker.ports.rpc && hb.disks.some(d => d.status !== 0)),
+          Math.min(ctx.timeoutMs, 10000),
+          'HeartbeatFromWorker reporting non-healthy disk status for read-only disk',
+        );
+        assertStatus(
+          (
+            await reserveSlots(worker.ports.rpc, {
+              applicationId: appId,
+              shuffleId: 30,
+              primaryLocations: [
+                makePartitionLocation(worker, {
+                  id: 0,
+                  storageInfo: { type: STORAGE_TYPE.SSD, mountPoint: ssdMount, availableStorageTypes: STORAGE_MASK.LOCAL_DISK },
+                }),
+              ],
+            })
+          ).status,
+          STATUS_CODE.SUCCESS,
+          'ReserveSlots on remaining healthy SSD disk',
+        );
+      } finally {
+        await chmod(hddDir, 0o755);
+      }
+      assertNoMasterValidationErrors(ctx);
+      return 'multi-disk SSD/HDD mount routing, DiskMonitor unhealthy disk detection in heartbeats, and healthy-disk resilience verified';
+    },
+  },
+  {
+    id: 'storage-memory-eviction-to-s3',
+    suite: 'core',
+    tags: ['storage', 'tiering', 's3'],
+    async run(ctx) {
+      assert(ctx.mockS3, 'Mock S3 loopback listener required');
+      await using cluster = createClusterHarness(ctx);
+      const worker = await cluster.startWorker({
+        id: 'worker',
+        prefix: 'worker',
+        extraProps: {
+          'celeborn.storage.availableTypes': 'MEMORY,S3',
+          'celeborn.storage.s3.dir': 's3a://celeborn-oracle/evict',
+          'celeborn.storage.s3.endpoint.region': 'us-east-1',
+          'celeborn.hadoop.fs.s3a.endpoint': `http://127.0.0.1:${ctx.mockS3.port}`,
+          'celeborn.hadoop.fs.s3a.path.style.access': 'true',
+          'celeborn.hadoop.fs.s3a.access.key': 'oracle-access-key',
+          'celeborn.hadoop.fs.s3a.secret.key': 'oracle-secret-key',
+          'celeborn.worker.directMemoryRatioForReadBuffer': '0.1',
+          'celeborn.worker.directMemoryRatioForMemoryFileStorage': '0.5',
+          'celeborn.worker.directMemoryRatioToResume': '0.7',
+          'celeborn.worker.directMemoryRatioToPauseReceive': '0.85',
+          'celeborn.worker.directMemoryRatioToPauseReplicate': '0.95',
+          'celeborn.worker.memoryFileStorage.maxFileSize': '16k',
+          'celeborn.worker.storage.createFilePolicy': 'MEMORY,S3',
+          'celeborn.worker.storage.evictFilePolicy': 'MEMORY,S3',
+        },
+      });
+      const appId = 'oracle-mem-s3';
+      const shuffleId = 31;
+      const shuffleKey = `${appId}-${shuffleId}`;
+      const mask = STORAGE_MASK.MEMORY | STORAGE_MASK.S3;
+      const memInfo = { type: STORAGE_TYPE.MEMORY, mountPoint: '', availableStorageTypes: mask };
+      assertStatus(
+        (
+          await reserveSlots(worker.ports.rpc, {
+            applicationId: appId,
+            shuffleId,
+            primaryLocations: [
+              makePartitionLocation(worker, { id: 0, storageInfo: memInfo }),
+              makePartitionLocation(worker, { id: 1, storageInfo: memInfo }),
+            ],
+            availableStorageTypes: mask,
+          })
+        ).status,
+        STATUS_CODE.SUCCESS,
+        'ReserveSlots(MEMORY,S3)',
+      );
+      const small = buildBatch(0, 0, 0, deterministicPayload('mem-s3-small', 1024));
+      const largeA = buildBatch(0, 0, 1, deterministicPayload('mem-s3-large-a', 20480));
+      const largeB = buildBatch(0, 0, 2, deterministicPayload('mem-s3-large-b', 12288));
+      {
+        using pc = await openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs });
+        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: small }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(small MEMORY)');
+        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '1-0', body: largeA }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(large A)');
+        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '1-0', body: largeB }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(large B)');
+      }
+      const commit = await commitFiles(worker.ports.rpc, { applicationId: appId, shuffleId, primaryIds: ['0-0', '1-0'], mapAttempts: [0], epoch: 1 });
+      assertStatus(commit.status, STATUS_CODE.SUCCESS, 'CommitFiles(MEMORY,S3)');
+      assert(commit.committedPrimaryStorageInfos['0-0']?.type === STORAGE_TYPE.MEMORY, 'Small partition should remain in MEMORY');
+      assert(commit.committedPrimaryStorageInfos['1-0']?.type === STORAGE_TYPE.S3, 'Large partition should evict to S3');
+
+      const stats = ctx.mockS3.stats();
+      const evictedKey = stats.objectKeys.find(k => k.endsWith('/1-0-0'));
+      assert(evictedKey !== undefined, `Expected evicted object /1-0-0 in S3, got ${JSON.stringify(stats.objectKeys)}`);
+      assertBytesEqual(Buffer.concat([largeA, largeB]), stats.objects.get(evictedKey)!.data, 'MEMORY->S3 evicted object bytes');
+      assertNoMasterValidationErrors(ctx);
+      return 'MEMORY->S3 multi-tier eviction (small in MEMORY, large evicted to S3) verified';
     },
   },
 ];

@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { MismatchError, openSession } from '../client/session.ts';
+import { MismatchError, httpRequest, openSession } from '../client/session.ts';
 import {
   batchOpenStream,
   commitFiles,
@@ -23,6 +23,7 @@ import {
   encodeCelebornLz4Block,
   encodeCelebornZstdBlock,
   parseBatches,
+  parsePrometheusMetrics,
 } from '../wire/batch.ts';
 import { PARTITION_TYPE, SPLIT_MODE, STATUS_CODE, STORAGE_MASK } from '../wire/frame.ts';
 import { StreamType } from '../wire/transport.ts';
@@ -492,6 +493,282 @@ export const REDUCE_SCENARIOS: readonly Scenario[] = [
       }
       assertNoMasterValidationErrors(ctx);
       return 'HARD_SPLIT rotation, SOFT_SPLIT persistence, and PushMergedData PbPushMergedDataSplitPartitionInfo verified';
+    },
+  },
+  {
+    id: 'reduce-concurrent-pipelined-push-sort-fetch',
+    suite: 'core',
+    tags: ['reduce', 'concurrency', 'pipelining'],
+    async run(ctx) {
+      await using cluster = createClusterHarness(ctx);
+      const worker = await cluster.startWorker({
+        id: 'worker',
+        prefix: 'worker',
+        extraProps: { 'celeborn.shuffle.chunk.size': '16k' },
+      });
+      const appId = 'oracle-concurrent';
+      const shuffleId = 26;
+      const shuffleKey = `${appId}-${shuffleId}`;
+
+      assertStatus(
+        (
+          await reserveSlots(worker.ports.rpc, {
+            applicationId: appId,
+            shuffleId,
+            primaryLocations: [makePartitionLocation(worker, { id: 0 }), makePartitionLocation(worker, { id: 1 })],
+            partitionType: PARTITION_TYPE.REDUCE,
+            rangeReadFilter: true,
+          })
+        ).status,
+        STATUS_CODE.SUCCESS,
+        'ReserveSlots(concurrent)',
+      );
+
+      const expectedByKey = new Map<string, Buffer>();
+      const makeEntry = (mapId: number, batchId: number) => {
+        const payload = deterministicPayload(`conc-m${mapId}-b${batchId}`, 4096);
+        expectedByKey.set(`${mapId}:${batchId}`, payload);
+        return buildBatch(mapId, 0, batchId, payload);
+      };
+      const socketABatches = [3, 1, 2, 0, 3, 1, 2, 0].map((mapId, i) => makeEntry(mapId, i));
+      const socketBBatches = [2, 0, 3, 1, 2, 0, 3, 1].map((mapId, i) => makeEntry(mapId, 100 + i));
+      const p1Merged = buildBatch(0, 0, 0, deterministicPayload('conc-p1', 4096));
+
+      {
+        using pcA = await openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs });
+        using pcB = await openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs });
+        const results = await Promise.all([
+          ...socketABatches.map(body => pushData(pcA, { shuffleKey, partitionUniqueId: '0-0', body }, ctx.timeoutMs)),
+          ...socketBBatches.map(body => pushData(pcB, { shuffleKey, partitionUniqueId: '0-0', body }, ctx.timeoutMs)),
+          pushMergedData(pcA, { shuffleKey, partitionUniqueIds: ['1-0'], batchOffsets: [0], body: p1Merged }, ctx.timeoutMs),
+        ]);
+        for (const res of results) assertStatus(res.status, STATUS_CODE.SUCCESS, 'Pipelined concurrent PushData');
+      }
+
+      const commit = await commitFiles(worker.ports.rpc, {
+        applicationId: appId,
+        shuffleId,
+        primaryIds: ['0-0', '1-0'],
+        mapAttempts: [0, 0, 0, 0],
+        epoch: 1,
+      });
+      assertStatus(commit.status, STATUS_CODE.SUCCESS, 'CommitFiles(concurrent)');
+
+      {
+        using fc1 = await openSession(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
+        using fc2 = await openSession(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
+        using fc3 = await openSession(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
+        const [o1, o2, o3] = await Promise.all([
+          openStream(fc1, { shuffleKey, fileName: '0-0-0', startIndex: 0, endIndex: 4 }, ctx.timeoutMs),
+          openStream(fc2, { shuffleKey, fileName: '0-0-0', startIndex: 0, endIndex: 4 }, ctx.timeoutMs),
+          openStream(fc3, { shuffleKey, fileName: '0-0-0', startIndex: 1, endIndex: 3 }, ctx.timeoutMs),
+        ]);
+        const h1 = requireOpenStream(o1, 'Concurrent OpenStream #1 failed');
+        const h2 = requireOpenStream(o2, 'Concurrent OpenStream #2 failed');
+        const h3 = requireOpenStream(o3, 'Concurrent OpenStream #3 failed');
+        assert(h1.numChunks >= 3, `Expected >=3 sorted chunks, got ${h1.numChunks}`);
+
+        const pipelinedChunks = await Promise.all(
+          Array.from({ length: h1.numChunks }, (_, chunkIndex) =>
+            fetchChunk(fc1, { streamId: h1.streamId, chunkIndex }, ctx.timeoutMs),
+          ),
+        );
+        const h1Bytes = Buffer.concat(
+          pipelinedChunks.map((res, i) => {
+            if (!res.ok) throw new MismatchError(`Pipelined ChunkFetch(${i}) failed: ${res.error}`);
+            return res.chunk.body;
+          }),
+        );
+        sendBufferStreamEnd(fc1, { streamType: StreamType.ChunkStream, streamId: h1.streamId });
+        const [h2Bytes, h3Bytes] = await Promise.all([
+          readAllChunks(fc2, h2, ctx.timeoutMs),
+          readAllChunks(fc3, h3, ctx.timeoutMs),
+        ]);
+        assertBytesEqual(h1Bytes, h2Bytes, 'concurrent sorted reader parity');
+
+        const batches1 = parseBatches(h1Bytes);
+        assert(batches1.length === expectedByKey.size, `Expected ${expectedByKey.size} batches, got ${batches1.length}`);
+        for (let i = 1; i < batches1.length; i += 1) {
+          assert(batches1[i].mapId >= batches1[i - 1].mapId, 'Concurrent sort violated ascending mapId order');
+        }
+        for (const batch of batches1) {
+          const expected = expectedByKey.get(`${batch.mapId}:${batch.batchId}`);
+          assert(expected !== undefined, `Unexpected batch ${batch.mapId}:${batch.batchId}`);
+          assertBytesEqual(expected, batch.payload, `concurrent batch ${batch.mapId}:${batch.batchId}`);
+        }
+        const batches3 = parseBatches(h3Bytes);
+        assert(batches3.length === 8 && batches3.every(b => b.mapId === 1 || b.mapId === 2), 'Concurrent [1,3) filter mismatch');
+      }
+      assertNoMasterValidationErrors(ctx);
+      return 'multiplexed pipelined PushData (16 concurrent writes), concurrent single-flight sort, and pipelined ChunkFetch verified';
+    },
+  },
+  {
+    id: 'reduce-multi-attempt-and-partial-commit',
+    suite: 'core',
+    tags: ['reduce', 'attempts', 'commit'],
+    async run(ctx) {
+      await using cluster = createClusterHarness(ctx);
+      const worker = await cluster.startWorker({ id: 'worker', prefix: 'worker' });
+      const appId = 'oracle-attempts';
+      const shuffleId = 27;
+      const shuffleKey = `${appId}-${shuffleId}`;
+
+      assertStatus(
+        (
+          await reserveSlots(worker.ports.rpc, {
+            applicationId: appId,
+            shuffleId,
+            primaryLocations: [makePartitionLocation(worker, { id: 0, epoch: 0 }), makePartitionLocation(worker, { id: 1, epoch: 0 })],
+            partitionType: PARTITION_TYPE.REDUCE,
+            rangeReadFilter: true,
+          })
+        ).status,
+        STATUS_CODE.SUCCESS,
+        'ReserveSlots(attempts)',
+      );
+
+      const m0a0 = buildBatch(0, 0, 0, deterministicPayload('m0-a0', 2048));
+      const m0a1 = buildBatch(0, 1, 0, deterministicPayload('m0-a1', 2048));
+      const m1a0 = buildBatch(1, 0, 0, deterministicPayload('m1-a0', 2048));
+      const m2a0 = buildBatch(2, 0, 0, deterministicPayload('m2-a0', 2048));
+      {
+        using pc = await openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs });
+        for (const body of [m0a0, m0a1, m1a0, m2a0]) {
+          assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(multi-attempt)');
+        }
+      }
+
+      const mockFail = await commitFiles(worker.ports.rpc, {
+        applicationId: appId,
+        shuffleId,
+        primaryIds: ['1-0'],
+        mapAttempts: [1, -1, 0],
+        epoch: 0,
+        mockFailure: true,
+      });
+      assertStatus(mockFail.status, STATUS_CODE.COMMIT_FILES_MOCK_FAILURE, 'CommitFiles(mockFailure=true)');
+
+      const partial = await commitFiles(worker.ports.rpc, {
+        applicationId: appId,
+        shuffleId,
+        primaryIds: ['0-0', '99-0'],
+        mapAttempts: [1, -1, 0],
+        epoch: 1,
+      });
+      assertStatus(partial.status, STATUS_CODE.PARTIAL_SUCCESS, 'CommitFiles(partial valid+missing)');
+      assert(partial.committedPrimaryIds.includes('0-0'), 'Partial commit missing valid 0-0');
+      assert(partial.failedPrimaryIds.includes('99-0'), 'Partial commit missing failedPrimaryIds 99-0');
+
+      {
+        using late = await openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs });
+        assertStatus(
+          (await pushData(late, { shuffleKey, partitionUniqueId: '0-0', body: buildBatch(0, 0, 9, deterministicPayload('late-ended', 128)) }, ctx.timeoutMs)).status,
+          STATUS_CODE.MAP_ENDED,
+          'Late push for ended mapId=0 (mapAttempts[0]=1)',
+        );
+        assertStatus(
+          (await pushData(late, { shuffleKey, partitionUniqueId: '0-0', body: buildBatch(1, 0, 9, deterministicPayload('late-active', 128)) }, ctx.timeoutMs)).status,
+          STATUS_CODE.HARD_SPLIT,
+          'Late push for active mapId=1 (mapAttempts[1]=-1)',
+        );
+      }
+
+      assertStatus(
+        (await commitFiles(worker.ports.rpc, { applicationId: appId, shuffleId, primaryIds: ['1-0'], mapAttempts: [1, 0, 0], epoch: 2 })).status,
+        STATUS_CODE.SUCCESS,
+        'CommitFiles(epoch 2 incremental mapAttempts)',
+      );
+      {
+        using late2 = await openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs });
+        assertStatus(
+          (await pushData(late2, { shuffleKey, partitionUniqueId: '1-0', body: buildBatch(1, 0, 10, deterministicPayload('late-ended-2', 128)) }, ctx.timeoutMs)).status,
+          STATUS_CODE.MAP_ENDED,
+          'Late push for mapId=1 after epoch 2 commit',
+        );
+      }
+
+      {
+        using fc = await openSession(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
+        const opened = requireOpenStream(await openStream(fc, { shuffleKey, fileName: '0-0-0', startIndex: 0, endIndex: 1 }, ctx.timeoutMs), 'OpenStream(map 0 attempts) failed');
+        const batches = parseBatches(await readAllChunks(fc, opened, ctx.timeoutMs));
+        const attempts = batches.map(b => b.attemptId).sort((a, b) => a - b);
+        assert(JSON.stringify(attempts) === JSON.stringify([0, 1]), `Expected preserved attemptIds [0,1] for map 0, got [${attempts.join(',')}]`);
+      }
+      assertNoMasterValidationErrors(ctx);
+      return 'multi-attempt preservation, CommitFiles mockFailure, PARTIAL_SUCCESS, and incremental mapAttempts MAP_ENDED vs HARD_SPLIT verified';
+    },
+  },
+  {
+    id: 'fetch-error-paths-and-stream-cleanup',
+    suite: 'core',
+    tags: ['reduce', 'fetch', 'metrics'],
+    async run(ctx) {
+      await using cluster = createClusterHarness(ctx);
+      const worker = await cluster.startWorker({
+        id: 'worker',
+        prefix: 'worker',
+        extraProps: {
+          'celeborn.metrics.enabled': 'true',
+          'celeborn.metrics.conf.*.sink.prometheusServlet.class':
+            'org.apache.celeborn.common.metrics.sink.PrometheusServlet',
+        },
+      });
+      const appId = 'oracle-fetch-err';
+      const shuffleId = 28;
+      const shuffleKey = `${appId}-${shuffleId}`;
+
+      assertStatus(
+        (await reserveSlots(worker.ports.rpc, { applicationId: appId, shuffleId, primaryLocations: [makePartitionLocation(worker)] })).status,
+        STATUS_CODE.SUCCESS,
+        'ReserveSlots(fetch-err)',
+      );
+      const batch = buildBatch(0, 0, 0, deterministicPayload('fetch-err-data', 2048));
+      {
+        using pc = await openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs });
+        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: batch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(fetch-err)');
+      }
+      assertStatus(
+        (await commitFiles(worker.ports.rpc, { applicationId: appId, shuffleId, primaryIds: ['0-0'], mapAttempts: [0], epoch: 1 })).status,
+        STATUS_CODE.SUCCESS,
+        'CommitFiles(fetch-err)',
+      );
+
+      {
+        using fc = await openSession(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
+        const missingOpen = await openStream(fc, { shuffleKey, fileName: '99-0-0' }, ctx.timeoutMs);
+        assert(!missingOpen.ok, 'OpenStream for missing file must fail');
+
+        const mixed = await batchOpenStream(
+          fc,
+          { shuffleKey, items: [{ fileName: '0-0-0' }, { fileName: '99-0-0' }] },
+          ctx.timeoutMs,
+        );
+        assert(mixed.length === 2, `Expected 2 BatchOpenStream entries, got ${mixed.length}`);
+        assertStatus(mixed[0].status, STATUS_CODE.SUCCESS, 'BatchOpenStream valid item');
+        assert(mixed[0].streamHandler !== null, 'Valid BatchOpenStream item missing streamHandler');
+        assert(mixed[1].status !== STATUS_CODE.SUCCESS, 'Missing BatchOpenStream item must not report SUCCESS');
+
+        const sid = mixed[0].streamHandler.streamId;
+        const badChunk = await fetchChunk(fc, { streamId: sid, chunkIndex: 99 }, ctx.timeoutMs);
+        assert(!badChunk.ok, 'ChunkFetch with out-of-range chunkIndex must return CHUNK_FETCH_FAILURE');
+
+        assertBytesEqual(batch, await readAllChunks(fc, mixed[0].streamHandler, ctx.timeoutMs), 'valid chunk before close');
+        const afterEnd = await fetchChunk(fc, { streamId: sid, chunkIndex: 0 }, ctx.timeoutMs);
+        assert(!afterEnd.ok, 'ChunkFetch after BufferStreamEnd must fail');
+      }
+
+      const prom = await httpRequest(worker.ports.http, { path: '/metrics/prometheus' }, ctx.timeoutMs);
+      assert(prom.status === 200, `GET /metrics/prometheus failed: ${prom.status}`);
+      const byName = new Map<string, number>();
+      for (const s of parsePrometheusMetrics(prom.body)) {
+        if (typeof s.value === 'number') byName.set(s.name, (byName.get(s.name) ?? 0) + s.value);
+      }
+      assert((byName.get('metrics_OpenStreamFailCount_Count') ?? 0) >= 1, 'Expected metrics_OpenStreamFailCount_Count >= 1 after failed OpenStream');
+      const regShuffles = byName.get('metrics_RegisteredShuffleCount_Value');
+      assert(regShuffles !== undefined && regShuffles >= 1, `Expected Grafana gauge metrics_RegisteredShuffleCount_Value >= 1, got ${regShuffles}`);
+      assertNoMasterValidationErrors(ctx);
+      return 'mixed BatchOpenStream partial failure, out-of-range ChunkFetchFailure, post-BufferStreamEnd rejection, and fail/registered metrics verified';
     },
   },
 ];

@@ -33,6 +33,16 @@ export const HDFS_LISTENER_NAMES: readonly string[] = Object.freeze([
   'worker-fetch',
   'worker-replicate',
   'worker-http',
+  'worker1-rpc',
+  'worker1-push',
+  'worker1-fetch',
+  'worker1-replicate',
+  'worker1-http',
+  'worker2-rpc',
+  'worker2-push',
+  'worker2-fetch',
+  'worker2-replicate',
+  'worker2-http',
 ]);
 
 export interface InheritedListeners {

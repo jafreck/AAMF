@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, request as httpRequest, type IncomingHttpHeaders, type OutgoingHttpHeaders } from 'node:http';
 import { connect as netConnect, createServer as createNetServer, type Server as NetServer } from 'node:net';
 import { dirname, join } from 'node:path';
@@ -157,6 +157,8 @@ interface ActiveSlot {
   bytesWritten: number;
   useS3: boolean;
   useOss: boolean;
+  requestedMountPoint?: string;
+  requestedStorageType?: number;
   numSubpartitions?: number;
   uploadId?: string;
   uploadTarget?: RemoteObjectTarget;
@@ -216,6 +218,7 @@ const KNOWN_WORKER_PROPS = new Set([
   'celeborn.worker.internal.port',
   'celeborn.worker.storage.dirs',
   'celeborn.worker.disk.monitor.enabled',
+  'celeborn.worker.disk.monitor.checkInterval',
   'celeborn.worker.register.timeout',
   'celeborn.worker.heartbeat.timeout',
   'celeborn.worker.flusher.buffer.size',
@@ -311,8 +314,27 @@ function parseStorageDirs(spec: string | undefined): StorageDir[] {
     });
 }
 
-function toDiskInfo(d: StorageDir): MessageInitShape<typeof PbDiskInfoSchema> {
-  return { mountPoint: d.path, usableSpace: BigInt(1024 * 1024 * 1024), storageType: d.diskType === 'SSD' ? 2 : 1 };
+function parseDurationMs(raw: string | undefined, fallback: number): number {
+  if (!raw) return fallback;
+  const match = /^(\d+)\s*(ms|s|m)?$/i.exec(raw.trim());
+  if (!match) return fallback;
+  const n = Number(match[1]);
+  const unit = (match[2] ?? 'ms').toLowerCase();
+  if (unit === 's') return n * 1000;
+  if (unit === 'm') return n * 60000;
+  return n;
+}
+
+function toDiskInfo(d: StorageDir, monitorEnabled: boolean): MessageInitShape<typeof PbDiskInfoSchema> {
+  let status = 0;
+  if (monitorEnabled) {
+    try {
+      accessSync(d.path, constants.W_OK);
+    } catch {
+      status = 2;
+    }
+  }
+  return { mountPoint: d.path, usableSpace: BigInt(1024 * 1024 * 1024), status, storageType: d.diskType === 'SSD' ? 2 : 1 };
 }
 
 function sendOneShotRpc(
@@ -436,11 +458,30 @@ async function main(): Promise<void> {
   const ossDir = props['celeborn.storage.oss.dir'] ?? '';
   const ossEndpoint = props['celeborn.storage.oss.endpoint'] ?? '';
   const congestionEnabled = props['celeborn.worker.congestionControl.enabled'] === 'true' && mutation !== 'skip-congestion';
+  const diskMonitorEnabled = props['celeborn.worker.disk.monitor.enabled'] === 'true';
+  const congestionWindowMs = parseDurationMs(props['celeborn.worker.congestionControl.sample.time.window'], 2000);
   const userHighWatermark = parseByteSize(props['celeborn.worker.congestionControl.userProduceSpeed.high.watermark'], Number.MAX_SAFE_INTEGER);
+  const userLowWatermark = parseByteSize(props['celeborn.worker.congestionControl.userProduceSpeed.low.watermark'], Math.floor(userHighWatermark / 2));
   const workerHighWatermark = parseByteSize(props['celeborn.worker.congestionControl.workerProduceSpeed.high.watermark'], Number.MAX_SAFE_INTEGER);
-  let producedBytesTotal = 0;
+  const workerLowWatermark = parseByteSize(props['celeborn.worker.congestionControl.workerProduceSpeed.low.watermark'], Math.floor(workerHighWatermark / 2));
+  const producedSamples: Array<{ ts: number; bytes: number }> = [];
+  let userCongested = false;
   let highWorkload = false;
   let decommissionExitRequested = false;
+
+  const refreshCongestion = (addedBytes = 0): void => {
+    if (!congestionEnabled) return;
+    const now = Date.now();
+    if (addedBytes > 0) producedSamples.push({ ts: now, bytes: addedBytes });
+    const cutoff = now - congestionWindowMs;
+    while (producedSamples.length > 0 && producedSamples[0].ts < cutoff) producedSamples.shift();
+    const sum = producedSamples.reduce((acc, s) => acc + s.bytes, 0);
+    const rate = sum / Math.max(0.1, congestionWindowMs / 1000);
+    if (rate > userHighWatermark) userCongested = true;
+    else if (rate < userLowWatermark) userCongested = false;
+    if (rate > workerHighWatermark) highWorkload = true;
+    else if (rate < workerLowWatermark) highWorkload = false;
+  };
 
   const activeSlots = new Map<string, ActiveSlot>();
   const committedFiles = new Map<string, CommittedFileEntry>();
@@ -482,7 +523,7 @@ async function main(): Promise<void> {
     if (!recoveryFile || mutation === 'drop-recovery') return;
     writeFileSync(recoveryFile, JSON.stringify(Object.fromEntries(committedFiles)), 'utf8');
   };
-  const slotKey = (shuffleKey: string, uniqueId: string): string => `${shuffleKey}/${uniqueId}`;
+  const slotKey = (shuffleKey: string, uniqueId: string, mode: number): string => `${shuffleKey}/${uniqueId}/${mode}`;
   const fileKey = (shuffleKey: string, fileName: string): string => `${shuffleKey}/${fileName}`;
   const parseRemoteTarget = (dirUri: string, shuffleKey: string, fileName: string): RemoteObjectTarget | null => {
     const match = /^(?:s3a?|oss):\/\/([^/]+)\/?(.*)$/.exec(dirUri);
@@ -589,7 +630,7 @@ async function main(): Promise<void> {
           pushPort: rolePorts.push ?? 0,
           fetchPort: rolePorts.fetch ?? 0,
           replicatePort: rolePorts.replicate ?? 0,
-          disks: storageDirs.map(toDiskInfo),
+          disks: storageDirs.map(d => toDiskInfo(d, diskMonitorEnabled)),
           requestId: `reg-${Date.now()}`,
           ...(rolePorts.internal ? { internalPort: rolePorts.internal } : {}),
         });
@@ -639,11 +680,12 @@ async function main(): Promise<void> {
   async function sendHeartbeat(): Promise<void> {
     const target = masterEndpoints[currentMasterIndex];
     if (!target) return;
+    refreshCongestion();
     const activeShuffles = [...new Set([...activeSlots.values(), ...committedFiles.values()].map(s => s.shuffleKey))];
     try {
       const hbPayload = encodeProto(PbHeartbeatFromWorkerSchema, {
         ...selfWorkerInfo(),
-        disks: storageDirs.map(toDiskInfo),
+        disks: storageDirs.map(d => toDiskInfo(d, diskMonitorEnabled)),
         activeShuffleKeys: activeShuffles,
         requestId: `hb-${Date.now()}`,
         highWorkload,
@@ -679,6 +721,24 @@ async function main(): Promise<void> {
           shuffleMapperAttempts.delete(expired);
         }
         if (removedAny && mutation !== 'resurrect-expired-recovery') persistRecovery();
+      }
+      if (decoded.workerEventType === WorkerEventType.Graceful && !gracefulExitRequested) {
+        isShutdown = true;
+        gracefulExitRequested = true;
+        workerState = 'InGraceFul';
+        await notifyMaster(
+          MessageType.REPORT_WORKER_FAILURE,
+          encodeProto(PbReportWorkerUnavailableSchema, { unavailable: [selfWorkerInfo()], requestId: `unavail-${Date.now()}` }),
+        );
+        maybeExitAfterDrain();
+        return;
+      }
+      if (decoded.workerEventType === WorkerEventType.Immediately) {
+        isShutdown = true;
+        workerState = 'InExit';
+        await notifyMaster(MessageType.WORKER_LOST, encodeProto(PbWorkerLostSchema, { ...selfWorkerInfo(), requestId: `lost-${Date.now()}` }));
+        setTimeout(() => process.exit(0), 20);
+        return;
       }
       if (
         (decoded.workerEventType === WorkerEventType.DecommissionThenIdle ||
@@ -834,12 +894,13 @@ async function main(): Promise<void> {
       ] as const) {
         for (const loc of locs) {
           const uniqueId = `${loc.id}-${loc.epoch}`;
-          activeSlots.set(slotKey(sk, uniqueId), {
+          const locMode = loc.mode ?? mode;
+          activeSlots.set(slotKey(sk, uniqueId, locMode), {
             shuffleKey: sk,
             appId: rs.applicationId,
             uniqueId,
-            fileName: `${loc.id}-${loc.epoch}-${loc.mode ?? mode}`,
-            mode: loc.mode ?? mode,
+            fileName: `${loc.id}-${loc.epoch}-${locMode}`,
+            mode: locMode,
             peer: loc.peer,
             partitionType: rs.partitionType,
             rangeReadFilter: rs.rangeReadFilter,
@@ -855,6 +916,8 @@ async function main(): Promise<void> {
             bytesWritten: 0,
             useS3: (rs.availableStorageTypes & STORAGE_MASK.S3) > 0 || (availableTypes.length === 1 && availableTypes[0] === 'S3'),
             useOss: (rs.availableStorageTypes & STORAGE_MASK.OSS) > 0 || (availableTypes.length === 1 && availableTypes[0] === 'OSS'),
+            requestedMountPoint: loc.storageInfo?.mountPoint || undefined,
+            requestedStorageType: loc.storageInfo?.type,
           });
           metrics.slotsAllocated += 1;
         }
@@ -865,6 +928,22 @@ async function main(): Promise<void> {
     if (messageType === MessageType.COMMIT_FILES) {
       const cf = decodeProto(PbCommitFilesSchema, payload);
       if (!checkAppAuth(socket, rpc.requestId, saslState, cf.applicationId)) return;
+      if (cf.mockFailure) {
+        socket.write(
+          encodeRpcResponseFrame(
+            rpc.requestId,
+            encodeJavaTransportMessage(
+              MessageType.COMMIT_FILES_RESPONSE,
+              encodeProto(PbCommitFilesResponseSchema, {
+                status: STATUS_CODE.COMMIT_FILES_MOCK_FAILURE,
+                failedPrimaryIds: cf.primaryIds,
+                failedReplicaIds: cf.replicaIds,
+              }),
+            ),
+          ),
+        );
+        return;
+      }
       const sk = `${cf.applicationId}-${cf.shuffleId}`;
       const cacheKey = `${sk}:${cf.epoch}`;
       const cached = commitCache.get(cacheKey);
@@ -937,12 +1016,13 @@ async function main(): Promise<void> {
 
       const commitList = async (
         ids: string[],
+        mode: number,
         outIds: string[],
         failIds: string[],
         outInfos: Record<string, MessageInitShape<typeof PbStorageInfoSchema>>,
       ): Promise<void> => {
         for (const uid of ids) {
-          const key = slotKey(sk, uid);
+          const key = slotKey(sk, uid, mode);
           const slot = activeSlots.get(key);
           if (!slot) {
             failIds.push(uid);
@@ -954,25 +1034,31 @@ async function main(): Promise<void> {
           let diskPath: string | null = null;
           let remoteObject: RemoteObjectTarget | null = null;
           let remoteEndpointUrl: string | null = null;
-          if (slot.useS3 && s3Endpoint && mutation !== 'skip-s3') {
+          const memEligible = directMemoryRatio > 0 && memoryMaxFileSize > 0 && availableTypes.includes('MEMORY');
+          if (memEligible && combined.length <= memoryMaxFileSize) {
+            storageType = STORAGE_TYPE.MEMORY;
+          } else if (slot.useS3 && s3Endpoint && mutation !== 'skip-s3') {
+            if (memEligible && combined.length > memoryMaxFileSize) metrics.evictedFiles += 1;
             const target = parseRemoteTarget(s3Dir, sk, slot.fileName)!;
             await uploadMultipart(s3Endpoint, target, combined, {}, mutation === 'single-put-s3', slot.uploadId ?? null);
             storageType = STORAGE_TYPE.S3;
             remoteObject = target;
             remoteEndpointUrl = s3Endpoint;
           } else if (slot.useOss && ossEndpoint && mutation !== 'skip-oss') {
+            if (memEligible && combined.length > memoryMaxFileSize) metrics.evictedFiles += 1;
             const target = parseRemoteTarget(ossDir, sk, slot.fileName)!;
             await uploadMultipart(ossEndpoint, target, combined, { authorization: 'OSS oracle:sig' }, false, slot.uploadId ?? null);
             storageType = STORAGE_TYPE.OSS;
             remoteObject = target;
             remoteEndpointUrl = ossEndpoint;
-          } else if (directMemoryRatio > 0 && memoryMaxFileSize > 0 && combined.length <= memoryMaxFileSize && availableTypes.includes('MEMORY')) {
-            storageType = STORAGE_TYPE.MEMORY;
           } else {
-            if (directMemoryRatio > 0 && memoryMaxFileSize > 0 && combined.length > memoryMaxFileSize && availableTypes.includes('MEMORY')) {
-              metrics.evictedFiles += 1;
-            }
-            const targetDir = storageDirs[0];
+            if (memEligible && combined.length > memoryMaxFileSize) metrics.evictedFiles += 1;
+            const targetDir =
+              (slot.requestedMountPoint ? storageDirs.find(d => d.path === slot.requestedMountPoint) : undefined) ??
+              (slot.requestedStorageType === STORAGE_TYPE.SSD || slot.requestedStorageType === STORAGE_TYPE.HDD
+                ? storageDirs.find(d => (d.diskType === 'SSD' ? STORAGE_TYPE.SSD : STORAGE_TYPE.HDD) === slot.requestedStorageType)
+                : undefined) ??
+              storageDirs[0];
             diskPath = join(targetDir.path, 'celeborn-worker', 'shuffle_data', sk, slot.fileName);
             mkdirSync(dirname(diskPath), { recursive: true });
             writeFileSync(diskPath, combined);
@@ -1008,8 +1094,8 @@ async function main(): Promise<void> {
         }
       };
 
-      await commitList(cf.primaryIds, committedPrimaryIds, failedPrimaryIds, primaryInfos);
-      await commitList(cf.replicaIds, committedReplicaIds, failedReplicaIds, replicaInfos);
+      await commitList(cf.primaryIds, 0, committedPrimaryIds, failedPrimaryIds, primaryInfos);
+      await commitList(cf.replicaIds, 1, committedReplicaIds, failedReplicaIds, replicaInfos);
       persistRecovery();
 
       const respBuf = encodeJavaTransportMessage(
@@ -1036,16 +1122,24 @@ async function main(): Promise<void> {
       const ds = decodeProto(PbDestroyWorkerSlotsSchema, payload);
       const appId = ds.shuffleKey.slice(0, ds.shuffleKey.lastIndexOf('-'));
       if (!checkAppAuth(socket, rpc.requestId, saslState, appId)) return;
+      let removedCommitted = false;
       for (const [mode, targets] of [
         [0, ds.primaryLocations],
         [1, ds.replicaLocation],
       ] as const) {
         for (const uid of targets) {
-          const sKey = slotKey(ds.shuffleKey, uid);
+          const sKey = slotKey(ds.shuffleKey, uid, mode);
           const active = activeSlots.get(sKey);
-          if (active?.uploadId && active.uploadTarget && active.uploadEndpoint && mutation !== 'skip-s3-abort') {
+          if (
+            active?.uploadId &&
+            active.uploadTarget &&
+            active.uploadEndpoint &&
+            mutation !== 'skip-s3-abort' &&
+            mutation !== 'skip-oss-abort'
+          ) {
             try {
-              await s3Http(active.uploadEndpoint, 'DELETE', `/${active.uploadTarget.bucket}/${active.uploadTarget.key}?uploadId=${active.uploadId}`, null);
+              const headers: OutgoingHttpHeaders = active.useOss ? { authorization: 'OSS oracle:sig' } : {};
+              await s3Http(active.uploadEndpoint, 'DELETE', `/${active.uploadTarget.bucket}/${active.uploadTarget.key}?uploadId=${active.uploadId}`, null, headers);
             } catch {
               void 0;
             }
@@ -1054,9 +1148,10 @@ async function main(): Promise<void> {
           const fk = fileKey(ds.shuffleKey, `${uid}-${mode}`);
           const file = committedFiles.get(fk);
           if (file?.diskPath && existsSync(file.diskPath)) rmSync(file.diskPath, { force: true });
-          committedFiles.delete(fk);
+          if (committedFiles.delete(fk)) removedCommitted = true;
         }
       }
+      if (removedCommitted) persistRecovery();
       socket.write(encodeRpcResponseFrame(rpc.requestId, encodeJavaTransportMessage(MessageType.DESTROY_RESPONSE, encodeProto(PbDestroyWorkerSlotsResponseSchema, { status: STATUS_CODE.SUCCESS }))));
     }
   }
@@ -1069,20 +1164,94 @@ async function main(): Promise<void> {
       if (inner.kind === 'transport') {
         if (inner.messageType === MessageType.PUSH_DATA_HAND_SHAKE) {
           const hs = decodeProto(PbPushDataHandShakeSchema, inner.payload);
-          const slot = activeSlots.get(slotKey(hs.shuffleKey, hs.partitionUniqueId));
-          if (slot) slot.numSubpartitions = hs.numPartitions;
+          const slot = activeSlots.get(slotKey(hs.shuffleKey, hs.partitionUniqueId, hs.mode));
+          if (slot) {
+            slot.numSubpartitions = hs.numPartitions;
+            if (hs.mode === 0 && slot.peer) {
+              const fwd = encodeRpcRequestFrame(
+                rpc.requestId,
+                encodeTransportMessage(
+                  MessageType.PUSH_DATA_HAND_SHAKE,
+                  encodeProto(PbPushDataHandShakeSchema, {
+                    mode: 1,
+                    shuffleKey: hs.shuffleKey,
+                    partitionUniqueId: hs.partitionUniqueId,
+                    attemptId: hs.attemptId,
+                    numPartitions: hs.numPartitions,
+                    bufferSize: hs.bufferSize,
+                  }),
+                ),
+              );
+              await replicateToPeer(slot.peer, fwd);
+            }
+          }
         } else if (inner.messageType === MessageType.REGION_START) {
           const rs = decodeProto(PbRegionStartSchema, inner.payload);
-          const slot = activeSlots.get(slotKey(rs.shuffleKey, rs.partitionUniqueId));
-          if (slot) slot.currentRegion = { index: rs.currentRegionIndex, isBroadcast: rs.isBroadcast };
+          const slot = activeSlots.get(slotKey(rs.shuffleKey, rs.partitionUniqueId, rs.mode));
+          if (slot) {
+            slot.currentRegion = { index: rs.currentRegionIndex, isBroadcast: rs.isBroadcast };
+            if (rs.mode === 0 && slot.peer) {
+              const fwd = encodeRpcRequestFrame(
+                rpc.requestId,
+                encodeTransportMessage(
+                  MessageType.REGION_START,
+                  encodeProto(PbRegionStartSchema, {
+                    mode: 1,
+                    shuffleKey: rs.shuffleKey,
+                    partitionUniqueId: rs.partitionUniqueId,
+                    attemptId: rs.attemptId,
+                    currentRegionIndex: rs.currentRegionIndex,
+                    isBroadcast: rs.isBroadcast,
+                  }),
+                ),
+              );
+              await replicateToPeer(slot.peer, fwd);
+            }
+          }
         } else if (inner.messageType === MessageType.REGION_FINISH) {
           const rf = decodeProto(PbRegionFinishSchema, inner.payload);
-          const slot = activeSlots.get(slotKey(rf.shuffleKey, rf.partitionUniqueId));
-          if (slot) slot.currentRegion = null;
+          const slot = activeSlots.get(slotKey(rf.shuffleKey, rf.partitionUniqueId, rf.mode));
+          if (slot) {
+            slot.currentRegion = null;
+            if (rf.mode === 0 && slot.peer) {
+              const fwd = encodeRpcRequestFrame(
+                rpc.requestId,
+                encodeTransportMessage(
+                  MessageType.REGION_FINISH,
+                  encodeProto(PbRegionFinishSchema, {
+                    mode: 1,
+                    shuffleKey: rf.shuffleKey,
+                    partitionUniqueId: rf.partitionUniqueId,
+                    attemptId: rf.attemptId,
+                  }),
+                ),
+              );
+              await replicateToPeer(slot.peer, fwd);
+            }
+          }
         } else if (inner.messageType === MessageType.SEGMENT_START) {
           const ss = decodeProto(PbSegmentStartSchema, inner.payload);
-          const slot = activeSlots.get(slotKey(ss.shuffleKey, ss.partitionUniqueId));
-          if (slot) slot.currentSegments.set(ss.subPartitionId, ss.segmentId);
+          const slot = activeSlots.get(slotKey(ss.shuffleKey, ss.partitionUniqueId, ss.mode));
+          if (slot) {
+            slot.currentSegments.set(ss.subPartitionId, ss.segmentId);
+            if (ss.mode === 0 && slot.peer) {
+              const fwd = encodeRpcRequestFrame(
+                rpc.requestId,
+                encodeTransportMessage(
+                  MessageType.SEGMENT_START,
+                  encodeProto(PbSegmentStartSchema, {
+                    mode: 1,
+                    shuffleKey: ss.shuffleKey,
+                    partitionUniqueId: ss.partitionUniqueId,
+                    attemptId: ss.attemptId,
+                    subPartitionId: ss.subPartitionId,
+                    segmentId: ss.segmentId,
+                  }),
+                ),
+              );
+              await replicateToPeer(slot.peer, fwd);
+            }
+          }
         }
       }
       socket.write(encodeRpcResponseFrame(rpc.requestId, Buffer.alloc(0)));
@@ -1096,7 +1265,7 @@ async function main(): Promise<void> {
         socket.write(encodeRpcResponseFrame(pd.requestId, Buffer.from([STATUS_CODE.HARD_SPLIT])));
         return;
       }
-      const slot = activeSlots.get(slotKey(pd.shuffleKey, pd.partitionUniqueId));
+      const slot = activeSlots.get(slotKey(pd.shuffleKey, pd.partitionUniqueId, pd.mode));
       if (!slot) {
         const attempts = shuffleMapperAttempts.get(pd.shuffleKey);
         if (attempts && pd.body.length >= 16) {
@@ -1139,9 +1308,9 @@ async function main(): Promise<void> {
         });
       }
       slot.bytesWritten += copy.length;
-      producedBytesTotal += copy.length;
-      if (congestionEnabled && producedBytesTotal > workerHighWatermark) highWorkload = true;
-      if (slot.useS3 && s3Endpoint && !slot.uploadId && mutation !== 'skip-s3' && mutation !== 'single-put-s3') {
+      refreshCongestion(copy.length);
+      const memTierActive = directMemoryRatio > 0 && memoryMaxFileSize > 0 && availableTypes.includes('MEMORY');
+      if (slot.useS3 && s3Endpoint && !slot.uploadId && !memTierActive && mutation !== 'skip-s3' && mutation !== 'single-put-s3') {
         const target = parseRemoteTarget(s3Dir, slot.shuffleKey, slot.fileName);
         if (target) {
           const init = await s3Http(s3Endpoint, 'POST', `/${target.bucket}/${target.key}?uploads`, null);
@@ -1150,6 +1319,18 @@ async function main(): Promise<void> {
             slot.uploadId = uploadId;
             slot.uploadTarget = target;
             slot.uploadEndpoint = s3Endpoint;
+          }
+        }
+      }
+      if (slot.useOss && ossEndpoint && !slot.uploadId && !memTierActive && mutation !== 'skip-oss') {
+        const target = parseRemoteTarget(ossDir, slot.shuffleKey, slot.fileName);
+        if (target) {
+          const init = await s3Http(ossEndpoint, 'POST', `/${target.bucket}/${target.key}?uploads`, null, { authorization: 'OSS oracle:sig' });
+          const uploadId = /<UploadId>([^<]+)<\/UploadId>/.exec(init.body.toString('utf8'))?.[1];
+          if (uploadId) {
+            slot.uploadId = uploadId;
+            slot.uploadTarget = target;
+            slot.uploadEndpoint = ossEndpoint;
           }
         }
       }
@@ -1166,7 +1347,7 @@ async function main(): Promise<void> {
           return;
         }
       }
-      if (congestionEnabled && producedBytesTotal > userHighWatermark) {
+      if (userCongested) {
         const code = pd.mode === 0 ? STATUS_CODE.PUSH_DATA_SUCCESS_PRIMARY_CONGESTED : STATUS_CODE.PUSH_DATA_SUCCESS_REPLICA_CONGESTED;
         socket.write(encodeRpcResponseFrame(pd.requestId, Buffer.from([code])));
         return;
@@ -1189,7 +1370,7 @@ async function main(): Promise<void> {
         const start = pm.batchOffsets[i];
         const end = i + 1 < pm.batchOffsets.length ? pm.batchOffsets[i + 1] : pm.body.length;
         const slice = Buffer.from(pm.body.subarray(start, end));
-        const slot = activeSlots.get(slotKey(pm.shuffleKey, uid));
+        const slot = activeSlots.get(slotKey(pm.shuffleKey, uid, pm.mode));
         if (!slot) {
           socket.write(encodeRpcResponseFrame(pm.requestId, Buffer.from([STATUS_CODE.PUSH_DATA_FAIL_PARTITION_NOT_FOUND])));
           return;
@@ -1202,9 +1383,11 @@ async function main(): Promise<void> {
         }
         slot.chunks.push(slice);
         slot.bytesWritten += slice.length;
+        refreshCongestion(slice.length);
         metrics.writeSuccess += 1;
       }
-      const firstSlot = activeSlots.get(slotKey(pm.shuffleKey, pm.partitionUniqueIds[0]));
+      const firstSlot = activeSlots.get(slotKey(pm.shuffleKey, pm.partitionUniqueIds[0], pm.mode));
+      let mergedReplicaCongested = false;
       if (pm.mode === 0 && firstSlot?.peer) {
         const repStatus = await replicateToPeer(
           firstSlot.peer,
@@ -1217,7 +1400,9 @@ async function main(): Promise<void> {
             body: pm.body,
           }),
         );
-        if (repStatus !== STATUS_CODE.SUCCESS) {
+        if (repStatus === STATUS_CODE.PUSH_DATA_SUCCESS_REPLICA_CONGESTED) {
+          mergedReplicaCongested = true;
+        } else if (repStatus !== STATUS_CODE.SUCCESS) {
           socket.write(encodeRpcResponseFrame(pm.requestId, Buffer.from([repStatus])));
           return;
         }
@@ -1229,6 +1414,15 @@ async function main(): Promise<void> {
           encodeProto(PbPushMergedDataSplitPartitionInfoSchema, { splitPartitionIndexes, statusCodes }),
         );
         socket.write(encodeRpcResponseFrame(pm.requestId, Buffer.concat([Buffer.from([topCode]), infoBuf])));
+        return;
+      }
+      if (userCongested) {
+        const code = pm.mode === 0 ? STATUS_CODE.PUSH_DATA_SUCCESS_PRIMARY_CONGESTED : STATUS_CODE.PUSH_DATA_SUCCESS_REPLICA_CONGESTED;
+        socket.write(encodeRpcResponseFrame(pm.requestId, Buffer.from([code])));
+        return;
+      }
+      if (mergedReplicaCongested) {
+        socket.write(encodeRpcResponseFrame(pm.requestId, Buffer.from([STATUS_CODE.PUSH_DATA_SUCCESS_REPLICA_CONGESTED])));
         return;
       }
       socket.write(encodeRpcResponseFrame(pm.requestId, Buffer.alloc(0)));
@@ -1572,6 +1766,10 @@ async function main(): Promise<void> {
         } catch {
           exitType = 'GRACEFUL';
         }
+        if (exitType !== 'GRACEFUL' && exitType !== 'IMMEDIATELY' && exitType !== 'DECOMMISSION') {
+          sendJson(400, { success: false, message: `Invalid exit type: ${exitType}` });
+          return;
+        }
         isShutdown = true;
         if (exitType === 'IMMEDIATELY') {
           workerState = 'InExit';
@@ -1579,6 +1777,18 @@ async function main(): Promise<void> {
           void notifyMaster(MessageType.WORKER_LOST, encodeProto(PbWorkerLostSchema, { ...selfWorkerInfo(), requestId: `lost-${Date.now()}` })).finally(() => {
             setTimeout(() => process.exit(0), 20);
           });
+          return;
+        }
+        if (exitType === 'DECOMMISSION') {
+          isDecommissioning = true;
+          workerState = 'InDecommission';
+          decommissionExitRequested = true;
+          void notifyMaster(
+            MessageType.REPORT_WORKER_DECOMMISSION,
+            encodeProto(PbReportWorkerDecommissionSchema, { workers: [selfWorkerInfo()], requestId: `decomm-${Date.now()}` }),
+          );
+          sendJson(200, { success: true, message: 'Decommissioning' });
+          if (activeSlots.size === 0 && committedFiles.size === 0) setTimeout(() => process.exit(0), 50);
           return;
         }
         gracefulExitRequested = true;
@@ -1622,13 +1832,23 @@ async function main(): Promise<void> {
       if (req.method === 'GET' && path === '/applications') return sendText(200, `${allApps.join('\n')}\n`);
       if (req.method === 'GET' && path === '/listPartitionLocationInfo') return sendText(200, 'Primary:\nReplica:\n');
       if (req.method === 'POST' && path === '/exit') {
+        const legacyType = new URL(req.url ?? '/', 'http://127.0.0.1').searchParams.get('type')?.toUpperCase() ?? 'GRACEFUL';
         isShutdown = true;
+        if (legacyType === 'IMMEDIATELY') {
+          workerState = 'InExit';
+          sendText(200, `Exit triggered: ${legacyType}\n`);
+          void notifyMaster(MessageType.WORKER_LOST, encodeProto(PbWorkerLostSchema, { ...selfWorkerInfo(), requestId: `lost-${Date.now()}` })).finally(() => {
+            setTimeout(() => process.exit(0), 20);
+          });
+          return;
+        }
         gracefulExitRequested = true;
         sendText(200, `Exit triggered: ${bodyText}\n`);
         maybeExitAfterDrain();
         return;
       }
       if (req.method === 'GET' && path === '/metrics/prometheus') {
+        const activeShuffleSize = [...activeSlots.values()].reduce((acc, s) => acc + s.bytesWritten, 0);
         return sendText(
           200,
           [
@@ -1643,6 +1863,9 @@ async function main(): Promise<void> {
             `metrics_FetchLocalChunkSuccessCount_Count{role="Worker"} ${metrics.fetchLocalSuccess}`,
             `metrics_EvictedFileCount_Value{role="Worker"} ${metrics.evictedFiles}`,
             `metrics_EvictedLocalFileCount_Value{role="Worker"} ${metrics.evictedFiles}`,
+            `metrics_RegisteredShuffleCount_Value{role="Worker"} ${registeredShuffles.size}`,
+            `metrics_ActiveShuffleFileCount_Value{role="Worker"} ${activeSlots.size}`,
+            `metrics_ActiveShuffleSize_Value{role="Worker"} ${activeShuffleSize}`,
           ].join('\n') + '\n',
         );
       }

@@ -20,10 +20,12 @@ import {
 } from './harness/listeners.ts';
 import { type MockMastersHandle, startMockMasters } from './harness/mock-master.ts';
 import { type MockS3Handle, startMockS3 } from './harness/mock-s3.ts';
+import { type S3Backend, startGarageBackend } from './harness/s3-container.ts';
 import {
   CORE_SCENARIO_IDS,
   HDFS_SCENARIO_IDS,
   LIVE_SCENARIO_IDS,
+  S3_SCENARIO_IDS,
   type Scenario,
   selectScenarios,
 } from './scenarios/index.ts';
@@ -41,9 +43,16 @@ const FLAGS = {
   'hdfs-uri': { type: 'string' },
   'webhdfs-uri': { type: 'string' },
   'hdfs-image': { type: 'string' },
+  's3-endpoint': { type: 'string' },
+  's3-bucket': { type: 'string' },
+  's3-region': { type: 'string' },
+  's3-access-key': { type: 'string' },
+  's3-secret-key': { type: 'string' },
+  'garage-image': { type: 'string' },
   'container-runtime': { type: 'string' },
   hdfs: { type: 'boolean', default: false },
   live: { type: 'boolean', default: false },
+  s3: { type: 'boolean', default: false },
   help: { type: 'boolean', default: false },
 } as const;
 
@@ -60,17 +69,24 @@ interface CliOptions {
   'hdfs-uri'?: string;
   'webhdfs-uri'?: string;
   'hdfs-image'?: string;
+  's3-endpoint'?: string;
+  's3-bucket'?: string;
+  's3-region'?: string;
+  's3-access-key'?: string;
+  's3-secret-key'?: string;
+  'garage-image'?: string;
   'container-runtime'?: string;
 }
 
 function usage(): string {
   return [
-    'oracle.ts <verify|certify-jvm|qualify-live|qualify-hdfs|list> [options]',
+    'oracle.ts <verify|certify-jvm|qualify-live|qualify-hdfs|qualify-s3|list> [options]',
     '  verify --target <dir> [--case <id>] [--tag <tag>] [--binary <path>] [--profile <debug|release>] [--timeout <ms>]',
     '  certify-jvm --source <celeborn-0.7.0-dir> [--case <id>] [--tag <tag>] [--skip-build] [--timeout <ms>]',
     '  qualify-live --source <celeborn-0.7.0-dir> [--certify-jvm] [--target <rust-dir>] [--binary <path>] [--profile <debug|release>] [--case <id>] [--tag <tag>] [--skip-build] [--timeout <ms>]',
     '  qualify-hdfs [--certify-jvm --source <celeborn-0.7.0-dir>] [--target <rust-dir>] [--binary <path>] [--profile <debug|release>] [--case <id>] [--tag <tag>] [--container-runtime <docker|podman|nerdctl|colima>] [--hdfs-image <image>] [--hdfs-uri <uri>] [--webhdfs-uri <uri>] [--skip-build] [--timeout <ms>]',
-    '  list [--hdfs | --live]',
+    '  qualify-s3 [--certify-jvm --source <celeborn-0.7.0-dir>] [--target <rust-dir>] [--binary <path>] [--profile <debug|release>] [--case <id>] [--tag <tag>] [--container-runtime <docker|podman|nerdctl|colima>] [--garage-image <image>] [--s3-endpoint <url>] [--s3-bucket <name>] [--s3-region <region>] [--s3-access-key <key>] [--s3-secret-key <secret>] [--skip-build] [--timeout <ms>]',
+    '  list [--hdfs | --live | --s3]',
   ].join('\n');
 }
 
@@ -276,6 +292,78 @@ async function runQualifyHdfs(options: CliOptions): Promise<void> {
   }
 }
 
+async function runQualifyS3(options: CliOptions): Promise<void> {
+  const certifyJvm = Boolean(options['certify-jvm']);
+  const hasTarget = Boolean(options.target || options.binary);
+  if (!certifyJvm && !hasTarget) {
+    throw new SetupError('qualify-s3 requires --certify-jvm --source <celeborn-0.7.0-dir> and/or --target <rust-dir>');
+  }
+  const timeoutMs = parseTimeout(options.timeout);
+  const profile = parseProfile(options.profile, 'release');
+  const selected = selectScenarios('s3', { caseId: options.case, tag: options.tag });
+
+  let source: string | null = null;
+  let classpath: string | null = null;
+  if (certifyJvm) {
+    source = resolve(requireOption(options.source, 'source'));
+    verifyPinnedCelebornSource(source);
+    classpath = buildCelebornJvmClasspath(source, options['skip-build']);
+  }
+
+  const target = hasTarget ? resolve(requireOption(options.target, 'target')) : null;
+  const rustBinary = target ? await resolveCandidateBinary(target, options.binary, profile) : null;
+  const listeners = await allocateListenerSet(HDFS_LISTENER_NAMES);
+
+  let masters: MockMastersHandle | null = null;
+  let s3: S3Backend | null = null;
+  try {
+    masters = await startMockMasters(masterSpecsFromListeners(listeners, false));
+    s3 = await startGarageBackend({
+      preferredRuntime: options['container-runtime'],
+      image: options['garage-image'],
+      s3Endpoint: options['s3-endpoint'],
+      bucket: options['s3-bucket'],
+      region: options['s3-region'],
+      accessKey: options['s3-access-key'],
+      secretKey: options['s3-secret-key'],
+      timeoutMs: Math.max(timeoutMs, 60000),
+    });
+
+    if (source && classpath) {
+      console.log(`Certifying Garage S3 oracle (${selected.length} scenarios) against Celeborn 0.7.0 JVM Worker (${s3.endpoint})...`);
+      await runSuite(selected, {
+        subjectKind: 'jvm',
+        target: source,
+        binary: 'java',
+        source,
+        classpath,
+        listeners,
+        masters,
+        s3,
+        timeoutMs,
+        workerLauncher: createJvmWorkerLauncher(classpath),
+      });
+    }
+
+    if (target && rustBinary) {
+      console.log(`Qualifying Rust Worker (${rustBinary}) against Garage S3 (${s3.endpoint})...`);
+      await runSuite(selected, {
+        subjectKind: 'rust',
+        target,
+        binary: rustBinary,
+        listeners,
+        masters,
+        s3,
+        timeoutMs,
+        workerLauncher: createDirectBinaryLauncher(rustBinary),
+      });
+    }
+  } finally {
+    if (s3) await s3.close();
+    if (masters) await masters.close();
+  }
+}
+
 async function main(): Promise<void> {
   const raw = process.argv.slice(2);
   const command = raw[0];
@@ -289,13 +377,21 @@ async function main(): Promise<void> {
     return;
   }
   if (command === 'list') {
-    console.log((values.hdfs ? HDFS_SCENARIO_IDS : values.live ? LIVE_SCENARIO_IDS : CORE_SCENARIO_IDS).join('\n'));
+    const ids = values.hdfs
+      ? HDFS_SCENARIO_IDS
+      : values.live
+        ? LIVE_SCENARIO_IDS
+        : values.s3
+          ? S3_SCENARIO_IDS
+          : CORE_SCENARIO_IDS;
+    console.log(ids.join('\n'));
     return;
   }
   if (command === 'verify') return runVerify(values);
   if (command === 'certify-jvm') return runCertifyJvm(values);
   if (command === 'qualify-live') return runQualifyLive(values);
   if (command === 'qualify-hdfs') return runQualifyHdfs(values);
+  if (command === 'qualify-s3') return runQualifyS3(values);
   throw new SetupError(`Unknown oracle command: ${command}\n${usage()}`);
 }
 

@@ -57,6 +57,23 @@ export const OBSERVABILITY_SCENARIOS: readonly Scenario[] = [
         `GET /api/v1/shuffles/partitions missing active partition 0-0 for ${shuffleKey}`,
       );
 
+      const activeProm = await httpRequest(worker.ports.http, { path: '/metrics/prometheus' }, ctx.timeoutMs);
+      assert(activeProm.status === 200, `GET /metrics/prometheus (active) failed: ${activeProm.status}`);
+      const activeMetrics = new Map<string, number>();
+      for (const sample of parsePrometheusMetrics(activeProm.body)) {
+        if (typeof sample.value === 'number') {
+          activeMetrics.set(sample.name, (activeMetrics.get(sample.name) ?? 0) + sample.value);
+        }
+      }
+      for (const gauge of [
+        'metrics_RegisteredShuffleCount_Value',
+        'metrics_ActiveShuffleFileCount_Value',
+        'metrics_ActiveShuffleSize_Value',
+      ]) {
+        const val = activeMetrics.get(gauge);
+        assert(val !== undefined && val >= 1, `Prometheus gauge ${gauge} expected >= 1 while active, got ${val}`);
+      }
+
       assertStatus((await commitFiles(worker.ports.rpc, { applicationId: appId, shuffleId, primaryIds: ['0-0'], mapAttempts: [0], epoch: 1 })).status, STATUS_CODE.SUCCESS, 'CommitFiles(REST)');
       {
         using fc = await openSession(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });

@@ -4,31 +4,28 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SetupError } from '../client/session.ts';
 import { delay } from './assert.ts';
+import {
+  type ContainerRuntimeSpec,
+  type RunRuntimeOptions,
+  type SpawnRunner,
+  detectContainerRuntime,
+  runRuntime,
+  runRuntimeBuffer,
+} from './container-runtime.ts';
 import { allocateFreePort } from './listeners.ts';
+
+export {
+  type ContainerRuntimeSpec,
+  type SpawnRunner,
+  type SpawnRunnerResult,
+  detectContainerRuntime,
+  discoverColimaRuntime,
+  runtimeSpecForId,
+} from './container-runtime.ts';
 
 export const DEFAULT_HDFS_IMAGE = 'apache/hadoop:3.3.6';
 export const ARM64_HDFS_IMAGE = 'raa-celeborn-hdfs:3.3.6-arm64';
 const ORACLE_DIR = join(dirname(fileURLToPath(import.meta.url)), '..');
-
-export interface ContainerRuntimeSpec {
-  readonly id: string;
-  readonly command: string;
-  readonly prefixArgs: readonly string[];
-  readonly probeArgs: readonly string[];
-}
-
-export interface SpawnRunnerResult {
-  readonly error?: Error | undefined;
-  readonly status: number | null;
-  readonly stdout: string;
-  readonly stderr: string;
-}
-
-export type SpawnRunner = (
-  command: string,
-  args: readonly string[],
-  options: { encoding: 'utf8'; timeout: number },
-) => SpawnRunnerResult;
 
 export interface HdfsPorts {
   nnPort: number;
@@ -75,116 +72,6 @@ export interface StartHdfsBackendOptions {
   hdfsUri?: string;
   webHdfsUri?: string;
   timeoutMs?: number;
-}
-
-interface ColimaProfile {
-  name?: string;
-  status?: string;
-  runtime?: string;
-}
-
-interface RunRuntimeOptions {
-  timeout?: number;
-  maxBuffer?: number;
-}
-
-const RUNTIME_CANDIDATES: readonly ContainerRuntimeSpec[] = [
-  { id: 'docker', command: 'docker', prefixArgs: [], probeArgs: ['info'] },
-  { id: 'podman', command: 'podman', prefixArgs: [], probeArgs: ['info'] },
-  { id: 'nerdctl', command: 'nerdctl', prefixArgs: [], probeArgs: ['info'] },
-  { id: 'colima', command: 'colima', prefixArgs: ['nerdctl', '--'], probeArgs: ['info'] },
-];
-
-export function runtimeSpecForId(id: string): ContainerRuntimeSpec {
-  const spec = RUNTIME_CANDIDATES.find(candidate => candidate.id === id);
-  if (!spec) {
-    throw new SetupError(
-      `Unsupported container runtime: ${id}. Expected one of: ${RUNTIME_CANDIDATES.map(c => c.id).join(', ')}`,
-    );
-  }
-  return spec;
-}
-
-function parseColimaProfile(line: string): ColimaProfile | null {
-  try {
-    const parsed: unknown = JSON.parse(line);
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null;
-    return {
-      name: 'name' in parsed && typeof parsed.name === 'string' ? parsed.name : undefined,
-      status: 'status' in parsed && typeof parsed.status === 'string' ? parsed.status : undefined,
-      runtime: 'runtime' in parsed && typeof parsed.runtime === 'string' ? parsed.runtime : undefined,
-    };
-  } catch {
-    return null;
-  }
-}
-
-export function discoverColimaRuntime(runner: SpawnRunner = spawnSync): ContainerRuntimeSpec {
-  const explicitProfile = process.env.COLIMA_PROFILE;
-  if (explicitProfile) {
-    return {
-      id: 'colima',
-      command: 'colima',
-      prefixArgs: ['--profile', explicitProfile, 'nerdctl', '--'],
-      probeArgs: ['info'],
-    };
-  }
-  const listed = runner('colima', ['list', '--json'], { encoding: 'utf8', timeout: 10000 });
-  if (!listed.error && listed.status === 0 && listed.stdout) {
-    const profiles = listed.stdout
-      .split(/\r?\n/)
-      .map(line => line.trim())
-      .filter(Boolean)
-      .map(parseColimaProfile)
-      .filter((profile): profile is ColimaProfile => profile !== null);
-    const runningContainerd = profiles.find(p => p.status === 'Running' && p.runtime === 'containerd');
-    if (runningContainerd?.name) {
-      return {
-        id: 'colima',
-        command: 'colima',
-        prefixArgs: ['--profile', runningContainerd.name, 'nerdctl', '--'],
-        probeArgs: ['info'],
-      };
-    }
-    const runningDocker = profiles.find(p => p.status === 'Running' && p.runtime === 'docker');
-    if (runningDocker?.name) {
-      return {
-        id: 'colima',
-        command: 'colima',
-        prefixArgs: ['--profile', runningDocker.name, 'ssh', '--', 'docker'],
-        probeArgs: ['info'],
-      };
-    }
-  }
-  return runtimeSpecForId('colima');
-}
-
-export function detectContainerRuntime(
-  preferred: string | undefined,
-  runner: SpawnRunner = spawnSync,
-): ContainerRuntimeSpec {
-  const rawCandidates = preferred ? [runtimeSpecForId(preferred)] : RUNTIME_CANDIDATES;
-  const candidates = rawCandidates.map(candidate =>
-    candidate.id === 'colima' ? discoverColimaRuntime(runner) : candidate,
-  );
-  const diagnostics: string[] = [];
-  for (const candidate of candidates) {
-    const res = runner(candidate.command, [...candidate.prefixArgs, ...candidate.probeArgs], {
-      encoding: 'utf8',
-      timeout: 15000,
-    });
-    if (!res.error && res.status === 0) return candidate;
-    const detail = res.error ? res.error.message : (res.stderr || res.stdout || `exit ${res.status}`).trim();
-    diagnostics.push(`${candidate.id}: ${detail}`);
-  }
-  throw new SetupError(
-    [
-      'No working OCI container runtime found for HDFS qualification.',
-      'Start a runtime without Docker Desktop (e.g. `colima start --runtime containerd` or `podman machine start`),',
-      'or pass `--hdfs-uri hdfs://127.0.0.1:<port>` to target an existing HDFS NameNode.',
-      `Checked: ${diagnostics.join(' | ')}`,
-    ].join('\n'),
-  );
 }
 
 export function buildHdfsBootstrapScript({ nnPort, nnHttpPort, dnPort, dnIpcPort, dnHttpPort }: HdfsPorts): string {
@@ -281,22 +168,6 @@ export function normalizeHdfsPath(pathOrUri: string | null | undefined): string 
   const text = String(pathOrUri ?? '').trim();
   if (text.startsWith('hdfs://')) return new URL(text).pathname || '/';
   return text.startsWith('/') ? text : `/${text}`;
-}
-
-function runRuntime(runtime: ContainerRuntimeSpec, args: readonly string[], options: RunRuntimeOptions = {}) {
-  return spawnSync(runtime.command, [...runtime.prefixArgs, ...args], {
-    timeout: options.timeout ?? 60000,
-    encoding: 'utf8',
-    maxBuffer: options.maxBuffer ?? 64 * 1024 * 1024,
-  });
-}
-
-function runRuntimeBuffer(runtime: ContainerRuntimeSpec, args: readonly string[], options: RunRuntimeOptions = {}) {
-  return spawnSync(runtime.command, [...runtime.prefixArgs, ...args], {
-    timeout: options.timeout ?? 60000,
-    encoding: 'buffer',
-    maxBuffer: options.maxBuffer ?? 64 * 1024 * 1024,
-  });
 }
 
 async function createWebHdfsBackend({ hdfsUri, webHdfsUri }: { hdfsUri: string; webHdfsUri: string }): Promise<HdfsBackend> {
@@ -516,7 +387,8 @@ export async function startHdfsBackend({
         return res.status === 0;
       },
       async listPaths(pathOrUri: string): Promise<string[]> {
-        const res = execInContainer(['hdfs', '--config', '/tmp/hdfs-conf', 'dfs', '-ls', '-R', normalizeHdfsPath(pathOrUri)], { timeout: 15000 });
+        const p = normalizeHdfsPath(pathOrUri);
+        const res = execInContainer(['hdfs', '--config', '/tmp/hdfs-conf', 'dfs', '-ls', '-R', p], { timeout: 15000 });
         if (res.status !== 0) return [];
         return res.stdout
           .split(/\r?\n/)
