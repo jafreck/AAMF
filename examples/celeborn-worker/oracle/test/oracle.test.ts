@@ -25,7 +25,7 @@ import {
   parseGarageKeyOutput,
   parseGarageNodeId,
 } from '../harness/s3-container.ts';
-import { CORE_SCENARIO_IDS, HDFS_SCENARIO_IDS, LIVE_SCENARIO_IDS, S3_SCENARIO_IDS } from '../scenarios/index.ts';
+import { CORE_SCENARIO_IDS, HARDENING_SCENARIO_IDS, HDFS_SCENARIO_IDS, LIVE_SCENARIO_IDS, S3_SCENARIO_IDS } from '../scenarios/index.ts';
 import {
   decodeCelebornLz4Block,
   decodeCelebornZstdBlock,
@@ -91,11 +91,16 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     expect(spec.target.oracle?.loopbackListeners).toBeUndefined();
   });
 
-  it('lists all 32 core scenarios via CLI', () => {
-    const res = runOracle(['list']);
-    expect(res.status, `${res.stdout}\n${res.stderr}`).toBe(0);
-    expect(res.stdout.trim().split('\n')).toEqual(CORE_SCENARIO_IDS);
-    expect(CORE_SCENARIO_IDS).toHaveLength(32);
+  it('lists JVM-certified parity and Rust hardening scenarios distinctly via CLI', () => {
+    const all = runOracle(['list']);
+    expect(all.status, `${all.stdout}\n${all.stderr}`).toBe(0);
+    expect(all.stdout.trim().split('\n')).toEqual([...CORE_SCENARIO_IDS, ...HARDENING_SCENARIO_IDS]);
+    expect(CORE_SCENARIO_IDS).toHaveLength(31);
+    expect(HARDENING_SCENARIO_IDS).toHaveLength(6);
+
+    const hardening = runOracle(['list', '--hardening']);
+    expect(hardening.status, `${hardening.stdout}\n${hardening.stderr}`).toBe(0);
+    expect(hardening.stdout.trim().split('\n')).toEqual(HARDENING_SCENARIO_IDS);
   });
 
   it('round-trips bundled RoaringBitmap, LZ4Block, ZSTDBlock, and Prometheus codecs', () => {
