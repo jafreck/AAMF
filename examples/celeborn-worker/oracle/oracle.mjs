@@ -10,6 +10,8 @@ import { MismatchError, SetupError, commitFiles, openConnection, openStream, pus
 import { startMockMasters } from './mock-master.mjs';
 import { startMockS3 } from './mock-s3.mjs';
 import { STATUS_CODE, STREAM_TYPE, buildBatch, deterministicPayload, parseBatches } from './protocol.mjs';
+import { startHdfsBackend } from './hdfs-container.mjs';
+import { HDFS_SCENARIOS, HDFS_SCENARIO_IDS } from './hdfs-scenarios.mjs';
 import { SCENARIOS, SCENARIO_IDS } from './scenarios.mjs';
 
 const PINNED_COMMIT = '90d79ff96ed26d3ce9ccac0b0d4f653601d73c23';
@@ -22,16 +24,23 @@ const FLAGS = {
   case: { type: 'string' },
   timeout: { type: 'string', default: '30000' },
   'skip-build': { type: 'boolean', default: false },
+  'certify-jvm': { type: 'boolean', default: false },
+  'hdfs-uri': { type: 'string' },
+  'webhdfs-uri': { type: 'string' },
+  'hdfs-image': { type: 'string' },
+  'container-runtime': { type: 'string' },
+  hdfs: { type: 'boolean', default: false },
   help: { type: 'boolean', default: false },
 };
 
 function usage() {
   return [
-    'oracle.mjs <verify|certify-jvm|qualify-live|list> [options]',
+    'oracle.mjs <verify|certify-jvm|qualify-live|qualify-hdfs|list> [options]',
     '  verify --target <dir> [--case <id>] [--binary <path>] [--profile <debug|release>] [--timeout <ms>]',
     '  certify-jvm --source <celeborn-0.7.0-dir> [--case <id>] [--skip-build] [--timeout <ms>]',
     '  qualify-live --source <celeborn-0.7.0-dir> --target <rust-dir> [--binary <path>] [--timeout <ms>]',
-    '  list',
+    '  qualify-hdfs [--certify-jvm --source <celeborn-0.7.0-dir>] [--target <rust-dir>] [--binary <path>] [--profile <debug|release>] [--case <id>] [--container-runtime <docker|podman|nerdctl|colima>] [--hdfs-image <image>] [--hdfs-uri <uri>] [--webhdfs-uri <uri>] [--skip-build] [--timeout <ms>]',
+    '  list [--hdfs]',
   ].join('\n');
 }
 
@@ -577,6 +586,122 @@ async function runQualifyLive(options) {
   }
 }
 
+function selectHdfsScenarios(caseId) {
+  if (!caseId) return HDFS_SCENARIOS;
+  const found = HDFS_SCENARIOS.find(item => item.id === caseId);
+  if (!found) throw new SetupError(`Unknown HDFS oracle case: ${caseId}. Valid cases: ${HDFS_SCENARIO_IDS.join(', ')}`);
+  return [found];
+}
+
+function stripInheritedListenerEnv(env) {
+  const cleaned = { ...env };
+  delete cleaned.LISTEN_FDS;
+  delete cleaned.LISTEN_FDNAMES;
+  delete cleaned.LISTEN_PID;
+  delete cleaned.CADRE_LOOPBACK_PORTS;
+  return cleaned;
+}
+
+async function runQualifyHdfs(options) {
+  const certifyJvm = Boolean(options['certify-jvm']);
+  const hasTarget = Boolean(options.target || options.binary);
+  if (!certifyJvm && !hasTarget) {
+    throw new SetupError('qualify-hdfs requires --certify-jvm --source <celeborn-0.7.0-dir> and/or --target <rust-dir>');
+  }
+  const timeoutMs = Number(options.timeout);
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new SetupError(`Invalid --timeout: ${options.timeout}`);
+  const profile = options.profile ?? 'release';
+  if (profile !== 'debug' && profile !== 'release') {
+    throw new SetupError(`Invalid --profile: ${profile} (expected debug or release)`);
+  }
+  const selected = selectHdfsScenarios(options.case);
+
+  let source = null;
+  let classpath = null;
+  if (certifyJvm) {
+    source = resolve(requireOption(options.source, 'source'));
+    verifyPinnedCelebornSource(source);
+    classpath = buildCelebornJvmClasspath(source, options['skip-build']);
+  }
+
+  let target = null;
+  let rustBinary = null;
+  if (hasTarget) {
+    target = resolve(requireOption(options.target, 'target'));
+    rustBinary = await resolveCandidateBinary(target, options.binary, profile);
+  }
+
+  const listenerNames = [
+    'master-rpc',
+    'master-internal-rpc',
+    'worker-rpc',
+    'worker-push',
+    'worker-fetch',
+    'worker-replicate',
+    'worker-http',
+  ];
+  const ports = {};
+  for (const name of listenerNames) ports[name] = await allocateFreePort();
+  const listeners = { count: listenerNames.length, names: listenerNames, ports };
+
+  let masters = null;
+  let hdfs = null;
+  try {
+    masters = await startMockMasters([
+      { name: 'master-rpc', masterId: 'master', port: ports['master-rpc'] },
+      { name: 'master-internal-rpc', masterId: 'master', port: ports['master-internal-rpc'] },
+    ]);
+    hdfs = await startHdfsBackend({
+      preferredRuntime: options['container-runtime'],
+      image: options['hdfs-image'],
+      hdfsUri: options['hdfs-uri'],
+      webHdfsUri: options['webhdfs-uri'],
+      timeoutMs: Math.max(timeoutMs, 90000),
+    });
+
+    if (certifyJvm) {
+      console.log(`Certifying HDFS oracle (${selected.length} scenarios) against Celeborn 0.7.0 JVM Worker (${hdfs.baseDir})...`);
+      const jvmLauncher = (workerArgs, env) => ({
+        command: 'java',
+        args: [...JVM_FLAGS, '-cp', classpath, 'org.apache.celeborn.service.deploy.worker.Worker', ...workerArgs],
+        env: { ...stripInheritedListenerEnv(env), CELEBORN_LOCAL_HOSTNAME: '127.0.0.1', HADOOP_USER_NAME: 'celeborn' },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      await runSuite(selected, {
+        target: source,
+        binary: 'java',
+        listeners,
+        masters,
+        hdfs,
+        timeoutMs,
+        workerLauncher: jvmLauncher,
+      });
+    }
+
+    if (hasTarget) {
+      console.log(`Qualifying Rust Worker (${rustBinary}) against HDFS (${hdfs.baseDir})...`);
+      const rustLauncher = (workerArgs, env) => ({
+        command: rustBinary,
+        args: workerArgs,
+        env: { ...stripInheritedListenerEnv(env), HADOOP_USER_NAME: 'celeborn' },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      await runSuite(selected, {
+        target,
+        binary: rustBinary,
+        listeners,
+        masters,
+        hdfs,
+        timeoutMs,
+        workerLauncher: rustLauncher,
+      });
+    }
+  } finally {
+    if (hdfs) await hdfs.close();
+    if (masters) await masters.close();
+  }
+}
+
 async function main() {
   const raw = process.argv.slice(2);
   const command = raw[0];
@@ -590,7 +715,7 @@ async function main() {
     return;
   }
   if (command === 'list') {
-    console.log(SCENARIO_IDS.join('\n'));
+    console.log((values.hdfs ? HDFS_SCENARIO_IDS : SCENARIO_IDS).join('\n'));
     return;
   }
   if (command === 'verify') {
@@ -603,6 +728,10 @@ async function main() {
   }
   if (command === 'qualify-live') {
     await runQualifyLive(values);
+    return;
+  }
+  if (command === 'qualify-hdfs') {
+    await runQualifyHdfs(values);
     return;
   }
   throw new SetupError(`Unknown oracle command: ${command}\n${usage()}`);

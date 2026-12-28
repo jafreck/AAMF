@@ -51,6 +51,7 @@
     "test:coverage": "vitest run --coverage",
     "test:platform": "vitest run tests/unit/verification/sandbox.test.ts tests/system/workspace/git-undo.test.ts tests/system/verification/checker.test.ts tests/system/observability/server.test.ts tests/system/cli.test.ts",
     "test:celeborn": "vitest run --config vitest.celeborn.config.ts",
+    "qualify:celeborn:hdfs": "node examples/celeborn-worker/oracle/oracle.mjs qualify-hdfs",
     "predev": "npm run sql && npm run client",
     "dev": "node src/index.ts",
     "previsualize:demo": "npm run sql && npm run client",
