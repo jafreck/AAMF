@@ -1,5 +1,5 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { readdir, readFile, realpath } from 'node:fs/promises';
+import { readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { Socket } from 'node:net';
 import { isAbsolute, join, posix, resolve } from 'node:path';
@@ -30,8 +30,10 @@ const jsonRpcRequestSchema = z.object({
 });
 
 const verifyWorkspaceArgsSchema = z.strictObject({
+  includeTest: z.boolean().optional(),
   includeOracle: z.boolean().optional(),
   includeLint: z.boolean().optional(),
+  oracleFilter: z.string().regex(/^[A-Za-z0-9_.:/-]{1,128}$/).optional(),
 });
 
 const listOracleLogsArgsSchema = z.strictObject({
@@ -53,8 +55,13 @@ const TOOL_DEFINITIONS = [
     inputSchema: {
       type: 'object',
       properties: {
+        includeTest: { type: 'boolean', description: 'Run target unit tests (default: true)' },
         includeOracle: { type: 'boolean', description: 'Run the verification oracle when configured (default: true)' },
         includeLint: { type: 'boolean', description: 'Run lint checks when configured (default: true)' },
+        oracleFilter: {
+          type: 'string',
+          description: 'Optional oracle suite or case filter passed via RAA_ORACLE_FILTER for targeted iteration',
+        },
       },
       additionalProperties: false,
     },
@@ -107,8 +114,8 @@ async function listFilesRecursive(
       if (dirent.isDirectory()) {
         await walk(nextRel);
       } else if (dirent.isFile()) {
-        const content = await readFile(join(rootDir, nextRel));
-        entries.push({ path: nextRel, bytes: content.byteLength });
+        const info = await stat(join(rootDir, nextRel));
+        entries.push({ path: nextRel, bytes: info.size });
       }
     }
   }
@@ -195,10 +202,12 @@ export function createVerifyMcpHandler(
   for (const dir of options.oracleLogDirs ?? []) rememberLogDir(dir);
 
   let verifyChain: Promise<void> = Promise.resolve();
-  const runSerializedVerify = async (
-    includeOracle: boolean,
-    includeLint: boolean,
-  ): Promise<CheckResult[]> => {
+  const runSerializedVerify = async (verifyOptions: {
+    readonly includeTest: boolean;
+    readonly includeOracle: boolean;
+    readonly includeLint: boolean;
+    readonly oracleFilter?: string;
+  }): Promise<CheckResult[]> => {
     let release!: () => void;
     const prev = verifyChain;
     verifyChain = new Promise<void>(resolveLock => {
@@ -211,8 +220,10 @@ export function createVerifyMcpHandler(
         sourceRoot: options.sourceRoot,
         signal: options.signal,
         scope: 'workspace',
-        includeOracle,
-        includeLint,
+        includeTest: verifyOptions.includeTest,
+        includeOracle: verifyOptions.includeOracle,
+        includeLint: verifyOptions.includeLint,
+        oracleFilter: verifyOptions.oracleFilter,
       });
       for (const check of checks) rememberLogDir(check.logDir);
       return checks;
@@ -273,10 +284,12 @@ export function createVerifyMcpHandler(
           };
         }
         try {
-          const checks = await runSerializedVerify(
-            args.data.includeOracle ?? options.includeOracle ?? true,
-            args.data.includeLint ?? true,
-          );
+          const checks = await runSerializedVerify({
+            includeTest: args.data.includeTest ?? true,
+            includeOracle: args.data.includeOracle ?? options.includeOracle ?? true,
+            includeLint: args.data.includeLint ?? true,
+            oracleFilter: args.data.oracleFilter,
+          });
           const passed = checks.every(item => item.passed || item.severity !== 'hard');
           return {
             jsonrpc: '2.0',

@@ -17,6 +17,7 @@ describe('host-side verify MCP HTTP server', () => {
       await writeFile(join(logDir, 'scenario.log'), 'line-a\nFAIL_TOKEN\nline-c\n', 'utf8');
 
       let verifyCalls = 0;
+      let seenFilter: string | undefined;
       const server = await startVerifyMcpServer({
         cwd: workDir,
         sourceRoot: join(root, 'source'),
@@ -24,6 +25,7 @@ describe('host-side verify MCP HTTP server', () => {
         signal: new AbortController().signal,
         check: async req => {
           verifyCalls += 1;
+          seenFilter = req.oracleFilter;
           expect(req.cwd).toBe(workDir);
           return [{ name: 'oracle', passed: true, severity: 'hard', exitCode: 0, durationMs: 8, output: 'ALL PASS' }];
         },
@@ -64,7 +66,7 @@ describe('host-side verify MCP HTTP server', () => {
           '(async () => {',
           '  const init = await rpc(1, "initialize", { protocolVersion: "2025-03-26" });',
           '  const read = await rpc(2, "tools/call", { name: "read_oracle_log", arguments: { file: "scenario.log", contains: "FAIL_TOKEN" } });',
-          '  const verify = await rpc(3, "tools/call", { name: "verify_workspace", arguments: {} });',
+          '  const verify = await rpc(3, "tools/call", { name: "verify_workspace", arguments: { oracleFilter: "case-1" } });',
           '  console.log(JSON.stringify({ escaped, server: init.result.serverInfo.name, read: JSON.parse(read.result.content[0].text), verify: JSON.parse(verify.result.content[0].text) }));',
           '})().catch(err => { console.error(err); process.exit(1); });',
         ].join('\n');
@@ -90,6 +92,7 @@ describe('host-side verify MCP HTTP server', () => {
           expect(parsed.read.content).toBe('FAIL_TOKEN');
           expect(parsed.verify.passed).toBe(true);
           expect(verifyCalls).toBe(1);
+          expect(seenFilter).toBe('case-1');
           await expect(readFile(outsideFile, 'utf8')).rejects.toThrow();
         }
       } finally {

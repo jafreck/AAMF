@@ -143,13 +143,23 @@ describe('verify MCP JSON-RPC handler', () => {
       await mkdir(freshLogDir, { recursive: true });
       await writeFile(join(freshLogDir, 'report.json'), '{"failed":1}\n', 'utf8');
 
-      const seenRequests: Array<{ includeOracle?: boolean; includeLint?: boolean }> = [];
+      const seenRequests: Array<{
+        includeTest?: boolean;
+        includeOracle?: boolean;
+        includeLint?: boolean;
+        oracleFilter?: string;
+      }> = [];
       const handler = createVerifyMcpHandler({
         cwd: join(root, 'target'),
         sourceRoot: join(root, 'source'),
         signal: new AbortController().signal,
         check: async req => {
-          seenRequests.push({ includeOracle: req.includeOracle, includeLint: req.includeLint });
+          seenRequests.push({
+            includeTest: req.includeTest,
+            includeOracle: req.includeOracle,
+            includeLint: req.includeLint,
+            oracleFilter: req.oracleFilter,
+          });
           const checks: CheckResult[] = [
             { name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' },
             {
@@ -170,15 +180,34 @@ describe('verify MCP JSON-RPC handler', () => {
         jsonrpc: '2.0',
         id: 1,
         method: 'tools/call',
-        params: { name: 'verify_workspace', arguments: { includeLint: false } },
+        params: {
+          name: 'verify_workspace',
+          arguments: { includeTest: false, includeLint: false, oracleFilter: 'hdfs-reduce-push-commit-read' },
+        },
       }));
       expect(verifyRes.isError).toBe(false);
       expect(verifyRes.payload.passed).toBe(false);
-      expect(seenRequests).toEqual([{ includeOracle: true, includeLint: false }]);
+      expect(seenRequests).toEqual([{
+        includeTest: false,
+        includeOracle: true,
+        includeLint: false,
+        oracleFilter: 'hdfs-reduce-push-commit-read',
+      }]);
+
+      const badFilter = parseToolPayload(await handler({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'verify_workspace',
+          arguments: { oracleFilter: 'bad; rm -rf /' },
+        },
+      }));
+      expect(badFilter.isError).toBe(true);
 
       const readRes = parseToolPayload(await handler({
         jsonrpc: '2.0',
-        id: 2,
+        id: 3,
         method: 'tools/call',
         params: { name: 'read_oracle_log', arguments: { file: 'report.json' } },
       }));
