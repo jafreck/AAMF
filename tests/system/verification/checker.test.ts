@@ -535,7 +535,7 @@ describe('sandboxed invariant checks', () => {
       const targetDir = join(root, 'target');
       const assetsDir = join(root, 'assets');
       const hostMarker = join(root, 'service-closed.txt');
-      const outsidePath = join(root, 'oracle-escape.txt');
+      const outsidePath = join(assetsDir, 'oracle-escape.txt');
       await mkdir(join(targetDir, 'src'), { recursive: true });
       await mkdir(sourceDir, { recursive: true });
       await mkdir(assetsDir, { recursive: true });
