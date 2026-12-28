@@ -1,5 +1,5 @@
 import { type ChildProcess, type StdioOptions, spawn, spawnSync } from 'node:child_process';
-import { constants, readFileSync } from 'node:fs';
+import { constants, existsSync, readFileSync } from 'node:fs';
 import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -154,7 +154,16 @@ export function verifyPinnedCelebornSource(source: string): void {
 }
 
 export function buildCelebornJvmClasspath(source: string, skipBuild: boolean | undefined): string {
-  if (!skipBuild) {
+  const requiredOutputs = [
+    join(source, 'worker/target/classes'),
+    join(source, 'master/target/classes'),
+    join(source, 'client/target/classes'),
+    join(source, 'common/target/classes'),
+    join(source, 'worker/target/scala-2.12/jars'),
+    join(source, 'client/target/jars'),
+  ];
+  const alreadyBuilt = requiredOutputs.every(path => existsSync(path));
+  if (!skipBuild && !alreadyBuilt) {
     const build = spawnSync(
       'mvn',
       [

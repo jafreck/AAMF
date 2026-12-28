@@ -75,15 +75,16 @@ jobs:
           fi
           node examples/celeborn-worker/oracle/oracle.ts certify-jvm \
             --source "${RUNNER_TEMP}/celeborn-0.7.0" \
+            --suite core \
             --skip-build \
             --timeout 60000 \
             "${CASE_ARGS[@]}"
       - name: Certify live Master/Worker & ShuffleClient scenarios against Celeborn 0.7.0 JVM
         shell: bash
         run: |
-          node examples/celeborn-worker/oracle/oracle.ts qualify-live \
-            --certify-jvm \
+          node examples/celeborn-worker/oracle/oracle.ts certify-jvm \
             --source "${RUNNER_TEMP}/celeborn-0.7.0" \
+            --suite live \
             --skip-build \
             --timeout 60000
 
@@ -136,23 +137,23 @@ jobs:
           if [[ -n "${{ inputs.case }}" ]]; then
             CASE_ARGS=(--case "${{ inputs.case }}")
           fi
-          node examples/celeborn-worker/oracle/oracle.ts qualify-hdfs \
-            --certify-jvm \
+          node examples/celeborn-worker/oracle/oracle.ts certify-jvm \
             --source "${RUNNER_TEMP}/celeborn-0.7.0" \
+            --suite hdfs \
             --skip-build \
             --container-runtime docker \
             --timeout 60000 \
             "${CASE_ARGS[@]}"
-      - name: Certify Garage S3 oracle scenarios against Celeborn 0.7.0 JVM Worker
+      - name: Certify Garage S3 oracle scenarios against Celeborn 0.7.0 JVM
         shell: bash
         run: |
           CASE_ARGS=()
           if [[ -n "${{ inputs.case }}" ]]; then
             CASE_ARGS=(--case "${{ inputs.case }}")
           fi
-          node examples/celeborn-worker/oracle/oracle.ts qualify-s3 \
-            --certify-jvm \
+          node examples/celeborn-worker/oracle/oracle.ts certify-jvm \
             --source "${RUNNER_TEMP}/celeborn-0.7.0" \
+            --suite s3 \
             --skip-build \
             --container-runtime docker \
             --timeout 60000 \
