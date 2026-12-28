@@ -79,6 +79,8 @@ export async function dispatchAttempt(
     readonly cwd: string;
     readonly assignment: AgentAssignment;
     readonly priority?: number;
+    readonly readableRoots?: readonly string[];
+    readonly oracleLogDir?: string;
     readonly validate?: (output: AgentResult) => Promise<void> | void;
     readonly signal: AbortSignal;
   },
@@ -119,6 +121,8 @@ export async function dispatchAttempt(
           sourceRoot: s.source?.root ?? s.spec.source.path,
           signal,
           retrieval: s.source ? sourceRetrieval(s.source) : undefined,
+          readableRoots: params.readableRoots,
+          oracleLogDir: params.oracleLogDir,
           validateResponse: params.validate,
         },
         accounting,

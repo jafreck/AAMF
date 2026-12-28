@@ -245,6 +245,10 @@ async function listFiles(root: string, adapter?: LanguageAdapter): Promise<strin
   return result.sort();
 }
 
+export interface SandboxJobResult extends SandboxExecResult {
+  readonly logDir?: string;
+}
+
 export interface SandboxJob {
   readonly cwd: string;
   readonly files: readonly string[];
@@ -256,7 +260,7 @@ export interface SandboxJob {
       readonly oracle?: boolean;
       readonly readableRoots?: readonly string[];
     },
-  ): Promise<SandboxExecResult>;
+  ): Promise<SandboxJobResult>;
 }
 
 function resolveSandboxNetwork(
@@ -478,14 +482,21 @@ export async function runInSandbox<T>(
             ...vars,
           },
         });
-        if (
-          oracleLogDir
-          && !result.timedOut
-          && !result.cancelled
-          && !result.signal
-          && result.exitCode === 0
-        ) {
-          await removeTree(oracleLogDir);
+        if (oracleLogDir) {
+          if (
+            !result.timedOut
+            && !result.cancelled
+            && !result.signal
+            && result.exitCode === 0
+          ) {
+            await removeTree(oracleLogDir);
+            return result;
+          }
+          await Promise.all([
+            writeFile(join(oracleLogDir, 'oracle.stdout.log'), result.stdout, 'utf8'),
+            writeFile(join(oracleLogDir, 'oracle.stderr.log'), result.stderr, 'utf8'),
+          ]);
+          return { ...result, logDir: oracleLogDir };
         }
         return result;
       },

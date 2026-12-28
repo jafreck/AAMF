@@ -115,6 +115,7 @@ async function runCommandCheck(
   const start = performance.now();
   const result = await job.exec(command, vars, { oracle });
   const durationMs = Math.round(performance.now() - start);
+  const logDir = result.logDir ? { logDir: result.logDir } : {};
   if (result.timedOut) {
     return {
       name,
@@ -123,10 +124,11 @@ async function runCommandCheck(
       exitCode: result.exitCode,
       durationMs,
       output: trimOutput(result.stdout, result.stderr, 'Timed out'),
+      ...logDir,
     };
   }
   if (result.cancelled) {
-    return { name, passed: false, severity, exitCode: result.exitCode, durationMs, output: 'Cancelled' };
+    return { name, passed: false, severity, exitCode: result.exitCode, durationMs, output: 'Cancelled', ...logDir };
   }
   if (result.signal) {
     return {
@@ -136,6 +138,7 @@ async function runCommandCheck(
       exitCode: result.exitCode,
       durationMs,
       output: trimOutput(result.stdout, result.stderr, `Signal ${result.signal}`),
+      ...logDir,
     };
   }
   const passed = result.exitCode === 0;
@@ -146,6 +149,7 @@ async function runCommandCheck(
     exitCode: result.exitCode,
     durationMs,
     output: trimOutput(result.stdout, result.stderr, passed ? undefined : `Exit ${result.exitCode}`),
+    ...(passed ? {} : logDir),
   };
 }
 

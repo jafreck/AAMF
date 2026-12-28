@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { SandboxUnavailableError } from '@cadre-dev/framework/sandbox';
+import { Sandbox, SandboxUnavailableError } from '@cadre-dev/framework/sandbox';
 import { describe, expect, it } from 'vitest';
 import { parseConfig } from '../../../src/config.ts';
 import { createChecker, createFormatter } from '../../../src/verification/index.ts';
@@ -436,7 +436,7 @@ describe('sandboxed invariant checks', () => {
           "fs.writeFileSync(path.join(logDir, 'worker.log'), `${release}\\n`, 'utf8');",
           "const src = fs.readFileSync(path.join(process.env.RAA_TARGET_PATH, 'src', 'index.js'), 'utf8');",
           "console.log(`LOG_DIR=${logDir}`);",
-          "if (src.includes('fail')) { console.error('oracle-failed'); process.exit(1); }",
+          "if (src.includes('fail')) { console.log('MID_MARKER_' + 'X'.repeat(40000) + '_TAIL'); console.error('oracle-failed'); process.exit(1); }",
         ].join('\n') + '\n',
         'utf8',
       );
@@ -474,17 +474,52 @@ describe('sandboxed invariant checks', () => {
         const passResults = await checker(req);
         const passOracle = passResults.find(r => r.name === 'oracle');
         expect(passOracle?.passed, passOracle?.output).toBe(true);
+        expect(passOracle?.logDir).toBeUndefined();
         expect(await readdir(join(stateDir, 'oracle-logs'))).toEqual([]);
 
         await writeFile(join(targetDir, 'src/index.js'), 'export const mode = "fail";\n', 'utf8');
         const failResults = await checker(req);
         const failOracle = failResults.find(r => r.name === 'oracle');
         expect(failOracle?.passed).toBe(false);
-        const logDirMatch = /LOG_DIR=(.+)/.exec(failOracle?.output ?? '');
-        expect(logDirMatch?.[1]).toBeTruthy();
-        const retainedLogDir = logDirMatch![1].trim();
-        expect(await readFile(join(retainedLogDir, 'worker.log'), 'utf8')).toBe('JAVA_VERSION="17.0.0"\n');
+        expect(failOracle?.output).toContain('... [truncated] ...');
+        const retainedLogDir = failOracle?.logDir;
+        expect(retainedLogDir).toBeTruthy();
+        expect(await readFile(join(retainedLogDir!, 'worker.log'), 'utf8')).toBe('JAVA_VERSION="17.0.0"\n');
+        const fullStdout = await readFile(join(retainedLogDir!, 'oracle.stdout.log'), 'utf8');
+        expect(fullStdout).toContain(`MID_MARKER_${'X'.repeat(40000)}_TAIL`);
+        expect(await readFile(join(retainedLogDir!, 'oracle.stderr.log'), 'utf8')).toContain('oracle-failed');
         expect(await readdir(join(stateDir, 'checks'))).toEqual([]);
+
+        const repairSandbox = new Sandbox({
+          mode: 'auto',
+          scratchBaseDir: join(stateDir, 'sandbox'),
+          protectedRoots: {
+            defaultDenyParentRoots: [stateDir],
+            deniedWriteRoots: [targetDir, sourceDir],
+          },
+        });
+        const repairRead = await repairSandbox.exec({
+          command: process.execPath,
+          args: ['-e', 'const fs = require("node:fs"); console.log(fs.readFileSync(process.env.RAA_ORACLE_LOG_DIR + "/worker.log", "utf8").trim());'],
+          cwd: root,
+          writableRoots: [],
+          readableRoots: [retainedLogDir!],
+          network: { mode: 'none' },
+          env: { RAA_ORACLE_LOG_DIR: retainedLogDir! },
+        });
+        expect(repairRead.exitCode, repairRead.stderr).toBe(0);
+        expect(repairRead.stdout.trim()).toBe('JAVA_VERSION="17.0.0"');
+
+        const repairWrite = await repairSandbox.exec({
+          command: process.execPath,
+          args: ['-e', 'require("node:fs").writeFileSync(process.env.RAA_ORACLE_LOG_DIR + "/tamper.txt", "no");'],
+          cwd: root,
+          writableRoots: [],
+          readableRoots: [retainedLogDir!],
+          network: { mode: 'none' },
+          env: { RAA_ORACLE_LOG_DIR: retainedLogDir! },
+        });
+        expect(repairWrite.exitCode).not.toBe(0);
       }
     } finally {
       if (previousJavaHome === undefined) delete process.env.JAVA_HOME;
