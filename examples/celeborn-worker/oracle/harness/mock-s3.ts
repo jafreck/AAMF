@@ -1,10 +1,16 @@
 import { createHash } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { SaxesParser } from '../generated/vendor.mjs';
-import { verifyAwsV4Request } from './aws-sigv4.ts';
+import {
+  verifyAwsV2Request,
+  verifyAwsV4Request,
+  verifyOssV1Request,
+  verifyOssV4Request,
+} from './aws-sigv4.ts';
+import { escapeXml, parseXmlRecords } from './xml.ts';
 
 export const DEFAULT_MOCK_S3_CREDENTIALS: Readonly<Record<string, string>> = Object.freeze({
   'oracle-access-key': 'oracle-secret-key',
+  'oracle-oss-key': 'oracle-oss-secret',
 });
 
 export interface MockS3Spec {
@@ -78,63 +84,8 @@ function headerString(value: string | string[] | undefined): string {
   return Array.isArray(value) ? value.join(',') : value;
 }
 
-function escapeXml(text: string): string {
-  return text
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&apos;');
-}
-
 function normalizeEtag(raw: string): string {
   return raw.trim().replace(/^"+|"+$/g, '');
-}
-
-function parseXmlRecords(xmlText: string, recordTag: string): Array<Record<string, string>> | null {
-  const parser = new SaxesParser({ xmlns: false });
-  const records: Array<Record<string, string>> = [];
-  const stack: string[] = [];
-  let currentRecord: Record<string, string> | null = null;
-  let currentField: string | null = null;
-  let currentText = '';
-  let failed = false;
-
-  parser.on('error', () => {
-    failed = true;
-  });
-  parser.on('opentag', tag => {
-    const name = tag.name.toLowerCase();
-    stack.push(name);
-    if (name === recordTag) {
-      currentRecord = {};
-    } else if (currentRecord && stack.length >= 2 && stack[stack.length - 2] === recordTag) {
-      currentField = name;
-      currentText = '';
-    }
-  });
-  parser.on('text', text => {
-    if (currentField !== null) currentText += text;
-  });
-  parser.on('closetag', tag => {
-    const name = tag.name.toLowerCase();
-    if (currentRecord && currentField === name) {
-      currentRecord[currentField] = currentText;
-      currentField = null;
-      currentText = '';
-    } else if (name === recordTag && currentRecord) {
-      records.push(currentRecord);
-      currentRecord = null;
-    }
-    stack.pop();
-  });
-
-  try {
-    parser.write(xmlText).close();
-  } catch {
-    return null;
-  }
-  return failed ? null : records;
 }
 
 function parseCompleteMultipartParts(xmlText: string): CompletePart[] | null {
@@ -251,29 +202,22 @@ export async function startMockS3(spec: MockS3Spec = {}): Promise<MockS3Handle> 
         return;
       }
       if (authHeader) {
-        if (authHeader.startsWith('AWS4-HMAC-SHA256')) {
-          const verified = verifyAwsV4Request({
-            method,
-            rawUrl,
-            headers: req.headers,
-            rawBody,
-            credentials,
-          });
-          if (!verified.ok) {
-            sendXml(
-              res,
-              403,
-              `<Error><Code>${escapeXml(verified.code)}</Code><Message>${escapeXml(verified.message)}</Message></Error>`,
-            );
-            return;
-          }
-        } else {
-          const isValidAwsV2 = /^AWS\s+[^:\s]+:[^:\s]+$/.test(authHeader);
-          const isValidOss = /^OSS4?(?:\s+|-HMAC-SHA256\s+)/i.test(authHeader);
-          if (!isValidAwsV2 && !isValidOss) {
-            sendXml(res, 403, '<Error><Code>InvalidSecurity</Code><Message>Malformed Authorization header</Message></Error>');
-            return;
-          }
+        const verified = authHeader.startsWith('AWS4-HMAC-SHA256')
+          ? verifyAwsV4Request({ method, rawUrl, headers: req.headers, rawBody, credentials })
+          : authHeader.startsWith('OSS4-HMAC-SHA256')
+            ? verifyOssV4Request({ method, rawUrl, headers: req.headers, rawBody, credentials })
+            : authHeader.startsWith('OSS ')
+              ? verifyOssV1Request({ method, rawUrl, headers: req.headers, credentials })
+              : authHeader.startsWith('AWS ')
+                ? verifyAwsV2Request({ method, rawUrl, headers: req.headers, credentials })
+                : { ok: false as const, code: 'InvalidSecurity', message: 'Malformed Authorization header' };
+        if (!verified.ok) {
+          sendXml(
+            res,
+            403,
+            `<Error><Code>${escapeXml(verified.code)}</Code><Message>${escapeXml(verified.message)}</Message></Error>`,
+          );
+          return;
         }
       }
       const isOss =
