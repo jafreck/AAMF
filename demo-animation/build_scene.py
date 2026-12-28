@@ -1751,12 +1751,11 @@ def build_scene(theme_name="dark", out_blend=None):
     key_emit_color(srep_lbl_mat, 782, PALETTE["done"], 1.3)
     key_visibility(srep_lbl, 718, 834)
 
-    # Red diagnostic pulse + mini Repair Agent Orb zipping along the subtask repair arc!
+    # Mini Repair Agent Orb zipping along the subtask repair arc!
     ws0 = sub_root.location + srep_p0
     ws1 = sub_root.location + srep_p1
     ws2 = sub_root.location + srep_p2
     ws3 = sub_root.location + srep_p3
-    animate_pulse_along_cubic("SubDiagPulse", ws0, ws1, ws2, ws3, 704, 714, 0.036, PALETTE["failed"], col_sub, strength=3.8)
 
     sub_rep_orb, _, _ = make_agent_orb("SubRepairOrb", PALETTE["repair"], scale_s=0.42, col_target=col_sub)
     for i in range(13):
@@ -2041,8 +2040,6 @@ def build_scene(theme_name="dark", out_blend=None):
     rep_p3 = Vector((tgt_x + 1.54,    -0.56, 0.06))
     rep_p1 = Vector((oracle_x - 1.99, -1.24, 0.08))
     rep_p2 = Vector((tgt_x + 2.25,    -1.24, 0.08))
-
-    animate_pulse_along_cubic("DiagFailPulse", rep_p0, rep_p1, rep_p2, rep_p3, 744 + S5, 756 + S5, 0.088, PALETTE["failed"], col_oracle, strength=4.2)
 
     rep_mat = make_emissive_mat("RepairLoopMat", PALETTE["repair"], strength=2.2, alpha=1.0)
     rep_arc = create_bezier_edge("RepairLoopArc", rep_p0, rep_p1, rep_p2, rep_p3, 0.028, col_oracle, rep_mat, res=32)
