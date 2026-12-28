@@ -289,4 +289,86 @@ export const SECURITY_SCENARIOS: readonly Scenario[] = [
       return 'SASL DIGEST-MD5 enforcement (pull + proactive WorkerInternalEndpoint ApplicationMeta, cross-app authZ on Reserve/Push/Commit/Fetch, unauth/wrong-secret rejection) verified';
     },
   },
+  {
+    id: 'security-tls-plus-sasl-combined',
+    suite: 'core',
+    tags: ['security', 'tls', 'sasl'],
+    async run(ctx) {
+      assert(ctx.masters, 'Mock masters required');
+      await using cluster = createClusterHarness(ctx);
+      const tls = await generateTlsFixtures(await cluster.ensureWorkDir());
+      const appId = 'oracle-tls-sasl-app';
+      const secret = 'oracle-tls-sasl-secret';
+      ctx.masters.setApplicationMeta(appId, secret);
+
+      const combinedProps = {
+        ...sslPropsFor(tls.serverKeyStore, tls.trustStore, 'TLSv1.3'),
+        'celeborn.auth.enabled': 'true',
+      };
+      const w1 = await cluster.startWorker({
+        id: 'worker1',
+        prefix: 'worker1',
+        masterListeners: ['master-rpc'],
+        internalMasterListeners: ['master-internal-rpc'],
+        extraProps: combinedProps,
+      });
+      const w2 = await cluster.startWorker({
+        id: 'worker2',
+        prefix: 'worker2',
+        masterListeners: ['master-rpc'],
+        internalMasterListeners: ['master-internal-rpc'],
+        extraProps: combinedProps,
+      });
+
+      const validTls: TlsConnectionOptions = {
+        ca: tls.ca,
+        cert: tls.clientCert,
+        key: tls.clientKey,
+        servername: 'localhost',
+        minVersion: 'TLSv1.3',
+        maxVersion: 'TLSv1.3',
+        rejectUnauthorized: true,
+        expectedFingerprintSha256: tls.serverFingerprint,
+      };
+      const sasl = { appId, secret };
+      const shuffleId = 34;
+      const shuffleKey = `${appId}-${shuffleId}`;
+
+      const replicaLoc = makePartitionLocation(w2, { id: 0, mode: 1 });
+      const primaryLoc = makePartitionLocation(w1, { id: 0, mode: 0, peer: replicaLoc });
+      assertStatus((await reserveSlots(w1.ports.rpc, { applicationId: appId, shuffleId, primaryLocations: [primaryLoc] }, { sasl, timeoutMs: ctx.timeoutMs })).status, STATUS_CODE.SUCCESS, 'ReserveSlots(TLS+SASL primary)');
+      assertStatus((await reserveSlots(w2.ports.rpc, { applicationId: appId, shuffleId, replicaLocations: [replicaLoc] }, { sasl, timeoutMs: ctx.timeoutMs })).status, STATUS_CODE.SUCCESS, 'ReserveSlots(TLS+SASL replica)');
+
+      let unauthTlsRejected = false;
+      try {
+        using unauthTls = await openSession(w1.ports.push, { tls: validTls, timeoutMs: ctx.timeoutMs });
+        const res = await pushData(unauthTls, { shuffleKey, partitionUniqueId: '0-0', body: buildBatch(0, 0, 99, Buffer.from('unauth')) }, 1500);
+        if (res.status !== STATUS_CODE.SUCCESS) unauthTlsRejected = true;
+      } catch (error) {
+        if (/Connection closed|Authentication|SASL|ECONNRESET|EPIPE|Timed out/i.test(errorMessage(error))) unauthTlsRejected = true;
+        else throw error;
+      }
+      assert(unauthTlsRejected, 'Unauthenticated TLS client was NOT rejected when both TLS and SASL are enabled');
+
+      const batch = buildBatch(0, 0, 0, deterministicPayload('tls-sasl-replicated', 4096));
+      {
+        using pc = await openSession(w1.ports.push, { tls: validTls, sasl, timeoutMs: ctx.timeoutMs });
+        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: batch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(TLS+SASL replicated)');
+      }
+
+      assertStatus((await commitFiles(w1.ports.rpc, { applicationId: appId, shuffleId, primaryIds: ['0-0'], mapAttempts: [0], epoch: 1 }, { sasl, timeoutMs: ctx.timeoutMs })).status, STATUS_CODE.SUCCESS, 'CommitFiles(TLS+SASL primary)');
+      assertStatus((await commitFiles(w2.ports.rpc, { applicationId: appId, shuffleId, replicaIds: ['0-0'], mapAttempts: [0], epoch: 1 }, { sasl, timeoutMs: ctx.timeoutMs })).status, STATUS_CODE.SUCCESS, 'CommitFiles(TLS+SASL replica)');
+
+      for (const [label, worker, fileName] of [
+        ['primary', w1, '0-0-0'],
+        ['replica', w2, '0-0-1'],
+      ] as const) {
+        using fc = await openSession(worker.ports.fetch, { tls: validTls, sasl, timeoutMs: ctx.timeoutMs });
+        const opened = requireOpenStream(await openStream(fc, { shuffleKey, fileName }, ctx.timeoutMs), `OpenStream(TLS+SASL ${label}) failed`);
+        assertBytesEqual(batch, await readAllChunks(fc, opened, ctx.timeoutMs), `TLS+SASL ${label} bytes`);
+      }
+      assertNoMasterValidationErrors(ctx);
+      return 'combined TLSv1.3 mTLS + SASL DIGEST-MD5 enforcement and 2-worker replicated push/commit/fetch verified';
+    },
+  },
 ];

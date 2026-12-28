@@ -17,7 +17,16 @@ import {
 } from '../harness/hdfs-container.ts';
 import { ALL_LISTENER_NAMES } from '../harness/listeners.ts';
 import { startMockS3 } from '../harness/mock-s3.ts';
-import { CORE_SCENARIO_IDS, HDFS_SCENARIO_IDS, LIVE_SCENARIO_IDS } from '../scenarios/index.ts';
+import {
+  DEFAULT_GARAGE_IMAGE,
+  buildGarageConfigToml,
+  buildGarageContainerSpec,
+  normalizeS3Key,
+  parseGarageKeyOutput,
+  parseGarageNodeId,
+  signAwsV4Headers,
+} from '../harness/s3-container.ts';
+import { CORE_SCENARIO_IDS, HDFS_SCENARIO_IDS, LIVE_SCENARIO_IDS, S3_SCENARIO_IDS } from '../scenarios/index.ts';
 import {
   decodeCelebornLz4Block,
   decodeCelebornZstdBlock,
@@ -96,7 +105,8 @@ const MUTATION_CASES: ReadonlyArray<readonly [string, string, string]> = [
   ['remote-storage-s3-multipart', 'single-put-s3', 'Expected DestroyWorkerSlots to abort S3 multipart upload'],
   ['remote-storage-s3-multipart', 'skip-s3-abort', 'Expected DestroyWorkerSlots to abort S3 multipart upload'],
   ['remote-storage-s3-multipart', 'skip-s3-expiry-delete', 'S3 data object deletion'],
-  ['remote-storage-oss-multipart', 'skip-oss', 'Expected OSS multipart upload'],
+  ['remote-storage-oss-multipart', 'skip-oss', 'Expected DestroyWorkerSlots to abort OSS multipart upload'],
+  ['remote-storage-oss-multipart', 'skip-oss-abort', 'Expected DestroyWorkerSlots to abort OSS multipart upload'],
   ['congestion-control-backpressure', 'skip-congestion', 'PUSH_DATA_SUCCESS_PRIMARY_CONGESTED'],
   ['ha-master-failover-and-expiry', 'skip-expired-cleanup', 'expired shuffle'],
   ['listener-handoff-and-malformed-input', 'bad-register-port', 'PbRegisterWorker'],
@@ -110,11 +120,11 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     expect(spec.target.oracle?.loopbackListeners?.map(l => l.name)).toEqual(ALL_LISTENER_NAMES);
   });
 
-  it('passes all 22 behavioral parity scenarios in a single non-fail-fast verify run', async () => {
+  it('passes all 31 behavioral parity scenarios in a single non-fail-fast verify run', async () => {
     const { target } = await createWorkerTarget();
     const res = runOracle(['verify', '--target', target]);
     expect(res.status, `${res.stdout}\n${res.stderr}`).toBe(0);
-    expect(res.stdout).toContain('22 passed, 0 failed');
+    expect(res.stdout).toContain('31 passed, 0 failed');
     for (const id of CORE_SCENARIO_IDS) {
       expect(res.stdout).toContain(`PASS [${id}]`);
     }
@@ -250,6 +260,9 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     expect(await (await fetch(`${base}/bucket/prefix/chunked`)).text()).toBe('hello');
     expect((await fetch(`${base}/bucket/prefix/chunked`, { headers: { range: 'bytes=10-20' } })).status).toBe(416);
     expect((await fetch(`${base}/bucket/prefix/chunked`, { headers: { range: 'bytes=4-2' } })).status).toBe(416);
+    expect((await fetch(`${base}/bucket/prefix/chunked`, { headers: { authorization: 'Bearer invalid-scheme' } })).status).toBe(403);
+    expect((await fetch(`${base}/bucket/prefix/chunked`, { headers: { authorization: 'AWS4-HMAC-SHA256 Credential=bad' } })).status).toBe(403);
+    expect((await fetch(`${base}/bucket/prefix/chunked`, { headers: { authorization: 'OSS key:sig' } })).status).toBe(200);
   });
 
   it('runs inside RAA confined offline sandbox with inherited loopback listeners', async () => {
@@ -308,6 +321,7 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
       'hdfs-map-partition-credit-read',
       'hdfs-memory-eviction-to-hdfs',
       'hdfs-destroy-and-expiry-cleanup',
+      'hdfs-range-bitmap-and-replication',
     ]);
 
     const missingTarget = spawnSync(process.execPath, [oracleScript, 'qualify-hdfs'], { encoding: 'utf8' });
@@ -390,6 +404,7 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
       'live-graceful-drain-and-unavailable-report',
       'live-crash-recovery-and-master-reregister',
       'live-sasl-auth-and-internal-endpoint',
+      'live-jvm-shuffle-client-interop',
       'live-bidirectional-mixed-replication',
     ]);
 
@@ -497,5 +512,73 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
       ).authEnabled,
     ).toBe(true);
     expect(decodeProto(PbRegisterApplicationResponseSchema, encodeProto(PbRegisterApplicationResponseSchema, { status: true })).status).toBe(true);
+  });
+
+  it('lists Garage S3 scenarios, validates qualify-s3 CLI, and builds Garage config, container specs, and SigV4 headers', () => {
+    const listed = spawnSync(process.execPath, [oracleScript, 'list', '--s3'], { encoding: 'utf8' });
+    expect(listed.status).toBe(0);
+    expect(listed.stdout.trim().split('\n')).toEqual(S3_SCENARIO_IDS);
+    expect(S3_SCENARIO_IDS).toEqual([
+      's3-garage-reduce-multipart-and-expiry',
+      's3-garage-memory-eviction-to-s3',
+    ]);
+
+    const missingTarget = spawnSync(process.execPath, [oracleScript, 'qualify-s3'], { encoding: 'utf8' });
+    expect(missingTarget.status).toBe(2);
+    expect(missingTarget.stderr).toContain('--certify-jvm');
+
+    const badCase = spawnSync(
+      process.execPath,
+      [oracleScript, 'qualify-s3', '--certify-jvm', '--source', celebornRoot, '--case', 'no-such-s3-case'],
+      { encoding: 'utf8' },
+    );
+    expect(badCase.status).toBe(2);
+    expect(badCase.stderr).toContain('Unknown S3 oracle case');
+
+    const toml = buildGarageConfigToml({
+      s3Port: 3900,
+      rpcPort: 3901,
+      adminPort: 3903,
+      rpcSecret: 'deadbeef'.repeat(8),
+      adminToken: 'tok123',
+      region: 'garage',
+    });
+    expect(toml).toContain('db_engine = "sqlite"');
+    expect(toml).toContain('replication_factor = 1');
+    expect(toml).toContain('s3_region = "garage"');
+    expect(toml).toContain('api_bind_addr = "0.0.0.0:3900"');
+
+    const spec = buildGarageContainerSpec({
+      runtime: runtimeSpecForId('docker'),
+      containerName: 'garage-test',
+      configPath: '/tmp/garage.toml',
+      s3Port: 3900,
+      rpcPort: 3901,
+      adminPort: 3903,
+    });
+    expect(spec.image).toBe(DEFAULT_GARAGE_IMAGE);
+    expect(spec.endpoint).toBe('http://127.0.0.1:3900');
+    expect(spec.runArgs).toContain('/tmp/garage.toml:/etc/garage.toml:ro');
+
+    expect(parseGarageNodeId('ID                Hostname  Address\n563e1acb825101a0  garage    127.0.0.1:3901\n')).toBe('563e1acb825101a0');
+    expect(parseGarageKeyOutput('Key ID: GK12345\nSecret key: 99aabbcc\n')).toEqual({
+      accessKey: 'GK12345',
+      secretKey: '99aabbcc',
+    });
+    expect(normalizeS3Key('s3a://celeborn-oracle/shuffle/app-1/0-0-0', 'celeborn-oracle')).toBe('shuffle/app-1/0-0-0');
+    expect(normalizeS3Key('/celeborn-oracle/shuffle/a', 'celeborn-oracle')).toBe('shuffle/a');
+
+    const headers = signAwsV4Headers({
+      method: 'GET',
+      url: new URL('http://127.0.0.1:3900/celeborn-oracle?list-type=2&prefix=shuffle%2F'),
+      region: 'garage',
+      accessKey: 'GK12345',
+      secretKey: '99aabbcc',
+      now: new Date('2026-01-01T00:00:00.000Z'),
+    });
+    expect(headers['x-amz-date']).toBe('20260101T000000Z');
+    expect(headers.authorization).toMatch(
+      /^AWS4-HMAC-SHA256 Credential=GK12345\/20260101\/garage\/s3\/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=[0-9a-f]{64}$/,
+    );
   });
 });

@@ -77,6 +77,7 @@ interface MockMasterState {
 
 export interface MockMastersHandle {
   reset(): void;
+  clearRegistrations(masterId?: string): void;
   disableMaster(masterId: string): void;
   setApplicationMeta(appId: string, secret: string): void;
   addExpiredShuffle(shuffleKey: string): void;
@@ -328,6 +329,10 @@ export async function startMockMasters(specs: readonly MockMasterSpec[]): Promis
         sockets.clear();
       }
       state = createEmptyState();
+    },
+    clearRegistrations(masterId?: string) {
+      if (masterId) state.registered.delete(masterId);
+      else state.registered.clear();
     },
     disableMaster(masterId) {
       state.disabledMasters.add(masterId);

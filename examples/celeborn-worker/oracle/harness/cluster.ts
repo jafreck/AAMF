@@ -1,8 +1,9 @@
 import { type ChildProcess, type StdioOptions, spawn, spawnSync } from 'node:child_process';
-import { constants } from 'node:fs';
+import { constants, readFileSync } from 'node:fs';
 import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   HandleResponseSchema,
   MasterWorkersResponseSchema,
@@ -12,6 +13,7 @@ import {
   parseApiJson,
 } from '../client/openapi.ts';
 import { MismatchError, SetupError, httpRequest } from '../client/session.ts';
+import { sha256 } from '../wire/batch.ts';
 import { STORAGE_MASK, STORAGE_TYPE } from '../wire/frame.ts';
 import type { PartitionLocationInit } from '../wire/transport.ts';
 import { buildPropertiesText, tailLog, waitFor } from './assert.ts';
@@ -19,6 +21,7 @@ import type { HdfsBackend } from './hdfs-container.ts';
 import { type InheritedListeners, allocateFreePort, stripInheritedListenerEnv } from './listeners.ts';
 import type { MockMastersHandle } from './mock-master.ts';
 import type { MockS3Handle } from './mock-s3.ts';
+import type { S3Backend } from './s3-container.ts';
 
 export const PINNED_COMMIT = '90d79ff96ed26d3ce9ccac0b0d4f653601d73c23';
 
@@ -67,6 +70,7 @@ export interface OracleContext {
   masters?: MockMastersHandle;
   mockS3?: MockS3Handle | null;
   hdfs?: HdfsBackend;
+  s3?: S3Backend;
   source?: string;
   classpath?: string;
   timeoutMs: number;
@@ -138,6 +142,11 @@ export function verifyPinnedCelebornSource(source: string): void {
   if (status.status !== 0 || status.stdout.trim() !== '') {
     throw new SetupError(`Celeborn source at ${source} has tracked modifications`);
   }
+  const oracleProto = join(dirname(fileURLToPath(import.meta.url)), '..', 'TransportMessages.proto');
+  const sourceProto = join(source, 'common/src/main/proto/TransportMessages.proto');
+  if (sha256(readFileSync(oracleProto)) !== sha256(readFileSync(sourceProto))) {
+    throw new SetupError(`Oracle TransportMessages.proto drifted from pinned Celeborn source at ${sourceProto}`);
+  }
 }
 
 export function buildCelebornJvmClasspath(source: string, skipBuild: boolean | undefined): string {
@@ -148,7 +157,7 @@ export function buildCelebornJvmClasspath(source: string, skipBuild: boolean | u
         '-q',
         '-DskipTests',
         '-pl',
-        'worker,master,multipart-uploader/multipart-uploader-s3,multipart-uploader/multipart-uploader-oss',
+        'worker,master,client,multipart-uploader/multipart-uploader-s3,multipart-uploader/multipart-uploader-oss',
         '-am',
         'package',
       ],
@@ -159,6 +168,7 @@ export function buildCelebornJvmClasspath(source: string, skipBuild: boolean | u
   return [
     join(source, 'worker/target/classes'),
     join(source, 'master/target/classes'),
+    join(source, 'client/target/classes'),
     join(source, 'common/target/classes'),
     join(source, 'service/target/classes'),
     join(source, 'spi/target/classes'),

@@ -138,7 +138,7 @@ export class TransportSession implements Disposable {
     this.socket.write(buffer);
   }
 
-  sendRpc(requestId: bigint, frame: Buffer, timeoutMs: number): Promise<Buffer> {
+  expectRpc(requestId: bigint, timeoutMs: number): Promise<Buffer> {
     if (this.ended) return Promise.reject(this.ended);
     return new Promise<Buffer>((resolveFrame, rejectFrame) => {
       const timer = setTimeout(() => {
@@ -146,8 +146,13 @@ export class TransportSession implements Disposable {
         rejectFrame(new MismatchError(`Timed out after ${timeoutMs}ms waiting for RPC reply ${requestId}`));
       }, timeoutMs);
       this.rpcWaiters.set(requestId, { resolve: resolveFrame, reject: rejectFrame, timer });
-      this.socket.write(frame);
     });
+  }
+
+  sendRpc(requestId: bigint, frame: Buffer, timeoutMs: number): Promise<Buffer> {
+    const reply = this.expectRpc(requestId, timeoutMs);
+    if (!this.ended) this.socket.write(frame);
+    return reply;
   }
 
   sendChunkFetch(streamId: bigint, chunkIndex: number, frame: Buffer, timeoutMs: number): Promise<Buffer> {

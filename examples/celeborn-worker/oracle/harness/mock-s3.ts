@@ -237,6 +237,18 @@ export async function startMockS3(spec: MockS3Spec): Promise<MockS3Handle> {
       const fullKey = `${bucket}/${key}`;
       const method = req.method ?? 'GET';
       const authHeader = headerString(req.headers.authorization);
+      if (authHeader) {
+        const isValidAwsV4 =
+          /^AWS4-HMAC-SHA256\s+Credential=[^,\s]+,\s*SignedHeaders=[^,\s]+,\s*Signature=[0-9a-fA-F]{64}$/.test(
+            authHeader.trim(),
+          );
+        const isValidAwsV2 = /^AWS\s+[^:\s]+:[^:\s]+$/.test(authHeader.trim());
+        const isValidOss = /^OSS4?(?:\s+|-HMAC-SHA256\s+)/i.test(authHeader.trim());
+        if (!isValidAwsV4 && !isValidAwsV2 && !isValidOss) {
+          sendXml(res, 403, '<Error><Code>InvalidSecurity</Code><Message>Malformed Authorization header</Message></Error>');
+          return;
+        }
+      }
       const isOss =
         /^OSS4?(?:\s|-)/i.test(authHeader) ||
         headerString(req.headers['user-agent']).toLowerCase().includes('aliyun');

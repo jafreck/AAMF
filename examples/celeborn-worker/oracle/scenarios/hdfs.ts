@@ -22,7 +22,7 @@ import {
   createClusterHarness,
   makePartitionLocation,
 } from '../harness/cluster.ts';
-import { buildBatch, buildMapRecord, deterministicPayload, parsePrometheusMetrics } from '../wire/batch.ts';
+import { buildBatch, buildMapRecord, decodeRoaringBitmap, deterministicPayload, parsePrometheusMetrics } from '../wire/batch.ts';
 import { PARTITION_TYPE, STATUS_CODE, STORAGE_MASK, STORAGE_TYPE } from '../wire/frame.ts';
 import { type PartitionLocationInit, StreamType } from '../wire/transport.ts';
 import type { Scenario } from './types.ts';
@@ -42,7 +42,10 @@ function hdfsBaseProps(ctx: OracleContext, extra: Record<string, string> = {}): 
   };
 }
 
-function makeHdfsLocation(worker: WorkerNode, options: { id?: number; epoch?: number; mode?: number } = {}): PartitionLocationInit {
+function makeHdfsLocation(
+  worker: WorkerNode,
+  options: { id?: number; epoch?: number; mode?: number; peer?: PartitionLocationInit } = {},
+): PartitionLocationInit {
   return makePartitionLocation(worker, {
     ...options,
     storageInfo: { type: STORAGE_TYPE.HDFS, mountPoint: '', availableStorageTypes: STORAGE_MASK.HDFS },
@@ -312,6 +315,79 @@ export const HDFS_SCENARIOS: readonly Scenario[] = [
       );
       assertNoMasterValidationErrors(ctx);
       return 'HDFS DestroyWorkerSlots cleanup and HeartbeatResponse.expiredShuffleKeys HDFS directory deletion verified';
+    },
+  },
+  {
+    id: 'hdfs-range-bitmap-and-replication',
+    suite: 'hdfs',
+    tags: ['hdfs', 'replication', 'reduce'],
+    async run(ctx) {
+      assert(ctx.hdfs, 'HDFS backend required');
+      await using cluster = createClusterHarness(ctx);
+      const w1 = await cluster.startWorker({ id: 'hdfs-rep-worker1', prefix: 'worker1', extraProps: hdfsBaseProps(ctx) });
+      const w2 = await cluster.startWorker({ id: 'hdfs-rep-worker2', prefix: 'worker2', extraProps: hdfsBaseProps(ctx) });
+
+      const appId = 'oracle-hdfs-rep';
+      const shuffleId = 106;
+      const shuffleKey = `${appId}-${shuffleId}`;
+      const replicaLoc = makeHdfsLocation(w2, { id: 0, mode: 1 });
+      const primaryLoc = makeHdfsLocation(w1, { id: 0, mode: 0, peer: replicaLoc });
+
+      assertStatus(
+        (
+          await reserveSlots(w1.ports.rpc, {
+            applicationId: appId,
+            shuffleId,
+            primaryLocations: [primaryLoc],
+            rangeReadFilter: true,
+            availableStorageTypes: STORAGE_MASK.HDFS,
+          })
+        ).status,
+        STATUS_CODE.SUCCESS,
+        'ReserveSlots(HDFS primary)',
+      );
+      assertStatus(
+        (
+          await reserveSlots(w2.ports.rpc, {
+            applicationId: appId,
+            shuffleId,
+            replicaLocations: [replicaLoc],
+            rangeReadFilter: true,
+            availableStorageTypes: STORAGE_MASK.HDFS,
+          })
+        ).status,
+        STATUS_CODE.SUCCESS,
+        'ReserveSlots(HDFS replica)',
+      );
+
+      const b2 = buildBatch(2, 0, 0, deterministicPayload('hdfs-rep-m2', 24576));
+      const b0 = buildBatch(0, 0, 0, deterministicPayload('hdfs-rep-m0', 24576));
+      const b1 = buildBatch(1, 0, 0, deterministicPayload('hdfs-rep-m1', 24576));
+      {
+        using pc = await openSession(w1.ports.push, { timeoutMs: ctx.timeoutMs });
+        for (const batch of [b2, b0, b1]) {
+          assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: batch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(HDFS replicated)');
+        }
+      }
+
+      const c1 = await commitFiles(w1.ports.rpc, { applicationId: appId, shuffleId, primaryIds: ['0-0'], mapAttempts: [0, 0, 0], epoch: 1 });
+      const c2 = await commitFiles(w2.ports.rpc, { applicationId: appId, shuffleId, replicaIds: ['0-0'], mapAttempts: [0, 0, 0], epoch: 1 });
+      assertStatus(c1.status, STATUS_CODE.SUCCESS, 'CommitFiles(HDFS primary)');
+      assertStatus(c2.status, STATUS_CODE.SUCCESS, 'CommitFiles(HDFS replica)');
+
+      const bitmap = c1.mapIdBitmap['0-0'];
+      assert(bitmap !== undefined && bitmap.length > 0, 'HDFS CommitFiles missing mapIdBitmap for 0-0');
+      const mapIds = decodeRoaringBitmap(bitmap);
+      assert(mapIds.has(0) && mapIds.has(1) && mapIds.has(2), `HDFS mapIdBitmap missing expected map IDs: [${[...mapIds].join(',')}]`);
+
+      const pInfo = c1.committedPrimaryStorageInfos['0-0'];
+      const rInfo = c2.committedReplicaStorageInfos['0-0'];
+      assert(pInfo?.type === STORAGE_TYPE.HDFS && rInfo?.type === STORAGE_TYPE.HDFS, 'Expected both primary and replica on HDFS');
+      const expected = Buffer.concat([b2, b0, b1]);
+      assertBytesEqual(expected, await ctx.hdfs.readFile(pInfo.filePath), 'HDFS replicated primary 0-0-0');
+      assertBytesEqual(expected, await ctx.hdfs.readFile(rInfo.filePath), 'HDFS replicated replica 0-0-1');
+      assertNoMasterValidationErrors(ctx);
+      return 'HDFS rangeReadFilter mapIdBitmap and 2-worker primary->replica replication verified';
     },
   },
 ];

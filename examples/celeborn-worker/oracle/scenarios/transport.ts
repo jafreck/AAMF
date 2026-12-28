@@ -1,5 +1,5 @@
 import { HandleResponseSchema, parseApiJson } from '../client/openapi.ts';
-import { httpRequest, openSession, probeRawFrameRejection } from '../client/session.ts';
+import { httpRequest, nextRequestId, openSession, probeRawFrameRejection } from '../client/session.ts';
 import {
   commitFiles,
   destroyWorkerSlots,
@@ -9,7 +9,7 @@ import {
   reserveSlots,
   verifyEndpointExists,
 } from '../client/worker-client.ts';
-import { assert, assertBytesEqual, assertStatus, requireOpenStream } from '../harness/assert.ts';
+import { assert, assertBytesEqual, assertStatus, delay, requireOpenStream } from '../harness/assert.ts';
 import {
   type WorkerPortRole,
   assertNoMasterValidationErrors,
@@ -18,7 +18,7 @@ import {
   waitForExitOrTimeout,
 } from '../harness/cluster.ts';
 import { buildBatch, deterministicPayload } from '../wire/batch.ts';
-import { FRAME_TYPE, PARTITION_TYPE, RPC_ENDPOINT, STATUS_CODE } from '../wire/frame.ts';
+import { FRAME_TYPE, PARTITION_TYPE, RPC_ENDPOINT, STATUS_CODE, decodeRpcResponseFrame, encodePushDataFrame } from '../wire/frame.ts';
 import { WorkerEventType } from '../wire/transport.ts';
 import type { Scenario } from './types.ts';
 
@@ -348,6 +348,63 @@ export const TRANSPORT_SCENARIOS: readonly Scenario[] = [
       );
       assertNoMasterValidationErrors(ctx);
       return 'CLI -h/-p flags, WorkerEventType.DECOMMISSION drain-then-exit, and HTTP IMMEDIATELY exit verified';
+    },
+  },
+  {
+    id: 'transport-fragmented-and-coalesced-frames',
+    suite: 'core',
+    tags: ['transport', 'framing'],
+    async run(ctx) {
+      await using cluster = createClusterHarness(ctx);
+      const worker = await cluster.startWorker({ id: 'worker', prefix: 'worker' });
+      const appId = 'oracle-framing';
+      const shuffleId = 25;
+      const shuffleKey = `${appId}-${shuffleId}`;
+
+      assertStatus(
+        (await reserveSlots(worker.ports.rpc, { applicationId: appId, shuffleId, primaryLocations: [makePartitionLocation(worker)] })).status,
+        STATUS_CODE.SUCCESS,
+        'ReserveSlots(framing)',
+      );
+
+      const b0 = buildBatch(0, 0, 0, deterministicPayload('frag-0', 2048));
+      const b1 = buildBatch(0, 0, 1, deterministicPayload('coal-1', 2048));
+      const b2 = buildBatch(0, 0, 2, deterministicPayload('coal-2', 2048));
+
+      {
+        using pc = await openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs });
+        const req0 = nextRequestId();
+        const frame0 = encodePushDataFrame({ requestId: req0, shuffleKey, partitionUniqueId: '0-0', body: b0 });
+        pc.write(frame0.subarray(0, 3));
+        await delay(15);
+        pc.write(frame0.subarray(3, 14));
+        await delay(15);
+        const reply0 = await pc.sendRpc(req0, frame0.subarray(14), ctx.timeoutMs);
+        assert(decodeRpcResponseFrame(reply0).body.length === 0, 'Fragmented PushData did not succeed');
+
+        const req1 = nextRequestId();
+        const req2 = nextRequestId();
+        const frame1 = encodePushDataFrame({ requestId: req1, shuffleKey, partitionUniqueId: '0-0', body: b1 });
+        const frame2 = encodePushDataFrame({ requestId: req2, shuffleKey, partitionUniqueId: '0-0', body: b2 });
+        const p1 = pc.expectRpc(req1, ctx.timeoutMs);
+        const p2 = pc.expectRpc(req2, ctx.timeoutMs);
+        pc.write(Buffer.concat([frame1, frame2]));
+        const [r1, r2] = await Promise.all([p1, p2]);
+        assert(decodeRpcResponseFrame(r1).body.length === 0 && decodeRpcResponseFrame(r2).body.length === 0, 'Coalesced PushData frames failed');
+      }
+
+      assertStatus(
+        (await commitFiles(worker.ports.rpc, { applicationId: appId, shuffleId, primaryIds: ['0-0'], mapAttempts: [0], epoch: 1 })).status,
+        STATUS_CODE.SUCCESS,
+        'CommitFiles(framing)',
+      );
+      {
+        using fc = await openSession(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
+        const opened = requireOpenStream(await openStream(fc, { shuffleKey, fileName: '0-0-0' }, ctx.timeoutMs), 'OpenStream(framing) failed');
+        assertBytesEqual(Buffer.concat([b0, b1, b2]), await readAllChunks(fc, opened, ctx.timeoutMs), 'fragmented + coalesced bytes');
+      }
+      assertNoMasterValidationErrors(ctx);
+      return 'mid-header/mid-body fragmented TCP writes and coalesced multi-frame writes verified';
     },
   },
 ];
