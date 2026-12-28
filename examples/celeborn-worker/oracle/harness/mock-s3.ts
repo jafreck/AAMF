@@ -1,9 +1,16 @@
 import { createHash } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { SaxesParser } from '../generated/vendor.mjs';
+import { verifyAwsV4Request } from './aws-sigv4.ts';
+
+export const DEFAULT_MOCK_S3_CREDENTIALS: Readonly<Record<string, string>> = Object.freeze({
+  'oracle-access-key': 'oracle-secret-key',
+});
 
 export interface MockS3Spec {
   port?: number;
+  credentials?: Readonly<Record<string, string>>;
+  requireAuth?: boolean;
 }
 
 export interface MockS3Object {
@@ -188,8 +195,7 @@ function readBody(req: IncomingMessage): Promise<Buffer> {
   });
 }
 
-async function readPayload(req: IncomingMessage): Promise<Buffer> {
-  const raw = await readBody(req);
+function decodePayload(req: IncomingMessage, raw: Buffer): Buffer {
   const shaHeader = headerString(req.headers['x-amz-content-sha256']);
   const contentEncoding = headerString(req.headers['content-encoding']).toLowerCase();
   if (shaHeader.startsWith('STREAMING-AWS4-HMAC-SHA256-PAYLOAD') || contentEncoding.includes('aws-chunked')) {
@@ -229,23 +235,45 @@ function sendXml(res: ServerResponse, status: number, xml: string): void {
 
 export async function startMockS3(spec: MockS3Spec = {}): Promise<MockS3Handle> {
   let state = createEmptyState();
+  const credentials = spec.credentials ?? DEFAULT_MOCK_S3_CREDENTIALS;
+  const requireAuth = Boolean(spec.requireAuth);
 
   async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
-      const { bucket, key, searchParams } = parsePath(req.url ?? '/');
+      const rawUrl = req.url ?? '/';
+      const { bucket, key, searchParams } = parsePath(rawUrl);
       const fullKey = `${bucket}/${key}`;
       const method = req.method ?? 'GET';
-      const authHeader = headerString(req.headers.authorization);
+      const rawBody = await readBody(req);
+      const authHeader = headerString(req.headers.authorization).trim();
+      if (!authHeader && requireAuth) {
+        sendXml(res, 403, '<Error><Code>AccessDenied</Code><Message>Missing Authorization header</Message></Error>');
+        return;
+      }
       if (authHeader) {
-        const isValidAwsV4 =
-          /^AWS4-HMAC-SHA256\s+Credential=[^,\s]+,\s*SignedHeaders=[^,\s]+,\s*Signature=[0-9a-fA-F]{64}$/.test(
-            authHeader.trim(),
-          );
-        const isValidAwsV2 = /^AWS\s+[^:\s]+:[^:\s]+$/.test(authHeader.trim());
-        const isValidOss = /^OSS4?(?:\s+|-HMAC-SHA256\s+)/i.test(authHeader.trim());
-        if (!isValidAwsV4 && !isValidAwsV2 && !isValidOss) {
-          sendXml(res, 403, '<Error><Code>InvalidSecurity</Code><Message>Malformed Authorization header</Message></Error>');
-          return;
+        if (authHeader.startsWith('AWS4-HMAC-SHA256')) {
+          const verified = verifyAwsV4Request({
+            method,
+            rawUrl,
+            headers: req.headers,
+            rawBody,
+            credentials,
+          });
+          if (!verified.ok) {
+            sendXml(
+              res,
+              403,
+              `<Error><Code>${escapeXml(verified.code)}</Code><Message>${escapeXml(verified.message)}</Message></Error>`,
+            );
+            return;
+          }
+        } else {
+          const isValidAwsV2 = /^AWS\s+[^:\s]+:[^:\s]+$/.test(authHeader);
+          const isValidOss = /^OSS4?(?:\s+|-HMAC-SHA256\s+)/i.test(authHeader);
+          if (!isValidAwsV2 && !isValidOss) {
+            sendXml(res, 403, '<Error><Code>InvalidSecurity</Code><Message>Malformed Authorization header</Message></Error>');
+            return;
+          }
         }
       }
       const isOss =
@@ -260,7 +288,7 @@ export async function startMockS3(spec: MockS3Spec = {}): Promise<MockS3Handle> 
           return;
         }
         if (method === 'POST' && searchParams.has('delete')) {
-          const keys = parseDeleteObjectsKeys((await readBody(req)).toString('utf8'));
+          const keys = parseDeleteObjectsKeys(decodePayload(req, rawBody).toString('utf8'));
           if (!keys || keys.length === 0) {
             sendXml(res, 400, '<Error><Code>MalformedXML</Code><Message>Delete request contained no valid object keys</Message></Error>');
             return;
@@ -328,7 +356,6 @@ export async function startMockS3(spec: MockS3Spec = {}): Promise<MockS3Handle> 
       }
 
       if (method === 'POST' && searchParams.has('uploads')) {
-        await readBody(req);
         const uploadId = `upload-${state.nextUploadId++}`;
         state.uploads.set(uploadId, { bucket, key, fullKey, parts: new Map() });
         state.multipartInitiated += 1;
@@ -353,7 +380,7 @@ export async function startMockS3(spec: MockS3Spec = {}): Promise<MockS3Handle> 
             sendXml(res, 404, '<Error><Code>NoSuchUpload</Code></Error>');
             return;
           }
-          const data = await readPayload(req);
+          const data = decodePayload(req, rawBody);
           const etag = md5Hex(data);
           upload.parts.set(partNumber, { data, etag, lastModified: new Date().toISOString() });
           state.partsUploaded += 1;
@@ -377,7 +404,7 @@ export async function startMockS3(spec: MockS3Spec = {}): Promise<MockS3Handle> 
           return;
         }
         if (method === 'POST') {
-          const requestedParts = parseCompleteMultipartParts((await readPayload(req)).toString('utf8'));
+          const requestedParts = parseCompleteMultipartParts(decodePayload(req, rawBody).toString('utf8'));
           if (!requestedParts || requestedParts.length === 0) {
             sendXml(res, 400, '<Error><Code>MalformedXML</Code><Message>CompleteMultipartUpload must specify at least one valid part</Message></Error>');
             return;
@@ -419,7 +446,7 @@ export async function startMockS3(spec: MockS3Spec = {}): Promise<MockS3Handle> 
       }
 
       if (method === 'PUT') {
-        const data = await readPayload(req);
+        const data = decodePayload(req, rawBody);
         const etag = md5Hex(data);
         state.objects.set(fullKey, { data, etag, lastModified: new Date().toISOString() });
         state.singlePuts += 1;

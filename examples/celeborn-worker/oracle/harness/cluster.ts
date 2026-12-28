@@ -556,7 +556,7 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
       'celeborn.worker.http.port': String(ports.http),
       'celeborn.worker.http.host': '127.0.0.1',
       'celeborn.worker.storage.dirs': storage,
-      'celeborn.worker.disk.monitor.enabled': 'false',
+      'celeborn.worker.monitor.disk.enabled': 'false',
       'celeborn.metrics.enabled': 'false',
       'celeborn.port.maxRetry': '0',
       'celeborn.worker.register.timeout': '60s',

@@ -1,4 +1,4 @@
-import { MismatchError, httpRequest, openSession } from '../client/session.ts';
+import { MismatchError, openSession } from '../client/session.ts';
 import {
   assertNoDataWhileBlocked,
   commitFiles,
@@ -10,7 +10,6 @@ import {
   openStream,
   pushData,
   pushMergedData,
-  readAllChunks,
   reserveSlots,
   sendBufferStreamEnd,
 } from '../client/worker-client.ts';
@@ -22,9 +21,10 @@ import {
   createClusterHarness,
   makePartitionLocation,
 } from '../harness/cluster.ts';
-import { buildBatch, buildMapRecord, decodeRoaringBitmap, deterministicPayload, parsePrometheusMetrics } from '../wire/batch.ts';
+import { buildBatch, buildMapRecord, decodeRoaringBitmap, deterministicPayload } from '../wire/batch.ts';
 import { PARTITION_TYPE, STATUS_CODE, STORAGE_MASK, STORAGE_TYPE } from '../wire/frame.ts';
 import { type PartitionLocationInit, StreamType } from '../wire/transport.ts';
+import { PROMETHEUS_METRICS_PROPS, memoryEvictionProps, runMemoryEvictionFlow } from './storage-helpers.ts';
 import type { Scenario } from './types.ts';
 
 function hdfsBaseProps(ctx: OracleContext, extra: Record<string, string> = {}): Record<string, string> {
@@ -197,74 +197,20 @@ export const HDFS_SCENARIOS: readonly Scenario[] = [
       const worker = await cluster.startWorker({
         id: 'hdfs-evict-worker',
         prefix: 'worker',
-        extraProps: hdfsBaseProps(ctx, {
-          'celeborn.storage.availableTypes': 'MEMORY,HDFS',
-          'celeborn.worker.directMemoryRatioForReadBuffer': '0.1',
-          'celeborn.worker.directMemoryRatioForMemoryFileStorage': '0.5',
-          'celeborn.worker.directMemoryRatioToResume': '0.7',
-          'celeborn.worker.directMemoryRatioToPauseReceive': '0.85',
-          'celeborn.worker.directMemoryRatioToPauseReplicate': '0.95',
-          'celeborn.worker.memoryFileStorage.maxFileSize': '16k',
-          'celeborn.worker.storage.createFilePolicy': 'MEMORY,HDFS',
-          'celeborn.worker.storage.evictFilePolicy': 'MEMORY,HDFS',
-          'celeborn.metrics.enabled': 'true',
-          'celeborn.metrics.conf.*.sink.prometheusServlet.class':
-            'org.apache.celeborn.common.metrics.sink.PrometheusServlet',
-        }),
+        extraProps: hdfsBaseProps(ctx, memoryEvictionProps('MEMORY,HDFS', PROMETHEUS_METRICS_PROPS)),
       });
-      const appId = 'oracle-hdfs-evict';
-      const shuffleId = 103;
-      const shuffleKey = `${appId}-${shuffleId}`;
-      const mask = STORAGE_MASK.MEMORY | STORAGE_MASK.HDFS;
-      const memInfo = { type: STORAGE_TYPE.MEMORY, mountPoint: '', availableStorageTypes: mask };
-
-      assertStatus(
-        (
-          await reserveSlots(worker.ports.rpc, {
-            applicationId: appId,
-            shuffleId,
-            primaryLocations: [
-              makePartitionLocation(worker, { id: 0, storageInfo: memInfo }),
-              makePartitionLocation(worker, { id: 1, storageInfo: memInfo }),
-            ],
-            availableStorageTypes: mask,
-          })
-        ).status,
-        STATUS_CODE.SUCCESS,
-        'ReserveSlots(MEMORY,HDFS)',
-      );
-
-      const smallBatch = buildBatch(0, 0, 0, deterministicPayload('hdfs-mem-small', 1024));
-      const largeBatchA = buildBatch(0, 0, 1, deterministicPayload('hdfs-evict-a', 20480));
-      const largeBatchB = buildBatch(0, 0, 2, deterministicPayload('hdfs-evict-b', 20480));
-      {
-        using pc = await openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs });
-        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: smallBatch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(MEMORY small)');
-        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '1-0', body: largeBatchA }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(evict large A)');
-        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '1-0', body: largeBatchB }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(evict large B)');
-      }
-
-      const commit = await commitFiles(worker.ports.rpc, { applicationId: appId, shuffleId, primaryIds: ['0-0', '1-0'], mapAttempts: [0], epoch: 1 });
-      assertStatus(commit.status, STATUS_CODE.SUCCESS, 'CommitFiles(MEMORY,HDFS)');
-      const smallInfo = commit.committedPrimaryStorageInfos['0-0'];
-      const largeInfo = commit.committedPrimaryStorageInfos['1-0'];
-      if (smallInfo?.type !== STORAGE_TYPE.MEMORY) throw new MismatchError(`Expected 0-0 to remain MEMORY (${STORAGE_TYPE.MEMORY}), got ${smallInfo?.type}`);
-      if (largeInfo?.type !== STORAGE_TYPE.HDFS) throw new MismatchError(`Expected 1-0 to evict to HDFS (${STORAGE_TYPE.HDFS}), got ${largeInfo?.type}`);
+      const { largeExpected, largeInfo } = await runMemoryEvictionFlow({
+        ctx,
+        worker,
+        appId: 'oracle-hdfs-evict',
+        shuffleId: 103,
+        tagPrefix: 'hdfs-evict',
+        storageMask: STORAGE_MASK.MEMORY | STORAGE_MASK.HDFS,
+        expectedEvictedType: STORAGE_TYPE.HDFS,
+        evictedMetricNames: ['metrics_EvictedFileCount_Value', 'metrics_EvictedDfsFileCount_Value'],
+      });
       assert(largeInfo.filePath.startsWith('hdfs://'), `Expected evicted 1-0 filePath to start with hdfs://, got ${largeInfo.filePath}`);
-
-      {
-        using fc = await openSession(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
-        const open0 = requireOpenStream(await openStream(fc, { shuffleKey, fileName: '0-0-0' }, ctx.timeoutMs), 'OpenStream(MEMORY 0-0-0) failed');
-        assertBytesEqual(smallBatch, await readAllChunks(fc, open0, ctx.timeoutMs), 'MEMORY-resident partition 0-0-0');
-      }
-      assertBytesEqual(Buffer.concat([largeBatchA, largeBatchB]), await ctx.hdfs.readFile(largeInfo.filePath), 'Evicted HDFS partition 1-0-0 bytes');
-
-      const prom = await httpRequest(worker.ports.http, { path: '/metrics/prometheus' }, ctx.timeoutMs);
-      assert(prom.status === 200, `Expected 200 from /metrics/prometheus, got ${prom.status}`);
-      const evicted = parsePrometheusMetrics(prom.body).find(
-        s => s.name === 'metrics_EvictedFileCount_Value' || s.name === 'metrics_EvictedDfsFileCount_Value',
-      );
-      assert(evicted && typeof evicted.value === 'number' && evicted.value >= 1, 'Expected evicted file metric >= 1');
+      assertBytesEqual(largeExpected, await ctx.hdfs.readFile(largeInfo.filePath), 'Evicted HDFS partition 1-0-0 bytes');
       assertNoMasterValidationErrors(ctx);
       return 'MEMORY->HDFS eviction (small stays in MEMORY, large evicted to HDFS with byte-exact persistence and metrics) verified';
     },

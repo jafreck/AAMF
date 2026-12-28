@@ -6,6 +6,7 @@ import { connect as netConnect, createServer as createNetServer, type Server as 
 import { dirname, join } from 'node:path';
 import { connect as tlsConnect, createServer as tlsCreateServer, type SecureVersion, type Server as TlsServer } from 'node:tls';
 import type { MessageInitShape } from '@bufbuild/protobuf';
+import { signAwsV4Headers } from '../harness/aws-sigv4.ts';
 import {
   buildBatch,
   computeDigestMd5Hashes,
@@ -216,11 +217,13 @@ const KNOWN_WORKER_PROPS = new Set([
   'celeborn.worker.http.host',
   'celeborn.worker.internal.port',
   'celeborn.worker.storage.dirs',
-  'celeborn.worker.disk.monitor.enabled',
-  'celeborn.worker.disk.monitor.checkInterval',
+  'celeborn.worker.monitor.disk.enabled',
+  'celeborn.worker.monitor.disk.check.interval',
+  'celeborn.worker.monitor.disk.checklist',
   'celeborn.worker.register.timeout',
   'celeborn.worker.heartbeat.timeout',
   'celeborn.worker.flusher.buffer.size',
+  'celeborn.worker.shuffle.partitionSplit.min',
   'celeborn.worker.flusher.s3.buffer.size',
   'celeborn.worker.flusher.oss.buffer.size',
   'celeborn.worker.directMemoryRatioForReadBuffer',
@@ -341,7 +344,30 @@ function toDiskInfo(d: StorageDir, monitorEnabled: boolean): MessageInitShape<ty
       status = 2;
     }
   }
-  return { mountPoint: d.path, usableSpace: BigInt(1024 * 1024 * 1024), status, storageType: d.diskType === 'SSD' ? 2 : 1 };
+  return {
+    mountPoint: d.path,
+    usableSpace: BigInt(1024 * 1024 * 1024),
+    totalSpace: BigInt(2 * 1024 * 1024 * 1024),
+    status,
+    storageType: d.diskType === 'SSD' ? 2 : 1,
+  };
+}
+
+function encodeJavaTransportReply(messageType: number, payload: Uint8Array): Buffer {
+  const encoded = encodeJavaTransportMessage(messageType, payload);
+  if (mutation === 'bad-suid') {
+    const classNameBytes = Buffer.from('org.apache.celeborn.common.network.protocol.TransportMessage', 'utf8');
+    const idx = encoded.indexOf(classNameBytes);
+    if (idx >= 0) encoded[idx + classNameBytes.length] ^= 0x01;
+  }
+  return encoded;
+}
+
+interface RpcClientTlsConfig {
+  pfx: Buffer;
+  passphrase: string;
+  ca: string | undefined;
+  protocol: SecureVersion;
 }
 
 function sendOneShotRpc(
@@ -351,9 +377,22 @@ function sendOneShotRpc(
   messageType: number,
   payload: Uint8Array,
   timeoutMs = 4000,
+  tlsConfig?: RpcClientTlsConfig,
 ): Promise<RpcContent> {
   return new Promise<RpcContent>((resolveRpc, rejectRpc) => {
-    const socket = netConnect({ host, port });
+    const socket: TransportSocket = tlsConfig
+      ? tlsConnect({
+          host,
+          port,
+          servername: 'localhost',
+          pfx: tlsConfig.pfx,
+          passphrase: tlsConfig.passphrase,
+          ca: tlsConfig.ca,
+          minVersion: tlsConfig.protocol,
+          maxVersion: tlsConfig.protocol,
+          rejectUnauthorized: true,
+        })
+      : netConnect({ host, port });
     let done = false;
     const finish = (val: RpcContent | null, err?: Error): void => {
       if (done) return;
@@ -366,14 +405,14 @@ function sendOneShotRpc(
     const timer = setTimeout(() => finish(null, new Error('RPC timeout')), timeoutMs);
     socket.on('error', err => finish(null, err));
     socket.on('close', () => finish(null, new Error('RPC closed')));
-    socket.on('connect', () => {
+    socket.on(tlsConfig ? 'secureConnect' : 'connect', () => {
       const body = encodeNettyRpcRequest({
         senderHost: '127.0.0.1',
         senderPort: 0,
         receiverHost: host,
         receiverPort: port,
         endpoint,
-        content: encodeJavaTransportMessage(messageType, payload),
+        content: encodeJavaTransportReply(messageType, payload),
       });
       socket.write(encodeRpcRequestFrame(1n, body));
     });
@@ -458,12 +497,41 @@ async function main(): Promise<void> {
   const memoryMaxFileSize = parseByteSize(props['celeborn.worker.memoryFileStorage.maxFileSize'], 0);
   const shuffleChunkSize = parseByteSize(props['celeborn.shuffle.chunk.size'], 8 * 1024 * 1024);
   const availableTypes = (props['celeborn.storage.availableTypes'] ?? 'HDD').split(',').map(s => s.trim().toUpperCase());
+  const evictFilePolicy = (props['celeborn.worker.storage.evictFilePolicy'] ?? '')
+    .split(',')
+    .map(s => s.trim().toUpperCase())
+    .filter(Boolean);
   const s3Dir = props['celeborn.storage.s3.dir'] ?? '';
   const s3Endpoint = props['celeborn.hadoop.fs.s3a.endpoint'] ?? '';
+  const s3Region = props['celeborn.storage.s3.endpoint.region'] ?? 'us-east-1';
+  const s3AccessKey = props['celeborn.hadoop.fs.s3a.access.key'] ?? '';
+  const s3SecretKey = props['celeborn.hadoop.fs.s3a.secret.key'] ?? '';
   const ossDir = props['celeborn.storage.oss.dir'] ?? '';
   const ossEndpoint = props['celeborn.storage.oss.endpoint'] ?? '';
+
+  const s3SignedHttp = (
+    endpointUrl: string,
+    method: string,
+    path: string,
+    body: Buffer | null,
+    useOss: boolean,
+  ) => {
+    if (useOss) {
+      return s3Http(endpointUrl, method, path, body, { authorization: 'OSS oracle:sig' });
+    }
+    const url = new URL(path, endpointUrl);
+    const signed = signAwsV4Headers({
+      method,
+      url,
+      region: s3Region,
+      accessKey: s3AccessKey,
+      secretKey: mutation === 'bad-s3-sigv4' ? `${s3SecretKey}-wrong` : s3SecretKey,
+      payload: body ?? undefined,
+    });
+    return s3Http(endpointUrl, method, path, body, signed);
+  };
   const congestionEnabled = props['celeborn.worker.congestionControl.enabled'] === 'true' && mutation !== 'skip-congestion';
-  const diskMonitorEnabled = props['celeborn.worker.disk.monitor.enabled'] === 'true';
+  const diskMonitorEnabled = props['celeborn.worker.monitor.disk.enabled'] === 'true';
   const congestionWindowMs = parseDurationMs(props['celeborn.worker.congestionControl.sample.time.window'], 2000);
   const userHighWatermark = parseByteSize(props['celeborn.worker.congestionControl.userProduceSpeed.high.watermark'], Number.MAX_SAFE_INTEGER);
   const userLowWatermark = parseByteSize(props['celeborn.worker.congestionControl.userProduceSpeed.low.watermark'], Math.floor(userHighWatermark / 2));
@@ -546,6 +614,23 @@ async function main(): Promise<void> {
     if (res.status !== 0) throw new Error(`Failed to load PKCS#12 trustStore ${trustStorePath}: ${res.stderr}`);
     return res.stdout;
   };
+
+  const resolveSslProp = (role: RoleName, key: string): string | undefined => {
+    if (role === 'rpc') {
+      return props[`celeborn.ssl.rpc_service.${key}`] ?? props[`celeborn.ssl.rpc.${key}`];
+    }
+    return props[`celeborn.ssl.${role}.${key}`];
+  };
+
+  const rpcTlsEnabled = resolveSslProp('rpc', 'enabled') === 'true';
+  const rpcClientTls: RpcClientTlsConfig | undefined = rpcTlsEnabled
+    ? {
+        pfx: readFileSync(resolveSslProp('rpc', 'keyStore')!),
+        passphrase: resolveSslProp('rpc', 'keyStorePassword') ?? '',
+        ca: extractPkcs12Ca(resolveSslProp('rpc', 'trustStore'), resolveSslProp('rpc', 'trustStorePassword')),
+        protocol: toSecureVersion(resolveSslProp('rpc', 'protocol') ?? 'TLSv1.3'),
+      }
+    : undefined;
 
   const replicateTlsEnabled = props['celeborn.ssl.replicate.enabled'] === 'true';
   const replicateTlsProto = toSecureVersion(props['celeborn.ssl.replicate.protocol'] ?? 'TLSv1.3');
@@ -639,7 +724,7 @@ async function main(): Promise<void> {
           requestId: `reg-${Date.now()}`,
           ...(rolePorts.internal ? { internalPort: rolePorts.internal } : {}),
         });
-        await sendOneShotRpc(target.host, target.port, RPC_ENDPOINT.MASTER, MessageType.REGISTER_WORKER, regPayload);
+        await sendOneShotRpc(target.host, target.port, RPC_ENDPOINT.MASTER, MessageType.REGISTER_WORKER, regPayload, 4000, rpcClientTls);
         currentMasterIndex = idx;
         isRegistered = true;
         return true;
@@ -667,7 +752,7 @@ async function main(): Promise<void> {
     const target = masterEndpoints[currentMasterIndex];
     if (!target) return;
     try {
-      await sendOneShotRpc(target.host, target.port, RPC_ENDPOINT.MASTER, messageType, payload, 1500);
+      await sendOneShotRpc(target.host, target.port, RPC_ENDPOINT.MASTER, messageType, payload, 1500, rpcClientTls);
     } catch {
       void 0;
     }
@@ -696,7 +781,7 @@ async function main(): Promise<void> {
         highWorkload,
         workerStatus: { state: stateToProto(), stateStartTime: BigInt(Date.now()) },
       });
-      const reply = await sendOneShotRpc(target.host, target.port, RPC_ENDPOINT.MASTER, MessageType.HEARTBEAT_FROM_WORKER, hbPayload, 1500);
+      const reply = await sendOneShotRpc(target.host, target.port, RPC_ENDPOINT.MASTER, MessageType.HEARTBEAT_FROM_WORKER, hbPayload, 1500, rpcClientTls);
       if (reply.kind !== 'transport') return;
       const decoded = decodeProto(PbHeartbeatFromWorkerResponseSchema, reply.payload);
       if (!decoded.registered) {
@@ -713,7 +798,13 @@ async function main(): Promise<void> {
             }
             if (v.s3Object && v.remoteEndpointUrl && mutation !== 'skip-s3-expiry-delete') {
               try {
-                await s3Http(v.remoteEndpointUrl, 'DELETE', `/${v.s3Object.bucket}/${v.s3Object.key}`, null);
+                await s3SignedHttp(
+                  v.remoteEndpointUrl,
+                  'DELETE',
+                  `/${v.s3Object.bucket}/${v.s3Object.key}`,
+                  null,
+                  v.storageType === STORAGE_TYPE.OSS,
+                );
               } catch {
                 void 0;
               }
@@ -995,28 +1086,52 @@ async function main(): Promise<void> {
         endpoint: string,
         target: RemoteObjectTarget,
         combined: Buffer,
-        extraHeaders: OutgoingHttpHeaders,
+        useOss: boolean,
         forceSinglePut: boolean,
         existingUploadId: string | null = null,
       ): Promise<void> => {
         if (forceSinglePut) {
-          await s3Http(endpoint, 'PUT', `/${target.bucket}/${target.key}`, combined, extraHeaders);
+          const putRes = await s3SignedHttp(endpoint, 'PUT', `/${target.bucket}/${target.key}`, combined, useOss);
+          if (!putRes.status || putRes.status >= 400) {
+            throw new Error(`Remote PUT failed (${putRes.status}): ${putRes.body.toString('utf8')}`);
+          }
           return;
         }
         let uploadId = existingUploadId;
         if (!uploadId) {
-          const init = await s3Http(endpoint, 'POST', `/${target.bucket}/${target.key}?uploads`, null, extraHeaders);
+          const init = await s3SignedHttp(endpoint, 'POST', `/${target.bucket}/${target.key}?uploads`, null, useOss);
+          if (!init.status || init.status >= 400) {
+            throw new Error(`Remote InitiateMultipartUpload failed (${init.status}): ${init.body.toString('utf8')}`);
+          }
           uploadId = /<UploadId>([^<]+)<\/UploadId>/.exec(init.body.toString('utf8'))?.[1] ?? null;
         }
         const mid = Math.max(1, Math.floor(combined.length / 2));
         const parts = combined.length > 1 ? [combined.subarray(0, mid), combined.subarray(mid)] : [combined];
         const etags: Array<{ num: number; etag: string | undefined }> = [];
         for (let p = 0; p < parts.length; p += 1) {
-          const up = await s3Http(endpoint, 'PUT', `/${target.bucket}/${target.key}?partNumber=${p + 1}&uploadId=${uploadId}`, parts[p], extraHeaders);
+          const up = await s3SignedHttp(
+            endpoint,
+            'PUT',
+            `/${target.bucket}/${target.key}?partNumber=${p + 1}&uploadId=${uploadId}`,
+            parts[p],
+            useOss,
+          );
+          if (!up.status || up.status >= 400) {
+            throw new Error(`Remote UploadPart failed (${up.status}): ${up.body.toString('utf8')}`);
+          }
           etags.push({ num: p + 1, etag: up.headers.etag });
         }
         const completeXml = `<CompleteMultipartUpload>${etags.map(e => `<Part><PartNumber>${e.num}</PartNumber><ETag>${e.etag}</ETag></Part>`).join('')}</CompleteMultipartUpload>`;
-        await s3Http(endpoint, 'POST', `/${target.bucket}/${target.key}?uploadId=${uploadId}`, Buffer.from(completeXml, 'utf8'), extraHeaders);
+        const done = await s3SignedHttp(
+          endpoint,
+          'POST',
+          `/${target.bucket}/${target.key}?uploadId=${uploadId}`,
+          Buffer.from(completeXml, 'utf8'),
+          useOss,
+        );
+        if (!done.status || done.status >= 400) {
+          throw new Error(`Remote CompleteMultipartUpload failed (${done.status}): ${done.body.toString('utf8')}`);
+        }
       };
 
       const commitList = async (
@@ -1045,20 +1160,28 @@ async function main(): Promise<void> {
           } else if (slot.useS3 && s3Endpoint && mutation !== 'skip-s3') {
             if (memEligible && combined.length > memoryMaxFileSize) metrics.evictedFiles += 1;
             const target = parseRemoteTarget(s3Dir, sk, slot.fileName)!;
-            await uploadMultipart(s3Endpoint, target, combined, {}, mutation === 'single-put-s3', slot.uploadId ?? null);
+            await uploadMultipart(s3Endpoint, target, combined, false, mutation === 'single-put-s3', slot.uploadId ?? null);
             storageType = STORAGE_TYPE.S3;
             remoteObject = target;
             remoteEndpointUrl = s3Endpoint;
           } else if (slot.useOss && ossEndpoint && mutation !== 'skip-oss') {
             if (memEligible && combined.length > memoryMaxFileSize) metrics.evictedFiles += 1;
             const target = parseRemoteTarget(ossDir, sk, slot.fileName)!;
-            await uploadMultipart(ossEndpoint, target, combined, { authorization: 'OSS oracle:sig' }, false, slot.uploadId ?? null);
+            await uploadMultipart(ossEndpoint, target, combined, true, false, slot.uploadId ?? null);
             storageType = STORAGE_TYPE.OSS;
             remoteObject = target;
             remoteEndpointUrl = ossEndpoint;
           } else {
-            if (memEligible && combined.length > memoryMaxFileSize) metrics.evictedFiles += 1;
+            const isEviction = memEligible && combined.length > memoryMaxFileSize;
+            if (isEviction) metrics.evictedFiles += 1;
+            const evictionPreferredDir = isEviction
+              ? evictFilePolicy
+                  .filter(t => t === 'SSD' || t === 'HDD')
+                  .map(t => storageDirs.find(d => d.diskType === t))
+                  .find((d): d is StorageDir => d !== undefined)
+              : undefined;
             const targetDir =
+              evictionPreferredDir ??
               (slot.requestedMountPoint ? storageDirs.find(d => d.path === slot.requestedMountPoint) : undefined) ??
               (slot.requestedStorageType === STORAGE_TYPE.SSD || slot.requestedStorageType === STORAGE_TYPE.HDD
                 ? storageDirs.find(d => (d.diskType === 'SSD' ? STORAGE_TYPE.SSD : STORAGE_TYPE.HDD) === slot.requestedStorageType)
@@ -1090,11 +1213,16 @@ async function main(): Promise<void> {
           activeSlots.delete(key);
           outIds.push(uid);
           const scheme = storageType === STORAGE_TYPE.OSS ? 'oss' : 's3a';
+          const chunkOffsets =
+            slot.partitionType === PARTITION_TYPE.REDUCE && !remoteObject
+              ? splitIntoChunks(combined).offsets.map(BigInt)
+              : [];
           outInfos[uid] = {
             type: storageType,
             finalResult: true,
             filePath: remoteObject ? `${scheme}://${remoteObject.bucket}/${remoteObject.key}` : (diskPath ?? ''),
             fileSize: BigInt(combined.length),
+            chunkOffsets,
           };
         }
       };
@@ -1103,7 +1231,7 @@ async function main(): Promise<void> {
       await commitList(cf.replicaIds, 1, committedReplicaIds, failedReplicaIds, replicaInfos);
       persistRecovery();
 
-      const respBuf = encodeJavaTransportMessage(
+      const respBuf = encodeJavaTransportReply(
         MessageType.COMMIT_FILES_RESPONSE,
         encodeProto(PbCommitFilesResponseSchema, {
           status: failedPrimaryIds.length === 0 && failedReplicaIds.length === 0 ? STATUS_CODE.SUCCESS : STATUS_CODE.PARTIAL_SUCCESS,
@@ -1114,8 +1242,8 @@ async function main(): Promise<void> {
           committedPrimaryStorageInfos: primaryInfos,
           committedReplicaStorageInfos: replicaInfos,
           mapIdBitmap,
-          totalWritten: BigInt(totalWritten),
-          fileCount: committedPrimaryIds.length + committedReplicaIds.length,
+          totalWritten: mutation === 'bad-commit-accounting' ? 0n : BigInt(totalWritten),
+          fileCount: mutation === 'bad-commit-accounting' ? 0 : committedPrimaryIds.length + committedReplicaIds.length,
         }),
       );
       commitCache.set(cacheKey, respBuf);
@@ -1143,8 +1271,13 @@ async function main(): Promise<void> {
             mutation !== 'skip-oss-abort'
           ) {
             try {
-              const headers: OutgoingHttpHeaders = active.useOss ? { authorization: 'OSS oracle:sig' } : {};
-              await s3Http(active.uploadEndpoint, 'DELETE', `/${active.uploadTarget.bucket}/${active.uploadTarget.key}?uploadId=${active.uploadId}`, null, headers);
+              await s3SignedHttp(
+                active.uploadEndpoint,
+                'DELETE',
+                `/${active.uploadTarget.bucket}/${active.uploadTarget.key}?uploadId=${active.uploadId}`,
+                null,
+                active.useOss,
+              );
             } catch {
               void 0;
             }
@@ -1318,7 +1451,11 @@ async function main(): Promise<void> {
       if (slot.useS3 && s3Endpoint && !slot.uploadId && !memTierActive && mutation !== 'skip-s3' && mutation !== 'single-put-s3') {
         const target = parseRemoteTarget(s3Dir, slot.shuffleKey, slot.fileName);
         if (target) {
-          const init = await s3Http(s3Endpoint, 'POST', `/${target.bucket}/${target.key}?uploads`, null);
+          const init = await s3SignedHttp(s3Endpoint, 'POST', `/${target.bucket}/${target.key}?uploads`, null, false);
+          if (!init.status || init.status >= 400) {
+            socket.write(encodeRpcFailureFrame(pd.requestId, `S3 initiate failed (${init.status}): ${init.body.toString('utf8')}`));
+            return;
+          }
           const uploadId = /<UploadId>([^<]+)<\/UploadId>/.exec(init.body.toString('utf8'))?.[1];
           if (uploadId) {
             slot.uploadId = uploadId;
@@ -1330,7 +1467,7 @@ async function main(): Promise<void> {
       if (slot.useOss && ossEndpoint && !slot.uploadId && !memTierActive && mutation !== 'skip-oss') {
         const target = parseRemoteTarget(ossDir, slot.shuffleKey, slot.fileName);
         if (target) {
-          const init = await s3Http(ossEndpoint, 'POST', `/${target.bucket}/${target.key}?uploads`, null, { authorization: 'OSS oracle:sig' });
+          const init = await s3SignedHttp(ossEndpoint, 'POST', `/${target.bucket}/${target.key}?uploads`, null, true);
           const uploadId = /<UploadId>([^<]+)<\/UploadId>/.exec(init.body.toString('utf8'))?.[1];
           if (uploadId) {
             slot.uploadId = uploadId;
@@ -1441,7 +1578,17 @@ async function main(): Promise<void> {
   async function loadCommittedBytes(meta: CommittedFileEntry): Promise<Buffer | null> {
     if (meta.memoryBase64 !== null) return Buffer.from(meta.memoryBase64, 'base64');
     const remoteEp = meta.remoteEndpointUrl ?? s3Endpoint ?? ossEndpoint;
-    if (meta.s3Object && remoteEp) return (await s3Http(remoteEp, 'GET', `/${meta.s3Object.bucket}/${meta.s3Object.key}`, null)).body;
+    if (meta.s3Object && remoteEp) {
+      return (
+        await s3SignedHttp(
+          remoteEp,
+          'GET',
+          `/${meta.s3Object.bucket}/${meta.s3Object.key}`,
+          null,
+          meta.storageType === STORAGE_TYPE.OSS,
+        )
+      ).body;
+    }
     if (meta.diskPath && existsSync(meta.diskPath)) return readFileSync(meta.diskPath);
     return null;
   }
@@ -1493,9 +1640,10 @@ async function main(): Promise<void> {
       if (stream.cursor >= stream.chunks.length && !stream.ended) endStream();
       return;
     }
-    while ((stream.credit > 0 || mutation === 'ignore-credit') && stream.cursor < stream.chunks.length) {
+    const ignoreStep = mutation === 'ignore-credit-step' && stream.credit > 0;
+    while ((stream.credit > 0 || mutation === 'ignore-credit' || ignoreStep) && stream.cursor < stream.chunks.length) {
       const chunk = stream.chunks[stream.cursor++];
-      if (stream.credit > 0) stream.credit -= 1;
+      if (stream.credit > 0 && !ignoreStep) stream.credit -= 1;
       socket.write(encodeReadDataFrame(stream.streamId, chunk));
     }
     if (stream.cursor >= stream.chunks.length && !stream.ended) endStream();
@@ -1666,8 +1814,8 @@ async function main(): Promise<void> {
   }
 
   async function createTransportServer(role: RoleName, handler: FrameHandler): Promise<NetServer | TlsServer> {
-    const sslEnabled = props[`celeborn.ssl.${role}.enabled`] === 'true';
-    const sslProtocol = toSecureVersion(props[`celeborn.ssl.${role}.protocol`] ?? 'TLSv1.3');
+    const sslEnabled = resolveSslProp(role, 'enabled') === 'true';
+    const sslProtocol = toSecureVersion(resolveSslProp(role, 'protocol') ?? 'TLSv1.3');
     const onSocket = (socket: TransportSocket): void => {
       socket.setNoDelay(true);
       socket.on('error', () => socket.destroy());
@@ -1699,13 +1847,13 @@ async function main(): Promise<void> {
     };
     const server: NetServer | TlsServer = sslEnabled
       ? (() => {
-          const caPem = extractPkcs12Ca(props[`celeborn.ssl.${role}.trustStore`], props[`celeborn.ssl.${role}.trustStorePassword`]);
+          const caPem = extractPkcs12Ca(resolveSslProp(role, 'trustStore'), resolveSslProp(role, 'trustStorePassword'));
           return tlsCreateServer(
             {
-              pfx: readFileSync(props[`celeborn.ssl.${role}.keyStore`]!),
-              passphrase: props[`celeborn.ssl.${role}.keyStorePassword`] ?? '',
+              pfx: readFileSync(resolveSslProp(role, 'keyStore')!),
+              passphrase: resolveSslProp(role, 'keyStorePassword') ?? '',
               ...(caPem ? { ca: caPem, requestCert: true, rejectUnauthorized: mutation !== 'skip-mtls' } : {}),
-              minVersion: sslProtocol,
+              minVersion: mutation === 'bad-tls-downgrade' ? 'TLSv1.2' : sslProtocol,
               maxVersion: sslProtocol,
             },
             onSocket,

@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { SaxesParser } from '../generated/vendor.mjs';
 import { SetupError } from '../client/session.ts';
 import { delay } from './assert.ts';
+import { signAwsV4Headers } from './aws-sigv4.ts';
 import { type ContainerRuntimeSpec, detectContainerRuntime, runRuntime } from './container-runtime.ts';
 import { allocateFreePort } from './listeners.ts';
 
@@ -54,6 +55,7 @@ export interface S3Backend {
   secretKey: string;
   s3Dir: string;
   readObject(keyOrUri: string): Promise<Buffer>;
+  headObject(keyOrUri: string): Promise<{ etag: string; contentLength: number } | null>;
   objectExists(keyOrUri: string): Promise<boolean>;
   listKeys(prefix?: string): Promise<string[]>;
   listMultipartUploads(): Promise<string[]>;
@@ -157,64 +159,6 @@ export function normalizeS3Key(keyOrUri: string, bucket: string): string {
   return withoutLeading.startsWith(`${bucket}/`) ? withoutLeading.slice(bucket.length + 1) : withoutLeading;
 }
 
-function sha256Hex(data: Buffer | string): string {
-  return createHash('sha256').update(data).digest('hex');
-}
-
-function hmacSha256(key: Buffer | string, data: string): Buffer {
-  return createHmac('sha256', key).update(data).digest();
-}
-
-function encodeRfc3986(value: string): string {
-  return encodeURIComponent(value).replace(/[!'()*]/g, ch => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
-}
-
-export function signAwsV4Headers(params: {
-  method: string;
-  url: URL;
-  region: string;
-  accessKey: string;
-  secretKey: string;
-  payload?: Buffer;
-  now?: Date;
-}): Record<string, string> {
-  const now = params.now ?? new Date();
-  const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
-  const dateStamp = amzDate.slice(0, 8);
-  const payloadHash = sha256Hex(params.payload ?? Buffer.alloc(0));
-  const canonicalUri = params.url.pathname
-    .split('/')
-    .map(segment => encodeRfc3986(decodeURIComponent(segment)))
-    .join('/');
-  const sortedQuery = [...params.url.searchParams.entries()]
-    .sort(([a, av], [b, bv]) => (a === b ? av.localeCompare(bv) : a.localeCompare(b)))
-    .map(([k, v]) => `${encodeRfc3986(k)}=${encodeRfc3986(v)}`)
-    .join('&');
-  const host = params.url.host;
-  const canonicalHeaders = `host:${host}\nx-amz-content-sha256:${payloadHash}\nx-amz-date:${amzDate}\n`;
-  const signedHeaders = 'host;x-amz-content-sha256;x-amz-date';
-  const canonicalRequest = [
-    params.method.toUpperCase(),
-    canonicalUri || '/',
-    sortedQuery,
-    canonicalHeaders,
-    signedHeaders,
-    payloadHash,
-  ].join('\n');
-  const credentialScope = `${dateStamp}/${params.region}/s3/aws4_request`;
-  const stringToSign = ['AWS4-HMAC-SHA256', amzDate, credentialScope, sha256Hex(canonicalRequest)].join('\n');
-  const kDate = hmacSha256(`AWS4${params.secretKey}`, dateStamp);
-  const kRegion = hmacSha256(kDate, params.region);
-  const kService = hmacSha256(kRegion, 's3');
-  const kSigning = hmacSha256(kService, 'aws4_request');
-  const signature = hmacSha256(kSigning, stringToSign).toString('hex');
-  return {
-    'x-amz-date': amzDate,
-    'x-amz-content-sha256': payloadHash,
-    authorization: `AWS4-HMAC-SHA256 Credential=${params.accessKey}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`,
-  };
-}
-
 function parseXmlTagValues(xmlText: string, parentTag: string, childTag: string): string[] {
   const parser = new SaxesParser({ xmlns: false });
   const values: string[] = [];
@@ -285,6 +229,14 @@ function createS3ClientBackend(params: {
       const res = await signedFetch('GET', `/${params.bucket}/${key}`);
       if (!res.ok) throw new Error(`S3 GET ${key} failed: HTTP ${res.status} ${await res.text()}`);
       return Buffer.from(await res.arrayBuffer());
+    },
+    async headObject(keyOrUri: string): Promise<{ etag: string; contentLength: number } | null> {
+      const key = normalizeS3Key(keyOrUri, params.bucket);
+      const res = await signedFetch('HEAD', `/${params.bucket}/${key}`);
+      if (!res.ok) return null;
+      const etag = (res.headers.get('etag') ?? '').trim().replace(/^"+|"+$/g, '');
+      const contentLength = Number(res.headers.get('content-length') ?? '0');
+      return { etag, contentLength };
     },
     async objectExists(keyOrUri: string): Promise<boolean> {
       const key = normalizeS3Key(keyOrUri, params.bucket);

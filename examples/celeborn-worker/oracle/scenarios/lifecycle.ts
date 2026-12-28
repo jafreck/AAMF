@@ -1,7 +1,8 @@
 import { mkdir } from 'node:fs/promises';
+import { connect as netConnect } from 'node:net';
 import { join } from 'node:path';
 import { HandleResponseSchema, WorkerInfoResponseSchema, parseApiJson } from '../client/openapi.ts';
-import { httpRequest, openSession } from '../client/session.ts';
+import { httpRequest, nextRequestId, openSession } from '../client/session.ts';
 import {
   commitFiles,
   destroyWorkerSlots,
@@ -34,7 +35,7 @@ import {
   waitForExitOrTimeout,
 } from '../harness/cluster.ts';
 import { buildBatch, buildMapRecord, deterministicPayload, parseBatches } from '../wire/batch.ts';
-import { PARTITION_TYPE, STATUS_CODE } from '../wire/frame.ts';
+import { PARTITION_TYPE, STATUS_CODE, encodeChunkFetchRequestFrame, encodePushDataFrame } from '../wire/frame.ts';
 import { PbWorkerStatus_State, WorkerEventType } from '../wire/transport.ts';
 import type { Scenario } from './types.ts';
 
@@ -587,9 +588,14 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
         () =>
           ctx.masters!
             .heartbeatsFor('master')
-            .some(hb => hb.rpcPort === w1.ports.rpc && hb.disks.length >= 1 && hb.disks.every(d => d.usableSpace > 0n)),
+            .some(
+              hb =>
+                hb.rpcPort === w1.ports.rpc
+                && hb.disks.length >= 1
+                && hb.disks.every(d => d.usableSpace > 0n && d.totalSpace > 0n && d.totalSpace >= d.usableSpace),
+            ),
         Math.min(ctx.timeoutMs, 10000),
-        'HeartbeatFromWorker with usableSpace > 0',
+        'HeartbeatFromWorker with usableSpace > 0 and totalSpace >= usableSpace',
       );
 
       ctx.masters.clearRegistrations('master');
@@ -652,6 +658,191 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
       assert(w4.exit?.code === 0, `Legacy POST /exit exited with code=${w4.exit?.code}; expected 0`);
       assertNoMasterValidationErrors(ctx);
       return 'Heartbeat registered=false re-registration, invalid exit rejection, Graceful/Immediately events, HTTP DECOMMISSION, and legacy POST /exit verified';
+    },
+  },
+  {
+    id: 'fault-injection-rst-commit-race-and-sigkill',
+    suite: 'core',
+    tags: ['lifecycle', 'fault', 'recovery'],
+    async run(ctx) {
+      assert(ctx.masters, 'Mock masters required');
+      await using cluster = createClusterHarness(ctx);
+      const baseDir = await cluster.ensureWorkDir();
+      const storageDir = join(baseDir, 'fault-storage');
+      const recoveryDir = join(baseDir, 'fault-recovery');
+      await mkdir(storageDir, { recursive: true });
+      await mkdir(recoveryDir, { recursive: true });
+
+      const recoveryProps = {
+        'celeborn.worker.graceful.shutdown.enabled': 'true',
+        'celeborn.worker.graceful.shutdown.recoverPath': recoveryDir,
+        'celeborn.worker.graceful.shutdown.saveCommittedFileInfo.interval': '50ms',
+        'celeborn.worker.graceful.shutdown.saveCommittedFileInfo.sync': 'true',
+      };
+      const w1 = await cluster.startWorker({
+        id: 'worker-fault-1',
+        prefix: 'worker',
+        storageDir,
+        recoveryDir,
+        extraProps: recoveryProps,
+      });
+
+      const appId = 'oracle-fault';
+      const durableKey = `${appId}-40`;
+      const rstPushKey = `${appId}-41`;
+      const raceKey = `${appId}-42`;
+      const tornKey = `${appId}-43`;
+
+      for (const sid of [40, 41, 42, 43]) {
+        assertStatus(
+          (await reserveSlots(w1.ports.rpc, { applicationId: appId, shuffleId: sid, primaryLocations: [makePartitionLocation(w1)] })).status,
+          STATUS_CODE.SUCCESS,
+          `ReserveSlots(fault shuffle ${sid})`,
+        );
+      }
+
+      const durableBatch = buildBatch(0, 0, 0, deterministicPayload('fault-durable', 8192));
+      {
+        using pc = await openSession(w1.ports.push, { timeoutMs: ctx.timeoutMs });
+        assertStatus((await pushData(pc, { shuffleKey: durableKey, partitionUniqueId: '0-0', body: durableBatch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(durable)');
+      }
+      assertStatus(
+        (await commitFiles(w1.ports.rpc, { applicationId: appId, shuffleId: 40, primaryIds: ['0-0'], mapAttempts: [0], epoch: 1 })).status,
+        STATUS_CODE.SUCCESS,
+        'CommitFiles(durable)',
+      );
+
+      await new Promise<void>((resolveRst, rejectRst) => {
+        const sock = netConnect({ host: '127.0.0.1', port: w1.ports.push });
+        sock.setNoDelay(true);
+        sock.once('error', () => resolveRst());
+        sock.once('connect', () => {
+          const partial = encodePushDataFrame({
+            requestId: nextRequestId(),
+            shuffleKey: rstPushKey,
+            partitionUniqueId: '0-0',
+            body: buildBatch(0, 0, 0, deterministicPayload('rst-partial', 4096)),
+          });
+          sock.write(partial.subarray(0, 40), () => {
+            sock.resetAndDestroy();
+            resolveRst();
+          });
+        });
+        setTimeout(() => {
+          sock.destroy();
+          rejectRst(new Error('Timed out during mid-flight PushData RST probe'));
+        }, 3000).unref();
+      });
+
+      const cleanAfterRst = buildBatch(0, 0, 1, deterministicPayload('after-rst', 4096));
+      {
+        using pc = await openSession(w1.ports.push, { timeoutMs: ctx.timeoutMs });
+        assertStatus((await pushData(pc, { shuffleKey: rstPushKey, partitionUniqueId: '0-0', body: cleanAfterRst }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(after push RST)');
+      }
+      assertStatus(
+        (await commitFiles(w1.ports.rpc, { applicationId: appId, shuffleId: 41, primaryIds: ['0-0'], mapAttempts: [0], epoch: 1 })).status,
+        STATUS_CODE.SUCCESS,
+        'CommitFiles(after push RST)',
+      );
+      {
+        using fc = await openSession(w1.ports.fetch, { timeoutMs: ctx.timeoutMs });
+        const opened = requireOpenStream(await openStream(fc, { shuffleKey: rstPushKey, fileName: '0-0-0' }, ctx.timeoutMs), 'OpenStream(after push RST) failed');
+        assertBytesEqual(cleanAfterRst, await readAllChunks(fc, opened, ctx.timeoutMs), 'after push RST fetched bytes');
+      }
+
+      {
+        const rstFetch = await openSession(w1.ports.fetch, { timeoutMs: ctx.timeoutMs });
+        const opened = requireOpenStream(await openStream(rstFetch, { shuffleKey: durableKey, fileName: '0-0-0' }, ctx.timeoutMs), 'OpenStream(pre-fetch RST) failed');
+        rstFetch.write(encodeChunkFetchRequestFrame({ streamId: opened.streamId, chunkIndex: 0 }));
+        if ('resetAndDestroy' in rstFetch.socket && typeof rstFetch.socket.resetAndDestroy === 'function') {
+          rstFetch.socket.resetAndDestroy();
+        } else {
+          rstFetch.close();
+        }
+      }
+      {
+        using fc = await openSession(w1.ports.fetch, { timeoutMs: ctx.timeoutMs });
+        const opened = requireOpenStream(await openStream(fc, { shuffleKey: durableKey, fileName: '0-0-0' }, ctx.timeoutMs), 'OpenStream(after fetch RST) failed');
+        assertBytesEqual(durableBatch, await readAllChunks(fc, opened, ctx.timeoutMs), 'durable partition after fetch RST');
+      }
+
+      const raceBatches = Array.from({ length: 6 }, (_, i) =>
+        buildBatch(0, 0, i, deterministicPayload(`race-${i}`, 4096)),
+      );
+      let raceCommitted = false;
+      {
+        using racePc = await openSession(w1.ports.push, { timeoutMs: ctx.timeoutMs });
+        const pushPromises = raceBatches.map(body =>
+          pushData(racePc, { shuffleKey: raceKey, partitionUniqueId: '0-0', body }, Math.min(ctx.timeoutMs, 8000)),
+        );
+        const commitPromise = commitFiles(
+          w1.ports.rpc,
+          { applicationId: appId, shuffleId: 42, primaryIds: ['0-0'], mapAttempts: [0], epoch: 1 },
+          { timeoutMs: Math.min(ctx.timeoutMs, 8000) },
+        );
+        const [commitRes, ...pushResults] = await Promise.all([commitPromise, ...pushPromises]);
+        assert(
+          commitRes.status === STATUS_CODE.SUCCESS || commitRes.status === STATUS_CODE.PARTIAL_SUCCESS,
+          `Concurrent CommitFiles race returned unexpected status ${commitRes.status}`,
+        );
+        raceCommitted = commitRes.committedPrimaryIds.includes('0-0');
+        for (const res of pushResults) {
+          assert(
+            res.status === STATUS_CODE.SUCCESS
+              || res.status === STATUS_CODE.MAP_ENDED
+              || res.status === STATUS_CODE.HARD_SPLIT
+              || res.status === STATUS_CODE.PUSH_DATA_FAIL_PARTITION_NOT_FOUND,
+            `Concurrent PushData during CommitFiles race returned unexpected status ${res.status}`,
+          );
+        }
+      }
+      if (raceCommitted) {
+        using fc = await openSession(w1.ports.fetch, { timeoutMs: ctx.timeoutMs });
+        const opened = requireOpenStream(await openStream(fc, { shuffleKey: raceKey, fileName: '0-0-0' }, ctx.timeoutMs), 'OpenStream(raced partition) failed');
+        const raceFetched = await readAllChunks(fc, opened, ctx.timeoutMs);
+        const parsed = parseBatches(raceFetched);
+        assert(
+          parsed.every(b => b.mapId === 0 && b.payload.length === 4096),
+          `Raced partition contained corrupted batch headers (count=${parsed.length})`,
+        );
+      }
+
+      if (ctx.subjectKind === 'jvm') await delay(250);
+
+      const tornPc = await openSession(w1.ports.push, { timeoutMs: ctx.timeoutMs });
+      try {
+        const tornBatch = buildBatch(0, 0, 0, deterministicPayload('torn-uncommitted', 16384));
+        assertStatus((await pushData(tornPc, { shuffleKey: tornKey, partitionUniqueId: '0-0', body: tornBatch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(torn uncommitted)');
+        const inflight = pushData(
+          tornPc,
+          { shuffleKey: tornKey, partitionUniqueId: '0-0', body: buildBatch(0, 0, 1, deterministicPayload('torn-inflight', 16384)) },
+          2000,
+        ).catch(() => null);
+        sendSignal(w1, 'SIGKILL');
+        await inflight;
+      } finally {
+        tornPc.close();
+      }
+      const killed = await waitForExitOrTimeout(w1.child, 5000);
+      assert(killed && w1.exit?.signal === 'SIGKILL', 'Worker did not terminate on SIGKILL during active write');
+
+      ctx.masters.reset();
+      const w2 = await cluster.startWorker({
+        id: 'worker-fault-2',
+        prefix: 'worker',
+        storageDir,
+        recoveryDir,
+        ports: w1.ports,
+        extraProps: recoveryProps,
+      });
+      {
+        using fc = await openSession(w2.ports.fetch, { timeoutMs: ctx.timeoutMs });
+        const okOpen = requireOpenStream(await openStream(fc, { shuffleKey: durableKey, fileName: '0-0-0' }, ctx.timeoutMs), 'Committed partition lost after fault SIGKILL');
+        assertBytesEqual(durableBatch, await readAllChunks(fc, okOpen, ctx.timeoutMs), 'durable partition after fault SIGKILL');
+        assert(!(await openStream(fc, { shuffleKey: tornKey, fileName: '0-0-0' }, ctx.timeoutMs)).ok, 'Uncommitted torn partition must be rejected after SIGKILL recovery');
+      }
+      assertNoMasterValidationErrors(ctx);
+      return 'mid-flight push/fetch TCP RST, concurrent PushData/CommitFiles race, and SIGKILL during active writes recovery verified';
     },
   },
 ];
