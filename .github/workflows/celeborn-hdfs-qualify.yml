@@ -41,11 +41,16 @@ jobs:
           node-version: '26.13.0'
           cache: npm
           cache-dependency-path: package-lock.json
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'
-          cache: maven
+      - uses: actions/cache@v6
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-maven-celeborn-0.7.0-90d79ff96ed26d3ce9ccac0b0d4f653601d73c23
+          restore-keys: |
+            ${{ runner.os }}-maven-celeborn-0.7.0-
       - name: Pull pinned Hadoop 3.3.6 image
         run: docker pull apache/hadoop:3.3.6
       - name: Checkout pinned Apache Celeborn 0.7.0
