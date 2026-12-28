@@ -39,7 +39,7 @@ import {
   sendSignal,
   waitForExitOrTimeout,
 } from '../harness/cluster.ts';
-import { allocateFreePort } from '../harness/listeners.ts';
+import { allocateFreePorts, releasePorts } from '../harness/listeners.ts';
 import { getSharedTlsFixtures, sslPropsFor } from '../harness/tls.ts';
 import { buildBatch, decodeRoaringBitmap, deterministicPayload, parseBatches } from '../wire/batch.ts';
 import { STATUS_CODE, STORAGE_MASK } from '../wire/frame.ts';
@@ -506,29 +506,28 @@ export const LIVE_SCENARIOS: readonly Scenario[] = [
         'celeborn.worker.graceful.shutdown.saveCommittedFileInfo.interval': '50ms',
         'celeborn.worker.graceful.shutdown.saveCommittedFileInfo.sync': 'true',
       };
-      const fixedPorts = {
-        rpc: await allocateFreePort(),
-        push: await allocateFreePort(),
-        fetch: await allocateFreePort(),
-        replicate: await allocateFreePort(),
-        http: await allocateFreePort(),
-      };
+      const [rpc, push, fetchPort, replicate, http] = await allocateFreePorts(5);
+      const fixedPorts = { rpc, push, fetch: fetchPort, replicate, http };
+      try {
+        const w1 = await cluster.startWorker({ kind: ctx.subjectKind, id: `${ctx.subjectKind}-before-crash`, master, storageDir, recoveryDir, ports: fixedPorts, extraProps: recoveryProps });
+        const appId = 'live-crash-app';
+        const committed = await allocateAndPush({ master, worker: w1, appId, shuffleId: 10, payloadTag: 'live-durable', payloadBytes: 6144, commit: true, timeoutMs: ctx.timeoutMs });
+        const uncommitted = await allocateAndPush({ master, worker: w1, appId, shuffleId: 11, payloadTag: 'live-ephemeral', payloadBytes: 2048, timeoutMs: ctx.timeoutMs });
+        await delay(250);
 
-      const w1 = await cluster.startWorker({ kind: ctx.subjectKind, id: `${ctx.subjectKind}-before-crash`, master, storageDir, recoveryDir, ports: fixedPorts, extraProps: recoveryProps });
-      const appId = 'live-crash-app';
-      const committed = await allocateAndPush({ master, worker: w1, appId, shuffleId: 10, payloadTag: 'live-durable', payloadBytes: 6144, commit: true, timeoutMs: ctx.timeoutMs });
-      const uncommitted = await allocateAndPush({ master, worker: w1, appId, shuffleId: 11, payloadTag: 'live-ephemeral', payloadBytes: 2048, timeoutMs: ctx.timeoutMs });
-      await delay(250);
+        sendSignal(w1, 'SIGKILL');
+        assert((await waitForExitOrTimeout(w1.child, 5000)) && w1.exit?.signal === 'SIGKILL', 'Expected SIGKILL termination');
 
-      sendSignal(w1, 'SIGKILL');
-      assert((await waitForExitOrTimeout(w1.child, 5000)) && w1.exit?.signal === 'SIGKILL', 'Expected SIGKILL termination');
-
-      const w2 = await cluster.startWorker({ kind: ctx.subjectKind, id: `${ctx.subjectKind}-after-crash`, master, storageDir, recoveryDir, ports: fixedPorts, extraProps: recoveryProps });
-      {
-        using fc = await openSession(w2.ports.fetch, { timeoutMs: ctx.timeoutMs });
-        const okOpen = requireOpenStream(await openStream(fc, { shuffleKey: committed.shuffleKey, fileName: `${committed.pId}-0` }, ctx.timeoutMs), 'Committed partition lost after SIGKILL + restart');
-        assertBytesEqual(committed.batch, await readAllChunks(fc, okOpen, ctx.timeoutMs), 'recovered committed partition');
-        assert(!(await openStream(fc, { shuffleKey: uncommitted.shuffleKey, fileName: `${uncommitted.pId}-0` }, ctx.timeoutMs)).ok, 'Uncommitted partition must be rejected after crash recovery');
+        const w2 = await cluster.startWorker({ kind: ctx.subjectKind, id: `${ctx.subjectKind}-after-crash`, master, storageDir, recoveryDir, ports: fixedPorts, extraProps: recoveryProps });
+        {
+          using fc = await openSession(w2.ports.fetch, { timeoutMs: ctx.timeoutMs });
+          const okOpen = requireOpenStream(await openStream(fc, { shuffleKey: committed.shuffleKey, fileName: `${committed.pId}-0` }, ctx.timeoutMs), 'Committed partition lost after SIGKILL + restart');
+          assertBytesEqual(committed.batch, await readAllChunks(fc, okOpen, ctx.timeoutMs), 'recovered committed partition');
+          assert(!(await openStream(fc, { shuffleKey: uncommitted.shuffleKey, fileName: `${uncommitted.pId}-0` }, ctx.timeoutMs)).ok, 'Uncommitted partition must be rejected after crash recovery');
+        }
+      } finally {
+        await cluster.cleanup();
+        releasePorts([rpc, push, fetchPort, replicate, http]);
       }
       return 'SIGKILL crash recovery and re-registration with live JVM Master verified';
     },
