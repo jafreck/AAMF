@@ -1,6 +1,6 @@
 # Observability, React Flow Dashboard & Reporting
 
-All observability surfaces—the live React Flow dashboard, CLI `inspect`/`status`, and Markdown/JSON reports—read exclusively through a single read-only projection layer (`src/state/read-model.ts` -> `src/observability/observations.ts`). Observers never acquire write locks or mutate `run.db`.
+All observability surfaces (the live React Flow dashboard, CLI `inspect`/`status`, and Markdown/JSON reports) read exclusively through a single read-only projection layer (`src/state/read-model.ts` -> `src/observability/observations.ts`). Observers never acquire write locks or mutate `run.db`.
 
 ## End-to-End Observability Data Flow
 
@@ -75,16 +75,16 @@ The server binds strictly to `127.0.0.1` and serves an `esbuild`-bundled React 1
 ### `raa inspect [view] [id]` (alias: `raa status`)
 - With no arguments, prints the full `DashboardSnapshot` JSON.
 - With a view name (or `--view <name>`):
-  - `overview` — JSON summary report (`ReportJson`)
-  - `units` — All `units` rows with dependencies, commits, and repair/review counters
-  - `tasks` — All `tasks` rows with sources, paths, dependencies, and commit SHAs
-  - `guidance` — All stored guidance entries (active and disabled)
-  - `checkpoints` — All recorded stage and unit checkpoints
-  - `cost` — Aggregated call count, input/output/cache tokens, and USD cost
-  - `failures` — Attempts with status `failed` or `paused`
-  - `events` — Audit log of sessions, checkpoints, undos, rewinds, retries, replans, guidance changes, and exports
-  - `attempts` — Full attempt history
-  - `attempt <id>` — Single attempt record by numeric ID
+  - `overview`: JSON summary report (`ReportJson`)
+  - `units`: All `units` rows with dependencies, commits, and repair/review counters
+  - `tasks`: All `tasks` rows with sources, paths, dependencies, and commit SHAs
+  - `guidance`: All stored guidance entries (active and disabled)
+  - `checkpoints`: All recorded stage and unit checkpoints
+  - `cost`: Aggregated call count, input/output/cache tokens, and USD cost
+  - `failures`: Attempts with status `failed` or `paused`
+  - `events`: Audit log of sessions, checkpoints, undos, rewinds, retries, replans, guidance changes, and exports
+  - `attempts`: Full attempt history
+  - `attempt <id>`: Single attempt record by numeric ID
 
 ### `raa report` & Session Reports
 - `raa report` prints a concise Markdown summary (run status, head commit, unit/task counts, agent calls/tokens/cost, checkpoints, and active guidance); pass `--json` for `ReportJson`.

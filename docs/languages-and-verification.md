@@ -23,26 +23,26 @@ Every language pack implements `LanguageAdapter` (`src/languages/contract.ts`), 
 | ID | Aliases | Build / Test | Lint / Format | SCIP Indexer | Lockfile / Dep Policy |
 |---|---|---|---|---|---|
 | `rust` | `rs` | `cargo build` / `cargo test` (ws + unit) | `cargo clippy` / `cargo fmt` | `rust-analyzer` | `Cargo.lock` (reconcile) · `Cargo.toml` |
-| `typescript` | `ts`, `tsx` | `npm run build` / `npm test` | — | `scip-typescript` | npm/yarn/pnpm locks · `package.json` |
-| `javascript` | `js`, `jsx`, `node`, `nodejs` | — / `node --test` | — | `scip-typescript` | npm/yarn/pnpm locks · `package.json` |
-| `python` | `py`, `python3` | `compileall` / `pytest` (ws + unit) | — | `scip-python` | poetry/uv/pipfile locks · `pyproject.toml`, `requirements*.txt` |
+| `typescript` | `ts`, `tsx` | `npm run build` / `npm test` | - | `scip-typescript` | npm/yarn/pnpm locks · `package.json` |
+| `javascript` | `js`, `jsx`, `node`, `nodejs` | - / `node --test` | - | `scip-typescript` | npm/yarn/pnpm locks · `package.json` |
+| `python` | `py`, `python3` | `compileall` / `pytest` (ws + unit) | - | `scip-python` | poetry/uv/pipfile locks · `pyproject.toml`, `requirements*.txt` |
 | `go` | `golang` | `go build` / `go test` (ws + unit) | `go vet` / `gofmt -w .` | `scip-go` | `go.sum`, `go.work.sum` · `go.mod` |
-| `java` | `jvm` | `mvn compile` / `mvn test` | — | `scip-java` | `pom.xml` |
-| `kotlin` | `kt` | `mvn compile` / `mvn test` | — | `scip-java` | `pom.xml` |
-| `scala` | — | `mvn compile` / `mvn test` | — | `scip-java` | `pom.xml` |
-| `csharp` | `c#`, `cs`, `dotnet`, `.net` | `dotnet build` / `dotnet test` | — | `scip-dotnet` | `packages.lock.json` · `*.csproj` |
-| `c` | — | `cmake` / `ctest` | — | `scip-clang` | — |
-| `cpp` | `c++`, `cxx` | `cmake` / `ctest` | — | `scip-clang` | — |
-| `objective-c` | `objc`, `objectivec` | `cmake` / `ctest` | — | — | — |
-| `php` | — | — / `phpunit` | — | `scip-php` | `composer.lock` · `composer.json` |
-| `dart` | — | `dart analyze` / `dart test` | — / `dart format` | `scip-dart` | `pubspec.lock` |
-| `ruby` | `rb` | — / `rspec` | — | `scip-ruby` | `Gemfile.lock` |
-| `zig` | — | `zig build` / `zig build test` | — / `zig fmt` | — | — |
-| `elixir` | `ex` | `mix compile` / `mix test` | — / `mix format` | — | `mix.lock` |
-| `haskell` | `hs` | `cabal build all` / `cabal test all` | — | — | `cabal.project.freeze` |
-| `swift` | — | `swift build` / `swift test` | — | — | `Package.resolved` |
-| `lua` | — | — / `busted` | — | — | — |
-| `r` | `rscript` | `Rscript` parse / `testthat` | — | — | `renv.lock` |
+| `java` | `jvm` | `mvn compile` / `mvn test` | - | `scip-java` | `pom.xml` |
+| `kotlin` | `kt` | `mvn compile` / `mvn test` | - | `scip-java` | `pom.xml` |
+| `scala` | - | `mvn compile` / `mvn test` | - | `scip-java` | `pom.xml` |
+| `csharp` | `c#`, `cs`, `dotnet`, `.net` | `dotnet build` / `dotnet test` | - | `scip-dotnet` | `packages.lock.json` · `*.csproj` |
+| `c` | - | `cmake` / `ctest` | - | `scip-clang` | - |
+| `cpp` | `c++`, `cxx` | `cmake` / `ctest` | - | `scip-clang` | - |
+| `objective-c` | `objc`, `objectivec` | `cmake` / `ctest` | - | - | - |
+| `php` | - | - / `phpunit` | - | `scip-php` | `composer.lock` · `composer.json` |
+| `dart` | - | `dart analyze` / `dart test` | - / `dart format` | `scip-dart` | `pubspec.lock` |
+| `ruby` | `rb` | - / `rspec` | - | `scip-ruby` | `Gemfile.lock` |
+| `zig` | - | `zig build` / `zig build test` | - / `zig fmt` | - | - |
+| `elixir` | `ex` | `mix compile` / `mix test` | - / `mix format` | - | `mix.lock` |
+| `haskell` | `hs` | `cabal build all` / `cabal test all` | - | - | `cabal.project.freeze` |
+| `swift` | - | `swift build` / `swift test` | - | - | `Package.resolved` |
+| `lua` | - | - / `busted` | - | - | - |
+| `r` | `rscript` | `Rscript` parse / `testthat` | - | - | `renv.lock` |
 
 ## Confined Sandbox Execution (`src/verification/sandbox.ts`)
 
@@ -71,7 +71,7 @@ flowchart LR
 
 ## Cohesive Check, Repair & Review Loops
 
-RAA verifies invariants via exit codes—passing bounded raw diagnostics (up to 32 KiB, head + tail preserved) directly to a `worker` repair agent instead of parsing tool-specific JSON or XML schemas.
+RAA verifies invariants via exit codes, passing bounded raw diagnostics (up to 32 KiB, head + tail preserved) directly to a `worker` repair agent instead of parsing tool-specific JSON or XML schemas.
 
 ```mermaid
 flowchart TD
