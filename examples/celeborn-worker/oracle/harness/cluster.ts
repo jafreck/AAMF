@@ -165,6 +165,12 @@ export function buildCelebornJvmClasspath(source: string, skipBuild: boolean | u
       { cwd: source, stdio: 'inherit' },
     );
     if (build.status !== 0) throw new SetupError('Maven build of pinned Celeborn 0.7.0 failed');
+    const clientDeps = spawnSync(
+      'mvn',
+      ['-q', '-pl', 'client', 'dependency:copy-dependencies', '-DincludeScope=runtime', '-DoutputDirectory=target/jars'],
+      { cwd: source, stdio: 'inherit' },
+    );
+    if (clientDeps.status !== 0) throw new SetupError('Maven copy-dependencies for Celeborn 0.7.0 client failed');
   }
   return [
     join(source, 'worker/target/classes'),
@@ -176,6 +182,7 @@ export function buildCelebornJvmClasspath(source: string, skipBuild: boolean | u
     join(source, 'multipart-uploader/multipart-uploader-s3/target/classes'),
     join(source, 'multipart-uploader/multipart-uploader-oss/target/classes'),
     join(source, 'worker/target/scala-2.12/jars/*'),
+    join(source, 'client/target/jars/*'),
   ].join(':');
 }
 
