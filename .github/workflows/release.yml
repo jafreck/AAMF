@@ -1,9 +1,9 @@
 name: Release
 
 on:
-  push:
-    tags:
-      - 'v*'
+  release:
+    types:
+      - published
 
 jobs:
   release:
@@ -21,6 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.event.release.tag_name }}
           persist-credentials: false
 
       - uses: actions/setup-node@v7
@@ -35,8 +36,10 @@ jobs:
 
       - name: Verify release version
         id: version
+        env:
+          TAG_NAME: ${{ github.event.release.tag_name }}
         run: |
-          node --input-type=module -e "import assert from 'node:assert/strict'; import { appendFileSync, readFileSync } from 'node:fs'; const { version } = JSON.parse(readFileSync('package.json', 'utf8')); assert.equal(process.env.GITHUB_REF_NAME, 'v' + version, 'Release tag must match package.json version'); appendFileSync(process.env.GITHUB_OUTPUT, 'version=' + version + '\n');"
+          node --input-type=module -e "import assert from 'node:assert/strict'; import { appendFileSync, readFileSync } from 'node:fs'; const { version } = JSON.parse(readFileSync('package.json', 'utf8')); assert.equal(process.env.TAG_NAME, 'v' + version, 'Release tag must match package.json version'); appendFileSync(process.env.GITHUB_OUTPUT, 'version=' + version + '\n');"
 
       - name: Install Linux confinement prerequisite
         run: |
@@ -65,10 +68,8 @@ jobs:
           root="${RUNNER_TEMP}/raa-release"
           stage="${root}/raa-v${VERSION}"
           rm -rf "$root"
-          mkdir -p "$stage/examples"
+          mkdir -p "$stage"
           cp -R dist package.json package-lock.json LICENSE README.md "$stage/"
-          cp -R examples/weekday "$stage/examples/weekday"
-          rm -f "$stage/examples/weekday/.gitignore"
           (
             cd "$stage"
             npm ci --omit=dev --ignore-scripts --no-audit --no-fund
@@ -86,7 +87,7 @@ jobs:
       - name: Publish to npm
         run: npm publish ./raa.tgz --access public --provenance
 
-      - name: Create GitHub Release and upload assets
+      - name: Upload assets to GitHub Release
         env:
           VERSION: ${{ steps.version.outputs.version }}
         uses: actions/github-script@v9
@@ -94,18 +95,11 @@ jobs:
           script: |
             const fs = require('fs');
             const archive = `raa-v${process.env.VERSION}.tar.gz`;
-            const release = await github.rest.repos.createRelease({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              tag_name: context.ref_name,
-              name: context.ref_name,
-              generate_release_notes: true,
-            });
             for (const file of ['raa.tgz', archive, `${archive}.sha256`]) {
               await github.rest.repos.uploadReleaseAsset({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
-                release_id: release.data.id,
+                release_id: context.payload.release.id,
                 name: file,
                 data: fs.readFileSync(file),
               });
@@ -126,14 +120,6 @@ jobs:
           REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Invalid release version: $VERSION" >&2
-            exit 1
-          fi
-          if [[ ! "$TARBALL_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
-            echo "Invalid tarball SHA256: $TARBALL_SHA256" >&2
-            exit 1
-          fi
           formula_path="${RUNNER_TEMP}/raa.rb"
           cat > "$formula_path" <<EOF
           class Raa < Formula
@@ -204,9 +190,7 @@ jobs:
                 return;
               }
               const text = Buffer.from(data.content, 'base64').toString('utf8');
-              const current = text.match(/\/raa-v(\d+\.\d+\.\d+)\.tar\.gz/)?.[1]
-                ?? text.match(/\/raa-(\d+\.\d+\.\d+)\.tgz/)?.[1]
-                ?? text.match(/^  version "(\d+\.\d+\.\d+)"$/m)?.[1];
+              const current = text.match(/\/raa-v(\d+\.\d+\.\d+)\.tar\.gz/)?.[1];
               if (!current) throw new Error('Cannot determine current tap version');
               const compare = (a, b) => {
                 const pa = a.split('.').map(Number);
