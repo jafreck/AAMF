@@ -14,10 +14,10 @@ import {
   ensureHdfsImage,
   normalizeHdfsPath,
   runtimeSpecForId,
-} from '../hdfs-container.mjs';
-import { HDFS_SCENARIO_IDS } from '../hdfs-scenarios.mjs';
+} from '../hdfs-container.ts';
+import { HDFS_SCENARIO_IDS } from '../hdfs-scenarios.ts';
 import { LIVE_SCENARIO_IDS } from '../live-scenarios.ts';
-import { startMockS3 } from '../mock-s3.mjs';
+import { startMockS3 } from '../mock-s3.ts';
 import {
   PbApplicationLostResponseSchema,
   PbApplicationLostSchema,
@@ -38,12 +38,12 @@ import {
   encodeProto,
   encodeRoaringBitmap,
   lz4DecompressRawBlock,
-} from '../protocol.mjs';
+} from '../protocol.ts';
 
 const celebornRoot = resolve('examples/celeborn-worker');
-const oracleScript = join(celebornRoot, 'oracle', 'oracle.mjs');
-const listenerHost = join(celebornRoot, 'oracle', 'test', 'listener-host.mjs');
-const referenceWorker = join(celebornRoot, 'oracle', 'test', 'reference-worker.mjs');
+const oracleScript = join(celebornRoot, 'oracle', 'oracle.ts');
+const listenerHost = join(celebornRoot, 'oracle', 'test', 'listener-host.ts');
+const referenceWorker = join(celebornRoot, 'oracle', 'test', 'reference-worker.ts');
 
 function runOracle(args: string[], env: NodeJS.ProcessEnv = {}) {
   return spawnSync(process.execPath, [listenerHost, oracleScript, ...args], {
@@ -306,7 +306,7 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     await mkdir(join(cwd, 'target', 'debug'), { recursive: true });
     await mkdir(sourceRoot, { recursive: true });
     const command =
-      'node "$RAA_ORACLE_ASSETS/oracle.mjs" verify --target "$RAA_TARGET_PATH" --case remote-storage-s3-multipart --timeout 10000';
+      'node "$RAA_ORACLE_ASSETS/oracle.ts" verify --target "$RAA_TARGET_PATH" --case remote-storage-s3-multipart --timeout 10000';
     const spec = parseConfig(
       {
         name: 'celeborn-sandbox-test',

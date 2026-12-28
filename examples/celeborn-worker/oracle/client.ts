@@ -1,6 +1,17 @@
-import { request as nodeHttpRequest } from 'node:http';
-import { connect as netConnect } from 'node:net';
-import { connect as tlsConnect } from 'node:tls';
+import { type IncomingHttpHeaders, request as nodeHttpRequest } from 'node:http';
+import { type Socket, connect as netConnect } from 'node:net';
+import { type SecureVersion, connect as tlsConnect } from 'node:tls';
+import type {
+  PbApplicationLostResponse,
+  PbCommitFilesResponse,
+  PbDestroyWorkerSlotsResponse,
+  PbPartitionLocation_Mode,
+  PbReserveSlotsResponse,
+  PbStreamHandler,
+  PbStreamHandlerOpt,
+  PbUnregisterShuffleResponse,
+  StreamType,
+} from './generated/transport-messages.mjs';
 import {
   FRAME_TYPE,
   MESSAGE_TYPE,
@@ -57,10 +68,17 @@ import {
   encodeTransportMessage,
   encodeV2TransportMessage,
   summarizeFrame,
-} from './protocol.mjs';
+} from './protocol.ts';
+
+export interface MismatchErrorDetail {
+  caseId?: string | undefined;
+}
 
 export class MismatchError extends Error {
-  constructor(message, detail = {}) {
+  exitCode: number;
+  caseId: string | undefined;
+
+  constructor(message: string, detail: MismatchErrorDetail = {}) {
     super(message);
     this.name = 'MismatchError';
     this.exitCode = 1;
@@ -69,7 +87,9 @@ export class MismatchError extends Error {
 }
 
 export class SetupError extends Error {
-  constructor(message) {
+  exitCode: number;
+
+  constructor(message: string) {
     super(message);
     this.name = 'SetupError';
     this.exitCode = 2;
@@ -77,19 +97,25 @@ export class SetupError extends Error {
 }
 
 let globalRequestId = 1000n;
-export function nextRequestId() {
+export function nextRequestId(): bigint {
   globalRequestId += 1n;
   return globalRequestId;
 }
 
 export class FrameClient {
-  constructor(socket) {
+  socket: Socket;
+  pending: Buffer;
+  waiter: (() => void) | null;
+  ended: Error | null;
+
+  constructor(socket: Socket) {
     this.socket = socket;
     this.pending = Buffer.alloc(0);
     this.waiter = null;
     this.ended = null;
     this.socket.on('data', chunk => {
-      this.pending = Buffer.concat([this.pending, chunk]);
+      const data = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+      this.pending = Buffer.concat([this.pending, data]);
       if (this.waiter) this.waiter();
     });
     this.socket.on('close', () => {
@@ -102,11 +128,11 @@ export class FrameClient {
     });
   }
 
-  write(buffer) {
+  write(buffer: Buffer): void {
     this.socket.write(buffer);
   }
 
-  async readFrame(timeoutMs) {
+  async readFrame(timeoutMs: number): Promise<Buffer> {
     const deadline = Date.now() + timeoutMs;
     while (true) {
       if (this.pending.length >= 9) {
@@ -130,12 +156,12 @@ export class FrameClient {
       }
       const remaining = deadline - Date.now();
       if (remaining <= 0) throw new MismatchError(`Timed out after ${timeoutMs}ms waiting for frame`);
-      await new Promise((resolveWait, rejectWait) => {
+      await new Promise<void>((resolveWait, rejectWait) => {
         const timer = setTimeout(() => {
           if (this.waiter === wake) this.waiter = null;
           rejectWait(new MismatchError(`Timed out after ${timeoutMs}ms waiting for frame`));
         }, remaining);
-        const wake = () => {
+        const wake = (): void => {
           clearTimeout(timer);
           this.waiter = null;
           resolveWait();
@@ -145,7 +171,7 @@ export class FrameClient {
     }
   }
 
-  close() {
+  close(): void {
     try {
       this.socket.destroy();
     } catch {
@@ -154,7 +180,326 @@ export class FrameClient {
   }
 }
 
-export function connectTcp(port, timeoutMs) {
+export interface TlsConnectionOptions {
+  servername?: string | undefined;
+  ca?: string | Buffer | Array<string | Buffer> | undefined;
+  cert?: string | Buffer | Array<string | Buffer> | undefined;
+  key?: string | Buffer | Array<string | Buffer> | undefined;
+  minVersion?: SecureVersion | undefined;
+  maxVersion?: SecureVersion | undefined;
+  rejectUnauthorized?: boolean | undefined;
+  expectedFingerprintSha256?: string | undefined;
+}
+
+export interface ConnectTlsResult {
+  client: FrameClient;
+  protocol: string | null;
+}
+
+export interface SaslOptions {
+  appId: string;
+  secret: string;
+}
+
+export interface OpenConnectionOptions {
+  timeoutMs?: number | undefined;
+  tls?: TlsConnectionOptions | undefined;
+  sasl?: SaslOptions | undefined;
+}
+
+export type SaslAuthResult =
+  | { ok: true }
+  | { ok: false; reason: string };
+
+export type RpcSerdeVersion = 'V1' | 'V2';
+
+export interface WorkerRpcOptions extends OpenConnectionOptions {
+  endpoint?: string | undefined;
+  senderPort?: number | undefined;
+  serdeVersion?: RpcSerdeVersion | undefined;
+  client?: FrameClient | undefined;
+}
+
+export interface TransportReply {
+  kind: 'transport';
+  serdeVersion: string;
+  messageType: number;
+  messageTypeName: string;
+  payload: Buffer;
+}
+
+export interface StorageInfoLike {
+  type?: number | undefined;
+  mountPoint?: string | undefined;
+  finalResult?: boolean | undefined;
+  filePath?: string | undefined;
+  availableStorageTypes?: number | undefined;
+  fileSize?: bigint | number | undefined;
+  chunkOffsets?: readonly (bigint | number)[] | undefined;
+}
+
+export interface PartitionLocationLike {
+  id?: number | undefined;
+  epoch?: number | undefined;
+  mode?: number | undefined;
+  host?: string | undefined;
+  rpcPort?: number | undefined;
+  pushPort?: number | undefined;
+  fetchPort?: number | undefined;
+  replicatePort?: number | undefined;
+  peer?: PartitionLocationLike | null | undefined;
+  storageInfo?: StorageInfoLike | null | undefined;
+  mapIdBitmap?: Uint8Array | null | undefined;
+}
+
+export interface DecodedStorageInfo {
+  type: number;
+  mountPoint: string;
+  finalResult?: boolean | undefined;
+  filePath?: string | undefined;
+  availableStorageTypes: number;
+  fileSize?: bigint | number | undefined;
+  chunkOffsets?: readonly bigint[] | undefined;
+}
+
+export interface DecodedPartitionLocation {
+  id: number;
+  epoch: number;
+  mode: number;
+  host: string;
+  rpcPort: number;
+  pushPort: number;
+  fetchPort: number;
+  replicatePort: number;
+  peer: DecodedPartitionLocation | null;
+  storageInfo: DecodedStorageInfo | null;
+  mapIdBitmap?: Uint8Array | undefined;
+}
+
+export interface WorkerResourceEntry {
+  primaryPartitions: DecodedPartitionLocation[];
+  replicaPartitions: DecodedPartitionLocation[];
+  networkLocation: string;
+}
+
+export interface RequestSlotsParams {
+  applicationId: string;
+  shuffleId: number;
+  partitionIdList?: number[] | undefined;
+  hostname?: string | undefined;
+  shouldReplicate?: boolean | undefined;
+  requestId?: string | undefined;
+  storageType?: number | undefined;
+  shouldRackAware?: boolean | undefined;
+  maxWorkers?: number | undefined;
+  availableStorageTypes?: number | undefined;
+  packed?: boolean | undefined;
+  tagsExpr?: string | undefined;
+}
+
+export interface RequestSlotsResult {
+  status: number;
+  workerResource: Record<string, WorkerResourceEntry>;
+}
+
+export interface UnregisterShuffleParams {
+  appId: string;
+  shuffleId: number;
+  requestId?: string | undefined;
+}
+
+export interface ApplicationLostParams {
+  appId: string;
+  requestId?: string | undefined;
+}
+
+export interface RegisterApplicationParams {
+  appId: string;
+  secret: string;
+}
+
+export interface ReserveSlotsParams {
+  applicationId: string;
+  shuffleId: number;
+  primaryLocations?: PartitionLocationLike[] | undefined;
+  replicaLocations?: PartitionLocationLike[] | undefined;
+  packedLocations?: PartitionLocationLike[] | null | undefined;
+  splitThreshold?: number | bigint | undefined;
+  splitMode?: number | undefined;
+  partitionType?: number | undefined;
+  rangeReadFilter?: boolean | undefined;
+  pushDataTimeout?: number | bigint | undefined;
+  partitionSplitEnabled?: boolean | undefined;
+  availableStorageTypes?: number | undefined;
+  isSegmentGranularityVisible?: boolean | undefined;
+}
+
+export interface CommitFilesParams {
+  applicationId?: string | undefined;
+  shuffleId?: number | undefined;
+  primaryIds?: string[] | undefined;
+  replicaIds?: string[] | undefined;
+  mapAttempts?: number[] | undefined;
+  epoch?: number | bigint | undefined;
+  mockFailure?: boolean | undefined;
+}
+
+export interface DestroyWorkerSlotsParams {
+  shuffleKey: string;
+  primaryLocations?: string[] | undefined;
+  replicaLocations?: string[] | undefined;
+}
+
+export interface PushDataParams {
+  mode?: number | undefined;
+  shuffleKey: string;
+  partitionUniqueId: string;
+  body: Buffer;
+}
+
+export interface PushMergedDataParams {
+  mode?: number | undefined;
+  shuffleKey: string;
+  partitionUniqueIds: string[];
+  batchOffsets: number[];
+  body: Buffer;
+}
+
+export interface PushFailureResult {
+  status: number;
+  error: string;
+}
+
+export interface PushSuccessResult {
+  status: number;
+  statusName: string;
+  splitPartitionIndexes: number[];
+  statusCodes: number[];
+  rawBody?: Buffer | undefined;
+}
+
+export type PushResult = PushFailureResult | PushSuccessResult;
+
+export type DirectTransportRpcResult =
+  | { ok: false; error: string; frame: Buffer }
+  | { ok: true; body: Buffer; frame: Buffer };
+
+export interface OpenStreamParams {
+  shuffleKey: string;
+  fileName: string;
+  startIndex?: number | undefined;
+  endIndex?: number | undefined;
+  initialCredit?: number | undefined;
+  readLocalShuffle?: boolean | undefined;
+}
+
+export type OpenStreamResult =
+  | { ok: false; error: string }
+  | { ok: true; handler: PbStreamHandler };
+
+export interface BatchOpenStreamItem {
+  fileName: string;
+  startIndex?: number | undefined;
+  endIndex?: number | undefined;
+  initialCredit?: number | undefined;
+  readLocalShuffle?: boolean | undefined;
+}
+
+export interface BatchOpenStreamParams {
+  shuffleKey: string;
+  items: BatchOpenStreamItem[];
+}
+
+export type BatchOpenStreamEntry = Omit<PbStreamHandlerOpt, 'streamHandler'> & {
+  streamHandler: PbStreamHandler | null;
+};
+
+export interface FetchChunkParams {
+  streamId: bigint | number;
+  chunkIndex: number;
+  offset?: number | undefined;
+  len?: number | undefined;
+  usePb?: boolean | undefined;
+}
+
+export interface DecodedChunkFetchSuccess {
+  streamId: bigint;
+  chunkIndex: number;
+  offset: number;
+  len: number;
+  body: Buffer;
+}
+
+export type FetchChunkResult =
+  | { ok: false; error: string }
+  | { ok: true; chunk: DecodedChunkFetchSuccess };
+
+export interface BufferStreamEndParams {
+  streamType: StreamType;
+  streamId: bigint | number;
+}
+
+export interface ReadAddCreditParams {
+  streamId: bigint | number;
+  credit: number;
+}
+
+export interface MapPartitionHandshakeParams {
+  mode?: PbPartitionLocation_Mode | undefined;
+  shuffleKey: string;
+  partitionUniqueId: string;
+  attemptId: number;
+  numPartitions: number;
+  bufferSize?: number | undefined;
+}
+
+export interface MapPartitionRegionStartParams {
+  mode?: PbPartitionLocation_Mode | undefined;
+  shuffleKey: string;
+  partitionUniqueId: string;
+  attemptId: number;
+  currentRegionIndex: number;
+  isBroadcast?: boolean | undefined;
+}
+
+export interface MapPartitionRegionFinishParams {
+  mode?: PbPartitionLocation_Mode | undefined;
+  shuffleKey: string;
+  partitionUniqueId: string;
+  attemptId: number;
+}
+
+export interface MapPartitionSegmentStartParams {
+  mode?: PbPartitionLocation_Mode | undefined;
+  shuffleKey: string;
+  partitionUniqueId: string;
+  attemptId: number;
+  subPartitionId: number;
+  segmentId: number;
+}
+
+export interface NotifyRequiredSegmentParams {
+  streamId: bigint | number;
+  requiredSegmentId: number;
+  subPartitionId: number;
+}
+
+export interface HttpRequestOptions {
+  method?: string | undefined;
+  path?: string | undefined;
+  body?: string | Buffer | undefined;
+  contentType?: string | undefined;
+}
+
+export interface HttpResult {
+  status: number;
+  contentType: string;
+  headers: IncomingHttpHeaders;
+  body: string;
+  json: unknown;
+}
+
+export function connectTcp(port: number, timeoutMs: number): Promise<FrameClient> {
   return new Promise((resolveSocket, rejectSocket) => {
     const socket = netConnect({ host: '127.0.0.1', port });
     socket.setNoDelay(true);
@@ -173,7 +518,11 @@ export function connectTcp(port, timeoutMs) {
   });
 }
 
-export function connectTls(port, tlsOptions, timeoutMs) {
+export function connectTls(
+  port: number,
+  tlsOptions: TlsConnectionOptions,
+  timeoutMs: number,
+): Promise<ConnectTlsResult> {
   return new Promise((resolveSocket, rejectSocket) => {
     let settled = false;
     const socket = tlsConnect({
@@ -188,14 +537,14 @@ export function connectTls(port, tlsOptions, timeoutMs) {
       rejectUnauthorized: tlsOptions.rejectUnauthorized ?? true,
     });
     socket.setNoDelay(true);
-    const finish = (value, error) => {
+    const finish = (value: ConnectTlsResult | null, error: Error | null): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       if (error) {
         socket.destroy();
         rejectSocket(error);
-      } else {
+      } else if (value) {
         resolveSocket(value);
       }
     };
@@ -217,15 +566,15 @@ export function connectTls(port, tlsOptions, timeoutMs) {
           return;
         }
       }
-      finish({ client: new FrameClient(socket), protocol: socket.getProtocol() });
+      finish({ client: new FrameClient(socket), protocol: socket.getProtocol() }, null);
     });
     socket.once('error', error => finish(null, new MismatchError(`TLS connect failed on port ${port}: ${error.message}`)));
   });
 }
 
-export async function openConnection(port, options = {}) {
+export async function openConnection(port: number, options: OpenConnectionOptions = {}): Promise<FrameClient> {
   const timeoutMs = options.timeoutMs ?? 15000;
-  let client;
+  let client: FrameClient;
   if (options.tls) {
     const connected = await connectTls(port, options.tls, timeoutMs);
     client = connected.client;
@@ -242,48 +591,66 @@ export async function openConnection(port, options = {}) {
   return client;
 }
 
-export async function performSaslDigestMd5(client, appId, secret, timeoutMs) {
-  let stage = 'initial';
-  let digest = null;
-  while (true) {
-    const reqId = nextRequestId();
-    const pb = stage === 'initial'
-      ? encodeProto(PbSaslRequestSchema, { method: 'DIGEST-MD5', authType: 2, payload: Buffer.alloc(0) })
-      : encodeProto(PbSaslRequestSchema, { method: '', authType: 2, payload: Buffer.from(digest.response, 'utf8') });
-    client.write(encodeRpcRequestFrame(reqId, encodeTransportMessage(MESSAGE_TYPE.SASL_REQUEST, pb)));
-    let frame;
-    try {
-      frame = await client.readFrame(timeoutMs);
-    } catch (error) {
-      if (error instanceof MismatchError && error.message.startsWith('Connection closed')) {
-        return { ok: false, reason: 'rejected-closed' };
-      }
-      return { ok: false, reason: error.message };
+async function readSaslResponseText(client: FrameClient, timeoutMs: number): Promise<
+  | { ok: true; text: string }
+  | { ok: false; reason: string }
+> {
+  let frame: Buffer;
+  try {
+    frame = await client.readFrame(timeoutMs);
+  } catch (error) {
+    if (error instanceof MismatchError && error.message.startsWith('Connection closed')) {
+      return { ok: false, reason: 'rejected-closed' };
     }
-    const decoded = decodeFrame(frame);
-    if (decoded.frameType === FRAME_TYPE.RPC_FAILURE) {
-      return { ok: false, reason: `rejected:${decodeRpcFailureFrame(frame).errorString}` };
-    }
-    if (decoded.frameType !== FRAME_TYPE.RPC_RESPONSE) {
-      return { ok: false, reason: `unexpected-${decoded.frameName}` };
-    }
-    const resp = decodeRpcResponseFrame(frame);
-    const text = resp.body.toString('utf8');
-    if (stage === 'initial') {
-      digest = computeDigestMd5Response(text, appId, secret);
-      stage = 'response';
-      continue;
-    }
-    const match = /(?:^|,)\s*rspauth=([0-9a-fA-F]+)/.exec(text);
-    if (!match) return { ok: false, reason: `missing-rspauth:${text}` };
-    if (match[1].toLowerCase() !== digest.expectedRspauth) {
-      return { ok: false, reason: `bad-rspauth:${match[1]}!=${digest.expectedRspauth}` };
-    }
-    return { ok: true };
+    return { ok: false, reason: error instanceof Error ? error.message : String(error) };
   }
+  const decoded = decodeFrame(frame);
+  if (decoded.frameType === FRAME_TYPE.RPC_FAILURE) {
+    return { ok: false, reason: `rejected:${decodeRpcFailureFrame(frame).errorString}` };
+  }
+  if (decoded.frameType !== FRAME_TYPE.RPC_RESPONSE) {
+    return { ok: false, reason: `unexpected-${decoded.frameName}` };
+  }
+  const resp = decodeRpcResponseFrame(frame);
+  return { ok: true, text: resp.body.toString('utf8') };
 }
 
-async function sendEndpointRpcOnClient(client, port, messageType, payload, options = {}) {
+export async function performSaslDigestMd5(
+  client: FrameClient,
+  appId: string,
+  secret: string,
+  timeoutMs: number,
+): Promise<SaslAuthResult> {
+  const initPb = encodeProto(PbSaslRequestSchema, { method: 'DIGEST-MD5', authType: 2, payload: Buffer.alloc(0) });
+  client.write(encodeRpcRequestFrame(nextRequestId(), encodeTransportMessage(MESSAGE_TYPE.SASL_REQUEST, initPb)));
+  const challenge = await readSaslResponseText(client, timeoutMs);
+  if (!challenge.ok) return challenge;
+
+  const digest = computeDigestMd5Response(challenge.text, appId, secret);
+  const respPb = encodeProto(PbSaslRequestSchema, {
+    method: '',
+    authType: 2,
+    payload: Buffer.from(digest.response, 'utf8'),
+  });
+  client.write(encodeRpcRequestFrame(nextRequestId(), encodeTransportMessage(MESSAGE_TYPE.SASL_REQUEST, respPb)));
+  const finalResp = await readSaslResponseText(client, timeoutMs);
+  if (!finalResp.ok) return finalResp;
+
+  const match = /(?:^|,)\s*rspauth=([0-9a-fA-F]+)/.exec(finalResp.text);
+  if (!match) return { ok: false, reason: `missing-rspauth:${finalResp.text}` };
+  if (match[1].toLowerCase() !== digest.expectedRspauth) {
+    return { ok: false, reason: `bad-rspauth:${match[1]}!=${digest.expectedRspauth}` };
+  }
+  return { ok: true };
+}
+
+async function sendEndpointRpcOnClient(
+  client: FrameClient,
+  port: number,
+  messageType: number,
+  payload: Buffer,
+  options: WorkerRpcOptions = {},
+): Promise<TransportReply> {
   const timeoutMs = options.timeoutMs ?? 15000;
   const endpoint = options.endpoint ?? RPC_ENDPOINT.WORKER;
   const reqId = nextRequestId();
@@ -320,7 +687,12 @@ async function sendEndpointRpcOnClient(client, port, messageType, payload, optio
   return inner;
 }
 
-export async function sendWorkerEndpointRpc(port, messageType, payload, options = {}) {
+export async function sendWorkerEndpointRpc(
+  port: number,
+  messageType: number,
+  payload: Buffer,
+  options: WorkerRpcOptions = {},
+): Promise<TransportReply> {
   if (options.client) {
     return sendEndpointRpcOnClient(options.client, port, messageType, payload, options);
   }
@@ -332,7 +704,11 @@ export async function sendWorkerEndpointRpc(port, messageType, payload, options 
   }
 }
 
-export async function requestSlots(port, params, options = {}) {
+export async function requestSlots(
+  port: number,
+  params: RequestSlotsParams,
+  options: WorkerRpcOptions = {},
+): Promise<RequestSlotsResult> {
   const payload = encodeProto(PbRequestSlotsSchema, {
     applicationId: params.applicationId,
     shuffleId: params.shuffleId,
@@ -358,7 +734,11 @@ export async function requestSlots(port, params, options = {}) {
   return decodePbRequestSlotsResponse(reply.payload);
 }
 
-export async function unregisterShuffle(port, { appId, shuffleId, requestId = `unreg-${Date.now()}` }, options = {}) {
+export async function unregisterShuffle(
+  port: number,
+  { appId, shuffleId, requestId = `unreg-${Date.now()}` }: UnregisterShuffleParams,
+  options: WorkerRpcOptions = {},
+): Promise<PbUnregisterShuffleResponse> {
   const reply = await sendWorkerEndpointRpc(
     port,
     MESSAGE_TYPE.UNREGISTER_SHUFFLE,
@@ -371,7 +751,11 @@ export async function unregisterShuffle(port, { appId, shuffleId, requestId = `u
   return decodeProto(PbUnregisterShuffleResponseSchema, reply.payload);
 }
 
-export async function applicationLost(port, { appId, requestId = `lost-${Date.now()}` }, options = {}) {
+export async function applicationLost(
+  port: number,
+  { appId, requestId = `lost-${Date.now()}` }: ApplicationLostParams,
+  options: WorkerRpcOptions = {},
+): Promise<PbApplicationLostResponse> {
   const reply = await sendWorkerEndpointRpc(
     port,
     MESSAGE_TYPE.APPLICATION_LOST,
@@ -384,7 +768,11 @@ export async function applicationLost(port, { appId, requestId = `lost-${Date.no
   return decodeProto(PbApplicationLostResponseSchema, reply.payload);
 }
 
-export async function registerApplication(port, { appId, secret }, timeoutMs = 15000) {
+export async function registerApplication(
+  port: number,
+  { appId, secret }: RegisterApplicationParams,
+  timeoutMs = 15000,
+): Promise<FrameClient> {
   const client = await openConnection(port, { timeoutMs });
   try {
     const initRes = await sendDirectTransportRpc(
@@ -440,7 +828,12 @@ export async function registerApplication(port, { appId, secret }, timeoutMs = 1
   }
 }
 
-export async function sendWorkerOneWayRpc(port, messageType, payload, options = {}) {
+export async function sendWorkerOneWayRpc(
+  port: number,
+  messageType: number,
+  payload: Buffer,
+  options: WorkerRpcOptions = {},
+): Promise<void> {
   const endpoint = options.endpoint ?? RPC_ENDPOINT.WORKER_INTERNAL;
   const client = await openConnection(port, options);
   try {
@@ -456,13 +849,13 @@ export async function sendWorkerOneWayRpc(port, messageType, payload, options = 
       endpoint,
       content,
     });
-    await new Promise((resolveWrite, rejectWrite) => {
+    await new Promise<void>((resolveWrite, rejectWrite) => {
       client.socket.write(encodeOneWayFrame(body), error => {
         if (error) rejectWrite(error);
         else resolveWrite();
       });
     });
-    await new Promise(resolveEnd => {
+    await new Promise<void>(resolveEnd => {
       const timer = setTimeout(resolveEnd, 200);
       client.socket.end(() => {
         clearTimeout(timer);
@@ -474,7 +867,11 @@ export async function sendWorkerOneWayRpc(port, messageType, payload, options = 
   }
 }
 
-export async function verifyWorkerEndpointExists(port, endpointName, options = {}) {
+export async function verifyWorkerEndpointExists(
+  port: number,
+  endpointName: string,
+  options: OpenConnectionOptions = {},
+): Promise<boolean> {
   const timeoutMs = options.timeoutMs ?? 15000;
   const client = await openConnection(port, options);
   try {
@@ -504,7 +901,11 @@ export async function verifyWorkerEndpointExists(port, endpointName, options = {
   }
 }
 
-export async function reserveSlots(port, params, options = {}) {
+export async function reserveSlots(
+  port: number,
+  params: ReserveSlotsParams,
+  options: WorkerRpcOptions = {},
+): Promise<PbReserveSlotsResponse> {
   const reply = await sendWorkerEndpointRpc(port, MESSAGE_TYPE.RESERVE_SLOTS, encodePbReserveSlots(params), options);
   if (reply.messageType !== MESSAGE_TYPE.RESERVE_SLOTS_RESPONSE) {
     throw new MismatchError(`Expected RESERVE_SLOTS_RESPONSE, got ${reply.messageTypeName}`);
@@ -512,11 +913,15 @@ export async function reserveSlots(port, params, options = {}) {
   return decodeProto(PbReserveSlotsResponseSchema, reply.payload);
 }
 
-export async function commitFiles(port, { epoch = 1, ...rest }, options = {}) {
+export async function commitFiles(
+  port: number,
+  { epoch = 1, ...rest }: CommitFilesParams,
+  options: WorkerRpcOptions = {},
+): Promise<PbCommitFilesResponse> {
   const reply = await sendWorkerEndpointRpc(
     port,
     MESSAGE_TYPE.COMMIT_FILES,
-    encodeProto(PbCommitFilesSchema, { epoch, ...rest }),
+    encodeProto(PbCommitFilesSchema, { ...rest, epoch: BigInt(epoch) }),
     options,
   );
   if (reply.messageType !== MESSAGE_TYPE.COMMIT_FILES_RESPONSE) {
@@ -525,7 +930,11 @@ export async function commitFiles(port, { epoch = 1, ...rest }, options = {}) {
   return decodeProto(PbCommitFilesResponseSchema, reply.payload);
 }
 
-export async function destroyWorkerSlots(port, { shuffleKey, primaryLocations = [], replicaLocations = [] }, options = {}) {
+export async function destroyWorkerSlots(
+  port: number,
+  { shuffleKey, primaryLocations = [], replicaLocations = [] }: DestroyWorkerSlotsParams,
+  options: WorkerRpcOptions = {},
+): Promise<PbDestroyWorkerSlotsResponse> {
   const reply = await sendWorkerEndpointRpc(
     port,
     MESSAGE_TYPE.DESTROY,
@@ -538,7 +947,11 @@ export async function destroyWorkerSlots(port, { shuffleKey, primaryLocations = 
   return decodeProto(PbDestroyWorkerSlotsResponseSchema, reply.payload);
 }
 
-export async function pushData(client, { mode = 0, shuffleKey, partitionUniqueId, body }, timeoutMs = 15000) {
+export async function pushData(
+  client: FrameClient,
+  { mode = 0, shuffleKey, partitionUniqueId, body }: PushDataParams,
+  timeoutMs = 15000,
+): Promise<PushResult> {
   const requestId = nextRequestId();
   client.write(encodePushDataFrame({ requestId, mode, shuffleKey, partitionUniqueId, body }));
   const frame = await client.readFrame(timeoutMs);
@@ -552,8 +965,8 @@ export async function pushData(client, { mode = 0, shuffleKey, partitionUniqueId
   const resp = decodeRpcResponseFrame(frame);
   if (resp.body.length === 0) return { status: STATUS_CODE.SUCCESS, statusName: 'SUCCESS', splitPartitionIndexes: [], statusCodes: [] };
   const code = resp.body[0];
-  let splitPartitionIndexes = [];
-  let statusCodes = [];
+  let splitPartitionIndexes: number[] = [];
+  let statusCodes: number[] = [];
   if (resp.body.length > 1) {
     const extra = decodeRpcContent(resp.body.subarray(1));
     if (extra.kind === 'transport' && extra.messageType === MESSAGE_TYPE.PUSH_MERGED_DATA_SPLIT_PARTITION_INFO) {
@@ -572,10 +985,10 @@ export async function pushData(client, { mode = 0, shuffleKey, partitionUniqueId
 }
 
 export async function pushMergedData(
-  client,
-  { mode = 0, shuffleKey, partitionUniqueIds, batchOffsets, body },
+  client: FrameClient,
+  { mode = 0, shuffleKey, partitionUniqueIds, batchOffsets, body }: PushMergedDataParams,
   timeoutMs = 15000,
-) {
+): Promise<PushResult> {
   const requestId = nextRequestId();
   client.write(encodePushMergedDataFrame({ requestId, mode, shuffleKey, partitionUniqueIds, batchOffsets, body }));
   const frame = await client.readFrame(timeoutMs);
@@ -589,8 +1002,8 @@ export async function pushMergedData(
   const resp = decodeRpcResponseFrame(frame);
   if (resp.body.length === 0) return { status: STATUS_CODE.SUCCESS, statusName: 'SUCCESS', splitPartitionIndexes: [], statusCodes: [] };
   const code = resp.body[0];
-  let splitPartitionIndexes = [];
-  let statusCodes = [];
+  let splitPartitionIndexes: number[] = [];
+  let statusCodes: number[] = [];
   if (resp.body.length > 1) {
     const extra = decodeRpcContent(resp.body.subarray(1));
     if (extra.kind === 'transport' && extra.messageType === MESSAGE_TYPE.PUSH_MERGED_DATA_SPLIT_PARTITION_INFO) {
@@ -608,7 +1021,12 @@ export async function pushMergedData(
   };
 }
 
-export async function sendDirectTransportRpc(client, messageType, payload, timeoutMs = 15000) {
+export async function sendDirectTransportRpc(
+  client: FrameClient,
+  messageType: number,
+  payload: Buffer,
+  timeoutMs = 15000,
+): Promise<DirectTransportRpcResult> {
   const requestId = nextRequestId();
   client.write(encodeRpcRequestFrame(requestId, encodeTransportMessage(messageType, payload)));
   const frame = await client.readFrame(timeoutMs);
@@ -623,7 +1041,11 @@ export async function sendDirectTransportRpc(client, messageType, payload, timeo
   return { ok: true, body: resp.body, frame };
 }
 
-export async function openStream(client, { endIndex = 0x7fffffff, ...rest }, timeoutMs = 15000) {
+export async function openStream(
+  client: FrameClient,
+  { endIndex = 0x7fffffff, ...rest }: OpenStreamParams,
+  timeoutMs = 15000,
+): Promise<OpenStreamResult> {
   const result = await sendDirectTransportRpc(
     client,
     MESSAGE_TYPE.OPEN_STREAM,
@@ -638,7 +1060,11 @@ export async function openStream(client, { endIndex = 0x7fffffff, ...rest }, tim
   return { ok: true, handler: decodeProto(PbStreamHandlerSchema, inner.payload) };
 }
 
-export async function batchOpenStream(client, { shuffleKey, items }, timeoutMs = 15000) {
+export async function batchOpenStream(
+  client: FrameClient,
+  { shuffleKey, items }: BatchOpenStreamParams,
+  timeoutMs = 15000,
+): Promise<BatchOpenStreamEntry[]> {
   const result = await sendDirectTransportRpc(
     client,
     MESSAGE_TYPE.BATCH_OPEN_STREAM,
@@ -664,10 +1090,10 @@ export async function batchOpenStream(client, { shuffleKey, items }, timeoutMs =
 }
 
 export async function fetchChunk(
-  client,
-  { streamId, chunkIndex, offset = 0, len = 0x7fffffff, usePb = false },
+  client: FrameClient,
+  { streamId, chunkIndex, offset = 0, len = 0x7fffffff, usePb = false }: FetchChunkParams,
   timeoutMs = 15000,
-) {
+): Promise<FetchChunkResult> {
   if (usePb) {
     const requestId = nextRequestId();
     client.write(
@@ -675,7 +1101,7 @@ export async function fetchChunk(
         requestId,
         encodeTransportMessage(
           MESSAGE_TYPE.CHUNK_FETCH_REQUEST,
-          encodeProto(PbChunkFetchRequestSchema, { streamChunkSlice: { streamId, chunkIndex, offset, len } }),
+          encodeProto(PbChunkFetchRequestSchema, { streamChunkSlice: { streamId: BigInt(streamId), chunkIndex, offset, len } }),
         ),
       ),
     );
@@ -696,27 +1122,40 @@ export async function fetchChunk(
   return { ok: true, chunk: decodeChunkFetchSuccessFrame(frame) };
 }
 
-export async function sendBufferStreamEnd(client, { streamType, streamId }) {
+export async function sendBufferStreamEnd(
+  client: FrameClient,
+  { streamType, streamId }: BufferStreamEndParams,
+): Promise<void> {
   const requestId = nextRequestId();
   client.write(
     encodeRpcRequestFrame(
       requestId,
-      encodeTransportMessage(MESSAGE_TYPE.BUFFER_STREAM_END, encodeProto(PbBufferStreamEndSchema, { streamType, streamId })),
+      encodeTransportMessage(
+        MESSAGE_TYPE.BUFFER_STREAM_END,
+        encodeProto(PbBufferStreamEndSchema, { streamType, streamId: BigInt(streamId) }),
+      ),
     ),
   );
 }
 
-export async function sendReadAddCredit(client, { streamId, credit }) {
+export async function sendReadAddCredit(
+  client: FrameClient,
+  { streamId, credit }: ReadAddCreditParams,
+): Promise<void> {
   const requestId = nextRequestId();
   client.write(
     encodeRpcRequestFrame(
       requestId,
-      encodeTransportMessage(MESSAGE_TYPE.READ_ADD_CREDIT, encodeProto(PbReadAddCreditSchema, { streamId, credit })),
+      encodeTransportMessage(MESSAGE_TYPE.READ_ADD_CREDIT, encodeProto(PbReadAddCreditSchema, { streamId: BigInt(streamId), credit })),
     ),
   );
 }
 
-export async function mapPartitionHandshake(client, params, timeoutMs = 15000) {
+export async function mapPartitionHandshake(
+  client: FrameClient,
+  params: MapPartitionHandshakeParams,
+  timeoutMs = 15000,
+): Promise<void> {
   const res = await sendDirectTransportRpc(
     client,
     MESSAGE_TYPE.PUSH_DATA_HAND_SHAKE,
@@ -726,7 +1165,11 @@ export async function mapPartitionHandshake(client, params, timeoutMs = 15000) {
   if (!res.ok) throw new MismatchError(`PushDataHandShake failed: ${res.error}`);
 }
 
-export async function mapPartitionRegionStart(client, params, timeoutMs = 15000) {
+export async function mapPartitionRegionStart(
+  client: FrameClient,
+  params: MapPartitionRegionStartParams,
+  timeoutMs = 15000,
+): Promise<void> {
   const res = await sendDirectTransportRpc(
     client,
     MESSAGE_TYPE.REGION_START,
@@ -736,7 +1179,11 @@ export async function mapPartitionRegionStart(client, params, timeoutMs = 15000)
   if (!res.ok) throw new MismatchError(`RegionStart failed: ${res.error}`);
 }
 
-export async function mapPartitionRegionFinish(client, params, timeoutMs = 15000) {
+export async function mapPartitionRegionFinish(
+  client: FrameClient,
+  params: MapPartitionRegionFinishParams,
+  timeoutMs = 15000,
+): Promise<void> {
   const res = await sendDirectTransportRpc(
     client,
     MESSAGE_TYPE.REGION_FINISH,
@@ -746,7 +1193,11 @@ export async function mapPartitionRegionFinish(client, params, timeoutMs = 15000
   if (!res.ok) throw new MismatchError(`RegionFinish failed: ${res.error}`);
 }
 
-export async function mapPartitionSegmentStart(client, params, timeoutMs = 15000) {
+export async function mapPartitionSegmentStart(
+  client: FrameClient,
+  params: MapPartitionSegmentStartParams,
+  timeoutMs = 15000,
+): Promise<void> {
   const res = await sendDirectTransportRpc(
     client,
     MESSAGE_TYPE.SEGMENT_START,
@@ -756,31 +1207,42 @@ export async function mapPartitionSegmentStart(client, params, timeoutMs = 15000
   if (!res.ok) throw new MismatchError(`SegmentStart failed: ${res.error}`);
 }
 
-export async function sendNotifyRequiredSegment(client, params) {
+export async function sendNotifyRequiredSegment(
+  client: FrameClient,
+  params: NotifyRequiredSegmentParams,
+): Promise<void> {
   const requestId = nextRequestId();
   client.write(
     encodeRpcRequestFrame(
       requestId,
-      encodeTransportMessage(MESSAGE_TYPE.NOTIFY_REQUIRED_SEGMENT, encodeProto(PbNotifyRequiredSegmentSchema, params)),
+      encodeTransportMessage(
+        MESSAGE_TYPE.NOTIFY_REQUIRED_SEGMENT,
+        encodeProto(PbNotifyRequiredSegmentSchema, { ...params, streamId: BigInt(params.streamId) }),
+      ),
     ),
   );
 }
 
-export function httpRequest(port, { method = 'GET', path = '/', body, contentType }, timeoutMs = 15000) {
+export function httpRequest(
+  port: number,
+  options: HttpRequestOptions = {},
+  timeoutMs = 15000,
+): Promise<HttpResult> {
+  const { method = 'GET', path = '/', body, contentType } = options;
   return new Promise((resolveHttp, rejectHttp) => {
-    const headers = { connection: 'close' };
-    let payload = null;
+    const headers: Record<string, string> = { connection: 'close' };
+    let payload: Buffer | null = null;
     if (body !== undefined) {
       payload = Buffer.isBuffer(body) ? body : Buffer.from(body, 'utf8');
       headers['content-type'] = contentType ?? 'application/json';
       headers['content-length'] = String(payload.length);
     }
     const req = nodeHttpRequest({ host: '127.0.0.1', port, method, path, headers }, res => {
-      const chunks = [];
-      res.on('data', chunk => chunks.push(chunk));
+      const chunks: Buffer[] = [];
+      res.on('data', (chunk: Buffer) => chunks.push(chunk));
       res.on('end', () => {
         const text = Buffer.concat(chunks).toString('utf8');
-        let json = null;
+        let json: unknown = null;
         try {
           json = JSON.parse(text);
         } catch {

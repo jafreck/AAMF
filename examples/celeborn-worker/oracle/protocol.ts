@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { endianness } from 'node:os';
 import { crc32, zstdCompressSync, zstdDecompressSync } from 'node:zlib';
+import type { Message, MessageInitShape } from '@bufbuild/protobuf';
+import type { GenMessage } from '@bufbuild/protobuf/codegenv2';
 import {
   MessageType,
   PbPackedPartitionLocationsPairSchema,
@@ -12,11 +14,19 @@ import {
   create,
   fromBinary,
   toBinary,
+  type PbPackedPartitionLocationsPair,
+  type PbPartitionLocation,
+  type PbReserveSlots,
+  type PbStorageInfo,
+  type PbWorkerResource,
 } from './generated/transport-messages.mjs';
 
 export * from './generated/transport-messages.mjs';
 
-export function encodeProto(schema, init = {}) {
+export function encodeProto<T extends Message>(
+  schema: GenMessage<T>,
+  init?: NoInfer<MessageInitShape<GenMessage<T>>>,
+): Buffer {
   return Buffer.from(toBinary(schema, create(schema, init)));
 }
 
@@ -47,37 +57,41 @@ export const FRAME_TYPE = Object.freeze({
   SEGMENT_START: 23,
   NOTIFY_REQUIRED_SEGMENT: 24,
   SUBPARTITION_READ_DATA: 25,
-});
+} as const);
 
-export const FRAME_TYPE_NAME = Object.freeze(
+export const FRAME_TYPE_NAME: Record<number, string> = Object.freeze(
   Object.fromEntries(Object.entries(FRAME_TYPE).map(([name, value]) => [value, name])),
 );
 
-function numericEnum(enumObj) {
-  return Object.freeze(
-    Object.fromEntries(Object.entries(enumObj).filter(([, value]) => typeof value === 'number')),
-  );
+function numericEnum(enumObj: Record<string, string | number>): Readonly<Record<string, number>> {
+  const entries: Array<[string, number]> = [];
+  for (const [key, value] of Object.entries(enumObj)) {
+    if (typeof value === 'number') {
+      entries.push([key, value]);
+    }
+  }
+  return Object.freeze(Object.fromEntries(entries));
 }
 
-function upperSnakeEnum(enumObj) {
-  return Object.freeze(
-    Object.fromEntries(
-      Object.entries(enumObj)
-        .filter(([, value]) => typeof value === 'number')
-        .map(([key, value]) => [
-          key
-            .replaceAll('GraceFul', 'Graceful')
-            .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
-            .toUpperCase(),
-          value,
-        ]),
-    ),
-  );
+function upperSnakeEnum(enumObj: Record<string, string | number>): Readonly<Record<string, number>> {
+  const entries: Array<[string, number]> = [];
+  for (const [key, value] of Object.entries(enumObj)) {
+    if (typeof value === 'number') {
+      entries.push([
+        key
+          .replaceAll('GraceFul', 'Graceful')
+          .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+          .toUpperCase(),
+        value,
+      ]);
+    }
+  }
+  return Object.freeze(Object.fromEntries(entries));
 }
 
-export const MESSAGE_TYPE = numericEnum(MessageType);
+export const MESSAGE_TYPE: Readonly<Record<string, number>> = numericEnum(MessageType);
 
-export const MESSAGE_TYPE_NAME = Object.freeze(
+export const MESSAGE_TYPE_NAME: Record<number, string> = Object.freeze(
   Object.fromEntries(Object.entries(MESSAGE_TYPE).map(([name, value]) => [value, name])),
 );
 
@@ -109,9 +123,9 @@ export const STATUS_CODE = Object.freeze({
   COMMIT_FILES_MOCK_FAILURE: 49,
   OPEN_STREAM_FAILED: 51,
   NO_SPLIT: 54,
-});
+} as const);
 
-export const STATUS_CODE_NAME = Object.freeze(
+export const STATUS_CODE_NAME: Record<number, string> = Object.freeze(
   Object.fromEntries(Object.entries(STATUS_CODE).map(([name, value]) => [value, name])),
 );
 
@@ -122,7 +136,7 @@ export const STORAGE_TYPE = Object.freeze({
   HDFS: 3,
   OSS: 4,
   S3: 5,
-});
+} as const);
 
 export const STORAGE_MASK = Object.freeze({
   ALL: 0,
@@ -131,24 +145,24 @@ export const STORAGE_MASK = Object.freeze({
   HDFS: 4,
   OSS: 8,
   S3: 16,
-});
+} as const);
 
 export const PARTITION_TYPE = Object.freeze({
   REDUCE: 0,
   MAP: 1,
   MAPGROUP: 2,
-});
+} as const);
 
 export const SPLIT_MODE = Object.freeze({
   SOFT: 0,
   HARD: 1,
-});
+} as const);
 
-export const STREAM_TYPE = upperSnakeEnum(StreamType);
+export const STREAM_TYPE: Readonly<Record<string, number>> = upperSnakeEnum(StreamType);
 
-export const WORKER_EVENT_TYPE = upperSnakeEnum(WorkerEventType);
+export const WORKER_EVENT_TYPE: Readonly<Record<string, number>> = upperSnakeEnum(WorkerEventType);
 
-export const WORKER_STATE = upperSnakeEnum(PbWorkerStatus_State);
+export const WORKER_STATE: Readonly<Record<string, number>> = upperSnakeEnum(PbWorkerStatus_State);
 
 export const RPC_ENDPOINT = Object.freeze({
   VERIFIER: 'endpoint-verifier',
@@ -156,13 +170,292 @@ export const RPC_ENDPOINT = Object.freeze({
   MASTER_INTERNAL: 'MasterInternalEndpoint',
   WORKER: 'WorkerEndpoint',
   WORKER_INTERNAL: 'WorkerInternalEndpoint',
-});
+} as const);
 
-export function sha256(value) {
+export interface StorageInfoInit {
+  type?: number;
+  mountPoint?: string;
+  finalResult?: boolean;
+  filePath?: string;
+  availableStorageTypes?: number;
+  fileSize?: bigint | number;
+  chunkOffsets?: ReadonlyArray<bigint | number>;
+}
+
+export interface PartitionLocationInit {
+  mode?: number;
+  id?: number;
+  epoch?: number;
+  host?: string;
+  rpcPort?: number;
+  pushPort?: number;
+  fetchPort?: number;
+  replicatePort?: number;
+  peer?: PartitionLocationInit | null;
+  storageInfo?: StorageInfoInit | null;
+  mapIdBitmap?: Uint8Array | null;
+}
+
+export interface UnpackedStorageInfo {
+  type: number;
+  mountPoint: string;
+  availableStorageTypes: number;
+}
+
+export interface UnpackedPartitionLocation {
+  id: number;
+  epoch: number;
+  mode: number;
+  host: string;
+  rpcPort: number;
+  pushPort: number;
+  fetchPort: number;
+  replicatePort: number;
+  peer: UnpackedPartitionLocation | null;
+  storageInfo: UnpackedStorageInfo;
+}
+
+export interface NullablePartitionLocation extends Omit<PbPartitionLocation, 'peer' | 'storageInfo'> {
+  peer: NullablePartitionLocation | null;
+  storageInfo: PbStorageInfo | null;
+}
+
+export type DecodedPartitionLocation = NullablePartitionLocation | UnpackedPartitionLocation;
+
+export interface UnpackedPartitionLocationsPair {
+  primaryLocations: UnpackedPartitionLocation[];
+  replicaLocations: UnpackedPartitionLocation[];
+}
+
+export interface ReserveSlotsInit {
+  applicationId: string;
+  shuffleId: number;
+  primaryLocations?: PartitionLocationInit[];
+  replicaLocations?: PartitionLocationInit[];
+  packedLocations?: PartitionLocationInit[] | null;
+  splitThreshold?: bigint | number;
+  splitMode?: number;
+  partitionType?: number;
+  rangeReadFilter?: boolean;
+  pushDataTimeout?: bigint | number;
+  partitionSplitEnabled?: boolean;
+  availableStorageTypes?: number;
+  isSegmentGranularityVisible?: boolean;
+}
+
+export interface DecodedReserveSlots extends Omit<PbReserveSlots, 'primaryLocations' | 'replicaLocations'> {
+  primaryLocations: DecodedPartitionLocation[];
+  replicaLocations: DecodedPartitionLocation[];
+}
+
+export interface DecodedWorkerResource {
+  primaryPartitions: DecodedPartitionLocation[];
+  replicaPartitions: DecodedPartitionLocation[];
+  networkLocation: string;
+  $typeName?: 'PbWorkerResource';
+  $unknown?: PbWorkerResource['$unknown'];
+}
+
+export interface DecodedRequestSlotsResponse {
+  status: number;
+  workerResource: Record<string, DecodedWorkerResource>;
+}
+
+export interface DecodedFrame {
+  frameType: number;
+  frameName: string;
+  message: Buffer;
+  body: Buffer;
+}
+
+export interface DecodedLengthPrefixedString {
+  value: string;
+  next: number;
+}
+
+export interface DecodedRpcFrame {
+  requestId: bigint;
+  bodyLen: number;
+  body: Buffer;
+}
+
+export interface DecodedRpcFailureFrame {
+  requestId: bigint;
+  errorString: string;
+}
+
+export interface PushDataFrameParams {
+  requestId: bigint | number;
+  mode?: number;
+  shuffleKey: string;
+  partitionUniqueId: string;
+  body: Buffer;
+}
+
+export interface DecodedPushDataFrame {
+  requestId: bigint;
+  mode: number;
+  shuffleKey: string;
+  partitionUniqueId: string;
+  body: Buffer;
+}
+
+export interface PushMergedDataFrameParams {
+  requestId: bigint | number;
+  mode?: number;
+  shuffleKey: string;
+  partitionUniqueIds: string[];
+  batchOffsets: number[];
+  body: Buffer;
+}
+
+export interface DecodedPushMergedDataFrame {
+  requestId: bigint;
+  mode: number;
+  shuffleKey: string;
+  partitionUniqueIds: string[];
+  batchOffsets: number[];
+  body: Buffer;
+}
+
+export interface ChunkFetchFrameParams {
+  streamId: bigint | number;
+  chunkIndex: number;
+  offset?: number;
+  len?: number;
+}
+
+export interface DecodedChunkFetchRequestFrame {
+  streamId: bigint;
+  chunkIndex: number;
+  offset: number;
+  len: number;
+}
+
+export interface DecodedChunkFetchSuccessFrame extends DecodedChunkFetchRequestFrame {
+  body: Buffer;
+}
+
+export interface DecodedChunkFetchFailureFrame extends DecodedChunkFetchRequestFrame {
+  errorString: string;
+}
+
+export interface DecodedReadDataFrame {
+  streamId: bigint;
+  body: Buffer;
+}
+
+export interface DecodedSubPartitionReadDataFrame {
+  streamId: bigint;
+  subPartitionId: number;
+  body: Buffer;
+}
+
+export interface DecodedBacklogAnnouncementFrame {
+  streamId: bigint;
+  backlog: number;
+}
+
+export interface DecodedTransportableErrorFrame {
+  streamId: bigint;
+  errorMessage: string;
+}
+
+export interface DecodedTransportMessage {
+  messageType: number;
+  messageTypeName: string;
+  payload: Buffer;
+}
+
+export interface JavaFieldDesc {
+  typeCode: string;
+  fieldName: string;
+  className: JavaValue;
+}
+
+export interface JavaClassDesc {
+  name: string;
+  suid: bigint;
+  flags: number;
+  fields: JavaFieldDesc[];
+  superDesc: JavaClassDesc | null;
+}
+
+export interface JavaEnumValue {
+  kind: 'enum';
+  className: string;
+  value: JavaValue;
+}
+
+export interface JavaObjectValue {
+  kind: 'object';
+  className: string;
+  fields: Record<string, JavaValue>;
+}
+
+export type JavaValue =
+  | null
+  | undefined
+  | string
+  | number
+  | bigint
+  | boolean
+  | Uint8Array
+  | JavaValue[]
+  | JavaEnumValue
+  | JavaObjectValue
+  | JavaClassDesc;
+
+export type RpcContent =
+  | { kind: 'empty' }
+  | ({ kind: 'transport'; serdeVersion: string } & DecodedTransportMessage)
+  | { kind: 'check-existence'; name: string }
+  | { kind: 'boolean'; value: boolean }
+  | { kind: 'rpc-failure'; cause: JavaValue }
+  | { kind: 'java-object'; object: JavaValue };
+
+export interface NettyRpcRequestParams {
+  senderHost?: string;
+  senderPort?: number | null;
+  receiverHost?: string;
+  receiverPort?: number | null;
+  endpoint: string;
+  content: Buffer;
+}
+
+export interface DecodedNettyRpcRequest {
+  senderHost: string | null;
+  senderPort: number | null;
+  receiverHost: string | null;
+  receiverPort: number | null;
+  endpoint: string;
+  contentBytes: Buffer;
+  content: RpcContent;
+}
+
+export interface CelebornBatch {
+  mapId: number;
+  attemptId: number;
+  batchId: number;
+  payload: Buffer;
+}
+
+export interface DigestMd5Response {
+  response: string;
+  expectedRspauth: string;
+}
+
+export interface PrometheusSample {
+  name: string;
+  labels: string;
+  value: number | string;
+}
+
+export function sha256(value: Uint8Array | string): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
-function withNullableLoc(loc) {
+function withNullableLoc(loc: PbPartitionLocation): NullablePartitionLocation {
   return {
     ...loc,
     peer: loc.peer ? withNullableLoc(loc.peer) : null,
@@ -170,23 +463,26 @@ function withNullableLoc(loc) {
   };
 }
 
-function unpackPartitionLocationsPair(pair) {
+function unpackPartitionLocationsPair(
+  pair: PbPackedPartitionLocationsPair | undefined,
+): UnpackedPartitionLocationsPair {
   const loc = pair?.locations;
   if (!loc) return { primaryLocations: [], replicaLocations: [] };
-  const ids = loc.ids ?? [];
-  const epoches = loc.epoches ?? [];
-  const workerIds = loc.workerIds ?? [];
-  const workerIdsSet = loc.workerIdsSet ?? [];
-  const types = loc.types ?? [];
-  const mountPoints = loc.mountPoints ?? [];
-  const mountPointsSet = loc.mountPointsSet ?? [];
-  const availableStorageTypes = loc.availableStorageTypes ?? [];
-  const modes = loc.modes ?? [];
-  const peerIndexes = pair.peerIndexes ?? [];
-  const inputLocationSize = pair.inputLocationSize ?? 0;
+  const ids = loc.ids;
+  const epoches = loc.epoches;
+  const workerIds = loc.workerIds;
+  const workerIdsSet = loc.workerIdsSet;
+  const types = loc.types;
+  const mountPoints = loc.mountPoints;
+  const mountPointsSet = loc.mountPointsSet;
+  const availableStorageTypes = loc.availableStorageTypes;
+  const modes = loc.modes;
+  const peerIndexes = pair.peerIndexes;
+  const inputLocationSize = pair.inputLocationSize;
 
-  const all = ids.map((id, idx) => {
-    const [host, rpc, push, fetch, replicate] = (workerIdsSet[workerIds[idx]] ?? '127.0.0.1:0:0:0:0').split(':');
+  const all: UnpackedPartitionLocation[] = ids.map((id, idx) => {
+    const workerSpec = workerIdsSet[workerIds[idx]] ?? '127.0.0.1:0:0:0:0';
+    const [host = '127.0.0.1', rpc = '0', push = '0', fetch = '0', replicate = '0'] = workerSpec.split(':');
     return {
       id,
       epoch: epoches[idx] ?? 0,
@@ -210,8 +506,8 @@ function unpackPartitionLocationsPair(pair) {
       all[i].peer = all[pIdx];
     }
   }
-  const primaryLocations = [];
-  const replicaLocations = [];
+  const primaryLocations: UnpackedPartitionLocation[] = [];
+  const replicaLocations: UnpackedPartitionLocation[] = [];
   for (let i = 0; i < inputLocationSize && i < all.length; i += 1) {
     if (all[i].mode === 1) replicaLocations.push(all[i]);
     else primaryLocations.push(all[i]);
@@ -219,19 +515,19 @@ function unpackPartitionLocationsPair(pair) {
   return { primaryLocations, replicaLocations };
 }
 
-function encodeStorageInfoObj(info = {}) {
+function encodeStorageInfoObj(info: StorageInfoInit = {}): MessageInitShape<GenMessage<PbStorageInfo>> {
   return {
     type: info.type ?? 0,
     mountPoint: info.mountPoint ?? '',
     finalResult: Boolean(info.finalResult),
     filePath: info.filePath ?? '',
     availableStorageTypes: info.availableStorageTypes ?? 0,
-    fileSize: info.fileSize ?? 0,
-    chunkOffsets: info.chunkOffsets ?? [],
+    fileSize: BigInt(info.fileSize ?? 0),
+    chunkOffsets: (info.chunkOffsets ?? []).map((offset) => BigInt(offset)),
   };
 }
 
-function encodePartitionLocationObj(loc) {
+function encodePartitionLocationObj(loc: PartitionLocationInit): MessageInitShape<GenMessage<PbPartitionLocation>> {
   return {
     mode: loc.mode ?? 0,
     id: loc.id ?? 0,
@@ -247,7 +543,7 @@ function encodePartitionLocationObj(loc) {
   };
 }
 
-export function encodeFrame(frameType, messageBuf, bodyBuf = Buffer.alloc(0)) {
+export function encodeFrame(frameType: number, messageBuf: Buffer, bodyBuf: Buffer = Buffer.alloc(0)): Buffer {
   const header = Buffer.alloc(9);
   header.writeInt32BE(messageBuf.length, 0);
   header[4] = frameType & 0xff;
@@ -255,7 +551,7 @@ export function encodeFrame(frameType, messageBuf, bodyBuf = Buffer.alloc(0)) {
   return Buffer.concat([header, messageBuf, bodyBuf]);
 }
 
-export function decodeFrame(frameBytes) {
+export function decodeFrame(frameBytes: Buffer): DecodedFrame {
   if (frameBytes.length < 9) throw new Error(`Frame shorter than 9-byte header: ${frameBytes.length}`);
   const messageSize = frameBytes.readInt32BE(0);
   const frameType = frameBytes[4];
@@ -273,7 +569,7 @@ export function decodeFrame(frameBytes) {
   };
 }
 
-export function encodeLengthPrefixedString(text) {
+export function encodeLengthPrefixedString(text: string): Buffer {
   const bytes = Buffer.from(text, 'utf8');
   const out = Buffer.alloc(4 + bytes.length);
   out.writeInt32BE(bytes.length, 0);
@@ -281,20 +577,20 @@ export function encodeLengthPrefixedString(text) {
   return out;
 }
 
-export function decodeLengthPrefixedString(buffer, offset) {
+export function decodeLengthPrefixedString(buffer: Buffer, offset: number): DecodedLengthPrefixedString {
   const length = buffer.readInt32BE(offset);
   const start = offset + 4;
   return { value: buffer.toString('utf8', start, start + length), next: start + length };
 }
 
-export function encodeRpcRequestFrame(requestId, body) {
+export function encodeRpcRequestFrame(requestId: bigint | number, body: Buffer): Buffer {
   const msg = Buffer.alloc(12);
   msg.writeBigInt64BE(BigInt(requestId), 0);
   msg.writeInt32BE(body.length, 8);
   return encodeFrame(FRAME_TYPE.RPC_REQUEST, msg, body);
 }
 
-export function decodeRpcRequestFrame(frameBytes) {
+export function decodeRpcRequestFrame(frameBytes: Buffer): DecodedRpcFrame {
   const decoded = decodeFrame(frameBytes);
   if (decoded.frameType !== FRAME_TYPE.RPC_REQUEST) {
     throw new Error(`Expected RPC_REQUEST, got ${decoded.frameName}`);
@@ -304,14 +600,14 @@ export function decodeRpcRequestFrame(frameBytes) {
   return { requestId, bodyLen, body: decoded.body };
 }
 
-export function encodeRpcResponseFrame(requestId, body) {
+export function encodeRpcResponseFrame(requestId: bigint | number, body: Buffer): Buffer {
   const msg = Buffer.alloc(12);
   msg.writeBigInt64BE(BigInt(requestId), 0);
   msg.writeInt32BE(body.length, 8);
   return encodeFrame(FRAME_TYPE.RPC_RESPONSE, msg, body);
 }
 
-export function decodeRpcResponseFrame(frameBytes) {
+export function decodeRpcResponseFrame(frameBytes: Buffer): DecodedRpcFrame {
   const decoded = decodeFrame(frameBytes);
   if (decoded.frameType !== FRAME_TYPE.RPC_RESPONSE) {
     throw new Error(`Expected RPC_RESPONSE, got ${decoded.frameName}`);
@@ -321,14 +617,14 @@ export function decodeRpcResponseFrame(frameBytes) {
   return { requestId, bodyLen, body: decoded.body };
 }
 
-export function encodeRpcFailureFrame(requestId, errorString) {
+export function encodeRpcFailureFrame(requestId: bigint | number, errorString: string): Buffer {
   const idBuf = Buffer.alloc(8);
   idBuf.writeBigInt64BE(BigInt(requestId), 0);
   const msg = Buffer.concat([idBuf, encodeLengthPrefixedString(errorString)]);
   return encodeFrame(FRAME_TYPE.RPC_FAILURE, msg);
 }
 
-export function decodeRpcFailureFrame(frameBytes) {
+export function decodeRpcFailureFrame(frameBytes: Buffer): DecodedRpcFailureFrame {
   const decoded = decodeFrame(frameBytes);
   if (decoded.frameType !== FRAME_TYPE.RPC_FAILURE) {
     throw new Error(`Expected RPC_FAILURE, got ${decoded.frameName}`);
@@ -338,13 +634,19 @@ export function decodeRpcFailureFrame(frameBytes) {
   return { requestId, errorString };
 }
 
-export function encodeOneWayFrame(body) {
+export function encodeOneWayFrame(body: Buffer): Buffer {
   const msg = Buffer.alloc(4);
   msg.writeInt32BE(body.length, 0);
   return encodeFrame(FRAME_TYPE.ONE_WAY_MESSAGE, msg, body);
 }
 
-export function encodePushDataFrame({ requestId, mode = 0, shuffleKey, partitionUniqueId, body }) {
+export function encodePushDataFrame({
+  requestId,
+  mode = 0,
+  shuffleKey,
+  partitionUniqueId,
+  body,
+}: PushDataFrameParams): Buffer {
   const head = Buffer.alloc(9);
   head.writeBigInt64BE(BigInt(requestId), 0);
   head[8] = mode & 0xff;
@@ -356,7 +658,7 @@ export function encodePushDataFrame({ requestId, mode = 0, shuffleKey, partition
   return encodeFrame(FRAME_TYPE.PUSH_DATA, msg, body);
 }
 
-export function decodePushDataFrame(frameBytes) {
+export function decodePushDataFrame(frameBytes: Buffer): DecodedPushDataFrame {
   const decoded = decodeFrame(frameBytes);
   if (decoded.frameType !== FRAME_TYPE.PUSH_DATA) {
     throw new Error(`Expected PUSH_DATA, got ${decoded.frameName}`);
@@ -368,7 +670,14 @@ export function decodePushDataFrame(frameBytes) {
   return { requestId, mode, shuffleKey: shuffle.value, partitionUniqueId: partition.value, body: decoded.body };
 }
 
-export function encodePushMergedDataFrame({ requestId, mode = 0, shuffleKey, partitionUniqueIds, batchOffsets, body }) {
+export function encodePushMergedDataFrame({
+  requestId,
+  mode = 0,
+  shuffleKey,
+  partitionUniqueIds,
+  batchOffsets,
+  body,
+}: PushMergedDataFrameParams): Buffer {
   const head = Buffer.alloc(9);
   head.writeBigInt64BE(BigInt(requestId), 0);
   head[8] = mode & 0xff;
@@ -389,7 +698,7 @@ export function encodePushMergedDataFrame({ requestId, mode = 0, shuffleKey, par
   return encodeFrame(FRAME_TYPE.PUSH_MERGED_DATA, msg, body);
 }
 
-export function decodePushMergedDataFrame(frameBytes) {
+export function decodePushMergedDataFrame(frameBytes: Buffer): DecodedPushMergedDataFrame {
   const decoded = decodeFrame(frameBytes);
   if (decoded.frameType !== FRAME_TYPE.PUSH_MERGED_DATA) {
     throw new Error(`Expected PUSH_MERGED_DATA, got ${decoded.frameName}`);
@@ -400,7 +709,7 @@ export function decodePushMergedDataFrame(frameBytes) {
   let cursor = shuffle.next;
   const idCount = decoded.message.readInt32BE(cursor);
   cursor += 4;
-  const partitionUniqueIds = [];
+  const partitionUniqueIds: string[] = [];
   for (let i = 0; i < idCount; i += 1) {
     const part = decodeLengthPrefixedString(decoded.message, cursor);
     partitionUniqueIds.push(part.value);
@@ -408,7 +717,7 @@ export function decodePushMergedDataFrame(frameBytes) {
   }
   const offsetCount = decoded.message.readInt32BE(cursor);
   cursor += 4;
-  const batchOffsets = [];
+  const batchOffsets: number[] = [];
   for (let i = 0; i < offsetCount; i += 1) {
     batchOffsets.push(decoded.message.readInt32BE(cursor));
     cursor += 4;
@@ -416,7 +725,12 @@ export function decodePushMergedDataFrame(frameBytes) {
   return { requestId, mode, shuffleKey: shuffle.value, partitionUniqueIds, batchOffsets, body: decoded.body };
 }
 
-export function encodeChunkFetchRequestFrame({ streamId, chunkIndex, offset = 0, len = 0x7fffffff }) {
+export function encodeChunkFetchRequestFrame({
+  streamId,
+  chunkIndex,
+  offset = 0,
+  len = 0x7fffffff,
+}: ChunkFetchFrameParams): Buffer {
   const msg = Buffer.alloc(20);
   msg.writeBigInt64BE(BigInt(streamId), 0);
   msg.writeInt32BE(chunkIndex, 8);
@@ -425,7 +739,7 @@ export function encodeChunkFetchRequestFrame({ streamId, chunkIndex, offset = 0,
   return encodeFrame(FRAME_TYPE.CHUNK_FETCH_REQUEST, msg);
 }
 
-export function decodeChunkFetchRequestFrame(frameBytes) {
+export function decodeChunkFetchRequestFrame(frameBytes: Buffer): DecodedChunkFetchRequestFrame {
   const decoded = decodeFrame(frameBytes);
   if (decoded.frameType !== FRAME_TYPE.CHUNK_FETCH_REQUEST) {
     throw new Error(`Expected CHUNK_FETCH_REQUEST, got ${decoded.frameName}`);
@@ -438,7 +752,10 @@ export function decodeChunkFetchRequestFrame(frameBytes) {
   };
 }
 
-export function encodeChunkFetchSuccessFrame({ streamId, chunkIndex, offset = 0, len = 0x7fffffff }, body) {
+export function encodeChunkFetchSuccessFrame(
+  { streamId, chunkIndex, offset = 0, len = 0x7fffffff }: ChunkFetchFrameParams,
+  body: Buffer,
+): Buffer {
   const msg = Buffer.alloc(20);
   msg.writeBigInt64BE(BigInt(streamId), 0);
   msg.writeInt32BE(chunkIndex, 8);
@@ -447,7 +764,10 @@ export function encodeChunkFetchSuccessFrame({ streamId, chunkIndex, offset = 0,
   return encodeFrame(FRAME_TYPE.CHUNK_FETCH_SUCCESS, msg, body);
 }
 
-export function encodeChunkFetchFailureFrame({ streamId, chunkIndex, offset = 0, len = 0x7fffffff }, errorString) {
+export function encodeChunkFetchFailureFrame(
+  { streamId, chunkIndex, offset = 0, len = 0x7fffffff }: ChunkFetchFrameParams,
+  errorString: string,
+): Buffer {
   const head = Buffer.alloc(20);
   head.writeBigInt64BE(BigInt(streamId), 0);
   head.writeInt32BE(chunkIndex, 8);
@@ -456,7 +776,7 @@ export function encodeChunkFetchFailureFrame({ streamId, chunkIndex, offset = 0,
   return encodeFrame(FRAME_TYPE.CHUNK_FETCH_FAILURE, Buffer.concat([head, encodeLengthPrefixedString(errorString)]));
 }
 
-export function decodeChunkFetchSuccessFrame(frameBytes) {
+export function decodeChunkFetchSuccessFrame(frameBytes: Buffer): DecodedChunkFetchSuccessFrame {
   const decoded = decodeFrame(frameBytes);
   if (decoded.frameType !== FRAME_TYPE.CHUNK_FETCH_SUCCESS) {
     throw new Error(`Expected CHUNK_FETCH_SUCCESS, got ${decoded.frameName}`);
@@ -470,7 +790,7 @@ export function decodeChunkFetchSuccessFrame(frameBytes) {
   };
 }
 
-export function decodeChunkFetchFailureFrame(frameBytes) {
+export function decodeChunkFetchFailureFrame(frameBytes: Buffer): DecodedChunkFetchFailureFrame {
   const decoded = decodeFrame(frameBytes);
   if (decoded.frameType !== FRAME_TYPE.CHUNK_FETCH_FAILURE) {
     throw new Error(`Expected CHUNK_FETCH_FAILURE, got ${decoded.frameName}`);
@@ -485,13 +805,13 @@ export function decodeChunkFetchFailureFrame(frameBytes) {
   };
 }
 
-export function encodeReadDataFrame(streamId, body) {
+export function encodeReadDataFrame(streamId: bigint | number, body: Buffer): Buffer {
   const msg = Buffer.alloc(8);
   msg.writeBigInt64BE(BigInt(streamId), 0);
   return encodeFrame(FRAME_TYPE.READ_DATA, msg, body);
 }
 
-export function decodeReadDataFrame(frameBytes) {
+export function decodeReadDataFrame(frameBytes: Buffer): DecodedReadDataFrame {
   const decoded = decodeFrame(frameBytes);
   if (decoded.frameType !== FRAME_TYPE.READ_DATA) {
     throw new Error(`Expected READ_DATA, got ${decoded.frameName}`);
@@ -499,14 +819,18 @@ export function decodeReadDataFrame(frameBytes) {
   return { streamId: decoded.message.readBigInt64BE(0), body: decoded.body };
 }
 
-export function encodeSubPartitionReadDataFrame(streamId, subPartitionId, body) {
+export function encodeSubPartitionReadDataFrame(
+  streamId: bigint | number,
+  subPartitionId: number,
+  body: Buffer,
+): Buffer {
   const msg = Buffer.alloc(12);
   msg.writeBigInt64BE(BigInt(streamId), 0);
   msg.writeInt32BE(subPartitionId, 8);
   return encodeFrame(FRAME_TYPE.SUBPARTITION_READ_DATA, msg, body);
 }
 
-export function decodeSubPartitionReadDataFrame(frameBytes) {
+export function decodeSubPartitionReadDataFrame(frameBytes: Buffer): DecodedSubPartitionReadDataFrame {
   const decoded = decodeFrame(frameBytes);
   if (decoded.frameType !== FRAME_TYPE.SUBPARTITION_READ_DATA) {
     throw new Error(`Expected SUBPARTITION_READ_DATA, got ${decoded.frameName}`);
@@ -518,14 +842,14 @@ export function decodeSubPartitionReadDataFrame(frameBytes) {
   };
 }
 
-export function encodeBacklogAnnouncementFrame(streamId, backlog) {
+export function encodeBacklogAnnouncementFrame(streamId: bigint | number, backlog: number): Buffer {
   const msg = Buffer.alloc(12);
   msg.writeBigInt64BE(BigInt(streamId), 0);
   msg.writeInt32BE(backlog, 8);
   return encodeFrame(FRAME_TYPE.BACKLOG_ANNOUNCEMENT, msg);
 }
 
-export function decodeBacklogAnnouncementFrame(frameBytes) {
+export function decodeBacklogAnnouncementFrame(frameBytes: Buffer): DecodedBacklogAnnouncementFrame {
   const decoded = decodeFrame(frameBytes);
   if (decoded.frameType !== FRAME_TYPE.BACKLOG_ANNOUNCEMENT) {
     throw new Error(`Expected BACKLOG_ANNOUNCEMENT, got ${decoded.frameName}`);
@@ -533,7 +857,7 @@ export function decodeBacklogAnnouncementFrame(frameBytes) {
   return { streamId: decoded.message.readBigInt64BE(0), backlog: decoded.message.readInt32BE(8) };
 }
 
-export function decodeTransportableErrorFrame(frameBytes) {
+export function decodeTransportableErrorFrame(frameBytes: Buffer): DecodedTransportableErrorFrame {
   const decoded = decodeFrame(frameBytes);
   if (decoded.frameType !== FRAME_TYPE.TRANSPORTABLE_ERROR) {
     throw new Error(`Expected TRANSPORTABLE_ERROR, got ${decoded.frameName}`);
@@ -544,7 +868,7 @@ export function decodeTransportableErrorFrame(frameBytes) {
   return { streamId, errorMessage };
 }
 
-export function encodeTransportMessage(messageType, payload) {
+export function encodeTransportMessage(messageType: number, payload: Uint8Array): Buffer {
   const buf = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);
   const header = Buffer.alloc(8);
   header.writeInt32BE(messageType, 0);
@@ -552,11 +876,11 @@ export function encodeTransportMessage(messageType, payload) {
   return Buffer.concat([header, buf]);
 }
 
-export function encodeV2TransportMessage(messageType, payload) {
+export function encodeV2TransportMessage(messageType: number, payload: Uint8Array): Buffer {
   return Buffer.concat([Buffer.from([0xff]), encodeTransportMessage(messageType, payload)]);
 }
 
-export function decodeTransportMessage(buffer) {
+export function decodeTransportMessage(buffer: Buffer): DecodedTransportMessage {
   if (buffer.length < 8) throw new Error(`TransportMessage too short: ${buffer.length}`);
   const messageType = buffer.readInt32BE(0);
   const length = buffer.readInt32BE(4);
@@ -570,7 +894,7 @@ export function decodeTransportMessage(buffer) {
   };
 }
 
-function writeJavaUtf(text) {
+function writeJavaUtf(text: string): Buffer {
   const bytes = Buffer.from(text, 'utf8');
   const out = Buffer.alloc(2 + bytes.length);
   out.writeUInt16BE(bytes.length, 0);
@@ -578,31 +902,31 @@ function writeJavaUtf(text) {
   return out;
 }
 
-function readJavaUtf(buffer, offset) {
+function readJavaUtf(buffer: Buffer, offset: number): DecodedLengthPrefixedString {
   const length = buffer.readUInt16BE(offset);
   const start = offset + 2;
   return { value: buffer.toString('utf8', start, start + length), next: start + length };
 }
 
-function writeJavaInt64(value) {
+function writeJavaInt64(value: bigint | number): Buffer {
   const out = Buffer.alloc(8);
   out.writeBigInt64BE(BigInt(value), 0);
   return out;
 }
 
-function writeJavaInt32(value) {
+function writeJavaInt32(value: number): Buffer {
   const out = Buffer.alloc(4);
   out.writeInt32BE(value, 0);
   return out;
 }
 
-function writeJavaInt16(value) {
+function writeJavaInt16(value: number): Buffer {
   const out = Buffer.alloc(2);
   out.writeUInt16BE(value, 0);
   return out;
 }
 
-function writeJavaString(text) {
+function writeJavaString(text: string): Buffer {
   return Buffer.concat([Buffer.from([0x74]), writeJavaUtf(text)]);
 }
 
@@ -612,7 +936,7 @@ const BYTE_ARRAY_SUID = -5984413125824719648n;
 const CHECK_EXISTENCE_SUID = 492543523453n;
 const JAVA_BOOLEAN_SUID = -3665804199014368530n;
 
-export function encodeJavaTransportMessage(messageType, payload) {
+export function encodeJavaTransportMessage(messageType: number, payload: Uint8Array): Buffer {
   const data = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);
   return Buffer.concat([
     JAVA_STREAM_HEADER,
@@ -654,7 +978,7 @@ export function encodeJavaTransportMessage(messageType, payload) {
   ]);
 }
 
-export function encodeJavaCheckExistence(endpointName) {
+export function encodeJavaCheckExistence(endpointName: string): Buffer {
   return Buffer.concat([
     JAVA_STREAM_HEADER,
     Buffer.from([0x73, 0x72]),
@@ -670,7 +994,7 @@ export function encodeJavaCheckExistence(endpointName) {
   ]);
 }
 
-export function encodeJavaBoolean(value) {
+export function encodeJavaBoolean(value: boolean): Buffer {
   return Buffer.concat([
     JAVA_STREAM_HEADER,
     Buffer.from([0x73, 0x72]),
@@ -685,76 +1009,116 @@ export function encodeJavaBoolean(value) {
   ]);
 }
 
+function isJavaClassDesc(value: JavaValue): value is JavaClassDesc {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    !Buffer.isBuffer(value) &&
+    !Array.isArray(value) &&
+    !('kind' in value)
+  );
+}
+
+function isJavaObjectValue(value: JavaValue): value is JavaObjectValue {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    !Buffer.isBuffer(value) &&
+    !Array.isArray(value) &&
+    'kind' in value &&
+    value.kind === 'object'
+  );
+}
+
+function isJavaEnumValue(value: JavaValue): value is JavaEnumValue {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    !Buffer.isBuffer(value) &&
+    !Array.isArray(value) &&
+    'kind' in value &&
+    value.kind === 'enum'
+  );
+}
+
 class JavaReader {
-  constructor(buffer) {
+  private readonly buffer: Buffer;
+  offset: number;
+  private readonly handles: JavaValue[];
+
+  constructor(buffer: Buffer) {
     this.buffer = buffer;
     this.offset = 0;
     this.handles = [];
   }
 
-  readU8() {
+  private readU8(): number {
     if (this.offset >= this.buffer.length) throw new Error('Unexpected EOF in Java stream');
     const value = this.buffer[this.offset];
     this.offset += 1;
     return value;
   }
 
-  readU16() {
+  private readU16(): number {
     if (this.offset + 2 > this.buffer.length) throw new Error('Unexpected EOF reading u16');
     const value = this.buffer.readUInt16BE(this.offset);
     this.offset += 2;
     return value;
   }
 
-  readI32() {
+  private readI32(): number {
     if (this.offset + 4 > this.buffer.length) throw new Error('Unexpected EOF reading i32');
     const value = this.buffer.readInt32BE(this.offset);
     this.offset += 4;
     return value;
   }
 
-  readI64() {
+  private readI64(): bigint {
     if (this.offset + 8 > this.buffer.length) throw new Error('Unexpected EOF reading i64');
     const value = this.buffer.readBigInt64BE(this.offset);
     this.offset += 8;
     return value;
   }
 
-  readBytes(length) {
+  private readBytes(length: number): Buffer {
     if (this.offset + length > this.buffer.length) throw new Error('Unexpected EOF reading bytes');
     const slice = this.buffer.subarray(this.offset, this.offset + length);
     this.offset += length;
     return slice;
   }
 
-  readUtf() {
+  private readUtf(): string {
     const length = this.readU16();
     return this.readBytes(length).toString('utf8');
   }
 
-  addHandle(value) {
+  private addHandle<T extends JavaValue>(value: T): T {
     this.handles.push(value);
     return value;
   }
 
-  readClassDesc() {
+  private readClassDesc(): JavaClassDesc | null {
     const tc = this.readU8();
     if (tc === 0x70) return null;
     if (tc === 0x71) {
       const handle = this.readI32() - 0x7e0000;
-      return this.handles[handle];
+      const resolved = this.handles[handle];
+      if (!isJavaClassDesc(resolved)) {
+        throw new Error(`Java classDesc handle 0x${(handle + 0x7e0000).toString(16)} did not reference a class descriptor`);
+      }
+      return resolved;
     }
     if (tc !== 0x72) throw new Error(`Unsupported Java classDesc tc=0x${tc.toString(16)}`);
     const name = this.readUtf();
     const suid = this.readI64();
     const flags = this.readU8();
     const fieldCount = this.readU16();
-    const desc = { name, suid, flags, fields: [], superDesc: null };
+    const desc: JavaClassDesc = { name, suid, flags, fields: [], superDesc: null };
     this.addHandle(desc);
     for (let i = 0; i < fieldCount; i += 1) {
       const typeCode = String.fromCharCode(this.readU8());
       const fieldName = this.readUtf();
-      let className = null;
+      let className: JavaValue = null;
       if (typeCode === 'L' || typeCode === '[') className = this.readObject();
       desc.fields.push({ typeCode, fieldName, className });
     }
@@ -772,23 +1136,30 @@ class JavaReader {
     return desc;
   }
 
-  readFieldValue(field) {
+  private readFieldValue(field: JavaFieldDesc): JavaValue {
     switch (field.typeCode) {
-      case 'B': return this.readU8();
-      case 'Z': return this.readU8() !== 0;
+      case 'B':
+        return this.readU8();
+      case 'Z':
+        return this.readU8() !== 0;
       case 'C':
-      case 'S': return this.readU16();
+      case 'S':
+        return this.readU16();
       case 'I':
-      case 'F': return this.readI32();
+      case 'F':
+        return this.readI32();
       case 'J':
-      case 'D': return this.readI64();
+      case 'D':
+        return this.readI64();
       case 'L':
-      case '[': return this.readObject();
-      default: throw new Error(`Unsupported Java field type ${field.typeCode}`);
+      case '[':
+        return this.readObject();
+      default:
+        throw new Error(`Unsupported Java field type ${field.typeCode}`);
     }
   }
 
-  readObject() {
+  readObject(): JavaValue {
     const tc = this.readU8();
     if (tc === 0x70) return null;
     if (tc === 0x71) {
@@ -802,16 +1173,18 @@ class JavaReader {
     }
     if (tc === 0x7e) {
       const desc = this.readClassDesc();
-      const entry = { kind: 'enum', className: desc.name, value: null };
+      if (!desc) throw new Error('Java enum missing class descriptor');
+      const entry: JavaEnumValue = { kind: 'enum', className: desc.name, value: null };
       this.addHandle(entry);
       entry.value = this.readObject();
       return entry;
     }
     if (tc === 0x75) {
       const desc = this.readClassDesc();
+      if (!desc) throw new Error('Java array missing class descriptor');
       const length = this.readI32();
       if (desc.name === '[B') return this.addHandle(Buffer.from(this.readBytes(length)));
-      const items = [];
+      const items: JavaValue[] = [];
       this.addHandle(items);
       for (let i = 0; i < length; i += 1) {
         if (desc.name === '[I') items.push(this.readI32());
@@ -822,9 +1195,10 @@ class JavaReader {
     }
     if (tc === 0x73) {
       const desc = this.readClassDesc();
-      const hierarchy = [];
-      for (let current = desc; current; current = current.superDesc) hierarchy.unshift(current);
-      const instance = { kind: 'object', className: desc.name, fields: {} };
+      if (!desc) throw new Error('Java object missing class descriptor');
+      const hierarchy: JavaClassDesc[] = [];
+      for (let current: JavaClassDesc | null = desc; current; current = current.superDesc) hierarchy.unshift(current);
+      const instance: JavaObjectValue = { kind: 'object', className: desc.name, fields: {} };
       this.addHandle(instance);
       for (const layer of hierarchy) {
         for (const field of layer.fields) {
@@ -849,7 +1223,7 @@ class JavaReader {
   }
 }
 
-export function decodeJavaObject(buffer) {
+export function decodeJavaObject(buffer: Buffer): JavaValue {
   if (buffer.length < 4 || buffer.readUInt32BE(0) !== 0xaced0005) {
     throw new Error('Missing Java ObjectOutputStream magic header 0xaced0005');
   }
@@ -858,7 +1232,7 @@ export function decodeJavaObject(buffer) {
   return reader.readObject();
 }
 
-export function decodeRpcContent(buffer) {
+export function decodeRpcContent(buffer: Buffer): RpcContent {
   if (buffer.length === 0) return { kind: 'empty' };
   if (buffer[0] === 0xff) {
     const tm = decodeTransportMessage(buffer.subarray(1));
@@ -866,24 +1240,26 @@ export function decodeRpcContent(buffer) {
   }
   if (buffer.length >= 4 && buffer.readUInt32BE(0) === 0xaced0005) {
     const obj = decodeJavaObject(buffer);
-    if (obj?.kind === 'object' && obj.className === 'org.apache.celeborn.common.network.protocol.TransportMessage') {
-      const messageType = obj.fields.messageTypeValue;
+    if (isJavaObjectValue(obj) && obj.className === 'org.apache.celeborn.common.network.protocol.TransportMessage') {
+      const messageType = typeof obj.fields.messageTypeValue === 'number' ? obj.fields.messageTypeValue : 0;
       const payload = Buffer.isBuffer(obj.fields.payload) ? obj.fields.payload : Buffer.alloc(0);
+      const serdeField = obj.fields.serdeVersion;
+      const serdeVersion = isJavaEnumValue(serdeField) && typeof serdeField.value === 'string' ? serdeField.value : 'V1';
       return {
         kind: 'transport',
-        serdeVersion: obj.fields.serdeVersion?.value ?? 'V1',
+        serdeVersion,
         messageType,
         messageTypeName: MESSAGE_TYPE_NAME[messageType] ?? `UNKNOWN(${messageType})`,
         payload,
       };
     }
-    if (obj?.kind === 'object' && obj.className.endsWith('RpcEndpointVerifier$CheckExistence')) {
-      return { kind: 'check-existence', name: obj.fields.name };
+    if (isJavaObjectValue(obj) && obj.className.endsWith('RpcEndpointVerifier$CheckExistence')) {
+      return { kind: 'check-existence', name: typeof obj.fields.name === 'string' ? obj.fields.name : '' };
     }
-    if (obj?.kind === 'object' && obj.className === 'java.lang.Boolean') {
+    if (isJavaObjectValue(obj) && obj.className === 'java.lang.Boolean') {
       return { kind: 'boolean', value: Boolean(obj.fields.value) };
     }
-    if (obj?.kind === 'object' && obj.className.endsWith('RpcFailure')) {
+    if (isJavaObjectValue(obj) && obj.className.endsWith('RpcFailure')) {
       return { kind: 'rpc-failure', cause: obj.fields.e };
     }
     return { kind: 'java-object', object: obj };
@@ -892,8 +1268,15 @@ export function decodeRpcContent(buffer) {
   return { kind: 'transport', serdeVersion: 'RAW', ...tm };
 }
 
-export function encodeNettyRpcRequest({ senderHost = '127.0.0.1', senderPort = null, receiverHost = '127.0.0.1', receiverPort, endpoint, content }) {
-  const parts = [];
+export function encodeNettyRpcRequest({
+  senderHost = '127.0.0.1',
+  senderPort = null,
+  receiverHost = '127.0.0.1',
+  receiverPort,
+  endpoint,
+  content,
+}: NettyRpcRequestParams): Buffer {
+  const parts: Buffer[] = [];
   if (senderPort === null || senderPort === undefined) {
     parts.push(Buffer.from([0]));
   } else {
@@ -908,10 +1291,10 @@ export function encodeNettyRpcRequest({ senderHost = '127.0.0.1', senderPort = n
   return Buffer.concat(parts);
 }
 
-export function decodeNettyRpcRequest(body) {
+export function decodeNettyRpcRequest(body: Buffer): DecodedNettyRpcRequest {
   let offset = 0;
-  let senderHost = null;
-  let senderPort = null;
+  let senderHost: string | null = null;
+  let senderPort: number | null = null;
   if (body[offset] === 1) {
     offset += 1;
     const host = readJavaUtf(body, offset);
@@ -921,8 +1304,8 @@ export function decodeNettyRpcRequest(body) {
   } else {
     offset += 1;
   }
-  let receiverHost = null;
-  let receiverPort = null;
+  let receiverHost: string | null = null;
+  let receiverPort: number | null = null;
   if (body[offset] === 1) {
     offset += 1;
     const host = readJavaUtf(body, offset);
@@ -945,13 +1328,18 @@ export function decodeNettyRpcRequest(body) {
   };
 }
 
-function buildPackedPartitionLocationsPairObj(inputLocations) {
-  const peers = inputLocations.map(loc => loc.peer).filter(Boolean);
+function buildPackedPartitionLocationsPairObj(
+  inputLocations: PartitionLocationInit[],
+): MessageInitShape<GenMessage<PbPackedPartitionLocationsPair>> {
+  const peers: PartitionLocationInit[] = [];
+  for (const loc of inputLocations) {
+    if (loc.peer) peers.push(loc.peer);
+  }
   const all = [...inputLocations, ...peers];
-  const workerIdsSet = [];
-  const workerIdIndex = new Map();
-  const mountPointsSet = [];
-  const mountPointIndex = new Map();
+  const workerIdsSet: string[] = [];
+  const workerIdIndex = new Map<string, number>();
+  const mountPointsSet: string[] = [];
+  const mountPointIndex = new Map<string, number>();
   for (const loc of all) {
     const wid = `${loc.host}:${loc.rpcPort}:${loc.pushPort}:${loc.fetchPort}:${loc.replicatePort}`;
     if (!workerIdIndex.has(wid)) {
@@ -964,49 +1352,64 @@ function buildPackedPartitionLocationsPairObj(inputLocations) {
       mountPointsSet.push(mp);
     }
   }
-  const locations = {
-    ids: [],
-    epoches: [],
-    workerIds: [],
-    workerIdsSet,
-    mapIdBitMap: [],
-    types: [],
-    mountPoints: [],
-    mountPointsSet,
-    finalResult: [],
-    filePaths: [],
-    availableStorageTypes: [],
-    modes: [],
-    fileSizes: [],
-    chunksOffsets: [],
-  };
-  const peerIndexes = [];
+  const ids: number[] = [];
+  const epoches: number[] = [];
+  const workerIds: number[] = [];
+  const mapIdBitMap: Uint8Array[] = [];
+  const types: number[] = [];
+  const mountPoints: number[] = [];
+  const finalResult: boolean[] = [];
+  const filePaths: string[] = [];
+  const availableStorageTypes: number[] = [];
+  const modes: number[] = [];
+  const fileSizes: bigint[] = [];
+  const chunksOffsets: Array<{ chunkOffset: bigint[] }> = [];
+  const peerIndexes: number[] = [];
   for (const loc of all) {
     const wid = `${loc.host}:${loc.rpcPort}:${loc.pushPort}:${loc.fetchPort}:${loc.replicatePort}`;
     const mp = loc.storageInfo?.mountPoint ?? '';
     const si = loc.storageInfo ?? {};
-    locations.ids.push(loc.id ?? 0);
-    locations.epoches.push(loc.epoch ?? 0);
-    locations.workerIds.push(workerIdIndex.get(wid));
-    locations.mapIdBitMap.push(loc.mapIdBitmap ? Buffer.from(loc.mapIdBitmap) : Buffer.alloc(0));
-    locations.types.push(si.type ?? STORAGE_TYPE.HDD);
-    locations.mountPoints.push(mountPointIndex.get(mp));
-    locations.finalResult.push(Boolean(si.finalResult));
-    locations.filePaths.push(si.filePath ?? '');
-    locations.availableStorageTypes.push(si.availableStorageTypes ?? STORAGE_MASK.LOCAL_DISK);
-    locations.modes.push(loc.mode ?? 0);
-    locations.fileSizes.push(si.fileSize ?? 0);
-    locations.chunksOffsets.push({ chunkOffset: si.chunkOffsets ?? [] });
+    ids.push(loc.id ?? 0);
+    epoches.push(loc.epoch ?? 0);
+    workerIds.push(workerIdIndex.get(wid) ?? 0);
+    mapIdBitMap.push(loc.mapIdBitmap ? Buffer.from(loc.mapIdBitmap) : Buffer.alloc(0));
+    types.push(si.type ?? STORAGE_TYPE.HDD);
+    mountPoints.push(mountPointIndex.get(mp) ?? 0);
+    finalResult.push(Boolean(si.finalResult));
+    filePaths.push(si.filePath ?? '');
+    availableStorageTypes.push(si.availableStorageTypes ?? STORAGE_MASK.LOCAL_DISK);
+    modes.push(loc.mode ?? 0);
+    fileSizes.push(BigInt(si.fileSize ?? 0));
+    chunksOffsets.push({ chunkOffset: (si.chunkOffsets ?? []).map((offset) => BigInt(offset)) });
     const peerIdx = loc.peer ? all.indexOf(loc.peer) : 0x7fffffff;
     peerIndexes.push(peerIdx >= 0 ? peerIdx : 0x7fffffff);
   }
-  return { locations, peerIndexes, inputLocationSize: inputLocations.length };
+  return {
+    locations: {
+      ids,
+      epoches,
+      workerIds,
+      workerIdsSet,
+      mapIdBitMap,
+      types,
+      mountPoints,
+      mountPointsSet,
+      finalResult,
+      filePaths,
+      availableStorageTypes,
+      modes,
+      fileSizes,
+      chunksOffsets,
+    },
+    peerIndexes,
+    inputLocationSize: inputLocations.length,
+  };
 }
 
-export const encodePbPackedPartitionLocationsPair = inputLocations =>
+export const encodePbPackedPartitionLocationsPair = (inputLocations: PartitionLocationInit[]): Buffer =>
   encodeProto(PbPackedPartitionLocationsPairSchema, buildPackedPartitionLocationsPairObj(inputLocations));
 
-export const decodePbPackedPartitionLocationsPair = bytes =>
+export const decodePbPackedPartitionLocationsPair = (bytes: Uint8Array): UnpackedPartitionLocationsPair =>
   unpackPartitionLocationsPair(fromBinary(PbPackedPartitionLocationsPairSchema, bytes));
 
 export const encodePbReserveSlots = ({
@@ -1023,7 +1426,7 @@ export const encodePbReserveSlots = ({
   partitionSplitEnabled = true,
   availableStorageTypes = STORAGE_MASK.LOCAL_DISK,
   isSegmentGranularityVisible = false,
-}) =>
+}: ReserveSlotsInit): Buffer =>
   encodeProto(PbReserveSlotsSchema, {
     applicationId,
     shuffleId,
@@ -1041,10 +1444,10 @@ export const encodePbReserveSlots = ({
     isSegmentGranularityVisible: Boolean(isSegmentGranularityVisible),
   });
 
-export function decodePbReserveSlots(bytes) {
+export function decodePbReserveSlots(bytes: Uint8Array): DecodedReserveSlots {
   const msg = fromBinary(PbReserveSlotsSchema, bytes);
-  let primaryLocations = msg.primaryLocations.map(withNullableLoc);
-  let replicaLocations = msg.replicaLocations.map(withNullableLoc);
+  let primaryLocations: DecodedPartitionLocation[] = msg.primaryLocations.map(withNullableLoc);
+  let replicaLocations: DecodedPartitionLocation[] = msg.replicaLocations.map(withNullableLoc);
   if (msg.partitionLocationsPair && primaryLocations.length === 0 && replicaLocations.length === 0) {
     const unpacked = unpackPartitionLocationsPair(msg.partitionLocationsPair);
     primaryLocations = unpacked.primaryLocations;
@@ -1053,31 +1456,38 @@ export function decodePbReserveSlots(bytes) {
   return { ...msg, primaryLocations, replicaLocations };
 }
 
-export function encodeRoaringBitmap(values) {
-  const sorted = [...new Set(values.map(v => v >>> 0))].sort((a, b) => a - b);
+export function encodeRoaringBitmap(values: Iterable<number>): Buffer {
+  const unique = new Set<number>();
+  for (const v of values) unique.add(v >>> 0);
+  const sorted = [...unique].sort((a, b) => a - b);
   if (sorted.length === 0) {
     const empty = Buffer.alloc(8);
     empty.writeUInt32LE(12346, 0);
     empty.writeUInt32LE(0, 4);
     return empty;
   }
-  const byHigh = new Map();
+  const byHigh = new Map<number, number[]>();
   for (const val of sorted) {
     const high = val >>> 16;
     const low = val & 0xffff;
-    if (!byHigh.has(high)) byHigh.set(high, []);
-    byHigh.get(high).push(low);
+    let bucket = byHigh.get(high);
+    if (!bucket) {
+      bucket = [];
+      byHigh.set(high, bucket);
+    }
+    bucket.push(low);
   }
   const keys = [...byHigh.keys()].sort((a, b) => a - b);
   const size = keys.length;
   const header = Buffer.alloc(8 + size * 8);
   header.writeUInt32LE(12346, 0);
   header.writeUInt32LE(size, 4);
-  const containers = [];
+  const containers: Buffer[] = [];
   let offset = 8 + size * 8;
   for (let i = 0; i < size; i += 1) {
-    const lows = byHigh.get(keys[i]);
-    header.writeUInt16LE(keys[i], 8 + i * 4);
+    const key = keys[i];
+    const lows = byHigh.get(key) ?? [];
+    header.writeUInt16LE(key, 8 + i * 4);
     header.writeUInt16LE(lows.length - 1, 8 + i * 4 + 2);
     header.writeUInt32LE(offset, 8 + size * 4 + i * 4);
     const cBuf = Buffer.alloc(lows.length * 2);
@@ -1088,9 +1498,9 @@ export function encodeRoaringBitmap(values) {
   return Buffer.concat([header, ...containers]);
 }
 
-export function decodeRoaringBitmap(bytes) {
+export function decodeRoaringBitmap(bytes: Uint8Array): Set<number> {
   const buf = Buffer.from(bytes);
-  const out = new Set();
+  const out = new Set<number>();
   if (buf.length < 4) throw new Error(`RoaringBitmap too short: ${buf.length}`);
   const cookieRaw = buf.readUInt32LE(0);
   const hasRuns = (cookieRaw & 0xffff) === 12347;
@@ -1099,7 +1509,7 @@ export function decodeRoaringBitmap(bytes) {
   }
   let size = 0;
   let pos = 4;
-  let runBitset = null;
+  let runBitset: Uint8Array | null = null;
   if (hasRuns) {
     size = (cookieRaw >>> 16) + 1;
     const bitsetBytes = Math.ceil(size / 8);
@@ -1109,14 +1519,14 @@ export function decodeRoaringBitmap(bytes) {
     size = buf.readUInt32LE(pos);
     pos += 4;
   }
-  const descriptors = [];
+  const descriptors: Array<{ key: number; card: number; isRun: boolean }> = [];
   for (let i = 0; i < size; i += 1) {
     const key = buf.readUInt16LE(pos);
     const card = buf.readUInt16LE(pos + 2) + 1;
     descriptors.push({ key, card, isRun: Boolean(runBitset && (runBitset[i >> 3] & (1 << (i & 7)))) });
     pos += 4;
   }
-  const offsets = [];
+  const offsets: number[] = [];
   if (!hasRuns || size >= 4) {
     for (let i = 0; i < size; i += 1) {
       offsets.push(buf.readUInt32LE(pos));
@@ -1158,9 +1568,9 @@ export function decodeRoaringBitmap(bytes) {
   return out;
 }
 
-export function decodePbRequestSlotsResponse(bytes) {
+export function decodePbRequestSlotsResponse(bytes: Uint8Array): DecodedRequestSlotsResponse {
   const msg = fromBinary(PbRequestSlotsResponseSchema, bytes);
-  const workerResource = {};
+  const workerResource: Record<string, DecodedWorkerResource> = {};
   for (const [key, res] of Object.entries(msg.workerResource)) {
     workerResource[key] = {
       ...res,
@@ -1181,7 +1591,7 @@ export function decodePbRequestSlotsResponse(bytes) {
 
 const HOST_IS_BE = endianness() === 'BE';
 
-export function buildBatch(mapId, attemptId, batchId, payload) {
+export function buildBatch(mapId: number, attemptId: number, batchId: number, payload: Buffer): Buffer {
   const header = Buffer.alloc(16);
   if (HOST_IS_BE) {
     header.writeInt32BE(mapId, 0);
@@ -1197,8 +1607,8 @@ export function buildBatch(mapId, attemptId, batchId, payload) {
   return Buffer.concat([header, payload]);
 }
 
-export function parseBatches(buffer) {
-  const batches = [];
+export function parseBatches(buffer: Buffer): CelebornBatch[] {
+  const batches: CelebornBatch[] = [];
   let offset = 0;
   while (offset < buffer.length) {
     if (offset + 16 > buffer.length) {
@@ -1218,7 +1628,7 @@ export function parseBatches(buffer) {
   return batches;
 }
 
-export function buildMapRecord(partitionId, attemptId, batchId, payload) {
+export function buildMapRecord(partitionId: number, attemptId: number, batchId: number, payload: Buffer): Buffer {
   const header = Buffer.alloc(16);
   header.writeInt32BE(partitionId, 0);
   header.writeInt32BE(attemptId, 4);
@@ -1227,9 +1637,9 @@ export function buildMapRecord(partitionId, attemptId, batchId, payload) {
   return Buffer.concat([header, payload]);
 }
 
-export function deterministicPayload(tag, length) {
+export function deterministicPayload(tag: string, length: number): Buffer {
   const seed = Buffer.from(`celeborn-oracle:${tag}:`, 'utf8');
-  const chunks = [seed];
+  const chunks: Buffer[] = [seed];
   let total = seed.length;
   let counter = 0;
   while (total < length) {
@@ -1242,15 +1652,15 @@ export function deterministicPayload(tag, length) {
   return Buffer.concat(chunks, length);
 }
 
-export function xxhash32(buffer, seed = 0x9747b28c) {
+export function xxhash32(buffer: Buffer, seed = 0x9747b28c): number {
   const P1 = 2654435761;
   const P2 = 2246822519;
   const P3 = 3266489917;
   const P4 = 668265263;
   const P5 = 374761393;
-  const rotl = (v, r) => ((v << r) | (v >>> (32 - r))) >>> 0;
-  const mul = (a, b) => Math.imul(a, b) >>> 0;
-  let h32;
+  const rotl = (v: number, r: number): number => ((v << r) | (v >>> (32 - r))) >>> 0;
+  const mul = (a: number, b: number): number => Math.imul(a, b) >>> 0;
+  let h32: number;
   let offset = 0;
   if (buffer.length >= 16) {
     let v1 = (seed + P1 + P2) >>> 0;
@@ -1287,15 +1697,15 @@ export function xxhash32(buffer, seed = 0x9747b28c) {
 const LZ4_MAGIC = Buffer.from('LZ4Block', 'ascii');
 const ZSTD_MAGIC = Buffer.from('ZSTDBlock', 'ascii');
 
-export function lz4CompressRawBlock(input) {
+export function lz4CompressRawBlock(input: Buffer): Uint8Array | null {
   if (input.length < 13) return null;
   const table = new Int32Array(1 << 14).fill(-1);
-  const out = [];
+  const out: number[] = [];
   let anchor = 0;
   let pos = 0;
   const limit = input.length - 5;
   const matchLimit = input.length - 12;
-  const emitLength = value => {
+  const emitLength = (value: number): void => {
     let rem = value;
     while (rem >= 255) {
       out.push(255);
@@ -1332,7 +1742,7 @@ export function lz4CompressRawBlock(input) {
   return Buffer.from(out);
 }
 
-export function lz4DecompressRawBlock(input, expectedLen) {
+export function lz4DecompressRawBlock(input: Buffer, expectedLen: number): Buffer {
   if (!Number.isInteger(expectedLen) || expectedLen < 0) {
     throw new Error(`Invalid LZ4 expected length: ${expectedLen}`);
   }
@@ -1344,7 +1754,7 @@ export function lz4DecompressRawBlock(input, expectedLen) {
     ip += 1;
     let literalLen = token >>> 4;
     if (literalLen === 15) {
-      let add;
+      let add: number;
       do {
         if (ip >= input.length) throw new Error('Truncated LZ4 literal length');
         add = input[ip];
@@ -1370,7 +1780,7 @@ export function lz4DecompressRawBlock(input, expectedLen) {
     }
     let matchLen = (token & 0x0f) + 4;
     if ((token & 0x0f) === 15) {
-      let add;
+      let add: number;
       do {
         if (ip >= input.length) throw new Error('Truncated LZ4 match length');
         add = input[ip];
@@ -1390,7 +1800,7 @@ export function lz4DecompressRawBlock(input, expectedLen) {
   return out;
 }
 
-export function encodeCelebornLz4Block(plain) {
+export function encodeCelebornLz4Block(plain: Buffer): Buffer {
   const compressed = lz4CompressRawBlock(plain);
   const useLz4 = compressed !== null && compressed.length < plain.length;
   const body = useLz4 ? compressed : plain;
@@ -1403,7 +1813,7 @@ export function encodeCelebornLz4Block(plain) {
   return Buffer.concat([header, body]);
 }
 
-export function decodeCelebornLz4Block(block) {
+export function decodeCelebornLz4Block(block: Buffer): Buffer {
   if (block.length < 21 || !block.subarray(0, 8).equals(LZ4_MAGIC)) {
     throw new Error('Invalid Celeborn LZ4Block header');
   }
@@ -1421,7 +1831,7 @@ export function decodeCelebornLz4Block(block) {
   return plain;
 }
 
-export function encodeCelebornZstdBlock(plain) {
+export function encodeCelebornZstdBlock(plain: Buffer): Buffer {
   const compressed = zstdCompressSync(plain);
   const useZstd = compressed.length < plain.length;
   const body = useZstd ? compressed : plain;
@@ -1434,7 +1844,7 @@ export function encodeCelebornZstdBlock(plain) {
   return Buffer.concat([header, body]);
 }
 
-export function decodeCelebornZstdBlock(block) {
+export function decodeCelebornZstdBlock(block: Buffer): Buffer {
   if (block.length < 22 || !block.subarray(0, 9).equals(ZSTD_MAGIC)) {
     throw new Error('Invalid Celeborn ZSTDBlock header');
   }
@@ -1453,10 +1863,10 @@ export function decodeCelebornZstdBlock(block) {
   return plain;
 }
 
-export function computeDigestMd5Response(challenge, appId, secret) {
-  const attributes = {};
+export function computeDigestMd5Response(challenge: string, appId: string, secret: string): DigestMd5Response {
+  const attributes: Record<string, string> = {};
   const pattern = /([a-zA-Z-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^,\s]+))/g;
-  let match;
+  let match: RegExpExecArray | null;
   while ((match = pattern.exec(challenge)) !== null) {
     attributes[match[1].toLowerCase()] = match[2] !== undefined ? match[2] : match[3];
   }
@@ -1486,8 +1896,8 @@ export function computeDigestMd5Response(challenge, appId, secret) {
   };
 }
 
-export function parsePrometheusMetrics(text) {
-  const samples = [];
+export function parsePrometheusMetrics(text: string): PrometheusSample[] {
+  const samples: PrometheusSample[] = [];
   for (const rawLine of String(text).split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith('#')) continue;
@@ -1499,7 +1909,7 @@ export function parsePrometheusMetrics(text) {
   return samples;
 }
 
-export function formatByteDiff(expected, actual, label = 'bytes') {
+export function formatByteDiff(expected: Uint8Array, actual: Uint8Array, label = 'bytes'): string {
   const exp = Buffer.from(expected);
   const act = Buffer.from(actual);
   const minLen = Math.min(exp.length, act.length);
@@ -1519,7 +1929,7 @@ export function formatByteDiff(expected, actual, label = 'bytes') {
   ].join('\n');
 }
 
-export function summarizeFrame(frameBytes) {
+export function summarizeFrame(frameBytes: Buffer): string {
   try {
     const frame = decodeFrame(frameBytes);
     if (frame.frameType === FRAME_TYPE.RPC_FAILURE) {
@@ -1549,6 +1959,7 @@ export function summarizeFrame(frameBytes) {
     }
     return `${frame.frameName}(msg=${frame.message.length}B, body=${frame.body.length}B)`;
   } catch (error) {
-    return `UNPARSABLE_FRAME(${frameBytes.length}B: ${error.message})`;
+    const message = error instanceof Error ? error.message : String(error);
+    return `UNPARSABLE_FRAME(${frameBytes.length}B: ${message})`;
   }
 }

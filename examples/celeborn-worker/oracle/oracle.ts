@@ -4,13 +4,13 @@ import { access } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
-import { MismatchError, SetupError } from './client.mjs';
-import { startMockMasters } from './mock-master.mjs';
-import { startMockS3 } from './mock-s3.mjs';
-import { startHdfsBackend } from './hdfs-container.mjs';
-import { HDFS_SCENARIOS, HDFS_SCENARIO_IDS } from './hdfs-scenarios.mjs';
+import { MismatchError, SetupError } from './client.ts';
+import { startMockMasters } from './mock-master.ts';
+import { startMockS3 } from './mock-s3.ts';
+import { startHdfsBackend, type HdfsBackend } from './hdfs-container.ts';
+import { HDFS_SCENARIOS, HDFS_SCENARIO_IDS } from './hdfs-scenarios.ts';
 import { LIVE_SCENARIOS, LIVE_SCENARIO_IDS } from './live-scenarios.ts';
-import { SCENARIOS, SCENARIO_IDS, allocateFreePort } from './scenarios.mjs';
+import { SCENARIOS, SCENARIO_IDS, allocateFreePort } from './scenarios.ts';
 
 const PINNED_COMMIT = '90d79ff96ed26d3ce9ccac0b0d4f653601d73c23';
 
@@ -27,12 +27,59 @@ const FLAGS = {
   'webhdfs-uri': { type: 'string' },
   'hdfs-image': { type: 'string' },
   'container-runtime': { type: 'string' },
-  'hdfs': { type: 'boolean', default: false },
-  'live': { type: 'boolean', default: false },
+  hdfs: { type: 'boolean', default: false },
+  live: { type: 'boolean', default: false },
   help: { type: 'boolean', default: false },
-};
+} as const;
 
-function usage() {
+interface CliOptions {
+  target?: string;
+  source?: string;
+  binary?: string;
+  profile?: string;
+  case?: string;
+  timeout?: string;
+  'skip-build'?: boolean;
+  'certify-jvm'?: boolean;
+  'hdfs-uri'?: string;
+  'webhdfs-uri'?: string;
+  'hdfs-image'?: string;
+  'container-runtime'?: string;
+}
+
+interface InheritedListeners {
+  count: number;
+  names: string[];
+  ports: Record<string, number>;
+}
+
+interface MasterSpec {
+  name: string;
+  masterId: string;
+  fd?: number;
+  port: number;
+}
+
+interface WorkerLaunchSpec {
+  command: string;
+  args: string[];
+  env: NodeJS.ProcessEnv;
+  stdio: ['ignore', 'pipe', 'pipe'];
+}
+
+type WorkerLauncher = (workerArgs: string[], env: NodeJS.ProcessEnv) => WorkerLaunchSpec;
+
+interface RunnableScenario<C> {
+  id: string;
+  gate?: boolean;
+  run(ctx: C): Promise<string>;
+}
+
+function isResettable(value: unknown): value is { reset(): void } {
+  return typeof value === 'object' && value !== null && 'reset' in value && typeof value.reset === 'function';
+}
+
+function usage(): string {
   return [
     'oracle.mjs <verify|certify-jvm|qualify-live|qualify-hdfs|list> [options]',
     '  verify --target <dir> [--case <id>] [--binary <path>] [--profile <debug|release>] [--timeout <ms>]',
@@ -43,37 +90,44 @@ function usage() {
   ].join('\n');
 }
 
-function requireOption(value, name) {
+function requireOption(value: string | undefined, name: string): string {
   if (!value) throw new SetupError(`Missing required option: --${name}`);
   return value;
 }
 
-function readInheritedListeners() {
+function readInheritedListeners(): InheritedListeners {
   const count = Number(process.env.LISTEN_FDS ?? 0);
   const names = (process.env.LISTEN_FDNAMES ?? '').split(':').filter(Boolean);
   if (!Number.isInteger(count) || count < 1 || names.length !== count) {
     throw new SetupError('Oracle requires inherited loopback listeners via LISTEN_FDS and LISTEN_FDNAMES');
   }
-  let ports;
+  let rawPorts: unknown;
   try {
-    ports = JSON.parse(process.env.CADRE_LOOPBACK_PORTS ?? '');
+    rawPorts = JSON.parse(process.env.CADRE_LOOPBACK_PORTS ?? '');
   } catch {
     throw new SetupError('Missing or invalid CADRE_LOOPBACK_PORTS');
   }
-  if (!ports || typeof ports !== 'object' || Array.isArray(ports)) {
+  if (!rawPorts || typeof rawPorts !== 'object' || Array.isArray(rawPorts)) {
     throw new SetupError('Invalid CADRE_LOOPBACK_PORTS object');
   }
+  const portEntries = new Map<string, unknown>(Object.entries(rawPorts));
+  const ports: Record<string, number> = {};
   for (const name of names) {
-    const port = ports[name];
-    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    const port = portEntries.get(name);
+    if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) {
       throw new SetupError(`Missing valid loopback port for listener ${name}`);
     }
+    ports[name] = port;
   }
   return { count, names, ports };
 }
 
-async function resolveCandidateBinary(target, override, profile = 'debug') {
-  const candidates = [];
+async function resolveCandidateBinary(
+  target: string,
+  override: string | undefined,
+  profile: string = 'debug',
+): Promise<string> {
+  const candidates: string[] = [];
   if (override) candidates.push(resolve(override));
   for (const envName of ['CARGO_TARGET_DIR', 'CARGO_BUILD_TARGET_DIR']) {
     const dir = process.env[envName];
@@ -94,36 +148,41 @@ async function resolveCandidateBinary(target, override, profile = 'debug') {
   throw new SetupError(`Missing Celeborn Worker executable (${profile}); tried: ${candidates.join(', ')}`);
 }
 
-function selectScenarios(caseId) {
+function selectScenarios(caseId: string | undefined) {
   if (!caseId) return SCENARIOS;
   const found = SCENARIOS.find(item => item.id === caseId);
   if (!found) throw new SetupError(`Unknown oracle case: ${caseId}. Valid cases: ${SCENARIO_IDS.join(', ')}`);
   return [found];
 }
 
-function masterSpecsFromListeners(listeners) {
-  const mapping = [
+function masterSpecsFromListeners(listeners: InheritedListeners): MasterSpec[] {
+  const mapping: ReadonlyArray<readonly [string, string]> = [
     ['master-rpc', 'master'],
     ['master-internal-rpc', 'master'],
     ['master1-rpc', 'master1'],
     ['master2-rpc', 'master2'],
   ];
-  const specs = [];
+  const specs: MasterSpec[] = [];
   for (const [name, masterId] of mapping) {
     const index = listeners.names.indexOf(name);
     if (index < 0) continue;
-    specs.push({ name, masterId, fd: 3 + index, port: listeners.ports[name] });
+    const port = listeners.ports[name];
+    if (port === undefined) continue;
+    specs.push({ name, masterId, fd: 3 + index, port });
   }
   if (specs.length === 0) throw new SetupError('Oracle requires at least one master loopback listener');
   return specs;
 }
 
-async function runSuite(scenarios, ctx) {
-  const passed = [];
-  const failed = [];
+async function runSuite<C extends object>(
+  scenarios: readonly RunnableScenario<C>[],
+  ctx: C,
+): Promise<void> {
+  const passed: Array<{ id: string; detail: string; elapsed: number }> = [];
+  const failed: Array<{ id: string; message: string; elapsed: number; setup: boolean }> = [];
   for (const scenario of scenarios) {
-    ctx.masters?.reset();
-    ctx.mockS3?.reset();
+    if ('masters' in ctx && isResettable(ctx.masters)) ctx.masters.reset();
+    if ('mockS3' in ctx && isResettable(ctx.mockS3)) ctx.mockS3.reset();
     const start = Date.now();
     try {
       const detail = await scenario.run(ctx);
@@ -150,7 +209,7 @@ async function runSuite(scenarios, ctx) {
   }
 }
 
-async function runVerify(options) {
+async function runVerify(options: CliOptions): Promise<void> {
   const target = resolve(requireOption(options.target, 'target'));
   const timeoutMs = Number(options.timeout);
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new SetupError(`Invalid --timeout: ${options.timeout}`);
@@ -162,8 +221,8 @@ async function runVerify(options) {
   const binary = await resolveCandidateBinary(target, options.binary, profile);
   const selected = selectScenarios(options.case);
 
-  let masters = null;
-  let mockS3 = null;
+  let masters: Awaited<ReturnType<typeof startMockMasters>> | null = null;
+  let mockS3: Awaited<ReturnType<typeof startMockS3>> | null = null;
   try {
     masters = await startMockMasters(masterSpecsFromListeners(listeners));
     const s3Index = listeners.names.indexOf('remote-storage');
@@ -176,7 +235,7 @@ async function runVerify(options) {
   }
 }
 
-function verifyPinnedCelebornSource(source) {
+function verifyPinnedCelebornSource(source: string): void {
   const rev = spawnSync('git', ['-C', source, 'rev-parse', 'HEAD'], { encoding: 'utf8' });
   if (rev.status !== 0 || rev.stdout.trim() !== PINNED_COMMIT) {
     throw new SetupError(`Celeborn source at ${source} must be at pinned commit ${PINNED_COMMIT} (found ${rev.stdout.trim()})`);
@@ -187,7 +246,7 @@ function verifyPinnedCelebornSource(source) {
   }
 }
 
-function buildCelebornJvmClasspath(source, skipBuild) {
+function buildCelebornJvmClasspath(source: string, skipBuild: boolean | undefined): string {
   if (!skipBuild) {
     const build = spawnSync('mvn', ['-q', '-DskipTests', '-pl', 'worker,master', '-am', 'package'], {
       cwd: source,
@@ -207,7 +266,7 @@ function buildCelebornJvmClasspath(source, skipBuild) {
   ].join(':');
 }
 
-const JVM_FLAGS = [
+const JVM_FLAGS: string[] = [
   '-Xmx2g',
   '--add-opens=java.base/java.nio=ALL-UNNAMED',
   '--add-opens=java.base/java.lang=ALL-UNNAMED',
@@ -218,7 +277,7 @@ const JVM_FLAGS = [
   '--add-opens=java.base/sun.nio.ch=ALL-UNNAMED',
 ];
 
-async function runCertifyJvm(options) {
+async function runCertifyJvm(options: CliOptions): Promise<void> {
   const source = resolve(requireOption(options.source, 'source'));
   const timeoutMs = Number(options.timeout);
   verifyPinnedCelebornSource(source);
@@ -247,20 +306,20 @@ async function runCertifyJvm(options) {
     'worker2-replicate',
     'worker2-http',
   ];
-  const ports = {};
+  const ports: Record<string, number> = {};
   for (const name of allListenerNames) ports[name] = await allocateFreePort();
-  const listeners = { count: allListenerNames.length, names: allListenerNames, ports };
+  const listeners: InheritedListeners = { count: allListenerNames.length, names: allListenerNames, ports };
 
   const selected = selectScenarios(options.case).filter(s => s.id !== 'settings-validation');
-  const workerLauncher = (workerArgs, env) => ({
+  const workerLauncher: WorkerLauncher = (workerArgs, env) => ({
     command: 'java',
     args: [...JVM_FLAGS, '-cp', classpath, 'org.apache.celeborn.service.deploy.worker.Worker', ...workerArgs],
     env: { ...env, CELEBORN_LOCAL_HOSTNAME: '127.0.0.1' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
-  let masters = null;
-  let mockS3 = null;
+  let masters: Awaited<ReturnType<typeof startMockMasters>> | null = null;
+  let mockS3: Awaited<ReturnType<typeof startMockS3>> | null = null;
   try {
     masters = await startMockMasters([
       { name: 'master-rpc', masterId: 'master', port: ports['master-rpc'] },
@@ -276,7 +335,7 @@ async function runCertifyJvm(options) {
   }
 }
 
-function selectLiveScenarios(caseId, includeMixed) {
+function selectLiveScenarios(caseId: string | undefined, includeMixed: boolean) {
   if (!caseId) return LIVE_SCENARIOS.filter(item => includeMixed || !item.mixedOnly);
   const found = LIVE_SCENARIOS.find(item => item.id === caseId);
   if (!found) throw new SetupError(`Unknown live oracle case: ${caseId}. Valid cases: ${LIVE_SCENARIO_IDS.join(', ')}`);
@@ -286,7 +345,7 @@ function selectLiveScenarios(caseId, includeMixed) {
   return [found];
 }
 
-async function runQualifyLive(options) {
+async function runQualifyLive(options: CliOptions): Promise<void> {
   const source = resolve(requireOption(options.source, 'source'));
   const certifyJvm = Boolean(options['certify-jvm']);
   const hasTarget = Boolean(options.target || options.binary);
@@ -302,8 +361,8 @@ async function runQualifyLive(options) {
   verifyPinnedCelebornSource(source);
   const classpath = buildCelebornJvmClasspath(source, options['skip-build']);
 
-  let target = null;
-  let rustBinary = null;
+  let target: string | null = null;
+  let rustBinary: string | null = null;
   if (hasTarget) {
     target = resolve(requireOption(options.target, 'target'));
     rustBinary = await resolveCandidateBinary(target, options.binary, profile);
@@ -321,7 +380,7 @@ async function runQualifyLive(options) {
     });
   }
 
-  if (hasTarget) {
+  if (target !== null && rustBinary !== null) {
     const selected = selectLiveScenarios(options.case, true);
     console.log(`Qualifying Rust Worker (${rustBinary}) against live Celeborn 0.7.0 JVM Master/Worker (${selected.length} scenarios)...`);
     await runSuite(selected, {
@@ -336,15 +395,15 @@ async function runQualifyLive(options) {
   }
 }
 
-function selectHdfsScenarios(caseId) {
+function selectHdfsScenarios(caseId: string | undefined) {
   if (!caseId) return HDFS_SCENARIOS;
   const found = HDFS_SCENARIOS.find(item => item.id === caseId);
   if (!found) throw new SetupError(`Unknown HDFS oracle case: ${caseId}. Valid cases: ${HDFS_SCENARIO_IDS.join(', ')}`);
   return [found];
 }
 
-function stripInheritedListenerEnv(env) {
-  const cleaned = { ...env };
+function stripInheritedListenerEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const cleaned: NodeJS.ProcessEnv = { ...env };
   delete cleaned.LISTEN_FDS;
   delete cleaned.LISTEN_FDNAMES;
   delete cleaned.LISTEN_PID;
@@ -352,7 +411,7 @@ function stripInheritedListenerEnv(env) {
   return cleaned;
 }
 
-async function runQualifyHdfs(options) {
+async function runQualifyHdfs(options: CliOptions): Promise<void> {
   const certifyJvm = Boolean(options['certify-jvm']);
   const hasTarget = Boolean(options.target || options.binary);
   if (!certifyJvm && !hasTarget) {
@@ -366,16 +425,16 @@ async function runQualifyHdfs(options) {
   }
   const selected = selectHdfsScenarios(options.case);
 
-  let source = null;
-  let classpath = null;
+  let source: string | null = null;
+  let classpath: string | null = null;
   if (certifyJvm) {
     source = resolve(requireOption(options.source, 'source'));
     verifyPinnedCelebornSource(source);
     classpath = buildCelebornJvmClasspath(source, options['skip-build']);
   }
 
-  let target = null;
-  let rustBinary = null;
+  let target: string | null = null;
+  let rustBinary: string | null = null;
   if (hasTarget) {
     target = resolve(requireOption(options.target, 'target'));
     rustBinary = await resolveCandidateBinary(target, options.binary, profile);
@@ -390,12 +449,12 @@ async function runQualifyHdfs(options) {
     'worker-replicate',
     'worker-http',
   ];
-  const ports = {};
+  const ports: Record<string, number> = {};
   for (const name of listenerNames) ports[name] = await allocateFreePort();
-  const listeners = { count: listenerNames.length, names: listenerNames, ports };
+  const listeners: InheritedListeners = { count: listenerNames.length, names: listenerNames, ports };
 
-  let masters = null;
-  let hdfs = null;
+  let masters: Awaited<ReturnType<typeof startMockMasters>> | null = null;
+  let hdfs: HdfsBackend | null = null;
   try {
     masters = await startMockMasters([
       { name: 'master-rpc', masterId: 'master', port: ports['master-rpc'] },
@@ -409,9 +468,9 @@ async function runQualifyHdfs(options) {
       timeoutMs: Math.max(timeoutMs, 90000),
     });
 
-    if (certifyJvm) {
+    if (source !== null && classpath !== null) {
       console.log(`Certifying HDFS oracle (${selected.length} scenarios) against Celeborn 0.7.0 JVM Worker (${hdfs.baseDir})...`);
-      const jvmLauncher = (workerArgs, env) => ({
+      const jvmLauncher: WorkerLauncher = (workerArgs, env) => ({
         command: 'java',
         args: [...JVM_FLAGS, '-cp', classpath, 'org.apache.celeborn.service.deploy.worker.Worker', ...workerArgs],
         env: { ...stripInheritedListenerEnv(env), CELEBORN_LOCAL_HOSTNAME: '127.0.0.1', HADOOP_USER_NAME: 'celeborn' },
@@ -428,9 +487,9 @@ async function runQualifyHdfs(options) {
       });
     }
 
-    if (hasTarget) {
+    if (target !== null && rustBinary !== null) {
       console.log(`Qualifying Rust Worker (${rustBinary}) against HDFS (${hdfs.baseDir})...`);
-      const rustLauncher = (workerArgs, env) => ({
+      const rustLauncher: WorkerLauncher = (workerArgs, env) => ({
         command: rustBinary,
         args: workerArgs,
         env: { ...stripInheritedListenerEnv(env), HADOOP_USER_NAME: 'celeborn' },
@@ -452,7 +511,7 @@ async function runQualifyHdfs(options) {
   }
 }
 
-async function main() {
+async function main(): Promise<void> {
   const raw = process.argv.slice(2);
   const command = raw[0];
   if (!command || command === '--help' || command === '-h') {
@@ -491,5 +550,6 @@ try {
   await main();
 } catch (error) {
   console.error(error instanceof Error ? error.message : String(error));
-  process.exitCode = error instanceof Error && typeof error.exitCode === 'number' ? error.exitCode : 2;
+  process.exitCode =
+    error instanceof Error && 'exitCode' in error && typeof error.exitCode === 'number' ? error.exitCode : 2;
 }

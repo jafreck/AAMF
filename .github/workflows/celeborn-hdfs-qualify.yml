@@ -74,7 +74,7 @@ jobs:
           if [[ -n "${{ inputs.case }}" ]]; then
             CASE_ARGS=(--case "${{ inputs.case }}")
           fi
-          node examples/celeborn-worker/oracle/oracle.mjs qualify-hdfs \
+          node examples/celeborn-worker/oracle/oracle.ts qualify-hdfs \
             --certify-jvm \
             --source "${RUNNER_TEMP}/celeborn-0.7.0" \
             --skip-build \

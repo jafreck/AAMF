@@ -1,12 +1,85 @@
 import { createHash } from 'node:crypto';
-import { createServer } from 'node:http';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 
-function md5Hex(buffer) {
+export interface MockS3Spec {
+  fd?: number;
+  port?: number;
+}
+
+export interface MockS3Object {
+  data: Buffer;
+  etag: string;
+  lastModified: string;
+}
+
+export interface MockS3Stats {
+  multipartInitiated: number;
+  partsUploaded: number;
+  multipartCompleted: number;
+  multipartAborted: number;
+  singlePuts: number;
+  gets: number;
+  deletes: number;
+  objectKeys: string[];
+  objects: Map<string, MockS3Object>;
+}
+
+export interface MockS3Handle {
+  port: number;
+  reset(): void;
+  stats(): MockS3Stats;
+  close(): Promise<void>;
+}
+
+interface MultipartPart {
+  data: Buffer;
+  etag: string;
+  lastModified: string;
+}
+
+interface MultipartUpload {
+  bucket: string;
+  key: string;
+  fullKey: string;
+  parts: Map<number, MultipartPart>;
+}
+
+interface MockS3State {
+  objects: Map<string, MockS3Object>;
+  uploads: Map<string, MultipartUpload>;
+  nextUploadId: number;
+  multipartInitiated: number;
+  partsUploaded: number;
+  multipartCompleted: number;
+  multipartAborted: number;
+  singlePuts: number;
+  gets: number;
+  deletes: number;
+}
+
+interface CompletePart {
+  partNumber: number;
+  etag: string;
+}
+
+interface ListedObject {
+  key: string;
+  size: number;
+  etag: string;
+  lastModified: string;
+}
+
+function md5Hex(buffer: Buffer): string {
   return createHash('md5').update(buffer).digest('hex');
 }
 
-function escapeXml(text) {
-  return String(text)
+function headerString(value: string | string[] | undefined): string {
+  if (value === undefined) return '';
+  return Array.isArray(value) ? value.join(',') : value;
+}
+
+function escapeXml(text: string): string {
+  return text
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;')
@@ -14,8 +87,8 @@ function escapeXml(text) {
     .replaceAll("'", '&apos;');
 }
 
-function unescapeXml(text) {
-  return String(text)
+function unescapeXml(text: string): string {
+  return text
     .replaceAll('&quot;', '"')
     .replaceAll('&apos;', "'")
     .replaceAll('&lt;', '<')
@@ -23,14 +96,14 @@ function unescapeXml(text) {
     .replaceAll('&amp;', '&');
 }
 
-function normalizeEtag(raw) {
+function normalizeEtag(raw: string): string {
   return unescapeXml(raw).trim().replace(/^"+|"+$/g, '');
 }
 
-function parseCompleteMultipartParts(xmlText) {
-  const parts = [];
+function parseCompleteMultipartParts(xmlText: string): CompletePart[] | null {
+  const parts: CompletePart[] = [];
   const partPattern = /<Part\b[^>]*>([\s\S]*?)<\/Part>/gi;
-  let match;
+  let match: RegExpExecArray | null;
   while ((match = partPattern.exec(xmlText)) !== null) {
     const block = match[1];
     const numMatch = /<PartNumber\b[^>]*>\s*([^<\s]+)\s*<\/PartNumber>/i.exec(block);
@@ -43,10 +116,10 @@ function parseCompleteMultipartParts(xmlText) {
   return parts;
 }
 
-function parseDeleteObjectsKeys(xmlText) {
-  const keys = [];
+function parseDeleteObjectsKeys(xmlText: string): string[] | null {
+  const keys: string[] = [];
   const objectPattern = /<Object\b[^>]*>([\s\S]*?)<\/Object>/gi;
-  let match;
+  let match: RegExpExecArray | null;
   while ((match = objectPattern.exec(xmlText)) !== null) {
     const keyMatch = /<Key\b[^>]*>([\s\S]*?)<\/Key>/i.exec(match[1]);
     if (!keyMatch) return null;
@@ -55,8 +128,8 @@ function parseDeleteObjectsKeys(xmlText) {
   return keys;
 }
 
-function decodeAwsChunkedPayload(raw) {
-  const parts = [];
+function decodeAwsChunkedPayload(raw: Buffer): Buffer {
+  const parts: Buffer[] = [];
   let offset = 0;
   while (offset < raw.length) {
     const crlf = raw.indexOf('\r\n', offset);
@@ -76,26 +149,28 @@ function decodeAwsChunkedPayload(raw) {
   return Buffer.concat(parts);
 }
 
-async function readPayload(req) {
+function readBody(req: IncomingMessage): Promise<Buffer> {
+  return new Promise<Buffer>((resolveBody, rejectBody) => {
+    const chunks: Uint8Array[] = [];
+    req.on('data', (chunk: Uint8Array | string) => {
+      chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+    });
+    req.on('end', () => resolveBody(Buffer.concat(chunks)));
+    req.on('error', rejectBody);
+  });
+}
+
+async function readPayload(req: IncomingMessage): Promise<Buffer> {
   const raw = await readBody(req);
-  const shaHeader = String(req.headers['x-amz-content-sha256'] ?? '');
-  const contentEncoding = String(req.headers['content-encoding'] ?? '').toLowerCase();
+  const shaHeader = headerString(req.headers['x-amz-content-sha256']);
+  const contentEncoding = headerString(req.headers['content-encoding']).toLowerCase();
   if (shaHeader.startsWith('STREAMING-AWS4-HMAC-SHA256-PAYLOAD') || contentEncoding.includes('aws-chunked')) {
     return decodeAwsChunkedPayload(raw);
   }
   return raw;
 }
 
-function readBody(req) {
-  return new Promise((resolveBody, rejectBody) => {
-    const chunks = [];
-    req.on('data', chunk => chunks.push(chunk));
-    req.on('end', () => resolveBody(Buffer.concat(chunks)));
-    req.on('error', rejectBody);
-  });
-}
-
-function parsePath(rawUrl) {
+function parsePath(rawUrl: string): { bucket: string; key: string; searchParams: URLSearchParams } {
   const parsed = new URL(rawUrl, 'http://127.0.0.1');
   const trimmed = parsed.pathname.replace(/^\/+/, '');
   const slash = trimmed.indexOf('/');
@@ -104,33 +179,33 @@ function parsePath(rawUrl) {
   return { bucket, key, searchParams: parsed.searchParams };
 }
 
-export async function startMockS3(spec) {
+function createEmptyState(): MockS3State {
+  return {
+    objects: new Map<string, MockS3Object>(),
+    uploads: new Map<string, MultipartUpload>(),
+    nextUploadId: 1,
+    multipartInitiated: 0,
+    partsUploaded: 0,
+    multipartCompleted: 0,
+    multipartAborted: 0,
+    singlePuts: 0,
+    gets: 0,
+    deletes: 0,
+  };
+}
+
+export async function startMockS3(spec: MockS3Spec): Promise<MockS3Handle> {
   let state = createEmptyState();
 
-  function createEmptyState() {
-    return {
-      objects: new Map(),
-      uploads: new Map(),
-      nextUploadId: 1,
-      multipartInitiated: 0,
-      partsUploaded: 0,
-      multipartCompleted: 0,
-      multipartAborted: 0,
-      singlePuts: 0,
-      gets: 0,
-      deletes: 0,
-    };
-  }
-
-  const server = createServer(async (req, res) => {
+  async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
       const { bucket, key, searchParams } = parsePath(req.url ?? '/');
       const fullKey = `${bucket}/${key}`;
       const method = req.method ?? 'GET';
-      const authHeader = String(req.headers.authorization ?? '');
+      const authHeader = headerString(req.headers.authorization);
       const isOss =
         /^OSS4?(?:\s|-)/i.test(authHeader) ||
-        String(req.headers['user-agent'] ?? '').toLowerCase().includes('aliyun');
+        headerString(req.headers['user-agent']).toLowerCase().includes('aliyun');
       const xmlNs = isOss ? '' : ' xmlns="http://s3.amazonaws.com/doc/2006-03-01/"';
 
       if (!key) {
@@ -147,7 +222,7 @@ export async function startMockS3(spec) {
             res.end('<Error><Code>MalformedXML</Code><Message>Delete request contained no valid object keys</Message></Error>');
             return;
           }
-          const deletedXml = [];
+          const deletedXml: string[] = [];
           for (const targetKey of keys) {
             state.objects.delete(`${bucket}/${targetKey}`);
             state.deletes += 1;
@@ -170,8 +245,8 @@ export async function startMockS3(spec) {
           const rawMaxKeys = Number(searchParams.get('max-keys') ?? '1000');
           const maxKeys = Number.isInteger(rawMaxKeys) && rawMaxKeys >= 0 ? rawMaxKeys : 1000;
 
-          const matching = [];
-          const commonPrefixes = new Set();
+          const matching: ListedObject[] = [];
+          const commonPrefixes = new Set<string>();
           for (const [objKey, obj] of state.objects) {
             if (!objKey.startsWith(`${bucket}/`)) continue;
             const rel = objKey.slice(bucket.length + 1);
@@ -226,7 +301,7 @@ export async function startMockS3(spec) {
       if (method === 'POST' && searchParams.has('uploads')) {
         await readBody(req);
         const uploadId = `upload-${state.nextUploadId++}`;
-        state.uploads.set(uploadId, { bucket, key, fullKey, parts: new Map() });
+        state.uploads.set(uploadId, { bucket, key, fullKey, parts: new Map<number, MultipartPart>() });
         state.multipartInitiated += 1;
         const xml =
           `<?xml version="1.0" encoding="UTF-8"?>` +
@@ -241,7 +316,7 @@ export async function startMockS3(spec) {
       if (method === 'PUT' && searchParams.has('uploadId') && searchParams.has('partNumber')) {
         const uploadId = searchParams.get('uploadId');
         const partNumber = Number(searchParams.get('partNumber'));
-        const upload = state.uploads.get(uploadId);
+        const upload = uploadId !== null ? state.uploads.get(uploadId) : undefined;
         if (!upload || upload.bucket !== bucket || upload.key !== key || !Number.isInteger(partNumber) || partNumber < 1) {
           res.writeHead(404, { 'content-type': 'application/xml' });
           res.end('<Error><Code>NoSuchUpload</Code></Error>');
@@ -258,8 +333,8 @@ export async function startMockS3(spec) {
 
       if (method === 'GET' && searchParams.has('uploadId')) {
         const uploadId = searchParams.get('uploadId');
-        const upload = state.uploads.get(uploadId);
-        if (!upload || upload.bucket !== bucket || upload.key !== key) {
+        const upload = uploadId !== null ? state.uploads.get(uploadId) : undefined;
+        if (uploadId === null || !upload || upload.bucket !== bucket || upload.key !== key) {
           res.writeHead(404, { 'content-type': 'application/xml' });
           res.end('<Error><Code>NoSuchUpload</Code></Error>');
           return;
@@ -286,8 +361,8 @@ export async function startMockS3(spec) {
       if (method === 'POST' && searchParams.has('uploadId')) {
         const bodyText = (await readPayload(req)).toString('utf8');
         const uploadId = searchParams.get('uploadId');
-        const upload = state.uploads.get(uploadId);
-        if (!upload || upload.bucket !== bucket || upload.key !== key) {
+        const upload = uploadId !== null ? state.uploads.get(uploadId) : undefined;
+        if (uploadId === null || !upload || upload.bucket !== bucket || upload.key !== key) {
           res.writeHead(404, { 'content-type': 'application/xml' });
           res.end('<Error><Code>NoSuchUpload</Code></Error>');
           return;
@@ -299,7 +374,7 @@ export async function startMockS3(spec) {
           return;
         }
         let prevPartNumber = 0;
-        const ordered = [];
+        const ordered: Buffer[] = [];
         for (const requested of requestedParts) {
           if (requested.partNumber <= prevPartNumber) {
             res.writeHead(400, { 'content-type': 'application/xml' });
@@ -333,8 +408,8 @@ export async function startMockS3(spec) {
 
       if (method === 'DELETE' && searchParams.has('uploadId')) {
         const uploadId = searchParams.get('uploadId');
-        const upload = state.uploads.get(uploadId);
-        if (!upload || upload.bucket !== bucket || upload.key !== key) {
+        const upload = uploadId !== null ? state.uploads.get(uploadId) : undefined;
+        if (uploadId === null || !upload || upload.bucket !== bucket || upload.key !== key) {
           res.writeHead(404, { 'content-type': 'application/xml' });
           res.end('<Error><Code>NoSuchUpload</Code></Error>');
           return;
@@ -426,13 +501,18 @@ export async function startMockS3(spec) {
 
       res.writeHead(405);
       res.end();
-    } catch (error) {
+    } catch (error: unknown) {
       res.writeHead(500, { 'content-type': 'text/plain' });
-      res.end(String(error?.message ?? error));
+      const message = error instanceof Error ? error.message : String(error);
+      res.end(message);
     }
+  }
+
+  const server = createServer((req, res) => {
+    void handleRequest(req, res);
   });
 
-  await new Promise((resolveListen, rejectListen) => {
+  await new Promise<void>((resolveListen, rejectListen) => {
     server.once('error', rejectListen);
     if (spec.fd !== undefined) {
       server.listen({ fd: spec.fd }, resolveListen);
@@ -440,7 +520,16 @@ export async function startMockS3(spec) {
       server.listen(spec.port ?? 0, '127.0.0.1', resolveListen);
     }
   });
-  const port = spec.port ?? server.address().port;
+  let port: number;
+  if (spec.port !== undefined) {
+    port = spec.port;
+  } else {
+    const address = server.address();
+    if (address === null || typeof address === 'string') {
+      throw new Error('Expected TCP address for mock S3 server');
+    }
+    port = address.port;
+  }
 
   return {
     port,
@@ -461,7 +550,7 @@ export async function startMockS3(spec) {
       };
     },
     async close() {
-      await new Promise(resolveClose => server.close(() => resolveClose()));
+      await new Promise<void>(resolveClose => server.close(() => resolveClose()));
     },
   };
 }

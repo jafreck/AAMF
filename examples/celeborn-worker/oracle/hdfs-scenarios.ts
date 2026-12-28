@@ -1,3 +1,4 @@
+import type { StdioOptions } from 'node:child_process';
 import {
   MismatchError,
   commitFiles,
@@ -13,7 +14,10 @@ import {
   reserveSlots,
   sendBufferStreamEnd,
   sendReadAddCredit,
-} from './client.mjs';
+  type PartitionLocationLike,
+} from './client.ts';
+import type { HdfsBackend } from './hdfs-container.ts';
+import type { MockMastersHandle } from './mock-master.ts';
 import {
   FRAME_TYPE,
   MESSAGE_TYPE,
@@ -21,7 +25,7 @@ import {
   STATUS_CODE,
   STORAGE_MASK,
   STORAGE_TYPE,
-  STREAM_TYPE,
+  StreamType,
   buildBatch,
   buildMapRecord,
   decodeBacklogAnnouncementFrame,
@@ -32,8 +36,9 @@ import {
   deterministicPayload,
   parsePrometheusMetrics,
   summarizeFrame,
-} from './protocol.mjs';
+} from './protocol.ts';
 import {
+  type WorkerHandle,
   assert,
   assertBytesEqual,
   assertNoMasterValidationErrors,
@@ -41,13 +46,45 @@ import {
   createWorkerHarness,
   makePartitionLocation,
   readAllChunks,
-} from './scenarios.mjs';
+} from './scenarios.ts';
 
-function delay(ms) {
+interface WorkerLaunchSpec {
+  command: string;
+  args: string[];
+  env: NodeJS.ProcessEnv;
+  stdio: StdioOptions;
+}
+
+export interface HdfsOracleContext {
+  target: string;
+  binary: string;
+  listeners: {
+    count: number;
+    names: string[];
+    ports: Record<string, number>;
+  };
+  masters: MockMastersHandle;
+  hdfs: HdfsBackend;
+  timeoutMs: number;
+  workerLauncher?: (workerArgs: string[], env: NodeJS.ProcessEnv, fds: number[]) => WorkerLaunchSpec;
+}
+
+interface HdfsLocationOptions {
+  id?: number;
+  epoch?: number;
+  mode?: number;
+}
+
+export interface HdfsScenario {
+  id: string;
+  run(ctx: HdfsOracleContext): Promise<string>;
+}
+
+function delay(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function hdfsBaseProps(ctx, extra = {}) {
+function hdfsBaseProps(ctx: HdfsOracleContext, extra: Record<string, string> = {}): Record<string, string> {
   return {
     'celeborn.storage.availableTypes': 'HDFS',
     'celeborn.storage.hdfs.dir': ctx.hdfs.baseDir,
@@ -61,7 +98,10 @@ function hdfsBaseProps(ctx, extra = {}) {
   };
 }
 
-function makeHdfsLocation(worker, { id = 0, epoch = 0, mode = 0 } = {}) {
+function makeHdfsLocation(
+  worker: WorkerHandle,
+  { id = 0, epoch = 0, mode = 0 }: HdfsLocationOptions = {},
+): PartitionLocationLike {
   return makePartitionLocation(worker, {
     id,
     epoch,
@@ -74,7 +114,7 @@ function makeHdfsLocation(worker, { id = 0, epoch = 0, mode = 0 } = {}) {
   });
 }
 
-export const HDFS_SCENARIOS = [
+export const HDFS_SCENARIOS: HdfsScenario[] = [
   {
     id: 'hdfs-reduce-push-commit-read',
     async run(ctx) {
@@ -152,8 +192,12 @@ export const HDFS_SCENARIOS = [
 
         const info0 = commit.committedPrimaryStorageInfos['0-0'];
         const info1 = commit.committedPrimaryStorageInfos['1-0'];
-        assert(info0?.type === STORAGE_TYPE.HDFS, `Expected 0-0 storage type HDFS (4), got ${info0?.type}`);
-        assert(info1?.type === STORAGE_TYPE.HDFS, `Expected 1-0 storage type HDFS (4), got ${info1?.type}`);
+        if (info0?.type !== STORAGE_TYPE.HDFS) {
+          throw new MismatchError(`Expected 0-0 storage type HDFS (4), got ${info0?.type}`);
+        }
+        if (info1?.type !== STORAGE_TYPE.HDFS) {
+          throw new MismatchError(`Expected 1-0 storage type HDFS (4), got ${info1?.type}`);
+        }
         assert(info0.filePath.startsWith('hdfs://'), `Expected hdfs:// filePath for 0-0, got ${info0.filePath}`);
         assert(info1.filePath.startsWith('hdfs://'), `Expected hdfs:// filePath for 1-0, got ${info1.filePath}`);
 
@@ -170,12 +214,12 @@ export const HDFS_SCENARIOS = [
             { shuffleKey, fileName: '0-0-0', startIndex: 0, endIndex: 0x7fffffff },
             ctx.timeoutMs,
           );
-          assert(opened.ok, `OpenStream(HDFS 0-0-0) failed: ${opened.error}`);
+          if (!opened.ok) throw new MismatchError(`OpenStream(HDFS 0-0-0) failed: ${opened.error}`);
           assert(
             opened.handler.numChunks === 0,
             `Expected OpenStream(HDFS reduce) numChunks=0, got ${opened.handler.numChunks}`,
           );
-          await sendBufferStreamEnd(fc, { streamType: STREAM_TYPE.CHUNK_STREAM, streamId: opened.handler.streamId });
+          await sendBufferStreamEnd(fc, { streamType: StreamType.ChunkStream, streamId: opened.handler.streamId });
         } finally {
           fc.close();
         }
@@ -274,7 +318,9 @@ export const HDFS_SCENARIOS = [
         });
         assertStatus(commit.status, STATUS_CODE.SUCCESS, 'CommitFiles(HDFS map)');
         const info0 = commit.committedPrimaryStorageInfos['0-0'];
-        assert(info0?.type === STORAGE_TYPE.HDFS, `Expected HDFS map storage type 4, got ${info0?.type}`);
+        if (info0?.type !== STORAGE_TYPE.HDFS) {
+          throw new MismatchError(`Expected HDFS map storage type 4, got ${info0?.type}`);
+        }
         assert(await ctx.hdfs.pathExists(info0.filePath), `Expected HDFS map data file at ${info0.filePath}`);
         assert(await ctx.hdfs.pathExists(`${info0.filePath}.index`), `Expected HDFS map index file at ${info0.filePath}.index`);
 
@@ -285,14 +331,14 @@ export const HDFS_SCENARIOS = [
             { shuffleKey, fileName: '0-0-0', startIndex: 1, endIndex: 1, initialCredit: 0 },
             ctx.timeoutMs,
           );
-          assert(opened.ok, `HDFS Map OpenStream failed: ${opened.error}`);
+          if (!opened.ok) throw new MismatchError(`HDFS Map OpenStream failed: ${opened.error}`);
           const streamId = opened.handler.streamId;
 
           const pauseDeadline = Date.now() + 250;
           let backlogSeen = 0;
           while (Date.now() < pauseDeadline) {
             const remaining = Math.max(10, pauseDeadline - Date.now());
-            let frame;
+            let frame: Buffer;
             try {
               frame = await fc.readFrame(remaining);
             } catch (error) {
@@ -310,7 +356,7 @@ export const HDFS_SCENARIOS = [
           }
 
           await sendReadAddCredit(fc, { streamId, credit: Math.max(4, backlogSeen) });
-          const received = [];
+          const received: Buffer[] = [];
           let ended = false;
           while (!ended) {
             const frame = await fc.readFrame(ctx.timeoutMs);
@@ -339,7 +385,7 @@ export const HDFS_SCENARIOS = [
               throw new MismatchError(`Unexpected HDFS map frame: ${summarizeFrame(frame)}`);
             }
           }
-          await sendBufferStreamEnd(fc, { streamType: STREAM_TYPE.CREDIT_STREAM, streamId });
+          await sendBufferStreamEnd(fc, { streamType: StreamType.CreditStream, streamId });
           const combined = Buffer.concat(received);
           assert(combined.includes(sub1PayloadA) && combined.includes(sub1PayloadB), 'HDFS map credit stream missing subpartition 1 payloads');
           assert(combined.includes(bcastPayload), 'HDFS map credit stream missing broadcast payload');
@@ -443,14 +489,18 @@ export const HDFS_SCENARIOS = [
 
         const smallInfo = commit.committedPrimaryStorageInfos['0-0'];
         const largeInfo = commit.committedPrimaryStorageInfos['1-0'];
-        assert(smallInfo?.type === STORAGE_TYPE.MEMORY, `Expected 0-0 to remain MEMORY (1), got ${smallInfo?.type}`);
-        assert(largeInfo?.type === STORAGE_TYPE.HDFS, `Expected 1-0 to evict to HDFS (4), got ${largeInfo?.type}`);
+        if (smallInfo?.type !== STORAGE_TYPE.MEMORY) {
+          throw new MismatchError(`Expected 0-0 to remain MEMORY (1), got ${smallInfo?.type}`);
+        }
+        if (largeInfo?.type !== STORAGE_TYPE.HDFS) {
+          throw new MismatchError(`Expected 1-0 to evict to HDFS (4), got ${largeInfo?.type}`);
+        }
         assert(largeInfo.filePath.startsWith('hdfs://'), `Expected evicted 1-0 filePath to start with hdfs://, got ${largeInfo.filePath}`);
 
         const fc = await openConnection(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
         try {
           const open0 = await openStream(fc, { shuffleKey, fileName: '0-0-0' }, ctx.timeoutMs);
-          assert(open0.ok, `OpenStream(MEMORY 0-0-0) failed: ${open0.error}`);
+          if (!open0.ok) throw new MismatchError(`OpenStream(MEMORY 0-0-0) failed: ${open0.error}`);
           assertBytesEqual(smallBatch, await readAllChunks(fc, open0.handler, ctx.timeoutMs), 'MEMORY-resident partition 0-0-0');
         } finally {
           fc.close();
@@ -550,7 +600,9 @@ export const HDFS_SCENARIOS = [
         });
         assertStatus(commitExpire.status, STATUS_CODE.SUCCESS, 'CommitFiles(HDFS expire)');
         const expireInfo = commitExpire.committedPrimaryStorageInfos['0-0'];
-        assert(expireInfo?.type === STORAGE_TYPE.HDFS, `Expected HDFS storage type 4, got ${expireInfo?.type}`);
+        if (expireInfo?.type !== STORAGE_TYPE.HDFS) {
+          throw new MismatchError(`Expected HDFS storage type 4, got ${expireInfo?.type}`);
+        }
         assert(await ctx.hdfs.pathExists(expireInfo.filePath), `Expected committed HDFS file at ${expireInfo.filePath}`);
 
         const destroyCandidate = expireInfo.filePath.replace(`/${expireShuffleId}/0-0-0`, `/${destroyShuffleId}/0-0-0`);
@@ -580,4 +632,4 @@ export const HDFS_SCENARIOS = [
   },
 ];
 
-export const HDFS_SCENARIO_IDS = HDFS_SCENARIOS.map(scenario => scenario.id);
+export const HDFS_SCENARIO_IDS: string[] = HDFS_SCENARIOS.map(scenario => scenario.id);

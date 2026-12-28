@@ -1,6 +1,6 @@
-import { createServer } from 'node:net';
-import { spawn } from 'node:child_process';
-import { argv, env, exit, cwd } from 'node:process';
+import { createServer, type Server } from 'node:net';
+import { spawn, type StdioOptions } from 'node:child_process';
+import { argv, cwd, env, exit } from 'node:process';
 
 const defaultNames = [
   'master-rpc',
@@ -25,20 +25,34 @@ const defaultNames = [
   'worker2-replicate',
   'worker2-http',
 ];
+
+function serverFd(server: Server): number {
+  const handle: unknown = Reflect.get(server, '_handle');
+  if (typeof handle === 'object' && handle !== null && 'fd' in handle && typeof handle.fd === 'number') {
+    return handle.fd;
+  }
+  throw new Error('Expected numeric fd on listening server handle');
+}
+
 const names = env.CELEBORN_ORACLE_LISTENERS ? env.CELEBORN_ORACLE_LISTENERS.split(':') : defaultNames;
-const servers = [];
-const ports = {};
+const servers: Server[] = [];
+const ports: Record<string, number> = {};
 for (const name of names) {
   const server = createServer();
-  await new Promise((resolveListen, rejectListen) => {
+  await new Promise<void>((resolveListen, rejectListen) => {
     server.once('error', rejectListen);
     server.listen(0, '127.0.0.1', resolveListen);
   });
   servers.push(server);
-  ports[name] = server.address().port;
+  const address = server.address();
+  if (address === null || typeof address === 'string') {
+    throw new Error(`Expected TCP address for listener ${name}`);
+  }
+  ports[name] = address.port;
 }
-const fds = servers.map(server => Reflect.get(server, '_handle').fd);
-const childEnv = {
+const fds = servers.map(serverFd);
+const stdio: StdioOptions = ['ignore', 'inherit', 'inherit', ...fds];
+const childEnv: NodeJS.ProcessEnv = {
   ...env,
   LISTEN_FDS: String(names.length),
   LISTEN_FDNAMES: names.join(':'),
@@ -48,10 +62,10 @@ const child = spawn(process.execPath, argv.slice(2), {
   cwd: cwd(),
   env: childEnv,
   detached: true,
-  stdio: ['ignore', 'inherit', 'inherit', ...fds],
+  stdio,
 });
 for (const server of servers) server.close();
-const forwardSignal = signal => {
+const forwardSignal = (signal: NodeJS.Signals): void => {
   if (child.pid) {
     try {
       process.kill(-child.pid, signal);

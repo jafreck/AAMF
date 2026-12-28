@@ -1,4 +1,4 @@
-import { createServer } from 'node:net';
+import { createServer, type Server, type Socket } from 'node:net';
 import {
   FRAME_TYPE,
   MESSAGE_TYPE,
@@ -13,6 +13,7 @@ import {
   PbWorkerLostResponseSchema,
   PbWorkerLostSchema,
   RPC_ENDPOINT,
+  WorkerEventType,
   decodeFrame,
   decodeNettyRpcRequest,
   decodeProto,
@@ -23,18 +24,92 @@ import {
   encodeRpcFailureFrame,
   encodeRpcResponseFrame,
   encodeTransportMessage,
-} from './protocol.mjs';
+  type PbHeartbeatFromWorker,
+  type PbRegisterWorker,
+  type PbWorkerInfo,
+  type PbWorkerLost,
+} from './protocol.ts';
 
-function wrapReply(serdeVersion, messageType, payload) {
+export interface MockMasterSpec {
+  name: string;
+  masterId: string;
+  fd?: number;
+  port?: number;
+}
+
+export type RegisteredWorker = PbRegisterWorker & { masterId: string; at: number };
+export type WorkerHeartbeat = PbHeartbeatFromWorker & { masterId: string; at: number };
+export type WorkerLostReport = PbWorkerLost & { masterId: string; at: number };
+
+export interface DecommissionReport {
+  masterId: string;
+  workers: PbWorkerInfo[];
+  requestId: string;
+  at: number;
+}
+
+export interface UnavailableReport {
+  masterId: string;
+  unavailable: PbWorkerInfo[];
+  requestId: string;
+  at: number;
+}
+
+interface Waiter {
+  check: () => boolean;
+  resolve: () => void;
+}
+
+interface ServerEntry {
+  server: Server;
+  masterId: string;
+  port: number;
+}
+
+interface MockMasterState {
+  disabledMasters: Set<string>;
+  registered: Map<string, Map<string, RegisteredWorker>>;
+  heartbeats: Map<string, WorkerHeartbeat[]>;
+  validationErrors: string[];
+  expiredShuffleKeys: Set<string>;
+  deliveredExpired: Map<string, Set<string>>;
+  applicationMetas: Map<string, string>;
+  workerEventType: WorkerEventType;
+  decommissionReports: DecommissionReport[];
+  unavailableReports: UnavailableReport[];
+  workerLostReports: WorkerLostReport[];
+  waiters: Waiter[];
+}
+
+export interface MockMastersHandle {
+  reset(): void;
+  disableMaster(masterId: string): void;
+  setApplicationMeta(appId: string, secret: string): void;
+  addExpiredShuffle(shuffleKey: string): void;
+  setWorkerEvent(workerEventType: WorkerEventType): void;
+  decommissionReports(): DecommissionReport[];
+  unavailableReports(): UnavailableReport[];
+  workerLostReports(): WorkerLostReport[];
+  registrationsFor(masterId: string): RegisteredWorker[];
+  allRegistrations(): RegisteredWorker[];
+  heartbeatsFor(masterId: string): WorkerHeartbeat[];
+  validationErrors(): string[];
+  deliveredExpiredFor(workerKey: string): string[];
+  waitFor(predicate: () => boolean, timeoutMs: number, description: string): Promise<void>;
+  portFor(name: string): number | undefined;
+  close(): Promise<void>;
+}
+
+function wrapReply(serdeVersion: string, messageType: number, payload: Uint8Array): Buffer {
   if (serdeVersion === 'V2') {
     return Buffer.concat([Buffer.from([0xff]), encodeTransportMessage(messageType, payload)]);
   }
   return encodeJavaTransportMessage(messageType, payload);
 }
 
-function attachFrameParser(socket, onFrame) {
-  let pending = Buffer.alloc(0);
-  socket.on('data', chunk => {
+function attachFrameParser(socket: Socket, onFrame: (frame: Buffer) => void): void {
+  let pending: Buffer = Buffer.alloc(0);
+  socket.on('data', (chunk: Buffer) => {
     pending = Buffer.concat([pending, chunk]);
     while (pending.length >= 9) {
       const messageSize = pending.readInt32BE(0);
@@ -52,30 +127,34 @@ function attachFrameParser(socket, onFrame) {
   });
 }
 
-export async function startMockMasters(specs) {
-  const servers = new Map();
-  const socketsByMaster = new Map();
+function createEmptyState(): MockMasterState {
+  return {
+    disabledMasters: new Set<string>(),
+    registered: new Map<string, Map<string, RegisteredWorker>>(),
+    heartbeats: new Map<string, WorkerHeartbeat[]>(),
+    validationErrors: [],
+    expiredShuffleKeys: new Set<string>(),
+    deliveredExpired: new Map<string, Set<string>>(),
+    applicationMetas: new Map<string, string>(),
+    workerEventType: WorkerEventType.None,
+    decommissionReports: [],
+    unavailableReports: [],
+    workerLostReports: [],
+    waiters: [],
+  };
+}
+
+function workerKeyFromReg(reg: PbRegisterWorker): string {
+  return `${reg.host}:${reg.rpcPort}`;
+}
+
+export async function startMockMasters(specs: readonly MockMasterSpec[]): Promise<MockMastersHandle> {
+  const servers = new Map<string, ServerEntry>();
+  const socketsByMaster = new Map<string, Set<Socket>>();
   let state = createEmptyState();
 
-  function createEmptyState() {
-    return {
-      disabledMasters: new Set(),
-      registered: new Map(),
-      heartbeats: new Map(),
-      validationErrors: [],
-      expiredShuffleKeys: new Set(),
-      deliveredExpired: new Map(),
-      applicationMetas: new Map(),
-      workerEventType: 0,
-      decommissionReports: [],
-      unavailableReports: [],
-      workerLostReports: [],
-      waiters: [],
-    };
-  }
-
-  function notifyWaiters() {
-    const remaining = [];
+  function notifyWaiters(): void {
+    const remaining: Waiter[] = [];
     for (const waiter of state.waiters) {
       if (waiter.check()) waiter.resolve();
       else remaining.push(waiter);
@@ -83,27 +162,24 @@ export async function startMockMasters(specs) {
     state.waiters = remaining;
   }
 
-  function recordError(message) {
+  function recordError(message: string): void {
     state.validationErrors.push(message);
   }
 
-  function workerKeyFromReg(reg) {
-    return `${reg.host}:${reg.rpcPort}`;
-  }
-
-  function handleRpc(masterId, socket, frameBytes) {
+  function handleRpc(masterId: string, socket: Socket, frameBytes: Buffer): void {
     const decoded = decodeFrame(frameBytes);
     if (decoded.frameType === FRAME_TYPE.ONE_WAY_MESSAGE) return;
     if (decoded.frameType === FRAME_TYPE.HEARTBEAT) return;
     if (decoded.frameType !== FRAME_TYPE.RPC_REQUEST) return;
 
     const { requestId, body } = decodeRpcRequestFrame(frameBytes);
-    let rpc;
+    let rpc: ReturnType<typeof decodeNettyRpcRequest>;
     try {
       rpc = decodeNettyRpcRequest(body);
-    } catch (error) {
-      recordError(`${masterId}: invalid NettyRpcEnv RequestMessage: ${error.message}`);
-      socket.write(encodeRpcFailureFrame(requestId, `Invalid RPC request: ${error.message}`));
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      recordError(`${masterId}: invalid NettyRpcEnv RequestMessage: ${message}`);
+      socket.write(encodeRpcFailureFrame(requestId, `Invalid RPC request: ${message}`));
       return;
     }
 
@@ -113,7 +189,7 @@ export async function startMockMasters(specs) {
         socket.write(encodeRpcFailureFrame(requestId, 'Unexpected endpoint-verifier payload'));
         return;
       }
-      const known = [RPC_ENDPOINT.MASTER, RPC_ENDPOINT.MASTER_INTERNAL].includes(rpc.content.name);
+      const known = rpc.content.name === RPC_ENDPOINT.MASTER || rpc.content.name === RPC_ENDPOINT.MASTER_INTERNAL;
       socket.write(encodeRpcResponseFrame(requestId, encodeJavaBoolean(known)));
       return;
     }
@@ -146,9 +222,13 @@ export async function startMockMasters(specs) {
           recordError(`${masterId}: PbRegisterWorker disk ${disk.mountPoint || '<empty>'} has non-positive usableSpace=${disk.usableSpace}`);
         }
       }
-      if (!state.registered.has(masterId)) state.registered.set(masterId, new Map());
+      let registeredForMaster = state.registered.get(masterId);
+      if (!registeredForMaster) {
+        registeredForMaster = new Map<string, RegisteredWorker>();
+        state.registered.set(masterId, registeredForMaster);
+      }
       const key = workerKeyFromReg(reg);
-      state.registered.get(masterId).set(key, { ...reg, masterId, at: Date.now() });
+      registeredForMaster.set(key, { ...reg, masterId, at: Date.now() });
       const reply = encodeProto(PbRegisterWorkerResponseSchema, { success: true, message: '' });
       socket.write(encodeRpcResponseFrame(requestId, wrapReply(serdeVersion, MESSAGE_TYPE.REGISTER_WORKER_RESPONSE, reply)));
       notifyWaiters();
@@ -158,14 +238,22 @@ export async function startMockMasters(specs) {
     if (messageType === MESSAGE_TYPE.HEARTBEAT_FROM_WORKER) {
       const hb = decodeProto(PbHeartbeatFromWorkerSchema, payload);
       const key = `${hb.host}:${hb.rpcPort}`;
-      if (!state.heartbeats.has(masterId)) state.heartbeats.set(masterId, []);
-      state.heartbeats.get(masterId).push({ ...hb, masterId, at: Date.now() });
+      let heartbeatsForMaster = state.heartbeats.get(masterId);
+      if (!heartbeatsForMaster) {
+        heartbeatsForMaster = [];
+        state.heartbeats.set(masterId, heartbeatsForMaster);
+      }
+      heartbeatsForMaster.push({ ...hb, masterId, at: Date.now() });
       const registeredMap = state.registered.get(masterId);
       const isRegistered = Boolean(registeredMap?.has(key));
       const expired = [...state.expiredShuffleKeys];
       if (expired.length > 0) {
-        if (!state.deliveredExpired.has(key)) state.deliveredExpired.set(key, new Set());
-        for (const shuffleKey of expired) state.deliveredExpired.get(key).add(shuffleKey);
+        let delivered = state.deliveredExpired.get(key);
+        if (!delivered) {
+          delivered = new Set<string>();
+          state.deliveredExpired.set(key, delivered);
+        }
+        for (const shuffleKey of expired) delivered.add(shuffleKey);
       }
       const reply = encodeProto(PbHeartbeatFromWorkerResponseSchema, {
         expiredShuffleKeys: expired,
@@ -245,12 +333,16 @@ export async function startMockMasters(specs) {
     socket.write(encodeRpcFailureFrame(requestId, `Unsupported master message type ${messageType}`));
   }
 
-  const attachSocket = (masterId, socket) => {
+  const attachSocket = (masterId: string, socket: Socket): void => {
     if (state.disabledMasters.has(masterId)) {
       socket.resetAndDestroy();
       return;
     }
-    const active = socketsByMaster.get(masterId);
+    let active = socketsByMaster.get(masterId);
+    if (!active) {
+      active = new Set<Socket>();
+      socketsByMaster.set(masterId, active);
+    }
     active.add(socket);
     socket.setNoDelay(true);
     socket.on('close', () => active.delete(socket));
@@ -260,9 +352,9 @@ export async function startMockMasters(specs) {
 
   for (const spec of specs) {
     const masterId = spec.masterId;
-    if (!socketsByMaster.has(masterId)) socketsByMaster.set(masterId, new Set());
+    if (!socketsByMaster.has(masterId)) socketsByMaster.set(masterId, new Set<Socket>());
     const server = createServer(socket => attachSocket(masterId, socket));
-    await new Promise((resolveListen, rejectListen) => {
+    await new Promise<void>((resolveListen, rejectListen) => {
       server.once('error', rejectListen);
       if (spec.fd !== undefined) {
         server.listen({ fd: spec.fd }, resolveListen);
@@ -270,7 +362,17 @@ export async function startMockMasters(specs) {
         server.listen(spec.port ?? 0, '127.0.0.1', resolveListen);
       }
     });
-    servers.set(spec.name, { server, masterId, port: spec.port ?? server.address().port });
+    let port: number;
+    if (spec.port !== undefined) {
+      port = spec.port;
+    } else {
+      const address = server.address();
+      if (address === null || typeof address === 'string') {
+        throw new Error(`Expected TCP address for mock master ${spec.name}`);
+      }
+      port = address.port;
+    }
+    servers.set(spec.name, { server, masterId, port });
   }
 
   return {
@@ -311,7 +413,7 @@ export async function startMockMasters(specs) {
       return [...(state.registered.get(masterId)?.values() ?? [])];
     },
     allRegistrations() {
-      const out = [];
+      const out: RegisteredWorker[] = [];
       for (const map of state.registered.values()) out.push(...map.values());
       return out;
     },
@@ -326,8 +428,8 @@ export async function startMockMasters(specs) {
     },
     waitFor(predicate, timeoutMs, description) {
       if (predicate()) return Promise.resolve();
-      return new Promise((resolveWait, rejectWait) => {
-        const waiter = {
+      return new Promise<void>((resolveWait, rejectWait) => {
+        const waiter: Waiter = {
           check: predicate,
           resolve() {
             clearTimeout(timer);
@@ -351,7 +453,7 @@ export async function startMockMasters(specs) {
       }
       await Promise.all(
         [...servers.values()].map(
-          ({ server }) => new Promise(resolveClose => server.close(() => resolveClose())),
+          ({ server }) => new Promise<void>(resolveClose => server.close(() => resolveClose())),
         ),
       );
     },

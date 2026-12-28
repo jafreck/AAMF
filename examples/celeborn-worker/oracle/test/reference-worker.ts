@@ -2,10 +2,11 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer as createHttpServer, request as httpRequest } from 'node:http';
-import { connect as netConnect, createServer as createNetServer } from 'node:net';
+import { createServer as createHttpServer, request as httpRequest, type IncomingHttpHeaders, type OutgoingHttpHeaders } from 'node:http';
+import { connect as netConnect, createServer as createNetServer, type Server as NetServer, type Socket } from 'node:net';
 import { dirname, join } from 'node:path';
-import { connect as tlsConnect, createServer as tlsCreateServer } from 'node:tls';
+import { connect as tlsConnect, createServer as tlsCreateServer, type SecureVersion, type Server as TlsServer, type TLSSocket } from 'node:tls';
+import type { MessageInitShape } from '@bufbuild/protobuf';
 import {
   FRAME_TYPE,
   MESSAGE_TYPE,
@@ -18,6 +19,7 @@ import {
   PbCommitFilesSchema,
   PbDestroyWorkerSlotsResponseSchema,
   PbDestroyWorkerSlotsSchema,
+  PbDiskInfoSchema,
   PbHeartbeatFromWorkerResponseSchema,
   PbHeartbeatFromWorkerSchema,
   PbNotifyRequiredSegmentSchema,
@@ -35,6 +37,9 @@ import {
   PbReserveSlotsResponseSchema,
   PbSaslRequestSchema,
   PbSegmentStartSchema,
+  PbStorageInfoSchema,
+  PbStreamChunkSliceSchema,
+  PbStreamHandlerOptSchema,
   PbStreamHandlerSchema,
   PbWorkerLostSchema,
   RPC_ENDPOINT,
@@ -73,24 +78,276 @@ import {
   encodeSubPartitionReadDataFrame,
   encodeTransportMessage,
   parseBatches,
-} from '../protocol.mjs';
+  type DecodedPartitionLocation,
+  type RpcContent,
+} from '../protocol.ts';
+
+type Properties = Record<string, string>;
+type RoleName = 'rpc' | 'push' | 'fetch' | 'replicate' | 'http' | 'internal';
+type WorkerStateName =
+  | 'Normal'
+  | 'Idle'
+  | 'Exit'
+  | 'InDecommissionThenIdle'
+  | 'InDecommission'
+  | 'InGraceFul'
+  | 'InExit';
+type TransportSocket = Socket | TLSSocket;
+type FrameHandler = (socket: TransportSocket, frame: Buffer, saslState: SaslState) => Promise<void>;
+
+interface CliArgs {
+  host: string;
+  propsFile: string | null;
+}
+
+interface StorageDir {
+  path: string;
+  diskType: string;
+  mountPoint?: string;
+  usableSpace?: number;
+  storageType?: number;
+}
+
+interface HttpResponse {
+  status: number | undefined;
+  headers: IncomingHttpHeaders;
+  body: Buffer;
+}
+
+interface MasterEndpoint {
+  host: string;
+  port: number;
+}
+
+interface RemoteObjectTarget {
+  bucket: string;
+  key: string;
+}
+
+interface MapRecord {
+  subpartitionId: number;
+  segmentId: number;
+  isBroadcast: boolean;
+  raw: Buffer;
+}
+
+interface MapRecordEntry {
+  subpartitionId: number;
+  segmentId: number;
+  isBroadcast: boolean;
+  base64: string;
+}
+
+interface CommittedFileEntry {
+  shuffleKey: string;
+  appId: string;
+  uniqueId: string;
+  fileName: string;
+  partitionType: number;
+  isSegmentGranularityVisible: boolean;
+  storageType: number;
+  diskPath: string | null;
+  s3Object: RemoteObjectTarget | null;
+  remoteEndpointUrl: string | null;
+  memoryBase64: string | null;
+  mapRecords: MapRecordEntry[];
+  size: number;
+}
+
+interface RegionState {
+  index: number;
+  isBroadcast: boolean;
+}
+
+interface ActiveSlot {
+  shuffleKey: string;
+  appId: string;
+  uniqueId: string;
+  fileName: string;
+  mode: number;
+  peer: DecodedPartitionLocation | null;
+  partitionType: number;
+  rangeReadFilter: boolean;
+  isSegmentGranularityVisible: boolean;
+  splitThreshold: number;
+  splitMode: number;
+  partitionSplitEnabled: boolean;
+  availableStorageTypes: number;
+  chunks: Buffer[];
+  mapIds: Set<number>;
+  mapRecords: MapRecord[];
+  currentRegion: RegionState | null;
+  currentSegments: Map<number, number>;
+  bytesWritten: number;
+  useS3: boolean;
+  useOss: boolean;
+  evicted: boolean;
+  numSubpartitions?: number;
+  uploadId?: string;
+  uploadTarget?: RemoteObjectTarget;
+  uploadEndpoint?: string;
+}
+
+interface UnavailablePeer {
+  host: string;
+  rpcPort: number;
+  pushPort: number;
+  fetchPort: number;
+  replicatePort: number;
+  timestamp: number;
+}
+
+interface SaslState {
+  authenticated: boolean;
+  nonce: string | null;
+  clientId: string | null;
+}
+
+interface SegmentChunk {
+  subPartitionId: number;
+  segmentId: number;
+  data: Buffer;
+}
+
+type SegmentStreamEntry = {
+  kind: 'segment';
+  streamId: bigint;
+  chunks: SegmentChunk[];
+  cursor: number;
+  credit: number;
+  requiredSegments: Map<number, number>;
+  ended: boolean;
+};
+
+type CreditStreamEntry = {
+  kind: 'credit';
+  streamId: bigint;
+  chunks: Buffer[];
+  cursor: number;
+  credit: number;
+  ended: boolean;
+};
+
+type ChunkStreamEntry = {
+  kind: 'chunk';
+  streamId: bigint;
+  chunks: Buffer[];
+  data: Buffer;
+};
+
+type StreamEntry = SegmentStreamEntry | CreditStreamEntry | ChunkStreamEntry;
+
+const ROLE_NAMES: readonly RoleName[] = ['rpc', 'push', 'fetch', 'replicate', 'http', 'internal'];
 
 const mutation = process.env.CELEBORN_ORACLE_MUTATION ?? '';
 
-function parseCliArgs(argv) {
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function toBuffer(chunk: Buffer | string): Buffer {
+  return Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+}
+
+function toSecureVersion(protocol: string): SecureVersion {
+  if (
+    protocol === 'TLSv1.3' ||
+    protocol === 'TLSv1.2' ||
+    protocol === 'TLSv1.1' ||
+    protocol === 'TLSv1'
+  ) {
+    return protocol;
+  }
+  throw new Error(`Unsupported TLS protocol version: ${protocol}`);
+}
+
+function parseRemoteObjectTarget(value: unknown): RemoteObjectTarget | null {
+  if (!isRecord(value)) return null;
+  if (typeof value.bucket !== 'string' || typeof value.key !== 'string') return null;
+  return { bucket: value.bucket, key: value.key };
+}
+
+function parseMapRecordEntry(value: unknown): MapRecordEntry | null {
+  if (!isRecord(value)) return null;
+  if (
+    typeof value.subpartitionId !== 'number' ||
+    typeof value.segmentId !== 'number' ||
+    typeof value.isBroadcast !== 'boolean' ||
+    typeof value.base64 !== 'string'
+  ) {
+    return null;
+  }
+  return {
+    subpartitionId: value.subpartitionId,
+    segmentId: value.segmentId,
+    isBroadcast: value.isBroadcast,
+    base64: value.base64,
+  };
+}
+
+function parseCommittedFileEntry(value: unknown): CommittedFileEntry | null {
+  if (!isRecord(value)) return null;
+  if (
+    typeof value.shuffleKey !== 'string' ||
+    typeof value.appId !== 'string' ||
+    typeof value.uniqueId !== 'string' ||
+    typeof value.fileName !== 'string' ||
+    typeof value.partitionType !== 'number' ||
+    typeof value.isSegmentGranularityVisible !== 'boolean' ||
+    typeof value.storageType !== 'number' ||
+    typeof value.size !== 'number'
+  ) {
+    return null;
+  }
+  const diskPath = typeof value.diskPath === 'string' ? value.diskPath : null;
+  const s3Object = parseRemoteObjectTarget(value.s3Object);
+  const remoteEndpointUrl = typeof value.remoteEndpointUrl === 'string' ? value.remoteEndpointUrl : null;
+  const memoryBase64 = typeof value.memoryBase64 === 'string' ? value.memoryBase64 : null;
+  const mapRecords: MapRecordEntry[] = [];
+  if (Array.isArray(value.mapRecords)) {
+    for (const item of value.mapRecords) {
+      const parsed = parseMapRecordEntry(item);
+      if (parsed) mapRecords.push(parsed);
+    }
+  }
+  return {
+    shuffleKey: value.shuffleKey,
+    appId: value.appId,
+    uniqueId: value.uniqueId,
+    fileName: value.fileName,
+    partitionType: value.partitionType,
+    isSegmentGranularityVisible: value.isSegmentGranularityVisible,
+    storageType: value.storageType,
+    diskPath,
+    s3Object,
+    remoteEndpointUrl,
+    memoryBase64,
+    mapRecords,
+    size: value.size,
+  };
+}
+
+function parseCliArgs(argv: string[]): CliArgs {
   let host = '127.0.0.1';
-  let propsFile = null;
+  let propsFile: string | null = null;
   for (let i = 0; i < argv.length; i += 1) {
-    if (argv[i] === '--host' || argv[i] === '-h') host = argv[++i];
-    else if (argv[i] === '--port' || argv[i] === '-p') i += 1;
-    else if (argv[i] === '--internal-port') i += 1;
-    else if (argv[i] === '--properties-file') propsFile = argv[++i];
+    if (argv[i] === '--host' || argv[i] === '-h') {
+      const next = argv[++i];
+      if (next !== undefined) host = next;
+    } else if (argv[i] === '--port' || argv[i] === '-p') {
+      i += 1;
+    } else if (argv[i] === '--internal-port') {
+      i += 1;
+    } else if (argv[i] === '--properties-file') {
+      const next = argv[++i];
+      propsFile = next ?? null;
+    }
   }
   return { host, propsFile };
 }
 
-function loadProperties(filePath) {
-  const props = {};
+function loadProperties(filePath: string): Properties {
+  const props: Properties = {};
   const text = readFileSync(filePath, 'utf8');
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.trim();
@@ -143,7 +400,7 @@ const KNOWN_WORKER_PROPS = new Set([
   'celeborn.worker.congestionControl.workerProduceSpeed.low.watermark',
 ]);
 
-function validateProperties(props) {
+function validateProperties(props: Properties): void {
   if (mutation === 'accept-unknown-conf') return;
   for (const key of Object.keys(props)) {
     if (key.startsWith('celeborn.worker.') && !KNOWN_WORKER_PROPS.has(key)) {
@@ -152,7 +409,7 @@ function validateProperties(props) {
   }
 }
 
-function parseByteSize(raw, fallback) {
+function parseByteSize(raw: string | undefined, fallback: number): number {
   if (!raw) return fallback;
   const match = /^(\d+)\s*([kmg]?)(?:b)?$/i.exec(raw.trim());
   if (!match) return fallback;
@@ -164,7 +421,7 @@ function parseByteSize(raw, fallback) {
   return n;
 }
 
-function parseStorageDirs(spec) {
+function parseStorageDirs(spec: string | undefined): StorageDir[] {
   return String(spec ?? '')
     .split(',')
     .map(item => item.trim())
@@ -179,10 +436,10 @@ function parseStorageDirs(spec) {
     });
 }
 
-function attachFrameReader(socket, onFrame) {
-  let pending = Buffer.alloc(0);
-  socket.on('data', chunk => {
-    pending = Buffer.concat([pending, chunk]);
+function attachFrameReader(socket: TransportSocket, onFrame: (frame: Buffer) => void): void {
+  let pending: Buffer = Buffer.alloc(0);
+  socket.on('data', (chunk: Buffer | string) => {
+    pending = Buffer.concat([pending, toBuffer(chunk)]);
     while (pending.length >= 9) {
       const msgSize = pending.readInt32BE(0);
       const frameType = pending[4];
@@ -200,37 +457,51 @@ function attachFrameReader(socket, onFrame) {
   });
 }
 
-function toDiskInfo(d) {
+function toDiskInfo(d: StorageDir): MessageInitShape<typeof PbDiskInfoSchema> {
   return {
     mountPoint: d.mountPoint ?? d.path ?? '',
-    usableSpace: d.usableSpace ?? 1024 * 1024 * 1024,
+    usableSpace: BigInt(d.usableSpace ?? 1024 * 1024 * 1024),
     storageType: d.storageType ?? (d.diskType === 'SSD' ? 2 : 1),
   };
 }
 
-function sendOneShotRpc(host, port, endpoint, messageType, payload, timeoutMs = 4000) {
-  return new Promise((resolveRpc, rejectRpc) => {
+function sendOneShotRpc(
+  host: string,
+  port: number,
+  endpoint: string,
+  messageType: number,
+  payload: Uint8Array,
+  timeoutMs = 4000,
+): Promise<RpcContent> {
+  return new Promise<RpcContent>((resolveRpc, rejectRpc) => {
     const socket = netConnect({ host, port });
-    let pending = Buffer.alloc(0);
+    let pending: Buffer = Buffer.alloc(0);
     let done = false;
-    const finish = (val, err) => {
+    const finish = (val: RpcContent | null, err?: Error): void => {
       if (done) return;
       done = true;
       clearTimeout(timer);
       socket.destroy();
       if (err) rejectRpc(err);
-      else resolveRpc(val);
+      else if (val !== null) resolveRpc(val);
     };
     const timer = setTimeout(() => finish(null, new Error('RPC timeout')), timeoutMs);
     socket.on('error', err => finish(null, err));
     socket.on('close', () => finish(null, new Error('RPC closed')));
     socket.on('connect', () => {
       const content = encodeJavaTransportMessage(messageType, payload);
-      const body = encodeNettyRpcRequest({ senderHost: '127.0.0.1', senderPort: 0, receiverHost: host, receiverPort: port, endpoint, content });
+      const body = encodeNettyRpcRequest({
+        senderHost: '127.0.0.1',
+        senderPort: 0,
+        receiverHost: host,
+        receiverPort: port,
+        endpoint,
+        content,
+      });
       socket.write(encodeRpcRequestFrame(1n, body));
     });
-    socket.on('data', chunk => {
-      pending = Buffer.concat([pending, chunk]);
+    socket.on('data', (chunk: Buffer | string) => {
+      pending = Buffer.concat([pending, toBuffer(chunk)]);
       if (pending.length < 9) return;
       const total = 9 + pending.readInt32BE(0) + pending.readInt32BE(5);
       if (pending.length < total) return;
@@ -246,8 +517,14 @@ function sendOneShotRpc(host, port, endpoint, messageType, payload, timeoutMs = 
   });
 }
 
-function s3Http(endpointUrl, method, path, body, headers = {}) {
-  return new Promise((resolveHttp, rejectHttp) => {
+function s3Http(
+  endpointUrl: string,
+  method: string,
+  path: string,
+  body: Buffer | null,
+  headers: OutgoingHttpHeaders = {},
+): Promise<HttpResponse> {
+  return new Promise<HttpResponse>((resolveHttp, rejectHttp) => {
     const url = new URL(path, endpointUrl);
     const req = httpRequest(
       {
@@ -258,8 +535,8 @@ function s3Http(endpointUrl, method, path, body, headers = {}) {
         headers: { ...headers, ...(body ? { 'content-length': String(body.length) } : {}) },
       },
       res => {
-        const chunks = [];
-        res.on('data', c => chunks.push(c));
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer | string) => chunks.push(toBuffer(c)));
         res.on('end', () => resolveHttp({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
       },
     );
@@ -269,7 +546,7 @@ function s3Http(endpointUrl, method, path, body, headers = {}) {
   });
 }
 
-async function main() {
+async function main(): Promise<void> {
   const { host, propsFile } = parseCliArgs(process.argv.slice(2));
   if (!propsFile) throw new Error('Missing --properties-file');
   const props = loadProperties(propsFile);
@@ -279,16 +556,22 @@ async function main() {
     throw new Error(`LISTEN_PID ${process.env.LISTEN_PID} != pid ${process.pid}`);
   }
   const fdNames = (process.env.LISTEN_FDNAMES ?? '').split(':').filter(Boolean);
-  const portMap = JSON.parse(process.env.CADRE_LOOPBACK_PORTS ?? '{}');
+  const rawPortMap: unknown = JSON.parse(process.env.CADRE_LOOPBACK_PORTS ?? '{}');
+  const portMap: Record<string, number> = {};
+  if (isRecord(rawPortMap)) {
+    for (const [k, v] of Object.entries(rawPortMap)) {
+      if (typeof v === 'number') portMap[k] = v;
+    }
+  }
 
-  const roleForName = name => {
-    for (const role of ['rpc', 'push', 'fetch', 'replicate', 'http', 'internal']) {
+  const roleForName = (name: string): RoleName | null => {
+    for (const role of ROLE_NAMES) {
       if (name.endsWith(`-${role}`)) return role;
     }
     return null;
   };
-  const roleFds = {};
-  const rolePorts = {};
+  const roleFds: Partial<Record<RoleName, number>> = {};
+  const rolePorts: Partial<Record<RoleName, number>> = {};
   fdNames.forEach((name, idx) => {
     const role = roleForName(name);
     if (role) {
@@ -319,19 +602,19 @@ async function main() {
   let highWorkload = false;
   let decommissionExitRequested = false;
 
-  const activeSlots = new Map();
-  const committedFiles = new Map();
-  const commitCache = new Map();
-  const registeredShuffles = new Set();
-  const shuffleMapperAttempts = new Map();
-  const unavailablePeers = new Map();
-  const streams = new Map();
+  const activeSlots = new Map<string, ActiveSlot>();
+  const committedFiles = new Map<string, CommittedFileEntry>();
+  const commitCache = new Map<string, Buffer>();
+  const registeredShuffles = new Set<string>();
+  const shuffleMapperAttempts = new Map<string, number[]>();
+  const unavailablePeers = new Map<string, UnavailablePeer>();
+  const streams = new Map<bigint, StreamEntry>();
   let nextStreamId = 100n;
   let isRegistered = false;
   let isShutdown = false;
   let isDecommissioning = false;
   let gracefulExitRequested = false;
-  let workerState = 'Normal';
+  let workerState: WorkerStateName = 'Normal';
   const metrics = {
     slotsAllocated: 0,
     writeSuccess: 0,
@@ -345,28 +628,31 @@ async function main() {
   };
 
   if (recoveryFile && existsSync(recoveryFile)) {
-    const saved = JSON.parse(readFileSync(recoveryFile, 'utf8'));
-    for (const [key, entry] of Object.entries(saved)) {
-      committedFiles.set(key, entry);
+    const saved: unknown = JSON.parse(readFileSync(recoveryFile, 'utf8'));
+    if (isRecord(saved)) {
+      for (const [key, entry] of Object.entries(saved)) {
+        const parsed = parseCommittedFileEntry(entry);
+        if (parsed) committedFiles.set(key, parsed);
+      }
     }
   }
 
-  function persistRecovery() {
+  function persistRecovery(): void {
     if (!recoveryFile || mutation === 'drop-recovery') return;
-    const obj = {};
+    const obj: Record<string, CommittedFileEntry> = {};
     for (const [k, v] of committedFiles) obj[k] = v;
     writeFileSync(recoveryFile, JSON.stringify(obj), 'utf8');
   }
 
-  function slotKey(shuffleKey, uniqueId) {
+  function slotKey(shuffleKey: string, uniqueId: string): string {
     return `${shuffleKey}/${uniqueId}`;
   }
 
-  function fileKey(shuffleKey, fileName) {
+  function fileKey(shuffleKey: string, fileName: string): string {
     return `${shuffleKey}/${fileName}`;
   }
 
-  function parseRemoteTarget(dirUri, shuffleKey, fileName) {
+  function parseRemoteTarget(dirUri: string, shuffleKey: string, fileName: string): RemoteObjectTarget | null {
     const match = /^(?:s3a?|oss):\/\/([^/]+)\/?(.*)$/.exec(dirUri);
     if (!match) return null;
     const bucket = match[1];
@@ -375,7 +661,7 @@ async function main() {
     return { bucket, key };
   }
 
-  function extractPkcs12Ca(trustStorePath, trustStorePass) {
+  function extractPkcs12Ca(trustStorePath: string | undefined, trustStorePass: string | undefined): string | undefined {
     if (!trustStorePath) return undefined;
     const extracted = spawnSync('openssl', ['pkcs12', '-in', trustStorePath, '-passin', 'env:CELEBORN_P12_PASS', '-nokeys'], {
       encoding: 'utf8',
@@ -388,14 +674,14 @@ async function main() {
   }
 
   const replicateTlsEnabled = props['celeborn.ssl.replicate.enabled'] === 'true';
-  const replicateTlsProto = props['celeborn.ssl.replicate.protocol'] ?? 'TLSv1.3';
+  const replicateTlsProto = toSecureVersion(props['celeborn.ssl.replicate.protocol'] ?? 'TLSv1.3');
   const replicateTlsCa = replicateTlsEnabled
     ? extractPkcs12Ca(props['celeborn.ssl.replicate.trustStore'], props['celeborn.ssl.replicate.trustStorePassword'])
     : undefined;
 
-  async function replicateToPeer(peer, frameBuf) {
+  async function replicateToPeer(peer: DecodedPartitionLocation, frameBuf: Buffer): Promise<number> {
     if (mutation === 'drop-replica') return STATUS_CODE.SUCCESS;
-    const recordFailure = () => {
+    const recordFailure = (): void => {
       metrics.replicateFail += 1;
       if (mutation !== 'skip-unavailable-peers') {
         const pKey = `${peer.host}:${peer.rpcPort}:${peer.replicatePort}`;
@@ -409,23 +695,27 @@ async function main() {
         });
       }
     };
-    return new Promise(resolveRep => {
-      const sock = replicateTlsEnabled
-        ? tlsConnect({
-            host: peer.host,
-            port: peer.replicatePort,
-            servername: 'localhost',
-            pfx: readFileSync(props['celeborn.ssl.replicate.keyStore']),
-            passphrase: props['celeborn.ssl.replicate.keyStorePassword'] ?? '',
-            ca: replicateTlsCa,
-            minVersion: replicateTlsProto,
-            maxVersion: replicateTlsProto,
-            rejectUnauthorized: true,
-          })
+    return new Promise<number>(resolveRep => {
+      const sock: TransportSocket = replicateTlsEnabled
+        ? (() => {
+            const keyStorePath = props['celeborn.ssl.replicate.keyStore'];
+            if (!keyStorePath) throw new Error('Missing celeborn.ssl.replicate.keyStore');
+            return tlsConnect({
+              host: peer.host,
+              port: peer.replicatePort,
+              servername: 'localhost',
+              pfx: readFileSync(keyStorePath),
+              passphrase: props['celeborn.ssl.replicate.keyStorePassword'] ?? '',
+              ca: replicateTlsCa,
+              minVersion: replicateTlsProto,
+              maxVersion: replicateTlsProto,
+              rejectUnauthorized: true,
+            });
+          })()
         : netConnect({ host: peer.host, port: peer.replicatePort });
-      let pending = Buffer.alloc(0);
+      let pending: Buffer = Buffer.alloc(0);
       let done = false;
-      const finish = code => {
+      const finish = (code: number): void => {
         if (done) return;
         done = true;
         clearTimeout(timer);
@@ -442,8 +732,8 @@ async function main() {
       const timer = setTimeout(() => finish(STATUS_CODE.PUSH_DATA_TIMEOUT_REPLICA), 3000);
       sock.on('error', () => finish(STATUS_CODE.PUSH_DATA_CONNECTION_EXCEPTION_REPLICA));
       sock.on(replicateTlsEnabled ? 'secureConnect' : 'connect', () => sock.write(frameBuf));
-      sock.on('data', chunk => {
-        pending = Buffer.concat([pending, chunk]);
+      sock.on('data', (chunk: Buffer | string) => {
+        pending = Buffer.concat([pending, toBuffer(chunk)]);
         if (pending.length < 9) return;
         const total = 9 + pending.readInt32BE(0) + pending.readInt32BE(5);
         if (pending.length < total) return;
@@ -453,14 +743,14 @@ async function main() {
     });
   }
 
-  function maybeExitAfterDrain() {
+  function maybeExitAfterDrain(): void {
     if (gracefulExitRequested && activeSlots.size === 0) {
       persistRecovery();
       setTimeout(() => process.exit(0), 50);
     }
   }
 
-  const masterEndpoints = (props['celeborn.master.endpoints'] ?? '')
+  const masterEndpoints: MasterEndpoint[] = (props['celeborn.master.endpoints'] ?? '')
     .split(',')
     .map(ep => ep.trim())
     .filter(Boolean)
@@ -468,7 +758,11 @@ async function main() {
       const [h, p] = ep.split(':');
       return { host: h, port: Number(p) };
     });
-  const internalMasterEndpoints = (props['celeborn.master.internal.endpoints'] ?? props['celeborn.master.endpoints'] ?? '')
+  const internalMasterEndpoints: MasterEndpoint[] = (
+    props['celeborn.master.internal.endpoints'] ??
+    props['celeborn.master.endpoints'] ??
+    ''
+  )
     .split(',')
     .map(ep => ep.trim())
     .filter(Boolean)
@@ -478,17 +772,17 @@ async function main() {
     });
   let currentMasterIndex = 0;
 
-  async function registerWithMaster() {
+  async function registerWithMaster(): Promise<boolean> {
     for (let i = 0; i < masterEndpoints.length; i += 1) {
       const idx = (currentMasterIndex + i) % masterEndpoints.length;
       const target = masterEndpoints[idx];
       try {
         const regPayload = encodeProto(PbRegisterWorkerSchema, {
           host,
-          rpcPort: mutation === 'bad-register-port' ? 0 : rolePorts.rpc,
-          pushPort: rolePorts.push,
-          fetchPort: rolePorts.fetch,
-          replicatePort: rolePorts.replicate,
+          rpcPort: mutation === 'bad-register-port' ? 0 : (rolePorts.rpc ?? 0),
+          pushPort: rolePorts.push ?? 0,
+          fetchPort: rolePorts.fetch ?? 0,
+          replicatePort: rolePorts.replicate ?? 0,
           disks: storageDirs.map(toDiskInfo),
           requestId: `reg-${Date.now()}`,
           ...(rolePorts.internal ? { internalPort: rolePorts.internal } : {}),
@@ -504,27 +798,34 @@ async function main() {
     return false;
   }
 
-  function workerStateCode() {
+  function workerStateCode(): number {
     switch (workerState) {
-      case 'Idle': return WORKER_STATE.IDLE;
-      case 'Exit': return WORKER_STATE.EXIT;
-      case 'InDecommissionThenIdle': return WORKER_STATE.IN_DECOMMISSION_THEN_IDLE;
-      case 'InDecommission': return WORKER_STATE.IN_DECOMMISSION;
-      case 'InGraceFul': return WORKER_STATE.IN_GRACEFUL;
-      case 'InExit': return WORKER_STATE.IN_EXIT;
-      default: return WORKER_STATE.NORMAL;
+      case 'Idle':
+        return WORKER_STATE.IDLE;
+      case 'Exit':
+        return WORKER_STATE.EXIT;
+      case 'InDecommissionThenIdle':
+        return WORKER_STATE.IN_DECOMMISSION_THEN_IDLE;
+      case 'InDecommission':
+        return WORKER_STATE.IN_DECOMMISSION;
+      case 'InGraceFul':
+        return WORKER_STATE.IN_GRACEFUL;
+      case 'InExit':
+        return WORKER_STATE.IN_EXIT;
+      default:
+        return WORKER_STATE.NORMAL;
     }
   }
 
-  async function reportWorkerLost() {
+  async function reportWorkerLost(): Promise<void> {
     const target = masterEndpoints[currentMasterIndex];
     if (!target) return;
     const payload = encodeProto(PbWorkerLostSchema, {
       host,
-      rpcPort: rolePorts.rpc,
-      pushPort: rolePorts.push,
-      fetchPort: rolePorts.fetch,
-      replicatePort: rolePorts.replicate,
+      rpcPort: rolePorts.rpc ?? 0,
+      pushPort: rolePorts.push ?? 0,
+      fetchPort: rolePorts.fetch ?? 0,
+      replicatePort: rolePorts.replicate ?? 0,
       requestId: `lost-${Date.now()}`,
     });
     try {
@@ -534,17 +835,17 @@ async function main() {
     }
   }
 
-  async function reportWorkerUnavailable() {
+  async function reportWorkerUnavailable(): Promise<void> {
     const target = masterEndpoints[currentMasterIndex];
     if (!target) return;
     const payload = encodeProto(PbReportWorkerUnavailableSchema, {
       unavailable: [
         {
           host,
-          rpcPort: rolePorts.rpc,
-          pushPort: rolePorts.push,
-          fetchPort: rolePorts.fetch,
-          replicatePort: rolePorts.replicate,
+          rpcPort: rolePorts.rpc ?? 0,
+          pushPort: rolePorts.push ?? 0,
+          fetchPort: rolePorts.fetch ?? 0,
+          replicatePort: rolePorts.replicate ?? 0,
           internalPort: rolePorts.internal ?? 0,
         },
       ],
@@ -557,24 +858,25 @@ async function main() {
     }
   }
 
-  async function sendHeartbeat() {
+  async function sendHeartbeat(): Promise<void> {
     const activeShuffles = [...new Set([...activeSlots.values(), ...committedFiles.values()].map(s => s.shuffleKey))];
     const target = masterEndpoints[currentMasterIndex];
     if (!target) return;
     try {
       const hbPayload = encodeProto(PbHeartbeatFromWorkerSchema, {
         host,
-        rpcPort: rolePorts.rpc,
-        pushPort: rolePorts.push,
-        fetchPort: rolePorts.fetch,
-        replicatePort: rolePorts.replicate,
+        rpcPort: rolePorts.rpc ?? 0,
+        pushPort: rolePorts.push ?? 0,
+        fetchPort: rolePorts.fetch ?? 0,
+        replicatePort: rolePorts.replicate ?? 0,
         disks: storageDirs.map(toDiskInfo),
         activeShuffleKeys: activeShuffles,
         requestId: `hb-${Date.now()}`,
         highWorkload: Boolean(highWorkload),
-        workerStatus: { state: workerStateCode(), stateStartTime: Date.now() },
+        workerStatus: { state: workerStateCode(), stateStartTime: BigInt(Date.now()) },
       });
       const reply = await sendOneShotRpc(target.host, target.port, RPC_ENDPOINT.MASTER, MESSAGE_TYPE.HEARTBEAT_FROM_WORKER, hbPayload, 1500);
+      if (reply.kind !== 'transport') return;
       const decoded = decodeProto(PbHeartbeatFromWorkerResponseSchema, reply.payload);
       if (!decoded.registered) {
         await registerWithMaster();
@@ -627,10 +929,10 @@ async function main() {
                 workers: [
                   {
                     host,
-                    rpcPort: rolePorts.rpc,
-                    pushPort: rolePorts.push,
-                    fetchPort: rolePorts.fetch,
-                    replicatePort: rolePorts.replicate,
+                    rpcPort: rolePorts.rpc ?? 0,
+                    pushPort: rolePorts.push ?? 0,
+                    fetchPort: rolePorts.fetch ?? 0,
+                    replicatePort: rolePorts.replicate ?? 0,
                     internalPort: rolePorts.internal ?? 0,
                   },
                 ],
@@ -664,9 +966,10 @@ async function main() {
     }
   }
 
-  const secretCache = new Map();
-  async function fetchAppSecret(appId) {
-    if (secretCache.has(appId)) return secretCache.get(appId);
+  const secretCache = new Map<string, string>();
+  async function fetchAppSecret(appId: string): Promise<string | null> {
+    const cached = secretCache.get(appId);
+    if (cached !== undefined) return cached;
     for (const target of internalMasterEndpoints) {
       try {
         const reply = await sendOneShotRpc(
@@ -676,6 +979,7 @@ async function main() {
           MESSAGE_TYPE.APPLICATION_META_REQUEST,
           encodeProto(PbApplicationMetaRequestSchema, { appId }),
         );
+        if (reply.kind !== 'transport') continue;
         const meta = decodeProto(PbApplicationMetaSchema, reply.payload);
         secretCache.set(appId, meta.secret);
         return meta.secret;
@@ -688,19 +992,19 @@ async function main() {
 
   const authEnabled = props['celeborn.auth.enabled'] === 'true';
 
-  function parseDigestAttrs(text) {
-    const attrs = {};
+  function parseDigestAttrs(text: string): Record<string, string> {
+    const attrs: Record<string, string> = {};
     const re = /([a-zA-Z-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^,\s]+))/g;
-    let m;
+    let m: RegExpExecArray | null;
     while ((m = re.exec(text)) !== null) attrs[m[1].toLowerCase()] = m[2] !== undefined ? m[2] : m[3];
     return attrs;
   }
 
-  async function handleSaslFrame(socket, state, frame) {
+  async function handleSaslFrame(socket: TransportSocket, state: SaslState, frame: Buffer): Promise<boolean> {
     const dec = decodeFrame(frame);
     if (dec.frameType !== FRAME_TYPE.RPC_REQUEST) return false;
     const rpc = decodeRpcRequestFrame(frame);
-    let inner;
+    let inner: RpcContent;
     try {
       inner = decodeRpcContent(rpc.body);
     } catch {
@@ -744,7 +1048,7 @@ async function main() {
     return true;
   }
 
-  async function handleRpcSocketFrame(socket, frame, saslState) {
+  async function handleRpcSocketFrame(socket: TransportSocket, frame: Buffer, saslState: SaslState): Promise<void> {
     const dec = decodeFrame(frame);
     if (dec.frameType === FRAME_TYPE.ONE_WAY_MESSAGE) {
       const req = decodeNettyRpcRequest(dec.body);
@@ -758,7 +1062,8 @@ async function main() {
     const rpc = decodeRpcRequestFrame(frame);
     const req = decodeNettyRpcRequest(rpc.body);
     if (req.endpoint === RPC_ENDPOINT.VERIFIER) {
-      socket.write(encodeRpcResponseFrame(rpc.requestId, encodeJavaBoolean(req.content.name === RPC_ENDPOINT.WORKER)));
+      const exists = req.content.kind === 'check-existence' && req.content.name === RPC_ENDPOINT.WORKER;
+      socket.write(encodeRpcResponseFrame(rpc.requestId, encodeJavaBoolean(exists)));
       return;
     }
     if (req.content.kind !== 'transport') {
@@ -772,7 +1077,7 @@ async function main() {
     const { messageType, payload } = req.content;
     if (messageType === MESSAGE_TYPE.RESERVE_SLOTS) {
       const rs = decodePbReserveSlots(payload);
-      if (authEnabled && saslState?.clientId && rs.applicationId !== saslState.clientId && mutation !== 'skip-cross-app-auth') {
+      if (authEnabled && saslState.clientId && rs.applicationId !== saslState.clientId && mutation !== 'skip-cross-app-auth') {
         socket.write(encodeRpcFailureFrame(rpc.requestId, `Access denied: ${saslState.clientId} != ${rs.applicationId}`));
         return;
       }
@@ -790,7 +1095,11 @@ async function main() {
       }
       const sk = `${rs.applicationId}-${rs.shuffleId}`;
       registeredShuffles.add(sk);
-      for (const [mode, locs] of [[0, rs.primaryLocations], [1, rs.replicaLocations]]) {
+      const locationGroups: ReadonlyArray<readonly [number, DecodedPartitionLocation[]]> = [
+        [0, rs.primaryLocations],
+        [1, rs.replicaLocations],
+      ];
+      for (const [mode, locs] of locationGroups) {
         for (const loc of locs) {
           const uniqueId = `${loc.id}-${loc.epoch}`;
           activeSlots.set(slotKey(sk, uniqueId), {
@@ -833,14 +1142,15 @@ async function main() {
     }
     if (messageType === MESSAGE_TYPE.COMMIT_FILES) {
       const cf = decodeProto(PbCommitFilesSchema, payload);
-      if (authEnabled && saslState?.clientId && cf.applicationId !== saslState.clientId && mutation !== 'skip-cross-app-auth') {
+      if (authEnabled && saslState.clientId && cf.applicationId !== saslState.clientId && mutation !== 'skip-cross-app-auth') {
         socket.write(encodeRpcFailureFrame(rpc.requestId, `Access denied: ${saslState.clientId} != ${String(cf.applicationId)}`));
         return;
       }
       const sk = `${String(cf.applicationId)}-${String(cf.shuffleId)}`;
       const cacheKey = `${sk}:${String(cf.epoch)}`;
-      if (commitCache.has(cacheKey)) {
-        socket.write(encodeRpcResponseFrame(rpc.requestId, commitCache.get(cacheKey)));
+      const cachedResp = commitCache.get(cacheKey);
+      if (cachedResp) {
+        socket.write(encodeRpcResponseFrame(rpc.requestId, cachedResp));
         return;
       }
       if (!registeredShuffles.has(sk)) {
@@ -867,16 +1177,23 @@ async function main() {
           }
         }
       }
-      const committedPrimaryIds = [];
-      const committedReplicaIds = [];
-      const failedPrimaryIds = [];
-      const failedReplicaIds = [];
-      const primaryInfos = {};
-      const replicaInfos = {};
-      const mapIdBitmap = {};
+      const committedPrimaryIds: string[] = [];
+      const committedReplicaIds: string[] = [];
+      const failedPrimaryIds: string[] = [];
+      const failedReplicaIds: string[] = [];
+      const primaryInfos: Record<string, MessageInitShape<typeof PbStorageInfoSchema>> = {};
+      const replicaInfos: Record<string, MessageInitShape<typeof PbStorageInfoSchema>> = {};
+      const mapIdBitmap: Record<string, Uint8Array> = {};
       let totalWritten = 0;
 
-      const uploadMultipart = async (endpoint, target, combined, extraHeaders, forceSinglePut, existingUploadId = null) => {
+      const uploadMultipart = async (
+        endpoint: string,
+        target: RemoteObjectTarget,
+        combined: Buffer,
+        extraHeaders: OutgoingHttpHeaders,
+        forceSinglePut: boolean,
+        existingUploadId: string | null = null,
+      ): Promise<void> => {
         if (forceSinglePut) {
           await s3Http(endpoint, 'PUT', `/${target.bucket}/${target.key}`, combined, extraHeaders);
           return;
@@ -884,11 +1201,11 @@ async function main() {
         let uploadId = existingUploadId;
         if (!uploadId) {
           const init = await s3Http(endpoint, 'POST', `/${target.bucket}/${target.key}?uploads`, null, extraHeaders);
-          uploadId = /<UploadId>([^<]+)<\/UploadId>/.exec(init.body.toString('utf8'))?.[1];
+          uploadId = /<UploadId>([^<]+)<\/UploadId>/.exec(init.body.toString('utf8'))?.[1] ?? null;
         }
         const mid = Math.max(1, Math.floor(combined.length / 2));
         const parts = combined.length > 1 ? [combined.subarray(0, mid), combined.subarray(mid)] : [combined];
-        const etags = [];
+        const etags: Array<{ num: number; etag: string | undefined }> = [];
         for (let p = 0; p < parts.length; p += 1) {
           const up = await s3Http(
             endpoint,
@@ -903,7 +1220,12 @@ async function main() {
         await s3Http(endpoint, 'POST', `/${target.bucket}/${target.key}?uploadId=${uploadId}`, Buffer.from(completeXml, 'utf8'), extraHeaders);
       };
 
-      const commitList = async (ids, outIds, failIds, outInfos) => {
+      const commitList = async (
+        ids: string[],
+        outIds: string[],
+        failIds: string[],
+        outInfos: Record<string, MessageInitShape<typeof PbStorageInfoSchema>>,
+      ): Promise<void> => {
         for (const uid of ids) {
           const key = slotKey(sk, uid);
           const slot = activeSlots.get(key);
@@ -913,18 +1235,20 @@ async function main() {
           }
           const combined = Buffer.concat(slot.chunks);
           totalWritten += combined.length;
-          let storageType = STORAGE_TYPE.HDD;
-          let diskPath = null;
-          let remoteObject = null;
-          let remoteEndpointUrl = null;
+          let storageType: number = STORAGE_TYPE.HDD;
+          let diskPath: string | null = null;
+          let remoteObject: RemoteObjectTarget | null = null;
+          let remoteEndpointUrl: string | null = null;
           if (slot.useS3 && s3Endpoint && mutation !== 'skip-s3') {
             const target = parseRemoteTarget(s3Dir, sk, slot.fileName);
+            if (!target) throw new Error(`Invalid S3 target URI: ${s3Dir}`);
             await uploadMultipart(s3Endpoint, target, combined, {}, mutation === 'single-put-s3', slot.uploadId ?? null);
             storageType = STORAGE_TYPE.S3;
             remoteObject = target;
             remoteEndpointUrl = s3Endpoint;
           } else if (slot.useOss && ossEndpoint && mutation !== 'skip-oss') {
             const target = parseRemoteTarget(ossDir, sk, slot.fileName);
+            if (!target) throw new Error(`Invalid OSS target URI: ${ossDir}`);
             await uploadMultipart(ossEndpoint, target, combined, { authorization: 'OSS oracle:sig' }, false, slot.uploadId ?? null);
             storageType = STORAGE_TYPE.OSS;
             remoteObject = target;
@@ -981,7 +1305,7 @@ async function main() {
             type: storageType,
             finalResult: true,
             filePath: remoteObject ? `${scheme}://${remoteObject.bucket}/${remoteObject.key}` : (diskPath ?? ''),
-            fileSize: combined.length,
+            fileSize: BigInt(combined.length),
           };
         }
       };
@@ -1002,7 +1326,7 @@ async function main() {
           committedPrimaryStorageInfos: primaryInfos,
           committedReplicaStorageInfos: replicaInfos,
           mapIdBitmap,
-          totalWritten,
+          totalWritten: BigInt(totalWritten),
           fileCount: committedPrimaryIds.length + committedReplicaIds.length,
         }),
       );
@@ -1014,7 +1338,7 @@ async function main() {
     if (messageType === MESSAGE_TYPE.DESTROY) {
       const ds = decodeProto(PbDestroyWorkerSlotsSchema, payload);
       const appId = ds.shuffleKey.slice(0, ds.shuffleKey.lastIndexOf('-'));
-      if (authEnabled && saslState?.clientId && appId !== saslState.clientId && mutation !== 'skip-cross-app-auth') {
+      if (authEnabled && saslState.clientId && appId !== saslState.clientId && mutation !== 'skip-cross-app-auth') {
         socket.write(encodeRpcFailureFrame(rpc.requestId, `Access denied: ${saslState.clientId} != ${appId}`));
         return;
       }
@@ -1057,7 +1381,7 @@ async function main() {
     }
   }
 
-  async function handlePushFrame(socket, frame, saslState) {
+  async function handlePushFrame(socket: TransportSocket, frame: Buffer, saslState: SaslState): Promise<void> {
     const dec = decodeFrame(frame);
     if (dec.frameType === FRAME_TYPE.RPC_REQUEST) {
       const rpc = decodeRpcRequestFrame(frame);
@@ -1087,7 +1411,7 @@ async function main() {
     if (dec.frameType === FRAME_TYPE.PUSH_DATA) {
       const pd = decodePushDataFrame(frame);
       const pdAppId = pd.shuffleKey.slice(0, pd.shuffleKey.lastIndexOf('-'));
-      if (authEnabled && saslState?.clientId && pdAppId !== saslState.clientId && mutation !== 'skip-cross-app-auth') {
+      if (authEnabled && saslState.clientId && pdAppId !== saslState.clientId && mutation !== 'skip-cross-app-auth') {
         socket.write(encodeRpcFailureFrame(pd.requestId, `Access denied: ${saslState.clientId} != ${pdAppId}`));
         return;
       }
@@ -1190,12 +1514,12 @@ async function main() {
     if (dec.frameType === FRAME_TYPE.PUSH_MERGED_DATA) {
       const pm = decodePushMergedDataFrame(frame);
       const pmAppId = pm.shuffleKey.slice(0, pm.shuffleKey.lastIndexOf('-'));
-      if (authEnabled && saslState?.clientId && pmAppId !== saslState.clientId && mutation !== 'skip-cross-app-auth') {
+      if (authEnabled && saslState.clientId && pmAppId !== saslState.clientId && mutation !== 'skip-cross-app-auth') {
         socket.write(encodeRpcFailureFrame(pm.requestId, `Access denied: ${saslState.clientId} != ${pmAppId}`));
         return;
       }
-      const splitPartitionIndexes = [];
-      const statusCodes = [];
+      const splitPartitionIndexes: number[] = [];
+      const statusCodes: number[] = [];
       for (let i = 0; i < pm.partitionUniqueIds.length; i += 1) {
         const uid = pm.partitionUniqueIds[i];
         const start = pm.batchOffsets[i];
@@ -1245,7 +1569,7 @@ async function main() {
     }
   }
 
-  async function loadCommittedBytes(meta) {
+  async function loadCommittedBytes(meta: CommittedFileEntry): Promise<Buffer | null> {
     if (meta.memoryBase64 !== null && meta.memoryBase64 !== undefined) {
       return Buffer.from(meta.memoryBase64, 'base64');
     }
@@ -1260,7 +1584,7 @@ async function main() {
     return null;
   }
 
-  function applySortAndRange(raw, startIndex, endIndex) {
+  function applySortAndRange(raw: Buffer, startIndex: number, endIndex: number): Buffer {
     if (endIndex === 0x7fffffff || endIndex <= 0) return raw;
     const batches = parseBatches(raw);
     const filtered = mutation === 'bad-sort'
@@ -1268,17 +1592,17 @@ async function main() {
       : batches
           .filter(b => b.mapId >= startIndex && b.mapId < endIndex)
           .sort((a, b) => a.mapId - b.mapId || a.batchId - b.batchId);
-    const parts = [];
+    const parts: Buffer[] = [];
     for (const b of filtered) {
       parts.push(buildBatch(b.mapId, b.attemptId, b.batchId, b.payload));
     }
     return Buffer.concat(parts);
   }
 
-  function splitIntoChunks(data) {
+  function splitIntoChunks(data: Buffer): { chunks: Buffer[]; offsets: number[] } {
     if (data.length === 0) return { chunks: [], offsets: [0] };
-    const chunks = [];
-    const offsets = [0];
+    const chunks: Buffer[] = [];
+    const offsets: number[] = [0];
     let off = 0;
     while (off < data.length) {
       const end = Math.min(data.length, off + shuffleChunkSize);
@@ -1289,8 +1613,8 @@ async function main() {
     return { chunks, offsets };
   }
 
-  function deliverCreditStream(socket, stream) {
-    if (stream.isSegment) {
+  function deliverCreditStream(socket: TransportSocket, stream: SegmentStreamEntry | CreditStreamEntry): void {
+    if (stream.kind === 'segment') {
       while (stream.cursor < stream.chunks.length) {
         const chunk = stream.chunks[stream.cursor];
         const reqSeg = stream.requiredSegments.get(chunk.subPartitionId);
@@ -1335,21 +1659,26 @@ async function main() {
     }
   }
 
-  function serveChunkFetch(socket, req) {
-    const stream = streams.get(req.streamId);
-    if (!stream || !stream.chunks || req.chunkIndex < 0 || req.chunkIndex >= stream.chunks.length) {
-      socket.write(encodeChunkFetchFailureFrame(req, 'Stream or chunk not found'));
+  function serveChunkFetch(socket: TransportSocket, req: MessageInitShape<typeof PbStreamChunkSliceSchema>): void {
+    const streamId = req.streamId ?? 0n;
+    const chunkIndex = req.chunkIndex ?? -1;
+    const offset = req.offset ?? 0;
+    const len = req.len ?? 0x7fffffff;
+    const sliceSpec = { streamId, chunkIndex, offset, len };
+    const stream = streams.get(streamId);
+    if (!stream || stream.kind === 'segment' || chunkIndex < 0 || chunkIndex >= stream.chunks.length) {
+      socket.write(encodeChunkFetchFailureFrame(sliceSpec, 'Stream or chunk not found'));
       return;
     }
-    const chunkBuf = stream.chunks[req.chunkIndex];
-    const end = req.len === 0x7fffffff ? chunkBuf.length : Math.min(chunkBuf.length, req.offset + req.len);
-    const slice = Buffer.from(chunkBuf.subarray(req.offset, end));
+    const chunkBuf = stream.chunks[chunkIndex];
+    const end = len === 0x7fffffff ? chunkBuf.length : Math.min(chunkBuf.length, offset + len);
+    const slice = Buffer.from(chunkBuf.subarray(offset, end));
     if (mutation === 'corrupt-fetch' && slice.length > 0) slice[0] ^= 0xff;
     metrics.fetchLocalSuccess += 1;
-    socket.write(encodeChunkFetchSuccessFrame(req, slice));
+    socket.write(encodeChunkFetchSuccessFrame(sliceSpec, slice));
   }
 
-  async function handleFetchFrame(socket, frame, saslState) {
+  async function handleFetchFrame(socket: TransportSocket, frame: Buffer, saslState: SaslState): Promise<void> {
     const dec = decodeFrame(frame);
     if (dec.frameType === FRAME_TYPE.CHUNK_FETCH_REQUEST) {
       serveChunkFetch(socket, decodeChunkFetchRequestFrame(frame));
@@ -1365,7 +1694,7 @@ async function main() {
     if (inner.messageType === MESSAGE_TYPE.OPEN_STREAM) {
       const req = decodeProto(PbOpenStreamSchema, inner.payload);
       const reqAppId = req.shuffleKey.slice(0, req.shuffleKey.lastIndexOf('-'));
-      if (authEnabled && saslState?.clientId && reqAppId !== saslState.clientId && mutation !== 'skip-cross-app-auth') {
+      if (authEnabled && saslState.clientId && reqAppId !== saslState.clientId && mutation !== 'skip-cross-app-auth') {
         socket.write(encodeRpcFailureFrame(rpc.requestId, `Access denied: ${saslState.clientId} != ${reqAppId}`));
         return;
       }
@@ -1386,7 +1715,7 @@ async function main() {
       if (meta.partitionType === PARTITION_TYPE.MAP) {
         const records = Array.isArray(meta.mapRecords) && meta.mapRecords.length > 0 ? meta.mapRecords : null;
         if (meta.isSegmentGranularityVisible && records) {
-          const selected = records
+          const selected: SegmentChunk[] = records
             .filter(
               rec =>
                 rec.isBroadcast ||
@@ -1397,9 +1726,9 @@ async function main() {
               segmentId: rec.segmentId ?? 0,
               data: Buffer.from(rec.base64, 'base64'),
             }));
-          const stream = {
+          const stream: SegmentStreamEntry = {
+            kind: 'segment',
             streamId,
-            isSegment: true,
             chunks: selected,
             cursor: 0,
             credit: Math.max(0, req.initialCredit),
@@ -1411,9 +1740,9 @@ async function main() {
             encodeRpcResponseFrame(
               rpc.requestId,
               encodeTransportMessage(
-              MESSAGE_TYPE.STREAM_HANDLER,
-              encodeProto(PbStreamHandlerSchema, { streamId, numChunks: 0 }),
-            ),
+                MESSAGE_TYPE.STREAM_HANDLER,
+                encodeProto(PbStreamHandlerSchema, { streamId, numChunks: 0 }),
+              ),
             ),
           );
           deliverCreditStream(socket, stream);
@@ -1432,11 +1761,18 @@ async function main() {
               )
             : raw;
         const pieceSize = 2048;
-        const chunks = [];
+        const chunks: Buffer[] = [];
         for (let off = 0; off < selectedBytes.length; off += pieceSize) {
           chunks.push(selectedBytes.subarray(off, Math.min(selectedBytes.length, off + pieceSize)));
         }
-        const stream = { streamId, isSegment: false, chunks, cursor: 0, credit: Math.max(0, req.initialCredit), ended: false };
+        const stream: CreditStreamEntry = {
+          kind: 'credit',
+          streamId,
+          chunks,
+          cursor: 0,
+          credit: Math.max(0, req.initialCredit),
+          ended: false,
+        };
         streams.set(streamId, stream);
         socket.write(
           encodeRpcResponseFrame(
@@ -1462,7 +1798,7 @@ async function main() {
           fullPath = meta.diskPath;
         }
       }
-      streams.set(streamId, { streamId, chunks, data });
+      streams.set(streamId, { kind: 'chunk', streamId, chunks, data });
       socket.write(
         encodeRpcResponseFrame(
           rpc.requestId,
@@ -1471,7 +1807,7 @@ async function main() {
             encodeProto(PbStreamHandlerSchema, {
               streamId,
               numChunks: chunks.length,
-              chunkOffsets: offsets,
+              chunkOffsets: offsets.map(BigInt),
               fullPath,
             }),
           ),
@@ -1482,11 +1818,11 @@ async function main() {
     if (inner.messageType === MESSAGE_TYPE.BATCH_OPEN_STREAM) {
       const req = decodeProto(PbOpenStreamListSchema, inner.payload);
       const reqAppId = req.shuffleKey.slice(0, req.shuffleKey.lastIndexOf('-'));
-      if (authEnabled && saslState?.clientId && reqAppId !== saslState.clientId && mutation !== 'skip-cross-app-auth') {
+      if (authEnabled && saslState.clientId && reqAppId !== saslState.clientId && mutation !== 'skip-cross-app-auth') {
         socket.write(encodeRpcFailureFrame(rpc.requestId, `Access denied: ${saslState.clientId} != ${reqAppId}`));
         return;
       }
-      const opts = [];
+      const opts: MessageInitShape<typeof PbStreamHandlerOptSchema>[] = [];
       for (let i = 0; i < req.fileName.length; i += 1) {
         const meta = committedFiles.get(fileKey(req.shuffleKey, req.fileName[i]));
         if (!meta) {
@@ -1494,14 +1830,15 @@ async function main() {
           continue;
         }
         const raw = await loadCommittedBytes(meta);
+        if (!raw) throw new Error(`Backing file missing: ${req.fileName[i]}`);
         const data = applySortAndRange(raw, req.startIndex[i] ?? 0, req.endIndex[i] ?? 0x7fffffff);
         const { chunks, offsets } = splitIntoChunks(data);
         const streamId = nextStreamId++;
-        streams.set(streamId, { streamId, chunks, data });
+        streams.set(streamId, { kind: 'chunk', streamId, chunks, data });
         metrics.openSuccess += 1;
         opts.push({
           status: STATUS_CODE.SUCCESS,
-          streamHandler: { streamId, numChunks: chunks.length, chunkOffsets: offsets },
+          streamHandler: { streamId, numChunks: chunks.length, chunkOffsets: offsets.map(BigInt) },
         });
       }
       socket.write(
@@ -1516,14 +1853,15 @@ async function main() {
       return;
     }
     if (inner.messageType === MESSAGE_TYPE.CHUNK_FETCH_REQUEST) {
-      serveChunkFetch(socket, decodeProto(PbChunkFetchRequestSchema, inner.payload).streamChunkSlice);
+      const slice = decodeProto(PbChunkFetchRequestSchema, inner.payload).streamChunkSlice;
+      if (slice) serveChunkFetch(socket, slice);
       return;
     }
     if (inner.messageType === MESSAGE_TYPE.NOTIFY_REQUIRED_SEGMENT) {
       const msg = decodeProto(PbNotifyRequiredSegmentSchema, inner.payload);
       const stream = streams.get(msg.streamId);
       socket.write(encodeRpcResponseFrame(rpc.requestId, Buffer.alloc(0)));
-      if (stream && stream.isSegment) {
+      if (stream && stream.kind === 'segment') {
         stream.requiredSegments.set(msg.subPartitionId, msg.requiredSegmentId);
         deliverCreditStream(socket, stream);
       }
@@ -1532,7 +1870,7 @@ async function main() {
     if (inner.messageType === MESSAGE_TYPE.READ_ADD_CREDIT) {
       const { streamId: sid, credit } = decodeProto(PbReadAddCreditSchema, inner.payload);
       const stream = streams.get(sid);
-      if (stream) {
+      if (stream && stream.kind !== 'chunk') {
         stream.credit += credit;
         socket.write(encodeRpcResponseFrame(rpc.requestId, Buffer.alloc(0)));
         deliverCreditStream(socket, stream);
@@ -1545,15 +1883,19 @@ async function main() {
     }
   }
 
-  async function createTransportServer(role, handler) {
+  async function createTransportServer(role: RoleName, handler: FrameHandler): Promise<NetServer | TlsServer> {
     const sslEnabled = props[`celeborn.ssl.${role}.enabled`] === 'true';
-    const sslProtocol = props[`celeborn.ssl.${role}.protocol`] ?? 'TLSv1.3';
-    const onSocket = socket => {
+    const sslProtocol = toSecureVersion(props[`celeborn.ssl.${role}.protocol`] ?? 'TLSv1.3');
+    const onSocket = (socket: TransportSocket): void => {
       socket.setNoDelay(true);
       socket.on('error', () => {
         socket.destroy();
       });
-      const saslState = { authenticated: !authEnabled || role === 'replicate' || role === 'internal', nonce: null, clientId: null };
+      const saslState: SaslState = {
+        authenticated: !authEnabled || role === 'replicate' || role === 'internal',
+        nonce: null,
+        clientId: null,
+      };
       attachFrameReader(socket, async frame => {
         try {
           if (!saslState.authenticated) {
@@ -1575,15 +1917,17 @@ async function main() {
         }
       });
     };
-    let server;
+    let server: NetServer | TlsServer;
     if (sslEnabled) {
+      const keyStorePath = props[`celeborn.ssl.${role}.keyStore`];
+      if (!keyStorePath) throw new Error(`Missing celeborn.ssl.${role}.keyStore`);
       const caPem = extractPkcs12Ca(
         props[`celeborn.ssl.${role}.trustStore`],
         props[`celeborn.ssl.${role}.trustStorePassword`],
       );
       server = tlsCreateServer(
         {
-          pfx: readFileSync(props[`celeborn.ssl.${role}.keyStore`]),
+          pfx: readFileSync(keyStorePath),
           passphrase: props[`celeborn.ssl.${role}.keyStorePassword`] ?? '',
           ...(caPem
             ? {
@@ -1600,9 +1944,11 @@ async function main() {
     } else {
       server = createNetServer(onSocket);
     }
-    await new Promise((resolveListen, rejectListen) => {
+    const fd = roleFds[role];
+    if (fd === undefined) throw new Error(`Missing listening fd for role ${role}`);
+    await new Promise<void>((resolveListen, rejectListen) => {
       server.once('error', rejectListen);
-      server.listen({ fd: roleFds[role] }, resolveListen);
+      server.listen({ fd }, resolveListen);
     });
     return server;
   }
@@ -1614,16 +1960,16 @@ async function main() {
   if (roleFds.internal !== undefined) await createTransportServer('internal', handleRpcSocketFrame);
 
   const httpServer = createHttpServer((req, res) => {
-    const chunks = [];
-    req.on('data', c => chunks.push(c));
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer | string) => chunks.push(toBuffer(c)));
     req.on('end', () => {
       const bodyText = Buffer.concat(chunks).toString('utf8');
       const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
-      const sendJson = (status, obj) => {
+      const sendJson = (status: number, obj: unknown): void => {
         res.writeHead(status, { 'content-type': 'application/json' });
         res.end(JSON.stringify(obj));
       };
-      const sendText = (status, text) => {
+      const sendText = (status: number, text: string): void => {
         res.writeHead(status, { 'content-type': 'text/plain' });
         res.end(text);
       };
@@ -1656,7 +2002,13 @@ async function main() {
       if (req.method === 'POST' && path === '/api/v1/workers/exit') {
         let exitType = 'GRACEFUL';
         try {
-          exitType = String(JSON.parse(bodyText)?.type ?? 'GRACEFUL').toUpperCase();
+          const parsed: unknown = JSON.parse(bodyText);
+          if (
+            isRecord(parsed) &&
+            (typeof parsed.type === 'string' || typeof parsed.type === 'number' || typeof parsed.type === 'boolean')
+          ) {
+            exitType = String(parsed.type).toUpperCase();
+          }
         } catch {
           exitType = 'GRACEFUL';
         }
@@ -1701,8 +2053,14 @@ async function main() {
         return;
       }
       if (req.method === 'GET' && path === '/api/v1/shuffles/partitions') {
-        const primaryPartitions = {};
-        const replicaPartitions = {};
+        interface PartitionInfoView {
+          idEpoch: string;
+          hostAndPorts: string;
+          mode: 'PRIMARY' | 'REPLICA';
+          storage: string;
+        }
+        const primaryPartitions: Record<string, Record<string, PartitionInfoView>> = {};
+        const replicaPartitions: Record<string, Record<string, PartitionInfoView>> = {};
         for (const slot of activeSlots.values()) {
           const target = slot.mode === 1 ? replicaPartitions : primaryPartitions;
           if (!target[slot.shuffleKey]) target[slot.shuffleKey] = {};
@@ -1785,9 +2143,11 @@ async function main() {
       sendText(404, 'Not Found\n');
     });
   });
-  await new Promise((resolveListen, rejectListen) => {
+  const httpFd = roleFds.http;
+  if (httpFd === undefined) throw new Error('Missing listening fd for role http');
+  await new Promise<void>((resolveListen, rejectListen) => {
     httpServer.once('error', rejectListen);
-    httpServer.listen({ fd: roleFds.http }, resolveListen);
+    httpServer.listen({ fd: httpFd }, resolveListen);
   });
 
   await registerWithMaster();
@@ -1798,7 +2158,7 @@ async function main() {
   hbTimer.unref();
 }
 
-main().catch(error => {
+main().catch((error: unknown) => {
   console.error(error instanceof Error ? error.stack ?? error.message : String(error));
   process.exit(1);
 });

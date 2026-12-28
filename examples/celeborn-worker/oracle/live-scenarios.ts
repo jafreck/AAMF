@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  type DecodedPartitionLocation,
   type OpenStreamResult,
   type RequestSlotsResult,
   MismatchError,
@@ -20,7 +21,7 @@ import {
   requestSlots,
   reserveSlots,
   unregisterShuffle,
-} from './client.mjs';
+} from './client.ts';
 import {
   type PbStreamHandler,
   STATUS_CODE,
@@ -29,7 +30,7 @@ import {
   decodeRoaringBitmap,
   deterministicPayload,
   parseBatches,
-} from './protocol.mjs';
+} from './protocol.ts';
 import {
   allocateFreePort,
   assert,
@@ -38,7 +39,7 @@ import {
   delay,
   listFilesRecursive,
   readAllChunks,
-} from './scenarios.mjs';
+} from './scenarios.ts';
 
 const MAX_CAPTURED_LOG_BYTES = 16384;
 
@@ -50,7 +51,7 @@ interface TrackedProcess {
   output: string;
   exited: boolean;
   exitCode: number | null;
-  signalCode: NodeJS.Signals | null;
+  signalCode: ChildProcessByStdio<null, Readable, Readable>['signalCode'];
   spawnError: Error | null;
   exitPromise: Promise<void>;
 }
@@ -84,8 +85,8 @@ interface LiveWorker {
 export interface LiveScenarioContext {
   subjectKind: WorkerKind;
   source: string;
-  target: string;
-  rustBinary: string;
+  target?: string | undefined;
+  rustBinary?: string | undefined;
   classpath: string;
   jvmFlags: string[];
   timeoutMs: number;
@@ -109,6 +110,10 @@ interface WorkerApiEntry {
   worker?: WorkerApiEntry;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 function asEntries(value: unknown): WorkerApiEntry[] {
   if (!Array.isArray(value)) return [];
   return value.filter((item): item is WorkerApiEntry => typeof item === 'object' && item !== null);
@@ -128,8 +133,8 @@ function display(value: unknown): string {
     : JSON.stringify(value);
 }
 
-function partitionUniqueId(loc: Record<string, unknown>): string {
-  return `${display(loc.id)}-${display(loc.epoch)}`;
+function partitionUniqueId(loc: DecodedPartitionLocation): string {
+  return `${loc.id}-${loc.epoch}`;
 }
 
 function requireStream(result: OpenStreamResult, context: string): PbStreamHandler {
@@ -294,7 +299,7 @@ function createLiveClusterHarness(ctx: LiveScenarioContext) {
     await waitForCondition(
       async () => {
         const res = await httpRequest(http, { path: '/api/v1/workers' }, 2000);
-        return res.status === 200 && Array.isArray(res.json?.workers);
+        return res.status === 200 && isRecord(res.json) && Array.isArray(res.json.workers);
       },
       ctx.timeoutMs,
       'JVM Master HTTP /api/v1/workers readiness',
@@ -306,12 +311,16 @@ function createLiveClusterHarness(ctx: LiveScenarioContext) {
       proc,
       async getWorkers() {
         const res = await httpRequest(http, { path: '/api/v1/workers' }, Math.min(ctx.timeoutMs, 5000));
-        assert(res.status === 200 && res.json, `Master GET /api/v1/workers failed: ${res.status} ${res.body}`);
+        if (res.status !== 200 || !isRecord(res.json)) {
+          throw new MismatchError(`Master GET /api/v1/workers failed: ${res.status} ${res.body}`);
+        }
         return res.json;
       },
       async getShuffles() {
         const res = await httpRequest(http, { path: '/api/v1/shuffles' }, Math.min(ctx.timeoutMs, 5000));
-        assert(res.status === 200 && Array.isArray(res.json?.shuffleIds), `Master GET /api/v1/shuffles failed: ${res.status} ${res.body}`);
+        if (res.status !== 200 || !isRecord(res.json) || !Array.isArray(res.json.shuffleIds)) {
+          throw new MismatchError(`Master GET /api/v1/shuffles failed: ${res.status} ${res.body}`);
+        }
         return res.json.shuffleIds.filter((id): id is string => typeof id === 'string');
       },
       async sendWorkerEvent(eventType: string, workers: LiveWorker[]) {
@@ -325,10 +334,9 @@ function createLiveClusterHarness(ctx: LiveScenarioContext) {
           },
           Math.min(ctx.timeoutMs, 5000),
         );
-        assert(
-          res.status === 200 && res.json?.success === true,
-          `Master POST /api/v1/workers/events (${eventType}) failed: ${res.status} ${res.body}`,
-        );
+        if (res.status !== 200 || !isRecord(res.json) || res.json.success !== true) {
+          throw new MismatchError(`Master POST /api/v1/workers/events (${eventType}) failed: ${res.status} ${res.body}`);
+        }
         return res.json;
       },
     };
@@ -397,18 +405,23 @@ function createLiveClusterHarness(ctx: LiveScenarioContext) {
     await writeFile(confPath, writePropsText(props), 'utf8');
 
     const workerArgs = ['--host', '127.0.0.1', '--properties-file', confPath];
-    const proc =
-      kind === 'jvm'
-        ? spawnTrackedProcess(
-            label,
-            'java',
-            [...ctx.jvmFlags, '-cp', ctx.classpath, 'org.apache.celeborn.service.deploy.worker.Worker', ...workerArgs],
-            { cwd: ctx.source, env: { ...process.env, CELEBORN_LOCAL_HOSTNAME: '127.0.0.1' }, stdio: ['ignore', 'pipe', 'pipe'] },
-          )
-        : spawnTrackedProcess(label, ctx.rustBinary, workerArgs, {
-            cwd: ctx.target,
-            stdio: ['ignore', 'pipe', 'pipe'],
-          });
+    let proc: TrackedProcess;
+    if (kind === 'jvm') {
+      proc = spawnTrackedProcess(
+        label,
+        'java',
+        [...ctx.jvmFlags, '-cp', ctx.classpath, 'org.apache.celeborn.service.deploy.worker.Worker', ...workerArgs],
+        { cwd: ctx.source, env: { ...process.env, CELEBORN_LOCAL_HOSTNAME: '127.0.0.1' }, stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+    } else {
+      if (!ctx.rustBinary || !ctx.target) {
+        throw new SetupError(`${label} requires rustBinary and target`);
+      }
+      proc = spawnTrackedProcess(label, ctx.rustBinary, workerArgs, {
+        cwd: ctx.target,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    }
     processes.push(proc);
 
     const worker = { kind, label, ports, storage, recovery, proc };
@@ -416,7 +429,7 @@ function createLiveClusterHarness(ctx: LiveScenarioContext) {
       await waitForCondition(
         async () => {
           const res = await httpRequest(ports.http, { path: '/isRegistered' }, 2000);
-          if (!res.ok && res.status !== 200) return false;
+          if (res.status !== 200) return false;
           return res.body.toLowerCase().includes('true');
         },
         ctx.timeoutMs,
@@ -449,8 +462,8 @@ function createLiveClusterHarness(ctx: LiveScenarioContext) {
 }
 
 function findMasterAllocatedLocations(requestResp: RequestSlotsResult, worker: LiveWorker) {
-  const primaries: Array<Record<string, unknown>> = [];
-  const replicas: Array<Record<string, unknown>> = [];
+  const primaries: DecodedPartitionLocation[] = [];
+  const replicas: DecodedPartitionLocation[] = [];
   for (const resource of Object.values(requestResp.workerResource)) {
     for (const loc of resource.primaryPartitions) {
       if (loc.rpcPort === worker.ports.rpc) primaries.push(loc);
@@ -670,7 +683,7 @@ export const LIVE_SCENARIOS: LiveScenario[] = [
 
         const info0 = await master.getWorkers();
         const entry0 = asEntries(info0.workers).find(item => matchWorker(item, worker));
-        assert(entry0, 'Master /api/v1/workers missing registered worker');
+        if (!entry0) throw new MismatchError('Master /api/v1/workers missing registered worker');
         assert(entry0.host === '127.0.0.1', `Expected worker host 127.0.0.1, got ${display(entry0.host)}`);
         assert(entry0.rpcPort === worker.ports.rpc, `rpcPort mismatch: ${display(entry0.rpcPort)}`);
         assert(entry0.pushPort === worker.ports.push, `pushPort mismatch: ${display(entry0.pushPort)}`);
@@ -877,8 +890,9 @@ export const LIVE_SCENARIOS: LiveScenario[] = [
               Array.isArray(mInfo.decommissioningWorkers) &&
               asEntries(mInfo.decommissioningWorkers).some(item => matchWorker(item, worker)) &&
               wInfo.status === 200 &&
-              wInfo.json?.isDecommissioning === true &&
-              wInfo.json?.isShutdown === true
+              isRecord(wInfo.json) &&
+              wInfo.json.isDecommissioning === true &&
+              wInfo.json.isShutdown === true
             );
           },
           Math.min(ctx.timeoutMs, 15000),
@@ -894,7 +908,7 @@ export const LIVE_SCENARIOS: LiveScenario[] = [
         await waitForCondition(
           async () => {
             const wInfo = await httpRequest(worker.ports.http, { path: '/api/v1/workers' }, 3000);
-            return wInfo.status === 200 && stringOf(wInfo.json?.workerState).toLowerCase() === 'idle';
+            return wInfo.status === 200 && isRecord(wInfo.json) && stringOf(wInfo.json.workerState).toLowerCase() === 'idle';
           },
           Math.min(ctx.timeoutMs, 15000),
           'Worker transitioning to Idle after shuffle expiry',
@@ -909,8 +923,9 @@ export const LIVE_SCENARIOS: LiveScenario[] = [
             const mEntry = asEntries(mInfo.workers).find(item => matchWorker(item, worker));
             return (
               wInfo.status === 200 &&
-              wInfo.json?.isShutdown === false &&
-              wInfo.json?.isDecommissioning === false &&
+              isRecord(wInfo.json) &&
+              wInfo.json.isShutdown === false &&
+              wInfo.json.isDecommissioning === false &&
               mEntry &&
               stringOf(mEntry.workerState).toLowerCase() === 'normal'
             );
@@ -932,7 +947,7 @@ export const LIVE_SCENARIOS: LiveScenario[] = [
           { method: 'POST', path: '/api/v1/workers/exit', body: JSON.stringify({ type: 'IMMEDIATELY' }), contentType: 'application/json' },
           ctx.timeoutMs,
         );
-        assert(exitResp.status === 200 && exitResp.json?.success === true, `POST /api/v1/workers/exit IMMEDIATELY failed: ${exitResp.status} ${exitResp.body}`);
+        assert(exitResp.status === 200 && isRecord(exitResp.json) && exitResp.json.success === true, `POST /api/v1/workers/exit IMMEDIATELY failed: ${exitResp.status} ${exitResp.body}`);
         await Promise.race([worker.proc.exitPromise, delay(Math.min(ctx.timeoutMs, 15000))]);
         assert(worker.proc.exited && worker.proc.exitCode === 0, `IMMEDIATELY exit expected code 0, got code=${worker.proc.exitCode} signal=${worker.proc.signalCode}`);
 
@@ -995,7 +1010,7 @@ export const LIVE_SCENARIOS: LiveScenario[] = [
           { method: 'POST', path: '/api/v1/workers/exit', body: JSON.stringify({ type: 'GRACEFUL' }), contentType: 'application/json' },
           ctx.timeoutMs,
         );
-        assert(exitResp.status === 200 && exitResp.json?.success === true, `POST /api/v1/workers/exit GRACEFUL failed: ${exitResp.status} ${exitResp.body}`);
+        assert(exitResp.status === 200 && isRecord(exitResp.json) && exitResp.json.success === true, `POST /api/v1/workers/exit GRACEFUL failed: ${exitResp.status} ${exitResp.body}`);
 
         await waitForCondition(
           async () => {
@@ -1004,7 +1019,7 @@ export const LIVE_SCENARIOS: LiveScenario[] = [
             const reportedOnMaster =
               asEntries(mInfo.shutdownWorkers).some(item => matchWorker(item, worker)) ||
               asEntries(mInfo.excludedWorkers).some(item => matchWorker(item, worker));
-            return wInfo.status === 200 && wInfo.json?.isShutdown === true && reportedOnMaster;
+            return wInfo.status === 200 && isRecord(wInfo.json) && wInfo.json.isShutdown === true && reportedOnMaster;
           },
           Math.min(ctx.timeoutMs, 15000),
           'Master recording draining worker in shutdownWorkers/excludedWorkers',
