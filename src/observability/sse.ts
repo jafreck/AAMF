@@ -18,6 +18,7 @@ interface StreamClient {
 
 export interface EventStreamHub {
   attach(res: EventStreamTarget): () => void;
+  notifyControl(payload: unknown): void;
   closeAll(): void;
 }
 
@@ -98,6 +99,21 @@ export function createEventStreamHub(
         timer = setInterval(poll, pollMs);
       }
       return client.close;
+    },
+    notifyControl(payload) {
+      const frame = `event: control\ndata: ${JSON.stringify(payload)}\n\n`;
+      for (const client of clients) {
+        if (client.res.destroyed || client.res.writableEnded) {
+          client.close();
+          continue;
+        }
+        try {
+          client.res.write(frame);
+        } catch {
+          client.close();
+        }
+      }
+      poll();
     },
     closeAll() {
       stopTimer();

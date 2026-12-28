@@ -103,7 +103,7 @@ export class ReportGenerator {
       `- **Head Commit:** \`${json.headCommit ?? 'none'}\``,
       `- **Units:** ${unitCounts.done}/${unitCounts.total} done (${unitCounts.inProgress} in progress, ${unitCounts.paused} paused, ${unitCounts.failed} failed, ${unitCounts.pending} pending)`,
       `- **Tasks:** ${taskCounts.done}/${taskCounts.total} done (${taskCounts.inProgress} in progress, ${taskCounts.paused} paused, ${taskCounts.failed} failed, ${taskCounts.pending} pending)`,
-      `- **Agent Calls:** ${facts.totals.calls} (${facts.totals.inputTokens} in / ${facts.totals.outputTokens} out, $${facts.totals.cost.toFixed(4)})`,
+      `- **Agent Calls:** ${facts.totals.calls} (${facts.totals.inputTokens} in / ${facts.totals.outputTokens} out, ${facts.totals.cost !== null ? `$${facts.totals.cost.toFixed(4)}` : '-'})`,
     ];
     if (json.error) {
       const fence = markdownFence(json.error);

@@ -159,6 +159,7 @@ export interface GraphCanvasProps {
   readonly bounds: Bounds | null;
   readonly layoutError?: string | null;
   readonly onNodeClick: (node: Node) => void;
+  readonly onNodeDoubleClick?: (node: Node) => void;
 }
 
 export function GraphCanvas({
@@ -169,6 +170,7 @@ export function GraphCanvas({
   bounds,
   layoutError,
   onNodeClick,
+  onNodeDoubleClick,
 }: GraphCanvasProps) {
   return (
     <div className="flow-pane">
@@ -188,6 +190,7 @@ export function GraphCanvas({
         elementsSelectable={false}
         minZoom={0.1}
         onNodeClick={(_event, node) => onNodeClick(node)}
+        onNodeDoubleClick={onNodeDoubleClick ? (_event, node) => onNodeDoubleClick(node) : undefined}
         proOptions={{ hideAttribution: true }}
       >
         <FitViewOnLayout layoutKey={fitKey} bounds={bounds} />

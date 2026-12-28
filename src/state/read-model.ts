@@ -40,7 +40,7 @@ export interface CostTotals {
   readonly outputTokens: number;
   readonly cacheRead: number;
   readonly cacheWrite: number;
-  readonly cost: number;
+  readonly cost: number | null;
 }
 
 export interface RunFacts {
@@ -98,15 +98,19 @@ function summarizeCost(attempts: readonly AttemptRecord[]): CostTotals {
   let cacheRead = 0;
   let cacheWrite = 0;
   let cost = 0;
+  let priced = false;
   for (const attempt of attempts) {
     if (attempt.role) calls++;
     inputTokens += attempt.inputTokens ?? 0;
     outputTokens += attempt.outputTokens ?? 0;
     cacheRead += attempt.cacheRead ?? 0;
     cacheWrite += attempt.cacheWrite ?? 0;
-    cost += attempt.cost ?? 0;
+    if (attempt.cost !== null) {
+      cost += attempt.cost;
+      priced = true;
+    }
   }
-  return { calls, inputTokens, outputTokens, cacheRead, cacheWrite, cost };
+  return { calls, inputTokens, outputTokens, cacheRead, cacheWrite, cost: priced ? cost : null };
 }
 
 export function readFacts(db: Statements): RunFacts | null {

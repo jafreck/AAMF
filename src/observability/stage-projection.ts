@@ -53,7 +53,7 @@ function makeStep(
     diagnostics: extras.diagnostics ?? null,
     commit: extras.commit ?? null,
     durationMs: extras.durationMs ?? null,
-    cost: extras.cost ?? 0,
+    cost: extras.cost ?? null,
   };
 }
 
@@ -68,7 +68,17 @@ function latestSessionCapabilities(events: readonly EventRecord[]): DashboardCap
 }
 
 const mapAttemptStatus = (status: AttemptRecord['status']): StageStepStatus => (status === 'passed' ? 'done' : status);
-const sumCost = (attempts: readonly AttemptRecord[]): number => attempts.reduce((sum, a) => sum + (a.cost ?? 0), 0);
+function sumCost(attempts: readonly AttemptRecord[]): number | null {
+  let total = 0;
+  let priced = false;
+  for (const attempt of attempts) {
+    if (attempt.cost !== null) {
+      total += attempt.cost;
+      priced = true;
+    }
+  }
+  return priced ? total : null;
+}
 const joinMeta = (head: string, tail: string): string => (tail ? `${head} · ${tail}` : head);
 
 function checkSummaryMeta(checks: readonly CheckResult[], status: StageStepStatus, durationMs: number | null): string {
@@ -99,7 +109,7 @@ function oracleMeta(oracleCheck: CheckResult | null): string {
 }
 
 export function emptySetup(): DashboardSetup {
-  return { status: 'pending', doneCount: 0, totalCount: 0, repairCount: 0, cost: 0, steps: [], attemptIds: [] };
+  return { status: 'pending', doneCount: 0, totalCount: 0, repairCount: 0, cost: null, steps: [], attemptIds: [] };
 }
 
 export function emptyFinalization(capabilities?: DashboardCapabilities): DashboardFinalization {
@@ -113,7 +123,7 @@ export function emptyFinalization(capabilities?: DashboardCapabilities): Dashboa
     latestChecks: [],
     repairCount: 0,
     reviewCount: 0,
-    cost: 0,
+    cost: null,
     checkpointCommit: null,
     steps: [],
     attemptIds: [],
@@ -164,7 +174,7 @@ function projectSetupVerify(
           diagnostics: status !== 'done' && !attempt.checks.some(c => !c.passed) ? attempt.diagnostics : null,
           commit: attempt.resultCommit,
           durationMs: attempt.durationMs,
-          cost: attempt.cost ?? 0,
+          cost: attempt.cost,
         },
       ));
     } else {
@@ -184,7 +194,7 @@ function projectSetupVerify(
           diagnostics: attempt.diagnostics,
           commit: attempt.resultCommit,
           durationMs: attempt.durationMs,
-          cost: attempt.cost ?? 0,
+          cost: attempt.cost,
         },
       ));
       if (status === 'done') lastTrigger = null;
@@ -359,7 +369,7 @@ function projectFinalizationCheck(
         diagnostics: checksStatus !== 'done' && !hasFailedNonOracle ? attempt.diagnostics : null,
         commit: attempt.resultCommit,
         durationMs: dur,
-        cost: attempt.cost ?? 0,
+        cost: attempt.cost,
       },
     ));
   }
@@ -382,7 +392,7 @@ function projectFinalizationCheck(
           : 'Running oracle verification…',
         commit: attempt.resultCommit,
         durationMs: oracleCheck?.durationMs ?? null,
-        cost: oracleOnly ? (attempt.cost ?? 0) : 0,
+        cost: oracleOnly ? attempt.cost : null,
       },
     ));
   }
@@ -412,7 +422,7 @@ function projectFinalizationRepair(acc: FinalizationAcc, attempt: AttemptRecord)
       diagnostics: attempt.diagnostics,
       commit: attempt.resultCommit,
       durationMs: attempt.durationMs,
-      cost: attempt.cost ?? 0,
+      cost: attempt.cost,
     },
   ));
   if (status === 'done') acc.lastTrigger = null;
@@ -441,7 +451,7 @@ function projectFinalizationReview(acc: FinalizationAcc, attempt: AttemptRecord)
       diagnostics: attempt.diagnostics,
       commit: attempt.resultCommit,
       durationMs: attempt.durationMs,
-      cost: attempt.cost ?? 0,
+      cost: attempt.cost,
     },
   ));
 

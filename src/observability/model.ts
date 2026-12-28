@@ -1,4 +1,4 @@
-import type { CheckName, CheckResult, GuidanceRecord, Issue, SkippedSource } from '../contracts.ts';
+import type { CheckName, CheckResult, GuidanceRecord, GuidanceScope, Issue, SkippedSource, Stop } from '../contracts.ts';
 import type { LiveStatus } from '../state/live.ts';
 import type { CostTotals, RunAvailability, RunMarker } from '../state/read-model.ts';
 import type {
@@ -36,7 +36,7 @@ export interface DashboardStageStep {
   readonly diagnostics: string | null;
   readonly commit: string | null;
   readonly durationMs: number | null;
-  readonly cost: number;
+  readonly cost: number | null;
 }
 
 export interface DashboardSetup {
@@ -44,7 +44,7 @@ export interface DashboardSetup {
   readonly doneCount: number;
   readonly totalCount: number;
   readonly repairCount: number;
-  readonly cost: number;
+  readonly cost: number | null;
   readonly steps: readonly DashboardStageStep[];
   readonly attemptIds: readonly number[];
 }
@@ -57,7 +57,7 @@ export interface DashboardFinalization {
   readonly latestChecks: readonly CheckResult[];
   readonly repairCount: number;
   readonly reviewCount: number;
-  readonly cost: number;
+  readonly cost: number | null;
   readonly checkpointCommit: string | null;
   readonly steps: readonly DashboardStageStep[];
   readonly attemptIds: readonly number[];
@@ -79,7 +79,7 @@ export interface DashboardUnit {
   readonly taskTotal: number;
   readonly taskDone: number;
   readonly attemptCount: number;
-  readonly cost: number;
+  readonly cost: number | null;
 }
 
 export interface DashboardTask {
@@ -158,4 +158,119 @@ export function formatDuration(durationMs: number | null, empty = '-'): string {
 
 export function shortCommit(sha: string | null | undefined, length = 8, empty = '-'): string {
   return sha ? sha.slice(0, length) : empty;
+}
+
+export function formatCost(cost: number | null | undefined, empty = '-'): string {
+  return cost !== null && cost !== undefined ? `$${cost.toFixed(4)}` : empty;
+}
+
+export interface ConfigSummary {
+  readonly name: string;
+  readonly sourcePath: string;
+  readonly sourceLanguages: readonly string[];
+  readonly targetPath: string;
+  readonly targetLanguage: string;
+  readonly stateDir: string;
+  readonly runtime: string;
+  readonly concurrency: number;
+  readonly reviewMode: ReviewMode;
+  readonly lintMode: 'hard' | 'advisory' | 'off';
+  readonly hasOracle: boolean;
+  readonly maxRepairAttempts: number;
+  readonly maxReviewRounds: number;
+  readonly onExhausted: 'pause' | 'continue';
+}
+
+export interface PreflightSummary {
+  readonly ok: boolean;
+  readonly node?: string;
+  readonly gitVersion?: string;
+  readonly gitInitRequired?: boolean;
+  readonly files?: number;
+  readonly indexers?: readonly string[];
+  readonly commands?: readonly string[];
+  readonly confinement?: string;
+  readonly agentRuntime?: string;
+  readonly agentVersion?: string;
+  readonly error?: string;
+}
+
+export interface RetryPreview {
+  readonly targetKind: 'unit' | 'task';
+  readonly unitId: string;
+  readonly taskId: string | null;
+  readonly invalidatedUnits: readonly string[];
+  readonly invalidatedTasks: readonly string[];
+  readonly preservedUnits: readonly string[];
+  readonly preservedTasks: readonly string[];
+}
+
+export interface CodeFileContent {
+  readonly path: string;
+  readonly content: string | null;
+  readonly missing: boolean;
+  readonly binary: boolean;
+  readonly truncated: boolean;
+}
+
+export interface TaskTargetEntry {
+  readonly path: string;
+  readonly change: 'added' | 'modified' | 'deleted' | 'planned';
+}
+
+export interface TaskCodePayload {
+  readonly taskId: string;
+  readonly unitId: string;
+  readonly status: TaskRecord['status'];
+  readonly description: string;
+  readonly baseCommit: string | null;
+  readonly commitSha: string | null;
+  readonly sources: readonly string[];
+  readonly targets: readonly TaskTargetEntry[];
+}
+
+export interface TaskCodeFileResponse {
+  readonly file: CodeFileContent;
+  readonly diff: string | null;
+}
+
+export interface ControlStatus {
+  readonly writable: boolean;
+  readonly managedActive: boolean;
+  readonly activeAction: string | null;
+  readonly lastError: string | null;
+}
+
+export interface ControlStateResponse {
+  readonly config: ConfigSummary | null;
+  readonly status: ControlStatus;
+}
+
+export interface ControlPlane {
+  configSummary(): ConfigSummary;
+  status(): ControlStatus;
+  preflight(skipIndex?: boolean): Promise<PreflightSummary>;
+  start(options: { readonly until?: Stop }): Promise<ControlStatus>;
+  resume(options: { readonly until?: Stop }): Promise<ControlStatus>;
+  cancel(): Promise<ControlStatus>;
+  previewRetry(target: string): RetryPreview;
+  retry(
+    target: string,
+    options: { readonly until?: Stop; readonly model?: string; readonly guidance?: readonly string[] },
+  ): Promise<ControlStatus>;
+  replan(
+    unitId: string,
+    options: { readonly reason?: string; readonly guidance?: readonly string[] },
+  ): Promise<ControlStatus>;
+  addGuidance(input: {
+    readonly scope: GuidanceScope;
+    readonly targetId?: string | null;
+    readonly body: string;
+  }): Promise<GuidanceRecord>;
+  setGuidanceActive(id: number, active: boolean): Promise<GuidanceRecord>;
+  exportRef(source: string, options: { readonly ref: string; readonly expected?: string }): Promise<CheckpointRecord>;
+  taskCode(taskId: string): Promise<TaskCodePayload>;
+  taskCodeFile(taskId: string, side: 'source' | 'target', filePath: string): Promise<TaskCodeFileResponse>;
+  subscribe?(listener: () => void): () => void;
+  dispose?(): void;
 }

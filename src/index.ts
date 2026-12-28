@@ -1,16 +1,40 @@
 #!/usr/bin/env node
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Command, CommanderError } from 'commander';
 import { z } from 'zod';
-import { createBackend, database, inspectViews, runAvailability } from './backend.ts';
+import {
+  createBackend,
+  database,
+  inspectViews,
+  runAvailability,
+  type ConfigSummary,
+  type ControlPlane,
+  type ControlStatus,
+  type DryRunPreview,
+  type MigrationBackend,
+  type MigrationSpec,
+  type PreflightReport,
+  type PreflightSummary,
+} from './backend.ts';
 import { ConfigurationError, load } from './config.ts';
 import { id, type Stop } from './contracts.ts';
+import {
+  formatCheckpointHuman,
+  formatDryRunHuman,
+  formatGuidanceHuman,
+  formatLiveStatusLine,
+  formatPreflightHuman,
+  formatSnapshotHuman,
+} from './observability/cli-format.ts';
 import { serve } from './observability/server.ts';
 
 const version = z.object({ version: z.string() })
   .parse(JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))).version;
 const backend = createBackend();
+const cliEntrypoint = fileURLToPath(import.meta.url);
 
 function openBrowser(url: string) {
   const command = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'explorer' : 'xdg-open';
@@ -24,18 +48,270 @@ const stopSchema = z.union([
   z.templateLiteral(['unit:', id]),
 ]);
 
+function summarizeConfig(spec: MigrationSpec): ConfigSummary {
+  return {
+    name: spec.name,
+    sourcePath: spec.source.path,
+    sourceLanguages: spec.source.languages,
+    targetPath: spec.target.path,
+    targetLanguage: spec.target.language,
+    stateDir: spec.stateDir,
+    runtime: spec.agents.runtime,
+    concurrency: spec.agents.concurrency,
+    reviewMode: spec.checks.review,
+    lintMode: spec.checks.lint,
+    hasOracle: Boolean(spec.target.oracle),
+    maxRepairAttempts: spec.budgets.maxRepairAttempts,
+    maxReviewRounds: spec.budgets.maxReviewRounds,
+    onExhausted: spec.budgets.onExhausted,
+  };
+}
+
+function summarizePreflight(report: PreflightReport): PreflightSummary {
+  return {
+    ok: report.ok,
+    node: report.node,
+    gitVersion: report.git.version,
+    gitInitRequired: report.git.initializationRequired,
+    files: report.files,
+    indexers: report.indexers,
+    commands: report.commands,
+    confinement: report.confinement.mechanism,
+    agentRuntime: report.agent.runtime,
+    agentVersion: 'version' in report.agent ? report.agent.version : undefined,
+  };
+}
+
+function parseChildError(stderr: string, exitCode: number | null): string {
+  const lines = stderr.trim().split('\n').reverse();
+  for (const line of lines) {
+    try {
+      const parsed: unknown = JSON.parse(line);
+      if (typeof parsed === 'object' && parsed !== null && 'error' in parsed && typeof parsed.error === 'string') {
+        return parsed.error;
+      }
+    } catch {
+      continue;
+    }
+  }
+  const trimmed = stderr.trim();
+  return trimmed || `Process exited with code ${exitCode ?? 'unknown'}`;
+}
+
+export function createProcessControlPlane(
+  configPath: string,
+  spec: MigrationSpec,
+  runtimeBackend: MigrationBackend,
+): ControlPlane {
+  const listeners = new Set<() => void>();
+  let child: ChildProcess | null = null;
+  let activeAction: string | null = null;
+  let lastError: string | null = null;
+  let cancelRequested = false;
+
+  const emit = () => {
+    for (const listener of listeners) listener();
+  };
+
+  const currentStatus = (): ControlStatus => ({
+    writable: true,
+    managedActive: child !== null,
+    activeAction,
+    lastError,
+  });
+
+  const launchSubcommand = (label: string, args: readonly string[]): ControlStatus => {
+    if (child !== null) {
+      throw new Error(`Migration action already running: ${activeAction ?? 'active'}`);
+    }
+    const obs = runtimeBackend.inspect(database(spec), {
+      hasOracle: Boolean(spec.target.oracle),
+      reviewMode: spec.checks.review,
+    });
+    if (obs.invalidation().liveActive) {
+      throw new Error('Another migration session is currently active');
+    }
+    lastError = null;
+    cancelRequested = false;
+    activeAction = label;
+    const spawned = spawn(process.execPath, [cliEntrypoint, '--json', '-c', configPath, ...args], {
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    child = spawned;
+    let stderr = '';
+    spawned.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8');
+      if (stderr.length > 32_768) stderr = stderr.slice(-32_768);
+    });
+    spawned.once('error', error => {
+      if (child === spawned) {
+        child = null;
+        activeAction = null;
+        lastError = error.message;
+        emit();
+      }
+    });
+    spawned.once('exit', (exitCode, sig) => {
+      if (child === spawned) {
+        child = null;
+        activeAction = null;
+        if (!cancelRequested && exitCode !== 0 && sig !== 'SIGINT') {
+          lastError = parseChildError(stderr, exitCode);
+        }
+        emit();
+      }
+    });
+    emit();
+    return currentStatus();
+  };
+
+  return {
+    configSummary: () => summarizeConfig(spec),
+    status: currentStatus,
+    async preflight(skipIndex?: boolean): Promise<PreflightSummary> {
+      try {
+        return summarizePreflight(await runtimeBackend.preflight(spec, { skipIndex }));
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) };
+      }
+    },
+    async start(options) {
+      const args = ['run', ...(options.until ? ['--until', options.until] : [])];
+      return launchSubcommand('run', args);
+    },
+    async resume(options) {
+      const args = ['resume', ...(options.until ? ['--until', options.until] : [])];
+      return launchSubcommand('resume', args);
+    },
+    async cancel() {
+      if (child) {
+        cancelRequested = true;
+        child.kill('SIGINT');
+      }
+      return currentStatus();
+    },
+    previewRetry(target) {
+      return runtimeBackend.open(spec).previewRetry(target);
+    },
+    async retry(target, options) {
+      const args = [
+        'retry',
+        target,
+        ...(options.until ? ['--until', options.until] : []),
+        ...(options.model ? ['--model', options.model] : []),
+        ...(options.guidance ?? []).flatMap(line => ['--guidance', line]),
+      ];
+      return launchSubcommand(`retry ${target}`, args);
+    },
+    async replan(unitId, options) {
+      const args = [
+        'replan',
+        unitId,
+        ...(options.reason ? ['--reason', options.reason] : []),
+        ...(options.guidance ?? []).flatMap(line => ['--guidance', line]),
+      ];
+      return launchSubcommand(`replan ${unitId}`, args);
+    },
+    addGuidance(input) {
+      return runtimeBackend.open(spec).addGuidance(input);
+    },
+    setGuidanceActive(guidanceId, active) {
+      return runtimeBackend.open(spec).setGuidanceActive(guidanceId, active);
+    },
+    exportRef(source, options) {
+      return runtimeBackend.open(spec).export(source, options);
+    },
+    taskCode(taskId) {
+      return runtimeBackend.open(spec).readTaskCode(taskId);
+    },
+    taskCodeFile(taskId, side, filePath) {
+      return runtimeBackend.open(spec).readTaskCodeFile(taskId, side, filePath);
+    },
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    dispose() {
+      if (child) {
+        cancelRequested = true;
+        child.kill('SIGTERM');
+        child = null;
+        activeAction = null;
+      }
+    },
+  };
+}
+
+async function spawnCompanionUi(
+  configPath: string,
+  port: string,
+  open: boolean,
+): Promise<{ readonly url: string; readonly close: () => void }> {
+  const args = [cliEntrypoint, '-c', configPath, 'ui', '--port', port, ...(open ? ['--open'] : [])];
+  const child = spawn(process.execPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  const url = await new Promise<string>((resolveUrl, rejectUrl) => {
+    let buffer = '';
+    let stderr = '';
+    const onData = (chunk: Buffer) => {
+      buffer += chunk.toString('utf8');
+      const newline = buffer.indexOf('\n');
+      if (newline >= 0) {
+        cleanup();
+        resolveUrl(buffer.slice(0, newline).trim());
+      }
+    };
+    const onStderr = (chunk: Buffer) => {
+      stderr += chunk.toString('utf8');
+    };
+    const onError = (error: Error) => {
+      cleanup();
+      rejectUrl(error);
+    };
+    const onExit = (exitCode: number | null) => {
+      cleanup();
+      rejectUrl(new Error(stderr.trim() || `UI server exited with code ${exitCode ?? 'unknown'}`));
+    };
+    const cleanup = () => {
+      child.stdout.off('data', onData);
+      child.stderr.off('data', onStderr);
+      child.off('error', onError);
+      child.off('exit', onExit);
+    };
+    child.stdout.on('data', onData);
+    child.stderr.on('data', onStderr);
+    child.once('error', onError);
+    child.once('exit', onExit);
+  });
+  return {
+    url,
+    close: () => {
+      if (!child.killed) child.kill('SIGTERM');
+    },
+  };
+}
+
+function isDryRunPreview(value: unknown): value is DryRunPreview {
+  return typeof value === 'object' && value !== null && 'mode' in value && value.mode === 'Dry-run';
+}
+
 export async function main(argv: string[]): Promise<number> {
   let code = 0;
   const cli = new Command('raa')
     .description('Rewrite Almost Anything')
     .version(version)
     .exitOverride()
+    .option('--json', 'output machine-readable JSON')
     .option('-c, --config <path>', 'migration configuration file', 'migration.config.json');
 
-  const config = () => load(cli.opts().config);
+  const configPath = () => resolve(String(cli.opts().config));
+  const config = () => load(String(cli.opts().config));
+  const jsonOutput = () => Boolean(cli.opts().json) || !process.stdout.isTTY;
   const print = (value: unknown) => console.log(JSON.stringify(value, null, 2));
 
-  async function controlled(body: (signal: AbortSignal) => Promise<unknown>) {
+  async function controlled<T>(
+    body: (signal: AbortSignal) => Promise<T>,
+    formatHuman?: (result: T) => string,
+  ) {
     const controller = new AbortController();
     const interrupt = (name: NodeJS.Signals) => {
       code = name === 'SIGINT' ? 130 : 143;
@@ -46,10 +322,52 @@ export async function main(argv: string[]): Promise<number> {
     try {
       const result = await body(controller.signal);
       controller.signal.throwIfAborted();
-      print(result);
+      if (!jsonOutput() && formatHuman) {
+        console.log(formatHuman(result));
+      } else {
+        print(result);
+      }
     } finally {
       process.off('SIGINT', interrupt);
       process.off('SIGTERM', interrupt);
+    }
+  }
+
+  async function withLifecycleMonitor<T>(
+    spec: MigrationSpec,
+    opts: { readonly ui?: boolean; readonly uiPort?: string; readonly open?: boolean; readonly dryRun?: boolean },
+    body: () => Promise<T>,
+  ): Promise<T> {
+    const companion = opts.ui && !opts.dryRun
+      ? await spawnCompanionUi(configPath(), opts.uiPort ?? '0', Boolean(opts.open))
+      : null;
+    if (companion) {
+      console.error(`Dashboard: ${companion.url}`);
+    }
+    let timer: ReturnType<typeof setInterval> | null = null;
+    let lastLine = '';
+    if (!jsonOutput() && !opts.dryRun) {
+      const obs = backend.inspect(database(spec), {
+        hasOracle: Boolean(spec.target.oracle),
+        reviewMode: spec.checks.review,
+      });
+      timer = setInterval(() => {
+        try {
+          const line = formatLiveStatusLine(obs.snapshot(), companion?.url);
+          if (line !== lastLine) {
+            lastLine = line;
+            console.error(line);
+          }
+        } catch {
+          return;
+        }
+      }, 1000);
+    }
+    try {
+      return await body();
+    } finally {
+      if (timer !== null) clearInterval(timer);
+      companion?.close();
     }
   }
 
@@ -62,28 +380,48 @@ export async function main(argv: string[]): Promise<number> {
   cli.command('preflight')
     .description('Check source, Git, confinement, indexers, toolchain, and runtime')
     .option('--skip-index', 'skip SCIP executable check')
-    .action(opts => controlled(signal => backend.preflight(config(), { skipIndex: Boolean(opts.skipIndex), signal })));
+    .action(opts => controlled(
+      signal => backend.preflight(config(), { skipIndex: Boolean(opts.skipIndex), signal }),
+      report => formatPreflightHuman(summarizePreflight(report)),
+    ));
 
   cli.command('run')
     .description('Start a fresh migration')
     .option('--until <boundary>', 'init, plan, skeleton, unit:<id>, or final', 'final')
     .option('--dry-run', 'preview without dispatching agents')
-    .action(opts => controlled(async signal => {
-      const spec = config();
-      const until = parseStop(opts.until);
-      if (!opts.dryRun) {
-        if (runAvailability(database(spec)) === 'ready') throw new Error('Run exists; use resume');
-        await backend.preflight(spec, { signal });
-      }
-      return backend.open(spec).run({ until, dryRun: Boolean(opts.dryRun), signal });
-    }));
+    .option('--ui', 'start the live workbench UI in a companion process')
+    .option('--ui-port <port>', 'localhost HTTP port for --ui', '0')
+    .option('--open', 'open the dashboard browser when --ui is enabled')
+    .action(opts => controlled(
+      async signal => {
+        const spec = config();
+        const until = parseStop(opts.until);
+        if (!opts.dryRun) {
+          if (runAvailability(database(spec)) === 'ready') throw new Error('Run exists; use resume');
+          await backend.preflight(spec, { signal });
+        }
+        return withLifecycleMonitor(spec, opts, () =>
+          backend.open(spec).run({ until, dryRun: Boolean(opts.dryRun), signal }),
+        );
+      },
+      result => isDryRunPreview(result) ? formatDryRunHuman(result) : formatCheckpointHuman(result, 'run'),
+    ));
 
   cli.command('resume')
     .description('Resume a paused or interrupted migration')
     .option('--until <boundary>', 'init, plan, skeleton, unit:<id>, or final', 'final')
     .option('--dry-run', 'preview without dispatching agents')
-    .action(opts => controlled(signal =>
-      backend.open(config()).resume({ until: parseStop(opts.until), dryRun: Boolean(opts.dryRun), signal }),
+    .option('--ui', 'start the live workbench UI in a companion process')
+    .option('--ui-port <port>', 'localhost HTTP port for --ui', '0')
+    .option('--open', 'open the dashboard browser when --ui is enabled')
+    .action(opts => controlled(
+      signal => {
+        const spec = config();
+        return withLifecycleMonitor(spec, opts, () =>
+          backend.open(spec).resume({ until: parseStop(opts.until), dryRun: Boolean(opts.dryRun), signal }),
+        );
+      },
+      result => isDryRunPreview(result) ? formatDryRunHuman(result) : formatCheckpointHuman(result, 'resume'),
     ));
 
   cli.command('undo <target>')
@@ -100,14 +438,23 @@ export async function main(argv: string[]): Promise<number> {
     .option('--model <name>', 'override model for this retry session')
     .option('--guidance <text>', 'persist guidance on the target (repeatable)', (text: string, list: string[]) => [...list, text], [])
     .option('--dry-run', 'preview without executing')
-    .action((target, opts) => controlled(signal =>
-      backend.open(config()).retry(target, {
-        until: parseStop(opts.until),
-        model: opts.model,
-        guidance: opts.guidance,
-        dryRun: Boolean(opts.dryRun),
-        signal,
-      }),
+    .option('--ui', 'start the live workbench UI in a companion process')
+    .option('--ui-port <port>', 'localhost HTTP port for --ui', '0')
+    .option('--open', 'open the dashboard browser when --ui is enabled')
+    .action((target, opts) => controlled(
+      signal => {
+        const spec = config();
+        return withLifecycleMonitor(spec, opts, () =>
+          backend.open(spec).retry(target, {
+            until: parseStop(opts.until),
+            model: opts.model,
+            guidance: opts.guidance,
+            dryRun: Boolean(opts.dryRun),
+            signal,
+          }),
+        );
+      },
+      result => isDryRunPreview(result) ? formatDryRunHuman(result) : formatCheckpointHuman(result, `retry ${target}`),
     ));
 
   cli.command('replan <unitId>')
@@ -131,7 +478,9 @@ export async function main(argv: string[]): Promise<number> {
   guidanceCmd.command('list')
     .option('--active', 'show only active guidance')
     .action(opts => {
-      print(backend.open(config()).listGuidance(Boolean(opts.active)));
+      const records = backend.open(config()).listGuidance(Boolean(opts.active));
+      if (!jsonOutput()) console.log(formatGuidanceHuman(records));
+      else print(records);
     });
   guidanceCmd.command('disable <id>')
     .action(rawId => controlled(() => backend.open(config()).setGuidanceActive(z.coerce.number().int().positive().parse(rawId), false)));
@@ -142,18 +491,25 @@ export async function main(argv: string[]): Promise<number> {
     .description('Export head, a checkpoint name, or unit:<id> to a Git ref')
     .requiredOption('--ref <ref>', 'full destination ref under refs/heads/ or refs/tags/')
     .option('--expect <oid>', 'expected current destination commit OID')
-    .action((source, opts) => controlled(signal =>
-      backend.open(config()).export(source ?? 'head', { ref: opts.ref, expected: opts.expect, signal }),
+    .action((source, opts) => controlled(
+      signal => backend.open(config()).export(source ?? 'head', { ref: opts.ref, expected: opts.expect, signal }),
+      record => formatCheckpointHuman(record, `export to ${opts.ref}`),
     ));
 
   cli.command('inspect [view] [id]')
     .alias('status')
     .option('--view <view>', inspectViews.join(', '))
     .action((view, item, opts) => {
-      const observations = backend.inspect(database(config()));
+      const spec = config();
+      const observations = backend.inspect(database(spec), {
+        hasOracle: Boolean(spec.target.oracle),
+        reviewMode: spec.checks.review,
+      });
       const selected = opts.view ?? view;
       if (selected === undefined) {
-        print(observations.snapshot());
+        const snap = observations.snapshot();
+        if (!jsonOutput()) console.log(formatSnapshotHuman(snap));
+        else print(snap);
         return;
       }
       if (selected === 'attempt') {
@@ -172,19 +528,21 @@ export async function main(argv: string[]): Promise<number> {
     .option('--json', 'output JSON report')
     .action(opts => {
       const observations = backend.inspect(database(config()));
-      if (opts.json) {
+      if (opts.json || cli.opts().json) {
         print(observations.report('json'));
       } else {
         console.log(observations.report('markdown'));
       }
     });
 
-  cli.command('visualize')
-    .description('Launch the live React Flow migration dashboard')
+  cli.command('ui')
+    .alias('visualize')
+    .description('Launch the live RAA workbench UI and control plane')
     .option('--port <port>', 'localhost HTTP port', '0')
     .option('--open', 'open dashboard in the default browser')
     .action(async opts => {
       const spec = config();
+      const control = createProcessControlPlane(configPath(), spec, backend);
       const server = await serve(
         database(spec),
         z.coerce.number().int().min(0).max(65535).parse(opts.port),
@@ -192,6 +550,7 @@ export async function main(argv: string[]): Promise<number> {
           entryPoints: spec.source.entryPoints,
           hasOracle: Boolean(spec.target.oracle),
           reviewMode: spec.checks.review,
+          control,
         },
       );
       const address = server.address();
@@ -216,7 +575,11 @@ export async function main(argv: string[]): Promise<number> {
     if (error instanceof CommanderError) return error.exitCode;
     const message = error instanceof Error ? error.message : String(error);
     const detail = error instanceof ConfigurationError ? { code: error.code, issues: error.issues } : {};
-    console.error(JSON.stringify({ ...detail, error: message }));
+    if (!jsonOutput()) {
+      console.error(`✗ ${message}`);
+    } else {
+      console.error(JSON.stringify({ ...detail, error: message }));
+    }
     if (!code) code = 1;
   }
   return code;

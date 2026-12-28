@@ -1,14 +1,18 @@
-import type { DashboardSnapshot, DashboardStageStep } from '../model.ts';
+import { useState } from 'react';
+import type { GuidanceScope, Stop } from '../../contracts.ts';
+import type { DashboardSnapshot, DashboardStageStep, RetryPreview } from '../model.ts';
 import {
   formatAttemptKind,
   formatAttemptLabel,
   formatAttemptTarget,
   formatCompactCount,
+  formatCost,
   formatDuration,
   formatOracleStatus,
   latestReviewFindings,
   shortCommit,
 } from './format.ts';
+import { AddGuidanceForm, ReplanPanel, RetryPanel } from './InspectorControls.tsx';
 import {
   AttemptList,
   CheckMatrix,
@@ -21,17 +25,46 @@ import {
 } from './inspector-primitives.tsx';
 import type { Selection } from './selection.ts';
 
+export interface InspectorActions {
+  readonly canMutate: boolean;
+  readonly canReadCode: boolean;
+  readonly retryTarget: string | null;
+  readonly retryPreview: RetryPreview | null;
+  readonly retryPreviewLoading: boolean;
+  readonly retryPreviewError: string | null;
+  readonly onOpenRetry: (target: string) => void;
+  readonly onCloseRetry: () => void;
+  readonly onConfirmRetry: (
+    target: string,
+    options: { readonly until?: Stop; readonly model?: string; readonly guidance?: readonly string[] },
+  ) => Promise<void>;
+  readonly onReplanUnit: (
+    unitId: string,
+    options: { readonly reason?: string; readonly guidance?: readonly string[] },
+  ) => Promise<void>;
+  readonly onAddGuidance: (input: {
+    readonly scope: GuidanceScope;
+    readonly targetId?: string | null;
+    readonly body: string;
+  }) => Promise<void>;
+  readonly onOpenTaskCode: (taskId: string, initialFile?: string) => void;
+  readonly onOpenExport: () => void;
+}
+
 export interface InspectorProps {
   readonly snapshot: DashboardSnapshot;
   readonly selection: Selection;
+  readonly actions?: InspectorActions;
   readonly onSelect: (selection: Selection) => void;
 }
 
 function RunOverviewInspector({
   snapshot,
+  actions,
   onSelect,
 }: {
   readonly snapshot: DashboardSnapshot;
+  readonly actions?: InspectorActions;
   readonly onSelect: (selection: Selection) => void;
 }) {
   const skipped = snapshot.run?.skippedSources ?? [];
@@ -79,7 +112,7 @@ function RunOverviewInspector({
         <strong title={`Input ${snapshot.totals.inputTokens.toLocaleString()} · Output ${snapshot.totals.outputTokens.toLocaleString()} · Cache R ${snapshot.totals.cacheRead.toLocaleString()} / W ${snapshot.totals.cacheWrite.toLocaleString()}`}>
           {formatCompactCount(totalTokens)}
         </strong>
-        <span>Cost</span><strong>${snapshot.totals.cost.toFixed(4)}</strong>
+        <span>Cost</span><strong>{formatCost(snapshot.totals.cost)}</strong>
       </div>
       <DiagnosticsBox title="Run Error" text={snapshot.run?.error ?? null} />
       {snapshot.run?.architecture ? (
@@ -90,7 +123,12 @@ function RunOverviewInspector({
       ) : null}
       {snapshot.checkpoints.length ? (
         <>
-          <h4>Checkpoints</h4>
+          <div className="section-head-row">
+            <h4>Checkpoints</h4>
+            {actions?.canMutate ? (
+              <button type="button" className="inspector-action" onClick={actions.onOpenExport}>Export</button>
+            ) : null}
+          </div>
           <ul className="compact-list">
             {snapshot.checkpoints.map(cp => (
               <li key={cp.name}>
@@ -106,13 +144,16 @@ function RunOverviewInspector({
           <ul className="compact-list">
             {skipped.map(item => (
               <li key={item.path}>
-                <code>{item.path}</code> — {item.reason}
+                <code>{item.path}</code> - {item.reason}
               </li>
             ))}
           </ul>
         </>
       ) : null}
       <GuidanceList guidance={activeGuidance} showScope />
+      {actions?.canMutate && snapshot.run ? (
+        <AddGuidanceForm scope="global" targetId={null} onAdd={actions.onAddGuidance} />
+      ) : null}
     </InspectorShell>
   );
 }
@@ -131,7 +172,7 @@ function SetupInspector({
         <span>Status</span><strong>{snapshot.setup.status}</strong>
         <span>Steps</span><strong>{snapshot.setup.doneCount}/{snapshot.setup.totalCount}</strong>
         <span>Repairs</span><span>{snapshot.setup.repairCount}</span>
-        <span>Cost</span><span>${snapshot.setup.cost.toFixed(4)}</span>
+        <span>Cost</span><span>{formatCost(snapshot.setup.cost)}</span>
       </div>
       <StageStepList title="Pipeline Steps" stage="setup" steps={snapshot.setup.steps} onSelect={onSelect} />
       <AttemptList title="Attempts" attempts={setupAttempts} onSelect={onSelect} />
@@ -162,7 +203,7 @@ function FinalizationInspector({
         </strong>
         <span>Repairs / Reviews</span><span>{fin.repairCount} / {fin.reviewCount}</span>
         <span>Final Commit</span><code>{shortCommit(fin.checkpointCommit, 12)}</code>
-        <span>Cost</span><span>${fin.cost.toFixed(4)}</span>
+        <span>Cost</span><span>{formatCost(fin.cost)}</span>
       </div>
       <CheckMatrix title="Latest Workspace Checks" checks={fin.latestChecks} />
       <FindingsList title="Latest Review Findings" findings={reviewFindings} />
@@ -206,7 +247,7 @@ function StageStepInspector({
           </>
         ) : null}
         <span>Duration</span><span>{formatDuration(step.durationMs)}</span>
-        <span>Cost</span><span>${step.cost.toFixed(4)}</span>
+        <span>Cost</span><span>{formatCost(step.cost)}</span>
         <span>Commit</span><code>{shortCommit(step.commit, 12)}</code>
         {attemptId !== null ? (
           <>
@@ -238,12 +279,15 @@ function StageStepInspector({
 function UnitInspector({
   snapshot,
   unitId,
+  actions,
   onSelect,
 }: {
   readonly snapshot: DashboardSnapshot;
   readonly unitId: string;
+  readonly actions?: InspectorActions;
   readonly onSelect: (selection: Selection) => void;
 }) {
+  const [replanning, setReplanning] = useState(false);
   const unit = snapshot.units.find(u => u.id === unitId);
   if (!unit) {
     return (
@@ -264,9 +308,59 @@ function UnitInspector({
   const latestCheckAttempt = lifecycleAttempts.find(a => a.kind === 'check' && a.checks.length);
   const reviewFindings = latestReviewFindings(lifecycleAttemptsAsc);
   const recentTaskAttempts = allUnitAttempts.filter(a => a.taskId !== null).slice(-12).reverse();
+  const unitTarget = `unit:${unit.id}`;
+  const showingRetry = actions?.retryTarget === unitTarget;
 
   return (
     <InspectorShell title={`Unit: ${unit.id}`} actionLabel="Close" onAction={() => onSelect(null)}>
+      {actions?.canMutate ? (
+        <div className="inspector-action-bar">
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => {
+              setReplanning(false);
+              if (showingRetry) actions.onCloseRetry();
+              else actions.onOpenRetry(unitTarget);
+            }}
+          >
+            {showingRetry ? 'Hide Retry Preview' : 'Retry Unit'}
+          </button>
+          {unit.status !== 'done' ? (
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => {
+                actions.onCloseRetry();
+                setReplanning(prev => !prev);
+              }}
+            >
+              {replanning ? 'Cancel Replan' : 'Replan'}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+      {actions && showingRetry ? (
+        <RetryPanel
+          target={unitTarget}
+          label={unit.id}
+          preview={actions.retryPreview}
+          loadingPreview={actions.retryPreviewLoading}
+          previewError={actions.retryPreviewError}
+          onSubmit={opts => actions.onConfirmRetry(unitTarget, opts)}
+          onCancel={actions.onCloseRetry}
+        />
+      ) : null}
+      {actions && replanning ? (
+        <ReplanPanel
+          unitId={unit.id}
+          onSubmit={async opts => {
+            await actions.onReplanUnit(unit.id, opts);
+            setReplanning(false);
+          }}
+          onCancel={() => setReplanning(false)}
+        />
+      ) : null}
       <div className="kv tabular-nums">
         <span>Status</span><strong>{unit.status}</strong>
         {unit.needsReverify ? (
@@ -281,7 +375,7 @@ function UnitInspector({
         <span>Branch Commit</span><code>{shortCommit(unit.branchCommit, 12)}</code>
         <span>Repairs / Reviews</span><span>{unit.repairAttempts} / {unit.reviewRounds}</span>
         <span>Attempts</span><span>{unit.attemptCount}</span>
-        <span>Cost</span><span>${unit.cost.toFixed(4)}</span>
+        <span>Cost</span><span>{formatCost(unit.cost)}</span>
       </div>
       <h4>Contract</h4>
       <p className="prose">{unit.contract}</p>
@@ -305,6 +399,9 @@ function UnitInspector({
         showDuration
       />
       <GuidanceList guidance={unitGuidance} />
+      {actions?.canMutate ? (
+        <AddGuidanceForm scope="unit" targetId={unit.id} onAdd={actions.onAddGuidance} />
+      ) : null}
       <AttemptList
         title="Recent Task Attempts"
         attempts={recentTaskAttempts}
@@ -318,10 +415,12 @@ function UnitInspector({
 function TaskInspector({
   snapshot,
   taskId,
+  actions,
   onSelect,
 }: {
   readonly snapshot: DashboardSnapshot;
   readonly taskId: string;
+  readonly actions?: InspectorActions;
   readonly onSelect: (selection: Selection) => void;
 }) {
   const task = snapshot.tasks.find(t => t.id === taskId);
@@ -335,7 +434,10 @@ function TaskInspector({
     );
   }
   const taskAttempts = snapshot.attempts.filter(a => a.taskId === task.id).reverse();
-  const taskCost = taskAttempts.reduce((sum, a) => sum + (a.cost ?? 0), 0);
+  const pricedTaskAttempts = taskAttempts.filter(a => a.cost !== null);
+  const taskCost = pricedTaskAttempts.length
+    ? pricedTaskAttempts.reduce((sum, a) => sum + (a.cost ?? 0), 0)
+    : null;
   const taskGuidance = snapshot.guidance.filter(
     g => g.active && (
       g.scope === 'global'
@@ -343,26 +445,88 @@ function TaskInspector({
       || (g.scope === 'task' && g.targetId === task.id)
     ),
   );
+  const taskTarget = `task:${task.id}`;
+  const showingRetry = actions?.retryTarget === taskTarget;
+
   return (
     <InspectorShell
       title={`Task: ${task.id}`}
       actionLabel="Unit"
       onAction={() => onSelect({ kind: 'unit', id: task.unitId })}
     >
+      {actions && (actions.canReadCode || actions.canMutate) ? (
+        <div className="inspector-action-bar">
+          {actions.canReadCode ? (
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={() => actions.onOpenTaskCode(task.id)}
+            >
+              Open Code
+            </button>
+          ) : null}
+          {actions.canMutate ? (
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => {
+                if (showingRetry) actions.onCloseRetry();
+                else actions.onOpenRetry(taskTarget);
+              }}
+            >
+              {showingRetry ? 'Hide Retry Preview' : 'Retry Task'}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+      {actions && showingRetry ? (
+        <RetryPanel
+          target={taskTarget}
+          label={task.id}
+          preview={actions.retryPreview}
+          loadingPreview={actions.retryPreviewLoading}
+          previewError={actions.retryPreviewError}
+          onSubmit={opts => actions.onConfirmRetry(taskTarget, opts)}
+          onCancel={actions.onCloseRetry}
+        />
+      ) : null}
       <div className="kv tabular-nums">
         <span>Status</span><strong>{task.status}</strong>
         <span>Unit</span><code>{task.unitId}</code>
         <span>Attempts</span><strong>{task.attempts}</strong>
         <span>Commit</span><code>{shortCommit(task.commitSha, 12)}</code>
-        <span>Cost</span><span>${taskCost.toFixed(4)}</span>
+        <span>Cost</span><span>{formatCost(taskCost)}</span>
       </div>
       <h4>Description</h4>
       <p className="prose">{task.description}</p>
       <h4>Source Files</h4>
-      <ul className="compact-list">{task.sources.map(src => <li key={src}><code>{src}</code></li>)}</ul>
+      <ul className="compact-list">
+        {task.sources.map(src => (
+          <li key={src}>
+            {actions?.canReadCode ? (
+              <button type="button" className="link-btn mono" onClick={() => actions.onOpenTaskCode(task.id, src)}>
+                {src}
+              </button>
+            ) : <code>{src}</code>}
+          </li>
+        ))}
+      </ul>
       <h4>Target Files</h4>
-      <ul className="compact-list">{task.paths.map(path => <li key={path}><code>{path}</code></li>)}</ul>
+      <ul className="compact-list">
+        {task.paths.map(filePath => (
+          <li key={filePath}>
+            {actions?.canReadCode ? (
+              <button type="button" className="link-btn mono" onClick={() => actions.onOpenTaskCode(task.id, filePath)}>
+                {filePath}
+              </button>
+            ) : <code>{filePath}</code>}
+          </li>
+        ))}
+      </ul>
       <GuidanceList guidance={taskGuidance} />
+      {actions?.canMutate ? (
+        <AddGuidanceForm scope="task" targetId={task.id} onAdd={actions.onAddGuidance} />
+      ) : null}
       <AttemptList title="Attempts" attempts={taskAttempts} onSelect={onSelect} />
     </InspectorShell>
   );
@@ -432,7 +596,7 @@ function AttemptInspector({
             <span>{formatCompactCount(attempt.cacheRead ?? 0)} / {formatCompactCount(attempt.cacheWrite ?? 0)}</span>
           </>
         ) : null}
-        <span>Cost</span><span>${(attempt.cost ?? 0).toFixed(4)}</span>
+        <span>Cost</span><span>{formatCost(attempt.cost)}</span>
         <span>Result</span><code>{shortCommit(attempt.resultCommit, 12)}</code>
       </div>
       {attempt.summary ? (
@@ -448,9 +612,9 @@ function AttemptInspector({
   );
 }
 
-export function Inspector({ snapshot, selection, onSelect }: InspectorProps) {
+export function Inspector({ snapshot, selection, actions, onSelect }: InspectorProps) {
   if (!selection) {
-    return <RunOverviewInspector snapshot={snapshot} onSelect={onSelect} />;
+    return <RunOverviewInspector snapshot={snapshot} actions={actions} onSelect={onSelect} />;
   }
   switch (selection.kind) {
     case 'setup':
@@ -472,9 +636,9 @@ export function Inspector({ snapshot, selection, onSelect }: InspectorProps) {
       return <StageStepInspector step={step} stage={selection.stage} onSelect={onSelect} />;
     }
     case 'unit':
-      return <UnitInspector snapshot={snapshot} unitId={selection.id} onSelect={onSelect} />;
+      return <UnitInspector snapshot={snapshot} unitId={selection.id} actions={actions} onSelect={onSelect} />;
     case 'task':
-      return <TaskInspector snapshot={snapshot} taskId={selection.id} onSelect={onSelect} />;
+      return <TaskInspector snapshot={snapshot} taskId={selection.id} actions={actions} onSelect={onSelect} />;
     case 'attempt':
       return <AttemptInspector snapshot={snapshot} attemptId={selection.id} onSelect={onSelect} />;
   }
