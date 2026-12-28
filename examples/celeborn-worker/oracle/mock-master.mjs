@@ -5,19 +5,11 @@ import {
   RPC_ENDPOINT,
   decodeFrame,
   decodeNettyRpcRequest,
-  decodePbApplicationMetaRequest,
-  decodePbHeartbeatFromWorker,
-  decodePbRegisterWorker,
-  decodePbReportWorkerDecommission,
-  decodePbReportWorkerUnavailable,
-  decodePbWorkerLost,
+  decodeProtoMessage,
   decodeRpcRequestFrame,
   encodeJavaBoolean,
   encodeJavaTransportMessage,
-  encodePbApplicationMeta,
-  encodePbHeartbeatFromWorkerResponse,
-  encodePbRegisterWorkerResponse,
-  encodePbWorkerLostResponse,
+  encodeProto,
   encodeRpcFailureFrame,
   encodeRpcResponseFrame,
   encodeTransportMessage,
@@ -131,7 +123,7 @@ export async function startMockMasters(specs) {
     const { messageType, payload, serdeVersion } = rpc.content;
 
     if (messageType === MESSAGE_TYPE.REGISTER_WORKER) {
-      const reg = decodePbRegisterWorker(payload);
+      const reg = decodeProtoMessage('PbRegisterWorker', payload);
       if (!reg.host) recordError(`${masterId}: PbRegisterWorker missing host`);
       if (reg.rpcPort <= 0 || reg.pushPort <= 0 || reg.fetchPort <= 0 || reg.replicatePort <= 0) {
         recordError(
@@ -147,14 +139,14 @@ export async function startMockMasters(specs) {
       if (!state.registered.has(masterId)) state.registered.set(masterId, new Map());
       const key = workerKeyFromReg(reg);
       state.registered.get(masterId).set(key, { ...reg, masterId, at: Date.now() });
-      const reply = encodePbRegisterWorkerResponse(true, '');
+      const reply = encodeProto('PbRegisterWorkerResponse', { success: true, message: '' });
       socket.write(encodeRpcResponseFrame(requestId, wrapReply(serdeVersion, MESSAGE_TYPE.REGISTER_WORKER_RESPONSE, reply)));
       notifyWaiters();
       return;
     }
 
     if (messageType === MESSAGE_TYPE.HEARTBEAT_FROM_WORKER) {
-      const hb = decodePbHeartbeatFromWorker(payload);
+      const hb = decodeProtoMessage('PbHeartbeatFromWorker', payload);
       const key = `${hb.host}:${hb.rpcPort}`;
       if (!state.heartbeats.has(masterId)) state.heartbeats.set(masterId, []);
       state.heartbeats.get(masterId).push({ ...hb, masterId, at: Date.now() });
@@ -165,7 +157,7 @@ export async function startMockMasters(specs) {
         if (!state.deliveredExpired.has(key)) state.deliveredExpired.set(key, new Set());
         for (const shuffleKey of expired) state.deliveredExpired.get(key).add(shuffleKey);
       }
-      const reply = encodePbHeartbeatFromWorkerResponse({
+      const reply = encodeProto('PbHeartbeatFromWorkerResponse', {
         expiredShuffleKeys: expired,
         registered: isRegistered,
         workerEventType: state.workerEventType,
@@ -178,13 +170,13 @@ export async function startMockMasters(specs) {
     }
 
     if (messageType === MESSAGE_TYPE.APPLICATION_META_REQUEST) {
-      const req = decodePbApplicationMetaRequest(payload);
+      const req = decodeProtoMessage('PbApplicationMetaRequest', payload);
       const secret = state.applicationMetas.get(req.appId);
       if (!secret) {
         socket.write(encodeRpcFailureFrame(requestId, `ApplicationMeta not found for ${req.appId}`));
         return;
       }
-      const reply = encodePbApplicationMeta(req.appId, secret);
+      const reply = encodeProto('PbApplicationMeta', { appId: req.appId, secret });
       socket.write(encodeRpcResponseFrame(requestId, wrapReply(serdeVersion, MESSAGE_TYPE.APPLICATION_META, reply)));
       notifyWaiters();
       return;
@@ -195,7 +187,7 @@ export async function startMockMasters(specs) {
       messageType === MESSAGE_TYPE.REPORT_WORKER_DECOMMISSION
     ) {
       if (messageType === MESSAGE_TYPE.REPORT_WORKER_DECOMMISSION) {
-        const report = decodePbReportWorkerDecommission(payload);
+        const report = decodeProtoMessage('PbReportWorkerDecommission', payload);
         if (report.workers.length === 0) {
           recordError(`${masterId}: PbReportWorkerDecommission missing workers`);
         }
@@ -206,7 +198,7 @@ export async function startMockMasters(specs) {
         }
         state.decommissionReports.push({ masterId, workers: report.workers, requestId: report.requestId, at: Date.now() });
       } else {
-        const report = decodePbReportWorkerUnavailable(payload);
+        const report = decodeProtoMessage('PbReportWorkerUnavailable', payload);
         if (report.unavailable.length === 0) {
           recordError(`${masterId}: PbReportWorkerUnavailable missing unavailable workers`);
         }
@@ -225,7 +217,7 @@ export async function startMockMasters(specs) {
     }
 
     if (messageType === MESSAGE_TYPE.WORKER_LOST) {
-      const lost = decodePbWorkerLost(payload);
+      const lost = decodeProtoMessage('PbWorkerLost', payload);
       if (!lost.host || lost.rpcPort <= 0 || lost.pushPort <= 0 || lost.fetchPort <= 0 || lost.replicatePort <= 0) {
         recordError(`${masterId}: PbWorkerLost contains invalid worker ${lost.host}:${lost.rpcPort}`);
       }
@@ -233,7 +225,7 @@ export async function startMockMasters(specs) {
       socket.write(
         encodeRpcResponseFrame(
           requestId,
-          wrapReply(serdeVersion, MESSAGE_TYPE.WORKER_LOST_RESPONSE, encodePbWorkerLostResponse(true)),
+          wrapReply(serdeVersion, MESSAGE_TYPE.WORKER_LOST_RESPONSE, encodeProto('PbWorkerLostResponse', { success: true })),
         ),
       );
       notifyWaiters();

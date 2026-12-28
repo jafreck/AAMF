@@ -11,17 +11,8 @@ import {
   decodeChunkFetchFailureFrame,
   decodeChunkFetchSuccessFrame,
   decodeFrame,
-  decodePbApplicationLostResponse,
-  decodePbAuthenticationInitiationResponse,
-  decodePbCommitFilesResponse,
-  decodePbDestroyWorkerSlotsResponse,
-  decodePbOpenStreamListResponse,
-  decodePbPushMergedDataSplitPartitionInfo,
-  decodePbRegisterApplicationResponse,
   decodePbRequestSlotsResponse,
-  decodePbReserveSlotsResponse,
-  decodePbStreamHandler,
-  decodePbUnregisterShuffleResponse,
+  decodeProtoMessage,
   decodeRpcContent,
   decodeRpcFailureFrame,
   decodeRpcResponseFrame,
@@ -30,25 +21,8 @@ import {
   encodeJavaTransportMessage,
   encodeNettyRpcRequest,
   encodeOneWayFrame,
-  encodePbApplicationLost,
-  encodePbAuthenticationInitiationRequest,
-  encodePbBufferStreamEnd,
-  encodePbChunkFetchRequest,
-  encodePbCommitFiles,
-  encodePbDestroyWorkerSlots,
-  encodePbNotifyRequiredSegment,
-  encodePbOpenStream,
-  encodePbOpenStreamList,
-  encodePbPushDataHandShake,
-  encodePbReadAddCredit,
-  encodePbRegionFinish,
-  encodePbRegionStart,
-  encodePbRegisterApplicationRequest,
-  encodePbRequestSlots,
   encodePbReserveSlots,
-  encodePbSaslRequest,
-  encodePbSegmentStart,
-  encodePbUnregisterShuffle,
+  encodeProto,
   encodePushDataFrame,
   encodePushMergedDataFrame,
   encodeRpcRequestFrame,
@@ -246,8 +220,8 @@ export async function performSaslDigestMd5(client, appId, secret, timeoutMs) {
   while (true) {
     const reqId = nextRequestId();
     const pb = stage === 'initial'
-      ? encodePbSaslRequest({ method: 'DIGEST-MD5', authType: 2, payload: Buffer.alloc(0) })
-      : encodePbSaslRequest({ method: '', authType: 2, payload: Buffer.from(digest.response, 'utf8') });
+      ? encodeProto('PbSaslRequest', { method: 'DIGEST-MD5', authType: 2, payload: Buffer.alloc(0) })
+      : encodeProto('PbSaslRequest', { method: '', authType: 2, payload: Buffer.from(digest.response, 'utf8') });
     client.write(encodeRpcRequestFrame(reqId, encodeTransportMessage(MESSAGE_TYPE.SASL_REQUEST, pb)));
     let frame;
     try {
@@ -331,7 +305,22 @@ export async function sendWorkerEndpointRpc(port, messageType, payload, options 
 }
 
 export async function requestSlots(port, params, options = {}) {
-  const reply = await sendWorkerEndpointRpc(port, MESSAGE_TYPE.REQUEST_SLOTS, encodePbRequestSlots(params), {
+  const payload = encodeProto('PbRequestSlots', {
+    applicationId: params.applicationId,
+    shuffleId: params.shuffleId,
+    partitionIdList: params.partitionIdList ?? [0],
+    hostname: params.hostname ?? '127.0.0.1',
+    shouldReplicate: Boolean(params.shouldReplicate),
+    requestId: params.requestId ?? `req-${Date.now()}`,
+    storageType: params.storageType ?? 1,
+    userIdentifier: { tenantId: 'default', name: 'oracle' },
+    shouldRackAware: Boolean(params.shouldRackAware),
+    maxWorkers: params.maxWorkers ?? 0,
+    availableStorageTypes: params.availableStorageTypes ?? 2,
+    packed: Boolean(params.packed),
+    tagsExpr: params.tagsExpr ?? '',
+  });
+  const reply = await sendWorkerEndpointRpc(port, MESSAGE_TYPE.REQUEST_SLOTS, payload, {
     ...options,
     endpoint: RPC_ENDPOINT.MASTER,
   });
@@ -341,26 +330,30 @@ export async function requestSlots(port, params, options = {}) {
   return decodePbRequestSlotsResponse(reply.payload);
 }
 
-export async function unregisterShuffle(port, params, options = {}) {
-  const reply = await sendWorkerEndpointRpc(port, MESSAGE_TYPE.UNREGISTER_SHUFFLE, encodePbUnregisterShuffle(params), {
-    ...options,
-    endpoint: RPC_ENDPOINT.MASTER,
-  });
+export async function unregisterShuffle(port, { appId, shuffleId, requestId = `unreg-${Date.now()}` }, options = {}) {
+  const reply = await sendWorkerEndpointRpc(
+    port,
+    MESSAGE_TYPE.UNREGISTER_SHUFFLE,
+    encodeProto('PbUnregisterShuffle', { appId, shuffleId, requestId }),
+    { ...options, endpoint: RPC_ENDPOINT.MASTER },
+  );
   if (reply.messageType !== MESSAGE_TYPE.UNREGISTER_SHUFFLE_RESPONSE) {
     throw new MismatchError(`Expected UNREGISTER_SHUFFLE_RESPONSE, got ${reply.messageTypeName}`);
   }
-  return decodePbUnregisterShuffleResponse(reply.payload);
+  return decodeProtoMessage('PbUnregisterShuffleResponse', reply.payload);
 }
 
-export async function applicationLost(port, params, options = {}) {
-  const reply = await sendWorkerEndpointRpc(port, MESSAGE_TYPE.APPLICATION_LOST, encodePbApplicationLost(params), {
-    ...options,
-    endpoint: RPC_ENDPOINT.MASTER,
-  });
+export async function applicationLost(port, { appId, requestId = `lost-${Date.now()}` }, options = {}) {
+  const reply = await sendWorkerEndpointRpc(
+    port,
+    MESSAGE_TYPE.APPLICATION_LOST,
+    encodeProto('PbApplicationLost', { appId, requestId }),
+    { ...options, endpoint: RPC_ENDPOINT.MASTER },
+  );
   if (reply.messageType !== MESSAGE_TYPE.APPLICATION_LOST_RESPONSE) {
     throw new MismatchError(`Expected APPLICATION_LOST_RESPONSE, got ${reply.messageTypeName}`);
   }
-  return decodePbApplicationLostResponse(reply.payload);
+  return decodeProtoMessage('PbApplicationLostResponse', reply.payload);
 }
 
 export async function registerApplication(port, { appId, secret }, timeoutMs = 15000) {
@@ -369,7 +362,14 @@ export async function registerApplication(port, { appId, secret }, timeoutMs = 1
     const initRes = await sendDirectTransportRpc(
       client,
       MESSAGE_TYPE.AUTHENTICATION_INITIATION_REQUEST,
-      encodePbAuthenticationInitiationRequest(),
+      encodeProto('PbAuthenticationInitiationRequest', {
+        version: '1.0',
+        authEnabled: true,
+        saslMechanisms: [
+          { mechanism: 'ANONYMOUS', authTypes: [1] },
+          { mechanism: 'DIGEST-MD5', authTypes: [2] },
+        ],
+      }),
       timeoutMs,
     );
     if (!initRes.ok) throw new MismatchError(`AuthenticationInitiation failed: ${initRes.error}`);
@@ -377,7 +377,7 @@ export async function registerApplication(port, { appId, secret }, timeoutMs = 1
     if (initMsg.kind !== 'transport' || initMsg.messageType !== MESSAGE_TYPE.AUTHENTICATION_INITIATION_RESPONSE) {
       throw new MismatchError(`Expected AUTHENTICATION_INITIATION_RESPONSE, got ${initMsg.kind}`);
     }
-    const initResp = decodePbAuthenticationInitiationResponse(initMsg.payload);
+    const initResp = decodeProtoMessage('PbAuthenticationInitiationResponse', initMsg.payload);
     if (!initResp.authEnabled) {
       throw new MismatchError('Master reported authEnabled=false during application registration');
     }
@@ -385,7 +385,7 @@ export async function registerApplication(port, { appId, secret }, timeoutMs = 1
     const anonRes = await sendDirectTransportRpc(
       client,
       MESSAGE_TYPE.SASL_REQUEST,
-      encodePbSaslRequest({ method: 'ANONYMOUS', authType: 1, payload: Buffer.from('celeborn', 'utf8') }),
+      encodeProto('PbSaslRequest', { method: 'ANONYMOUS', authType: 1, payload: Buffer.from('celeborn', 'utf8') }),
       timeoutMs,
     );
     if (!anonRes.ok) throw new MismatchError(`ANONYMOUS client SASL failed: ${anonRes.error}`);
@@ -393,7 +393,7 @@ export async function registerApplication(port, { appId, secret }, timeoutMs = 1
     const regRes = await sendDirectTransportRpc(
       client,
       MESSAGE_TYPE.REGISTER_APPLICATION_REQUEST,
-      encodePbRegisterApplicationRequest({ id: appId, secret }),
+      encodeProto('PbRegisterApplicationRequest', { id: appId, secret }),
       timeoutMs,
     );
     if (!regRes.ok) throw new MismatchError(`RegisterApplication failed: ${regRes.error}`);
@@ -401,7 +401,7 @@ export async function registerApplication(port, { appId, secret }, timeoutMs = 1
     if (regMsg.kind !== 'transport' || regMsg.messageType !== MESSAGE_TYPE.REGISTER_APPLICATION_RESPONSE) {
       throw new MismatchError(`Expected REGISTER_APPLICATION_RESPONSE, got ${regMsg.kind}`);
     }
-    const regResp = decodePbRegisterApplicationResponse(regMsg.payload);
+    const regResp = decodeProtoMessage('PbRegisterApplicationResponse', regMsg.payload);
     if (!regResp.status) {
       throw new MismatchError(`RegisterApplication returned status=false for ${appId}`);
     }
@@ -481,23 +481,33 @@ export async function reserveSlots(port, params, options = {}) {
   if (reply.messageType !== MESSAGE_TYPE.RESERVE_SLOTS_RESPONSE) {
     throw new MismatchError(`Expected RESERVE_SLOTS_RESPONSE, got ${reply.messageTypeName}`);
   }
-  return decodePbReserveSlotsResponse(reply.payload);
+  return decodeProtoMessage('PbReserveSlotsResponse', reply.payload);
 }
 
-export async function commitFiles(port, params, options = {}) {
-  const reply = await sendWorkerEndpointRpc(port, MESSAGE_TYPE.COMMIT_FILES, encodePbCommitFiles(params), options);
+export async function commitFiles(port, { epoch = 1, ...rest }, options = {}) {
+  const reply = await sendWorkerEndpointRpc(
+    port,
+    MESSAGE_TYPE.COMMIT_FILES,
+    encodeProto('PbCommitFiles', { epoch, ...rest }),
+    options,
+  );
   if (reply.messageType !== MESSAGE_TYPE.COMMIT_FILES_RESPONSE) {
     throw new MismatchError(`Expected COMMIT_FILES_RESPONSE, got ${reply.messageTypeName}`);
   }
-  return decodePbCommitFilesResponse(reply.payload);
+  return decodeProtoMessage('PbCommitFilesResponse', reply.payload);
 }
 
-export async function destroyWorkerSlots(port, params, options = {}) {
-  const reply = await sendWorkerEndpointRpc(port, MESSAGE_TYPE.DESTROY, encodePbDestroyWorkerSlots(params), options);
+export async function destroyWorkerSlots(port, { shuffleKey, primaryLocations = [], replicaLocations = [] }, options = {}) {
+  const reply = await sendWorkerEndpointRpc(
+    port,
+    MESSAGE_TYPE.DESTROY,
+    encodeProto('PbDestroyWorkerSlots', { shuffleKey, primaryLocations, replicaLocation: replicaLocations }),
+    options,
+  );
   if (reply.messageType !== MESSAGE_TYPE.DESTROY_RESPONSE) {
     throw new MismatchError(`Expected DESTROY_RESPONSE, got ${reply.messageTypeName}`);
   }
-  return decodePbDestroyWorkerSlotsResponse(reply.payload);
+  return decodeProtoMessage('PbDestroyWorkerSlotsResponse', reply.payload);
 }
 
 export async function pushData(client, { mode = 0, shuffleKey, partitionUniqueId, body }, timeoutMs = 15000) {
@@ -519,7 +529,7 @@ export async function pushData(client, { mode = 0, shuffleKey, partitionUniqueId
   if (resp.body.length > 1) {
     const extra = decodeRpcContent(resp.body.subarray(1));
     if (extra.kind === 'transport' && extra.messageType === MESSAGE_TYPE.PUSH_MERGED_DATA_SPLIT_PARTITION_INFO) {
-      const info = decodePbPushMergedDataSplitPartitionInfo(extra.payload);
+      const info = decodeProtoMessage('PbPushMergedDataSplitPartitionInfo', extra.payload);
       splitPartitionIndexes = info.splitPartitionIndexes;
       statusCodes = info.statusCodes;
     }
@@ -556,7 +566,7 @@ export async function pushMergedData(
   if (resp.body.length > 1) {
     const extra = decodeRpcContent(resp.body.subarray(1));
     if (extra.kind === 'transport' && extra.messageType === MESSAGE_TYPE.PUSH_MERGED_DATA_SPLIT_PARTITION_INFO) {
-      const info = decodePbPushMergedDataSplitPartitionInfo(extra.payload);
+      const info = decodeProtoMessage('PbPushMergedDataSplitPartitionInfo', extra.payload);
       splitPartitionIndexes = info.splitPartitionIndexes;
       statusCodes = info.statusCodes;
     }
@@ -585,21 +595,33 @@ export async function sendDirectTransportRpc(client, messageType, payload, timeo
   return { ok: true, body: resp.body, frame };
 }
 
-export async function openStream(client, params, timeoutMs = 15000) {
-  const result = await sendDirectTransportRpc(client, MESSAGE_TYPE.OPEN_STREAM, encodePbOpenStream(params), timeoutMs);
+export async function openStream(client, { endIndex = 0x7fffffff, ...rest }, timeoutMs = 15000) {
+  const result = await sendDirectTransportRpc(
+    client,
+    MESSAGE_TYPE.OPEN_STREAM,
+    encodeProto('PbOpenStream', { endIndex, ...rest }),
+    timeoutMs,
+  );
   if (!result.ok) return { ok: false, error: result.error };
   const inner = decodeRpcContent(result.body);
   if (inner.kind !== 'transport' || inner.messageType !== MESSAGE_TYPE.STREAM_HANDLER) {
     throw new MismatchError(`OpenStream expected STREAM_HANDLER, got ${summarizeFrame(result.frame)}`);
   }
-  return { ok: true, handler: decodePbStreamHandler(inner.payload) };
+  return { ok: true, handler: decodeProtoMessage('PbStreamHandler', inner.payload) };
 }
 
-export async function batchOpenStream(client, params, timeoutMs = 15000) {
+export async function batchOpenStream(client, { shuffleKey, items }, timeoutMs = 15000) {
   const result = await sendDirectTransportRpc(
     client,
     MESSAGE_TYPE.BATCH_OPEN_STREAM,
-    encodePbOpenStreamList(params),
+    encodeProto('PbOpenStreamList', {
+      shuffleKey,
+      fileName: items.map(entry => entry.fileName),
+      startIndex: items.map(entry => entry.startIndex ?? 0),
+      endIndex: items.map(entry => entry.endIndex ?? 0x7fffffff),
+      initialCredit: items.map(entry => entry.initialCredit ?? 0),
+      readLocalShuffle: items.map(entry => Boolean(entry.readLocalShuffle)),
+    }),
     timeoutMs,
   );
   if (!result.ok) throw new MismatchError(`BatchOpenStream failed: ${result.error}`);
@@ -607,7 +629,10 @@ export async function batchOpenStream(client, params, timeoutMs = 15000) {
   if (inner.kind !== 'transport' || inner.messageType !== MESSAGE_TYPE.BATCH_OPEN_STREAM_RESPONSE) {
     throw new MismatchError(`BatchOpenStream expected BATCH_OPEN_STREAM_RESPONSE, got ${summarizeFrame(result.frame)}`);
   }
-  return decodePbOpenStreamListResponse(inner.payload);
+  return decodeProtoMessage('PbOpenStreamListResponse', inner.payload).streamHandlerOpt.map(opt => ({
+    ...opt,
+    streamHandler: opt.streamHandler ?? null,
+  }));
 }
 
 export async function fetchChunk(
@@ -620,7 +645,10 @@ export async function fetchChunk(
     client.write(
       encodeRpcRequestFrame(
         requestId,
-        encodeTransportMessage(MESSAGE_TYPE.CHUNK_FETCH_REQUEST, encodePbChunkFetchRequest({ streamId, chunkIndex, offset, len })),
+        encodeTransportMessage(
+          MESSAGE_TYPE.CHUNK_FETCH_REQUEST,
+          encodeProto('PbChunkFetchRequest', { streamChunkSlice: { streamId, chunkIndex, offset, len } }),
+        ),
       ),
     );
   } else {
@@ -645,7 +673,7 @@ export async function sendBufferStreamEnd(client, { streamType, streamId }) {
   client.write(
     encodeRpcRequestFrame(
       requestId,
-      encodeTransportMessage(MESSAGE_TYPE.BUFFER_STREAM_END, encodePbBufferStreamEnd({ streamType, streamId })),
+      encodeTransportMessage(MESSAGE_TYPE.BUFFER_STREAM_END, encodeProto('PbBufferStreamEnd', { streamType, streamId })),
     ),
   );
 }
@@ -655,7 +683,7 @@ export async function sendReadAddCredit(client, { streamId, credit }) {
   client.write(
     encodeRpcRequestFrame(
       requestId,
-      encodeTransportMessage(MESSAGE_TYPE.READ_ADD_CREDIT, encodePbReadAddCredit({ streamId, credit })),
+      encodeTransportMessage(MESSAGE_TYPE.READ_ADD_CREDIT, encodeProto('PbReadAddCredit', { streamId, credit })),
     ),
   );
 }
@@ -664,7 +692,7 @@ export async function mapPartitionHandshake(client, params, timeoutMs = 15000) {
   const res = await sendDirectTransportRpc(
     client,
     MESSAGE_TYPE.PUSH_DATA_HAND_SHAKE,
-    encodePbPushDataHandShake(params),
+    encodeProto('PbPushDataHandShake', { bufferSize: 65536, ...params }),
     timeoutMs,
   );
   if (!res.ok) throw new MismatchError(`PushDataHandShake failed: ${res.error}`);
@@ -674,7 +702,7 @@ export async function mapPartitionRegionStart(client, params, timeoutMs = 15000)
   const res = await sendDirectTransportRpc(
     client,
     MESSAGE_TYPE.REGION_START,
-    encodePbRegionStart(params),
+    encodeProto('PbRegionStart', params),
     timeoutMs,
   );
   if (!res.ok) throw new MismatchError(`RegionStart failed: ${res.error}`);
@@ -684,7 +712,7 @@ export async function mapPartitionRegionFinish(client, params, timeoutMs = 15000
   const res = await sendDirectTransportRpc(
     client,
     MESSAGE_TYPE.REGION_FINISH,
-    encodePbRegionFinish(params),
+    encodeProto('PbRegionFinish', params),
     timeoutMs,
   );
   if (!res.ok) throw new MismatchError(`RegionFinish failed: ${res.error}`);
@@ -694,7 +722,7 @@ export async function mapPartitionSegmentStart(client, params, timeoutMs = 15000
   const res = await sendDirectTransportRpc(
     client,
     MESSAGE_TYPE.SEGMENT_START,
-    encodePbSegmentStart(params),
+    encodeProto('PbSegmentStart', params),
     timeoutMs,
   );
   if (!res.ok) throw new MismatchError(`SegmentStart failed: ${res.error}`);
@@ -705,7 +733,7 @@ export async function sendNotifyRequiredSegment(client, params) {
   client.write(
     encodeRpcRequestFrame(
       requestId,
-      encodeTransportMessage(MESSAGE_TYPE.NOTIFY_REQUIRED_SEGMENT, encodePbNotifyRequiredSegment(params)),
+      encodeTransportMessage(MESSAGE_TYPE.NOTIFY_REQUIRED_SEGMENT, encodeProto('PbNotifyRequiredSegment', params)),
     ),
   );
 }

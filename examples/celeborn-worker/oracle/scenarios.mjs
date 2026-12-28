@@ -47,7 +47,7 @@ import {
   decodeCelebornLz4Block,
   decodeCelebornZstdBlock,
   decodeFrame,
-  decodePbBufferStreamEnd,
+  decodeProtoMessage,
   decodeReadDataFrame,
   decodeRoaringBitmap,
   decodeRpcContent,
@@ -57,7 +57,7 @@ import {
   deterministicPayload,
   encodeCelebornLz4Block,
   encodeCelebornZstdBlock,
-  encodePbApplicationMeta,
+  encodeProto,
   formatByteDiff,
   parseBatches,
   parsePrometheusMetrics,
@@ -1370,7 +1370,7 @@ export const SCENARIOS = [
               const rpc = decodeRpcRequestFrame(frame);
               const inner = decodeRpcContent(rpc.body);
               if (inner.kind === 'transport' && inner.messageType === MESSAGE_TYPE.BUFFER_STREAM_END) {
-                const endMsg = decodePbBufferStreamEnd(inner.payload);
+                const endMsg = decodeProtoMessage('PbBufferStreamEnd', inner.payload);
                 assert(endMsg.streamId === streamId, 'BUFFER_STREAM_END streamId mismatch');
                 ended = true;
               } else {
@@ -2894,7 +2894,7 @@ export const SCENARIOS = [
         await sendWorkerOneWayRpc(
           worker.ports.internal,
           MESSAGE_TYPE.APPLICATION_META,
-          encodePbApplicationMeta(appPush, secretPush),
+          encodeProto('PbApplicationMeta', { appId: appPush, secret: secretPush }),
           { endpoint: RPC_ENDPOINT.WORKER_INTERNAL, timeoutMs: ctx.timeoutMs },
         );
 
