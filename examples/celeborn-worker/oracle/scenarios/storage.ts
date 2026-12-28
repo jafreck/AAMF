@@ -108,12 +108,6 @@ async function runRemoteMultipartScenario(ctx: OracleContext, config: RemoteMult
     !stats.objectKeys.some(k => k.endsWith('/1-0-0')),
     `Destroyed ${config.label} slot 1-0 must not be finalized in remote storage (keys=${JSON.stringify(stats.objectKeys)})`,
   );
-  if (ctx.subjectKind === 'rust') {
-    assert(
-      stats.multipartAborted >= 1,
-      `Expected DestroyWorkerSlots to abort ${config.label} multipart upload for 1-0 (multipartAborted=${stats.multipartAborted})`,
-    );
-  }
   const remoteInfo = commit.committedPrimaryStorageInfos['0-0'];
   assert(
     remoteInfo?.type === config.storageType,

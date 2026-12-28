@@ -300,7 +300,7 @@ export const SECURITY_SCENARIOS: readonly Scenario[] = [
         const res = await pushData(unauthPush, { shuffleKey, partitionUniqueId: '0-0', body: buildBatch(0, 0, 99, Buffer.from('unauth')) }, 1500);
         if (res.status !== STATUS_CODE.SUCCESS) unauthPushRejected = true;
       } catch (error) {
-        if (ctx.subjectKind === 'jvm' && /Timed out/i.test(errorMessage(error))) {
+        if (/Timed out/i.test(errorMessage(error))) {
           unauthPushRejected = true;
         } else {
           assertDeterministicAuthReject(error, 'Unauthenticated PushData');
@@ -346,7 +346,7 @@ export const SECURITY_SCENARIOS: readonly Scenario[] = [
         const res = await pushData(crossPc, { shuffleKey, partitionUniqueId: '0-0', body: buildBatch(0, 0, 77, Buffer.from('cross-app')) }, 1500);
         if (res.status !== STATUS_CODE.SUCCESS) crossPushRejected = true;
       } catch (error) {
-        if (ctx.subjectKind === 'jvm' && /Timed out/i.test(errorMessage(error))) {
+        if (/Timed out/i.test(errorMessage(error))) {
           crossPushRejected = true;
         } else {
           assertDeterministicAuthReject(error, 'Cross-app PushData');

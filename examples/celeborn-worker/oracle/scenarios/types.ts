@@ -7,7 +7,6 @@ export interface Scenario {
   readonly suite: ScenarioSuite;
   readonly tags: readonly string[];
   readonly gate?: boolean;
-  readonly rustOnly?: boolean;
   readonly mixedOnly?: boolean;
   run(ctx: OracleContext): Promise<string>;
 }
