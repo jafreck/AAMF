@@ -2,7 +2,7 @@ import { type SpawnSyncReturns, spawnSync } from 'node:child_process';
 import { X509Certificate } from 'node:crypto';
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { SetupError } from './client.ts';
+import { SetupError } from '../client/session.ts';
 
 export interface TlsFixtures {
   workerDir: string;
@@ -67,17 +67,7 @@ function buildTrustStore(caPemPath: string, trustStorePath: string, workDir: str
 
   runTool(
     'openssl',
-    [
-      'pkcs12',
-      '-export',
-      '-nokeys',
-      '-in',
-      caPemPath,
-      '-out',
-      trustStorePath,
-      '-passout',
-      'pass:password',
-    ],
+    ['pkcs12', '-export', '-nokeys', '-in', caPemPath, '-out', trustStorePath, '-passout', 'pass:password'],
     workDir,
   );
 }
@@ -132,11 +122,7 @@ export async function generateTlsFixtures(baseDir: string): Promise<TlsFixtures>
   );
   await writeFile(
     clientExt,
-    [
-      'basicConstraints=CA:FALSE',
-      'keyUsage=digitalSignature',
-      'extendedKeyUsage=clientAuth',
-    ].join('\n') + '\n',
+    ['basicConstraints=CA:FALSE', 'keyUsage=digitalSignature', 'extendedKeyUsage=clientAuth'].join('\n') + '\n',
     'utf8',
   );
 

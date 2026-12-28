@@ -1,30 +1,7 @@
 import { createServer, type Server } from 'node:net';
 import { spawn, type StdioOptions } from 'node:child_process';
 import { argv, cwd, env, exit } from 'node:process';
-
-const defaultNames = [
-  'master-rpc',
-  'master-internal-rpc',
-  'master1-rpc',
-  'master2-rpc',
-  'remote-storage',
-  'worker-rpc',
-  'worker-push',
-  'worker-fetch',
-  'worker-replicate',
-  'worker-http',
-  'worker-internal',
-  'worker1-rpc',
-  'worker1-push',
-  'worker1-fetch',
-  'worker1-replicate',
-  'worker1-http',
-  'worker2-rpc',
-  'worker2-push',
-  'worker2-fetch',
-  'worker2-replicate',
-  'worker2-http',
-];
+import { ALL_LISTENER_NAMES } from '../harness/listeners.ts';
 
 function serverFd(server: Server): number {
   const handle: unknown = Reflect.get(server, '_handle');
@@ -34,7 +11,7 @@ function serverFd(server: Server): number {
   throw new Error('Expected numeric fd on listening server handle');
 }
 
-const names = env.CELEBORN_ORACLE_LISTENERS ? env.CELEBORN_ORACLE_LISTENERS.split(':') : defaultNames;
+const names = env.CELEBORN_ORACLE_LISTENERS ? env.CELEBORN_ORACLE_LISTENERS.split(':') : ALL_LISTENER_NAMES;
 const servers: Server[] = [];
 const ports: Record<string, number> = {};
 for (const name of names) {

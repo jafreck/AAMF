@@ -1,13 +1,14 @@
 import { randomBytes } from 'node:crypto';
-import { createServer } from 'node:net';
 import { spawnSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { SetupError } from './client.ts';
+import { SetupError } from '../client/session.ts';
+import { delay } from './assert.ts';
+import { allocateFreePort } from './listeners.ts';
 
 export const DEFAULT_HDFS_IMAGE = 'apache/hadoop:3.3.6';
 export const ARM64_HDFS_IMAGE = 'raa-celeborn-hdfs:3.3.6-arm64';
-const ORACLE_DIR = dirname(fileURLToPath(import.meta.url));
+const ORACLE_DIR = join(dirname(fileURLToPath(import.meta.url)), '..');
 
 export interface ContainerRuntimeSpec {
   readonly id: string;
@@ -172,19 +173,18 @@ export function detectContainerRuntime(
       encoding: 'utf8',
       timeout: 15000,
     });
-    if (!res.error && res.status === 0) {
-      return candidate;
-    }
+    if (!res.error && res.status === 0) return candidate;
     const detail = res.error ? res.error.message : (res.stderr || res.stdout || `exit ${res.status}`).trim();
     diagnostics.push(`${candidate.id}: ${detail}`);
   }
-  const hint = [
-    'No working OCI container runtime found for HDFS qualification.',
-    'Start a runtime without Docker Desktop (e.g. `colima start --runtime containerd` or `podman machine start`),',
-    'or pass `--hdfs-uri hdfs://127.0.0.1:<port>` to target an existing HDFS NameNode.',
-    `Checked: ${diagnostics.join(' | ')}`,
-  ].join('\n');
-  throw new SetupError(hint);
+  throw new SetupError(
+    [
+      'No working OCI container runtime found for HDFS qualification.',
+      'Start a runtime without Docker Desktop (e.g. `colima start --runtime containerd` or `podman machine start`),',
+      'or pass `--hdfs-uri hdfs://127.0.0.1:<port>` to target an existing HDFS NameNode.',
+      `Checked: ${diagnostics.join(' | ')}`,
+    ].join('\n'),
+  );
 }
 
 export function buildHdfsBootstrapScript({ nnPort, nnHttpPort, dnPort, dnIpcPort, dnHttpPort }: HdfsPorts): string {
@@ -244,36 +244,31 @@ export function buildHdfsContainerSpec({
   dnIpcPort,
   dnHttpPort,
 }: HdfsContainerSpecOptions): HdfsContainerSpec {
-  const ports = [nnPort, nnHttpPort, dnPort, dnIpcPort, dnHttpPort];
-  const publishArgs: string[] = [];
-  for (const port of ports) {
-    publishArgs.push('-p', `127.0.0.1:${port}:${port}`);
-  }
+  const publishArgs = [nnPort, nnHttpPort, dnPort, dnIpcPort, dnHttpPort].flatMap(p => ['-p', `127.0.0.1:${p}:${p}`]);
   const script = buildHdfsBootstrapScript({ nnPort, nnHttpPort, dnPort, dnIpcPort, dnHttpPort });
-  const runArgs = [
-    ...runtime.prefixArgs,
-    'run',
-    '-d',
-    '--name',
-    containerName,
-    '--entrypoint',
-    '/bin/sh',
-    ...publishArgs,
-    '-e',
-    'HADOOP_CONF_DIR=/tmp/hdfs-conf',
-    '-e',
-    'HADOOP_USER_NAME=celeborn',
-    '-e',
-    'HADOOP_HEAPSIZE_MAX=256m',
-    '-e',
-    'HADOOP_CLIENT_OPTS=-Xms32m -Xmx128m',
-    image,
-    '-c',
-    script,
-  ];
   return {
     command: runtime.command,
-    runArgs,
+    runArgs: [
+      ...runtime.prefixArgs,
+      'run',
+      '-d',
+      '--name',
+      containerName,
+      '--entrypoint',
+      '/bin/sh',
+      ...publishArgs,
+      '-e',
+      'HADOOP_CONF_DIR=/tmp/hdfs-conf',
+      '-e',
+      'HADOOP_USER_NAME=celeborn',
+      '-e',
+      'HADOOP_HEAPSIZE_MAX=256m',
+      '-e',
+      'HADOOP_CLIENT_OPTS=-Xms32m -Xmx128m',
+      image,
+      '-c',
+      script,
+    ],
     containerName,
     image,
     hdfsUri: `hdfs://127.0.0.1:${nnPort}`,
@@ -284,31 +279,8 @@ export function buildHdfsContainerSpec({
 
 export function normalizeHdfsPath(pathOrUri: string | null | undefined): string {
   const text = String(pathOrUri ?? '').trim();
-  if (text.startsWith('hdfs://')) {
-    const url = new URL(text);
-    return url.pathname || '/';
-  }
+  if (text.startsWith('hdfs://')) return new URL(text).pathname || '/';
   return text.startsWith('/') ? text : `/${text}`;
-}
-
-async function allocateFreePort(): Promise<number> {
-  const srv = createServer();
-  await new Promise<void>((resolveListen, rejectListen) => {
-    srv.once('error', rejectListen);
-    srv.listen(0, '127.0.0.1', () => resolveListen());
-  });
-  const addr = srv.address();
-  if (!addr || typeof addr === 'string') {
-    await new Promise<void>(resolveClose => {
-      srv.close(() => resolveClose());
-    });
-    throw new Error('Failed to allocate loopback port');
-  }
-  const port = addr.port;
-  await new Promise<void>(resolveClose => {
-    srv.close(() => resolveClose());
-  });
-  return port;
 }
 
 function runRuntime(runtime: ContainerRuntimeSpec, args: readonly string[], options: RunRuntimeOptions = {}) {
@@ -327,17 +299,7 @@ function runRuntimeBuffer(runtime: ContainerRuntimeSpec, args: readonly string[]
   });
 }
 
-function delay(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
-
-async function createWebHdfsBackend({
-  hdfsUri,
-  webHdfsUri,
-}: {
-  hdfsUri: string;
-  webHdfsUri: string;
-}): Promise<HdfsBackend> {
+async function createWebHdfsBackend({ hdfsUri, webHdfsUri }: { hdfsUri: string; webHdfsUri: string }): Promise<HdfsBackend> {
   const normalizedBase = hdfsUri.replace(/\/+$/, '');
   const basePath = `/celeborn-oracle-${Date.now()}-${randomBytes(3).toString('hex')}`;
   const baseDir = `${normalizedBase}${basePath}`;
@@ -363,8 +325,7 @@ async function createWebHdfsBackend({
       return Buffer.from(await res.arrayBuffer());
     },
     async pathExists(pathOrUri: string): Promise<boolean> {
-      const p = normalizeHdfsPath(pathOrUri);
-      const res = await fetch(`${webBase}/webhdfs/v1${p}?op=GETFILESTATUS&user.name=celeborn`);
+      const res = await fetch(`${webBase}/webhdfs/v1${normalizeHdfsPath(pathOrUri)}?op=GETFILESTATUS&user.name=celeborn`);
       return res.ok;
     },
     async listPaths(pathOrUri: string): Promise<string[]> {
@@ -394,9 +355,7 @@ async function createWebHdfsBackend({
     },
     async close(): Promise<void> {
       try {
-        await fetch(`${webBase}/webhdfs/v1${basePath}?op=DELETE&recursive=true&user.name=celeborn`, {
-          method: 'DELETE',
-        });
+        await fetch(`${webBase}/webhdfs/v1${basePath}?op=DELETE&recursive=true&user.name=celeborn`, { method: 'DELETE' });
       } catch {
         void 0;
       }
@@ -438,22 +397,22 @@ export async function startHdfsBackend({
   timeoutMs = 90000,
 }: StartHdfsBackendOptions = {}): Promise<HdfsBackend> {
   if (hdfsUri) {
-    if (!webHdfsUri) {
-      const parsed = new URL(hdfsUri);
-      webHdfsUri = `http://${parsed.hostname}:9870`;
-    }
-    return createWebHdfsBackend({ hdfsUri, webHdfsUri });
+    return createWebHdfsBackend({
+      hdfsUri,
+      webHdfsUri: webHdfsUri ?? `http://${new URL(hdfsUri).hostname}:9870`,
+    });
   }
 
   const runtime = detectContainerRuntime(preferredRuntime);
   const resolvedImage = ensureHdfsImage(runtime, image);
-  const nnPort = await allocateFreePort();
-  const nnHttpPort = await allocateFreePort();
-  const dnPort = await allocateFreePort();
-  const dnIpcPort = await allocateFreePort();
-  const dnHttpPort = await allocateFreePort();
+  const [nnPort, nnHttpPort, dnPort, dnIpcPort, dnHttpPort] = await Promise.all([
+    allocateFreePort(),
+    allocateFreePort(),
+    allocateFreePort(),
+    allocateFreePort(),
+    allocateFreePort(),
+  ]);
   const containerName = `celeborn-hdfs-oracle-${process.pid}-${randomBytes(4).toString('hex')}`;
-
   const spec = buildHdfsContainerSpec({
     runtime,
     image: resolvedImage,
@@ -492,14 +451,12 @@ export async function startHdfsBackend({
         throw new SetupError(`HDFS container ${containerName} exited during startup:\n${logs.stdout}\n${logs.stderr}`);
       }
       try {
-        const jmxRes = await fetch(
-          `${spec.webHdfsUri}/jmx?qry=Hadoop:service=NameNode,name=NameNodeInfo`,
-          { signal: AbortSignal.timeout(3000) },
-        );
+        const jmxRes = await fetch(`${spec.webHdfsUri}/jmx?qry=Hadoop:service=NameNode,name=NameNodeInfo`, {
+          signal: AbortSignal.timeout(3000),
+        });
         if (jmxRes.ok) {
           const jmx: unknown = await jmxRes.json();
-          const beans =
-            typeof jmx === 'object' && jmx !== null && 'beans' in jmx && Array.isArray(jmx.beans) ? jmx.beans : [];
+          const beans = typeof jmx === 'object' && jmx !== null && 'beans' in jmx && Array.isArray(jmx.beans) ? jmx.beans : [];
           const bean: unknown = beans[0];
           if (
             typeof bean === 'object' &&
@@ -530,18 +487,10 @@ export async function startHdfsBackend({
     }
 
     const basePath = '/celeborn';
-    const mk = execInContainer(['hdfs', '--config', '/tmp/hdfs-conf', 'dfs', '-mkdir', '-p', basePath], {
-      timeout: 15000,
-    });
-    if (mk.status !== 0) {
-      throw new SetupError(`Failed to create ${basePath} in HDFS: ${mk.stderr || mk.stdout}`);
-    }
-    const chmod = execInContainer(['hdfs', '--config', '/tmp/hdfs-conf', 'dfs', '-chmod', '777', basePath], {
-      timeout: 15000,
-    });
-    if (chmod.status !== 0) {
-      throw new SetupError(`Failed to chmod ${basePath} in HDFS: ${chmod.stderr || chmod.stdout}`);
-    }
+    const mk = execInContainer(['hdfs', '--config', '/tmp/hdfs-conf', 'dfs', '-mkdir', '-p', basePath], { timeout: 15000 });
+    if (mk.status !== 0) throw new SetupError(`Failed to create ${basePath} in HDFS: ${mk.stderr || mk.stdout}`);
+    const chmod = execInContainer(['hdfs', '--config', '/tmp/hdfs-conf', 'dfs', '-chmod', '777', basePath], { timeout: 15000 });
+    if (chmod.status !== 0) throw new SetupError(`Failed to chmod ${basePath} in HDFS: ${chmod.stderr || chmod.stdout}`);
 
     return {
       mode: 'container',
@@ -559,19 +508,15 @@ export async function startHdfsBackend({
           ['exec', containerName, 'hdfs', '--config', '/tmp/hdfs-conf', 'dfs', '-cat', p],
           { timeout: 30000 },
         );
-        if (res.status !== 0) {
-          throw new Error(`hdfs dfs -cat ${p} failed: ${res.stderr?.toString('utf8') ?? ''}`);
-        }
+        if (res.status !== 0) throw new Error(`hdfs dfs -cat ${p} failed: ${res.stderr?.toString('utf8') ?? ''}`);
         return Buffer.from(res.stdout);
       },
       async pathExists(pathOrUri: string): Promise<boolean> {
-        const p = normalizeHdfsPath(pathOrUri);
-        const res = execInContainer(['hdfs', '--config', '/tmp/hdfs-conf', 'dfs', '-test', '-e', p], { timeout: 15000 });
+        const res = execInContainer(['hdfs', '--config', '/tmp/hdfs-conf', 'dfs', '-test', '-e', normalizeHdfsPath(pathOrUri)], { timeout: 15000 });
         return res.status === 0;
       },
       async listPaths(pathOrUri: string): Promise<string[]> {
-        const p = normalizeHdfsPath(pathOrUri);
-        const res = execInContainer(['hdfs', '--config', '/tmp/hdfs-conf', 'dfs', '-ls', '-R', p], { timeout: 15000 });
+        const res = execInContainer(['hdfs', '--config', '/tmp/hdfs-conf', 'dfs', '-ls', '-R', normalizeHdfsPath(pathOrUri)], { timeout: 15000 });
         if (res.status !== 0) return [];
         return res.stdout
           .split(/\r?\n/)

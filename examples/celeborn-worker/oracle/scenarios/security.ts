@@ -1,0 +1,292 @@
+import {
+  MismatchError,
+  type TlsConnectionOptions,
+  connectTls,
+  openSession,
+  performSaslDigestMd5,
+  probeRawFrameRejection,
+} from '../client/session.ts';
+import {
+  commitFiles,
+  openStream,
+  pushData,
+  readAllChunks,
+  reserveSlots,
+  sendOneWayRpc,
+} from '../client/worker-client.ts';
+import { assert, assertBytesEqual, assertStatus, errorMessage, requireOpenStream, waitFor } from '../harness/assert.ts';
+import { assertNoMasterValidationErrors, createClusterHarness, makePartitionLocation } from '../harness/cluster.ts';
+import { generateTlsFixtures } from '../harness/tls.ts';
+import { buildBatch, deterministicPayload } from '../wire/batch.ts';
+import { RPC_ENDPOINT, STATUS_CODE } from '../wire/frame.ts';
+import { MessageType, PbApplicationMetaSchema, encodeProto } from '../wire/transport.ts';
+import type { Scenario } from './types.ts';
+
+function sslPropsFor(keyStore: string, trustStore: string, protocol: 'TLSv1.2' | 'TLSv1.3'): Record<string, string> {
+  const props: Record<string, string> = {};
+  for (const mod of ['push', 'fetch', 'replicate']) {
+    props[`celeborn.ssl.${mod}.enabled`] = 'true';
+    props[`celeborn.ssl.${mod}.protocol`] = protocol;
+    props[`celeborn.ssl.${mod}.keyStore`] = keyStore;
+    props[`celeborn.ssl.${mod}.keyStorePassword`] = 'password';
+    props[`celeborn.ssl.${mod}.trustStore`] = trustStore;
+    props[`celeborn.ssl.${mod}.trustStorePassword`] = 'password';
+    props[`celeborn.ssl.${mod}.trustStoreReloadingEnabled`] = 'false';
+  }
+  return props;
+}
+
+export const SECURITY_SCENARIOS: readonly Scenario[] = [
+  {
+    id: 'tls-pkcs12-transport',
+    suite: 'core',
+    tags: ['security', 'tls'],
+    async run(ctx) {
+      await using cluster = createClusterHarness(ctx);
+      const tls = await generateTlsFixtures(await cluster.ensureWorkDir());
+      const ssl13 = sslPropsFor(tls.serverKeyStore, tls.trustStore, 'TLSv1.3');
+      const worker = await cluster.startWorker({ id: 'worker1', prefix: 'worker1', extraProps: ssl13 });
+      const worker2 = await cluster.startWorker({ id: 'worker2', prefix: 'worker2', extraProps: ssl13 });
+
+      const validTls: TlsConnectionOptions = {
+        ca: tls.ca,
+        cert: tls.clientCert,
+        key: tls.clientKey,
+        servername: 'localhost',
+        minVersion: 'TLSv1.3',
+        maxVersion: 'TLSv1.3',
+        rejectUnauthorized: true,
+        expectedFingerprintSha256: tls.serverFingerprint,
+      };
+
+      assert(
+        await probeRawFrameRejection(worker.ports.push, Buffer.from([0, 0, 0, 12, 3, 0, 0, 0, 0]), 3000),
+        'TLS-enabled push listener did not reject plaintext traffic',
+      );
+
+      const untrustedTls: TlsConnectionOptions = {
+        ca: tls.ca,
+        cert: tls.untrustedCert,
+        key: tls.untrustedKey,
+        servername: 'localhost',
+        minVersion: 'TLSv1.3',
+        maxVersion: 'TLSv1.3',
+        rejectUnauthorized: true,
+      };
+      const isExpectedTlsReject = (error: unknown): boolean => {
+        const msg = errorMessage(error);
+        return !/timed out/i.test(msg) && /TLS connect failed|certificate|alert|handshake|Connection closed|ECONNRESET|EPIPE|socket hang up/i.test(msg);
+      };
+      let untrustedRejected = false;
+      try {
+        const badConn = await connectTls(worker.ports.push, untrustedTls, 5000);
+        using badSession = badConn.session;
+        await pushData(badSession, { shuffleKey: 'untrusted-0', partitionUniqueId: '0-0', body: Buffer.alloc(16) }, 3000);
+      } catch (error) {
+        if (isExpectedTlsReject(error)) untrustedRejected = true;
+        else throw error;
+      }
+      assert(untrustedRejected, 'mTLS push listener did not reject untrusted client certificate');
+
+      {
+        const repTls = await connectTls(worker.ports.replicate, validTls, ctx.timeoutMs);
+        using _repSession = repTls.session;
+        assert(repTls.protocol === 'TLSv1.3', `Expected TLSv1.3 on replicate port, got ${repTls.protocol}`);
+      }
+
+      const appId = 'oracle-tls';
+      const shuffleId = 11;
+      const shuffleKey = `${appId}-${shuffleId}`;
+      const replicaLoc = makePartitionLocation(worker2, { id: 0, mode: 1 });
+      const primaryLoc = makePartitionLocation(worker, { id: 0, mode: 0, peer: replicaLoc });
+      assertStatus((await reserveSlots(worker.ports.rpc, { applicationId: appId, shuffleId, primaryLocations: [primaryLoc] }, { timeoutMs: ctx.timeoutMs })).status, STATUS_CODE.SUCCESS, 'ReserveSlots(TLS worker1)');
+      assertStatus((await reserveSlots(worker2.ports.rpc, { applicationId: appId, shuffleId, replicaLocations: [replicaLoc] }, { timeoutMs: ctx.timeoutMs })).status, STATUS_CODE.SUCCESS, 'ReserveSlots(TLS worker2)');
+
+      const batch = buildBatch(0, 0, 0, deterministicPayload('tls-secret-payload', 8192));
+      {
+        using pc = await openSession(worker.ports.push, { tls: validTls, timeoutMs: ctx.timeoutMs });
+        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: batch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(TLS replicated)');
+      }
+
+      assertStatus((await commitFiles(worker.ports.rpc, { applicationId: appId, shuffleId, primaryIds: ['0-0'], mapAttempts: [0], epoch: 1 }, { timeoutMs: ctx.timeoutMs })).status, STATUS_CODE.SUCCESS, 'CommitFiles(TLS worker1)');
+      assertStatus((await commitFiles(worker2.ports.rpc, { applicationId: appId, shuffleId, replicaIds: ['0-0'], mapAttempts: [0], epoch: 1 }, { timeoutMs: ctx.timeoutMs })).status, STATUS_CODE.SUCCESS, 'CommitFiles(TLS worker2)');
+
+      for (const [label, targetWorker, fileName] of [
+        ['worker1 primary', worker, '0-0-0'],
+        ['worker2 replica', worker2, '0-0-1'],
+      ] as const) {
+        using fc = await openSession(targetWorker.ports.fetch, { tls: validTls, timeoutMs: ctx.timeoutMs });
+        const opened = requireOpenStream(await openStream(fc, { shuffleKey, fileName }, ctx.timeoutMs), `OpenStream(TLS ${label}) failed`);
+        assertBytesEqual(batch, await readAllChunks(fc, opened, ctx.timeoutMs), `TLS ${label} fetched bytes`);
+      }
+
+      const worker12 = await cluster.startWorker({
+        id: 'worker-tls12',
+        prefix: 'worker',
+        extraProps: sslPropsFor(tls.serverKeyStore, tls.trustStore, 'TLSv1.2'),
+      });
+      const tls12Opts: TlsConnectionOptions = { ...validTls, minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2' };
+      const tls12Conn = await connectTls(worker12.ports.push, tls12Opts, ctx.timeoutMs);
+      using tls12Session = tls12Conn.session;
+      assert(tls12Conn.protocol === 'TLSv1.2', `Expected TLSv1.2 on push port, got ${tls12Conn.protocol}`);
+
+      const shuffle12Key = `${appId}-112`;
+      assertStatus((await reserveSlots(worker12.ports.rpc, { applicationId: appId, shuffleId: 112, primaryLocations: [makePartitionLocation(worker12)] }, { timeoutMs: ctx.timeoutMs })).status, STATUS_CODE.SUCCESS, 'ReserveSlots(TLSv1.2)');
+      const batch12 = buildBatch(0, 0, 0, deterministicPayload('tls12-payload', 4096));
+      assertStatus((await pushData(tls12Session, { shuffleKey: shuffle12Key, partitionUniqueId: '0-0', body: batch12 }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(TLSv1.2)');
+      assertStatus((await commitFiles(worker12.ports.rpc, { applicationId: appId, shuffleId: 112, primaryIds: ['0-0'], mapAttempts: [0], epoch: 1 }, { timeoutMs: ctx.timeoutMs })).status, STATUS_CODE.SUCCESS, 'CommitFiles(TLSv1.2)');
+      {
+        using fc12 = await openSession(worker12.ports.fetch, { tls: tls12Opts, timeoutMs: ctx.timeoutMs });
+        const opened12 = requireOpenStream(await openStream(fc12, { shuffleKey: shuffle12Key, fileName: '0-0-0' }, ctx.timeoutMs), 'OpenStream(TLSv1.2) failed');
+        assertBytesEqual(batch12, await readAllChunks(fc12, opened12, ctx.timeoutMs), 'TLSv1.2 fetched bytes');
+      }
+      assertNoMasterValidationErrors(ctx);
+      return 'modern PKCS#12, strict CA-verified TLSv1.3 & TLSv1.2 on push/fetch/replicate, plaintext/untrusted rejection, and 2-worker TLS replication verified';
+    },
+  },
+  {
+    id: 'sasl-digest-md5-enforcement',
+    suite: 'core',
+    tags: ['security', 'sasl'],
+    async run(ctx) {
+      assert(ctx.masters, 'Mock masters required');
+      await using cluster = createClusterHarness(ctx);
+      const appId = 'oracle-sasl-app';
+      const secret = 'oracle-sasl-secret-key';
+      const appPush = 'oracle-sasl-pushed-app';
+      const secretPush = 'oracle-sasl-pushed-secret';
+      ctx.masters.setApplicationMeta(appId, secret);
+
+      const worker = await cluster.startWorker({
+        id: 'worker',
+        prefix: 'worker',
+        masterListeners: ['master-rpc'],
+        internalMasterListeners: ['master-internal-rpc'],
+        includeInternal: true,
+        extraProps: { 'celeborn.auth.enabled': 'true', 'celeborn.internal.port.enabled': 'true' },
+      });
+      assert(worker.ports.internal !== undefined, 'Worker internal port is required for SASL ApplicationMeta push');
+
+      await sendOneWayRpc(
+        worker.ports.internal,
+        MessageType.APPLICATION_META,
+        encodeProto(PbApplicationMetaSchema, { appId: appPush, secret: secretPush }),
+        { endpoint: RPC_ENDPOINT.WORKER_INTERNAL, timeoutMs: ctx.timeoutMs },
+      );
+
+      const sasl = { appId, secret };
+      const shuffleId = 12;
+      const shuffleKey = `${appId}-${shuffleId}`;
+      assertStatus(
+        (await reserveSlots(worker.ports.rpc, { applicationId: appId, shuffleId, primaryLocations: [makePartitionLocation(worker)] }, { sasl, timeoutMs: ctx.timeoutMs })).status,
+        STATUS_CODE.SUCCESS,
+        'ReserveSlots(SASL)',
+      );
+
+      const assertRejectedNotTimeout = (error: unknown, label: string): void => {
+        const msg = errorMessage(error);
+        if (/timed out/i.test(msg)) throw new MismatchError(`${label} timed out instead of rejecting: ${msg}`);
+      };
+
+      let crossAppRejected = false;
+      try {
+        const crossRes = await reserveSlots(
+          worker.ports.rpc,
+          { applicationId: appPush, shuffleId: 99, primaryLocations: [makePartitionLocation(worker)] },
+          { sasl, timeoutMs: 5000 },
+        );
+        if (crossRes.status !== STATUS_CODE.SUCCESS) crossAppRejected = true;
+      } catch (error) {
+        assertRejectedNotTimeout(error, 'Cross-app ReserveSlots');
+        crossAppRejected = true;
+      }
+      assert(crossAppRejected, `Cross-app ReserveSlots (authenticated as ${appId}, requesting ${appPush}) was NOT rejected`);
+
+      let unauthRpcRejected = false;
+      try {
+        using unauthFetch = await openSession(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
+        if (!(await openStream(unauthFetch, { shuffleKey, fileName: '0-0-0' }, 5000)).ok) unauthRpcRejected = true;
+      } catch (error) {
+        const msg = errorMessage(error);
+        if (!/timed out/i.test(msg) && /Connection closed|Authentication|SASL|ECONNRESET|EPIPE/i.test(msg)) unauthRpcRejected = true;
+        else throw error;
+      }
+      assert(unauthRpcRejected, 'Unauthenticated OpenStream RPC was NOT rejected when celeborn.auth.enabled=true');
+
+      let unauthPushRejected = false;
+      try {
+        using unauthPush = await openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs });
+        const res = await pushData(unauthPush, { shuffleKey, partitionUniqueId: '0-0', body: buildBatch(0, 0, 99, Buffer.from('unauth')) }, 1500);
+        if (res.status !== STATUS_CODE.SUCCESS) unauthPushRejected = true;
+      } catch (error) {
+        if (/Connection closed|Authentication|SASL|ECONNRESET|EPIPE|Timed out/i.test(errorMessage(error))) unauthPushRejected = true;
+        else throw error;
+      }
+      assert(unauthPushRejected, 'Unauthenticated PushData to an active slot was NOT rejected when celeborn.auth.enabled=true');
+
+      {
+        using badSasl = await openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs });
+        assert(!(await performSaslDigestMd5(badSasl, appId, `${secret}-wrong`, 5000)).ok, 'SASL accepted wrong secret on push port');
+      }
+
+      const batch = buildBatch(0, 0, 0, deterministicPayload('sasl-payload', 4096));
+      {
+        using pc = await openSession(worker.ports.push, { sasl, timeoutMs: ctx.timeoutMs });
+        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: batch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(SASL)');
+      }
+      assertStatus((await commitFiles(worker.ports.rpc, { applicationId: appId, shuffleId, primaryIds: ['0-0'], mapAttempts: [0], epoch: 1 }, { sasl, timeoutMs: ctx.timeoutMs })).status, STATUS_CODE.SUCCESS, 'CommitFiles(SASL)');
+      {
+        using fc = await openSession(worker.ports.fetch, { sasl, timeoutMs: ctx.timeoutMs });
+        const opened = requireOpenStream(await openStream(fc, { shuffleKey, fileName: '0-0-0' }, ctx.timeoutMs), 'OpenStream(SASL) failed');
+        assertBytesEqual(batch, await readAllChunks(fc, opened, ctx.timeoutMs), 'SASL fetched bytes');
+      }
+
+      const saslPush = { appId: appPush, secret: secretPush };
+      await waitFor(
+        async () => {
+          const res = await reserveSlots(
+            worker.ports.rpc,
+            { applicationId: appPush, shuffleId: 120, primaryLocations: [makePartitionLocation(worker)] },
+            { sasl: saslPush, timeoutMs: ctx.timeoutMs },
+          );
+          assertStatus(res.status, STATUS_CODE.SUCCESS, 'ReserveSlots(proactively pushed ApplicationMeta)');
+          return true;
+        },
+        { timeoutMs: 3000, intervalMs: 50, description: 'Proactively pushed ApplicationMeta on WorkerInternalEndpoint' },
+      );
+
+      let crossPushRejected = false;
+      try {
+        using crossPc = await openSession(worker.ports.push, { sasl: saslPush, timeoutMs: ctx.timeoutMs });
+        const res = await pushData(crossPc, { shuffleKey, partitionUniqueId: '0-0', body: buildBatch(0, 0, 77, Buffer.from('cross-app')) }, 1500);
+        if (res.status !== STATUS_CODE.SUCCESS) crossPushRejected = true;
+      } catch (error) {
+        if (/Connection closed|Authentication|SASL|authorized|ECONNRESET|EPIPE|Timed out/i.test(errorMessage(error))) crossPushRejected = true;
+        else throw error;
+      }
+      assert(crossPushRejected, `Cross-app PushData (authenticated as ${appPush}, targeting ${appId}) was NOT rejected`);
+
+      let crossCommitRejected = false;
+      try {
+        const res = await commitFiles(worker.ports.rpc, { applicationId: appId, shuffleId, primaryIds: ['0-0'], mapAttempts: [0], epoch: 2 }, { sasl: saslPush, timeoutMs: 5000 });
+        if (res.status !== STATUS_CODE.SUCCESS) crossCommitRejected = true;
+      } catch (error) {
+        assertRejectedNotTimeout(error, 'Cross-app CommitFiles');
+        crossCommitRejected = true;
+      }
+      assert(crossCommitRejected, `Cross-app CommitFiles (authenticated as ${appPush}, targeting ${appId}) was NOT rejected`);
+
+      let crossFetchRejected = false;
+      try {
+        using crossFc = await openSession(worker.ports.fetch, { sasl: saslPush, timeoutMs: ctx.timeoutMs });
+        if (!(await openStream(crossFc, { shuffleKey, fileName: '0-0-0' }, 5000)).ok) crossFetchRejected = true;
+      } catch (error) {
+        assertRejectedNotTimeout(error, 'Cross-app OpenStream');
+        crossFetchRejected = true;
+      }
+      assert(crossFetchRejected, `Cross-app OpenStream (authenticated as ${appPush}, targeting ${appId}) was NOT rejected`);
+      assertNoMasterValidationErrors(ctx);
+      return 'SASL DIGEST-MD5 enforcement (pull + proactive WorkerInternalEndpoint ApplicationMeta, cross-app authZ on Reserve/Push/Commit/Fetch, unauth/wrong-secret rejection) verified';
+    },
+  },
+];

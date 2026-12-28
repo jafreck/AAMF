@@ -1,7 +1,16 @@
 import { createServer, type Server, type Socket } from 'node:net';
 import {
   FRAME_TYPE,
-  MESSAGE_TYPE,
+  RPC_ENDPOINT,
+  attachFrameReader,
+  decodeFrame,
+  decodeRpcRequestFrame,
+  encodeRpcFailureFrame,
+  encodeRpcResponseFrame,
+} from '../wire/frame.ts';
+import { decodeNettyRpcRequest, encodeJavaBoolean, wrapRpcReply } from '../wire/rpc-envelope.ts';
+import {
+  MessageType,
   PbApplicationMetaRequestSchema,
   PbApplicationMetaSchema,
   PbHeartbeatFromWorkerResponseSchema,
@@ -12,23 +21,14 @@ import {
   PbReportWorkerUnavailableSchema,
   PbWorkerLostResponseSchema,
   PbWorkerLostSchema,
-  RPC_ENDPOINT,
   WorkerEventType,
-  decodeFrame,
-  decodeNettyRpcRequest,
-  decodeProto,
-  decodeRpcRequestFrame,
-  encodeJavaBoolean,
-  encodeJavaTransportMessage,
-  encodeProto,
-  encodeRpcFailureFrame,
-  encodeRpcResponseFrame,
-  encodeTransportMessage,
   type PbHeartbeatFromWorker,
   type PbRegisterWorker,
   type PbWorkerInfo,
   type PbWorkerLost,
-} from './protocol.ts';
+  decodeProto,
+  encodeProto,
+} from '../wire/transport.ts';
 
 export interface MockMasterSpec {
   name: string;
@@ -58,12 +58,6 @@ export interface UnavailableReport {
 interface Waiter {
   check: () => boolean;
   resolve: () => void;
-}
-
-interface ServerEntry {
-  server: Server;
-  masterId: string;
-  port: number;
 }
 
 interface MockMasterState {
@@ -100,42 +94,15 @@ export interface MockMastersHandle {
   close(): Promise<void>;
 }
 
-function wrapReply(serdeVersion: string, messageType: number, payload: Uint8Array): Buffer {
-  if (serdeVersion === 'V2') {
-    return Buffer.concat([Buffer.from([0xff]), encodeTransportMessage(messageType, payload)]);
-  }
-  return encodeJavaTransportMessage(messageType, payload);
-}
-
-function attachFrameParser(socket: Socket, onFrame: (frame: Buffer) => void): void {
-  let pending: Buffer = Buffer.alloc(0);
-  socket.on('data', (chunk: Buffer) => {
-    pending = Buffer.concat([pending, chunk]);
-    while (pending.length >= 9) {
-      const messageSize = pending.readInt32BE(0);
-      const bodySize = pending.readInt32BE(5);
-      const total = 9 + messageSize + bodySize;
-      if (messageSize < 0 || bodySize < 0 || total > 64 * 1024 * 1024) {
-        socket.destroy();
-        return;
-      }
-      if (pending.length < total) break;
-      const frame = pending.subarray(0, total);
-      pending = pending.subarray(total);
-      onFrame(frame);
-    }
-  });
-}
-
 function createEmptyState(): MockMasterState {
   return {
-    disabledMasters: new Set<string>(),
-    registered: new Map<string, Map<string, RegisteredWorker>>(),
-    heartbeats: new Map<string, WorkerHeartbeat[]>(),
+    disabledMasters: new Set(),
+    registered: new Map(),
+    heartbeats: new Map(),
     validationErrors: [],
-    expiredShuffleKeys: new Set<string>(),
-    deliveredExpired: new Map<string, Set<string>>(),
-    applicationMetas: new Map<string, string>(),
+    expiredShuffleKeys: new Set(),
+    deliveredExpired: new Map(),
+    applicationMetas: new Map(),
     workerEventType: WorkerEventType.None,
     decommissionReports: [],
     unavailableReports: [],
@@ -144,12 +111,12 @@ function createEmptyState(): MockMasterState {
   };
 }
 
-function workerKeyFromReg(reg: PbRegisterWorker): string {
-  return `${reg.host}:${reg.rpcPort}`;
+function hasInvalidPorts(w: { rpcPort: number; pushPort: number; fetchPort: number; replicatePort: number }): boolean {
+  return w.rpcPort <= 0 || w.pushPort <= 0 || w.fetchPort <= 0 || w.replicatePort <= 0;
 }
 
 export async function startMockMasters(specs: readonly MockMasterSpec[]): Promise<MockMastersHandle> {
-  const servers = new Map<string, ServerEntry>();
+  const servers = new Map<string, { server: Server; masterId: string; port: number }>();
   const socketsByMaster = new Map<string, Set<Socket>>();
   let state = createEmptyState();
 
@@ -168,8 +135,6 @@ export async function startMockMasters(specs: readonly MockMasterSpec[]): Promis
 
   function handleRpc(masterId: string, socket: Socket, frameBytes: Buffer): void {
     const decoded = decodeFrame(frameBytes);
-    if (decoded.frameType === FRAME_TYPE.ONE_WAY_MESSAGE) return;
-    if (decoded.frameType === FRAME_TYPE.HEARTBEAT) return;
     if (decoded.frameType !== FRAME_TYPE.RPC_REQUEST) return;
 
     const { requestId, body } = decodeRpcRequestFrame(frameBytes);
@@ -207,11 +172,14 @@ export async function startMockMasters(specs: readonly MockMasterSpec[]): Promis
     }
 
     const { messageType, payload, serdeVersion } = rpc.content;
+    const replyTransport = (replyType: MessageType, replyPayload: Uint8Array): void => {
+      socket.write(encodeRpcResponseFrame(requestId, wrapRpcReply(serdeVersion, replyType, replyPayload)));
+    };
 
-    if (messageType === MESSAGE_TYPE.REGISTER_WORKER) {
+    if (messageType === MessageType.REGISTER_WORKER) {
       const reg = decodeProto(PbRegisterWorkerSchema, payload);
       if (!reg.host) recordError(`${masterId}: PbRegisterWorker missing host`);
-      if (reg.rpcPort <= 0 || reg.pushPort <= 0 || reg.fetchPort <= 0 || reg.replicatePort <= 0) {
+      if (hasInvalidPorts(reg)) {
         recordError(
           `${masterId}: PbRegisterWorker has invalid ports rpc=${reg.rpcPort} push=${reg.pushPort} fetch=${reg.fetchPort} replicate=${reg.replicatePort}`,
         );
@@ -219,113 +187,107 @@ export async function startMockMasters(specs: readonly MockMasterSpec[]): Promis
       for (const disk of reg.disks) {
         if (!disk.mountPoint) recordError(`${masterId}: PbRegisterWorker disk missing mountPoint`);
         if (disk.usableSpace <= 0n) {
-          recordError(`${masterId}: PbRegisterWorker disk ${disk.mountPoint || '<empty>'} has non-positive usableSpace=${disk.usableSpace}`);
+          recordError(
+            `${masterId}: PbRegisterWorker disk ${disk.mountPoint || '<empty>'} has non-positive usableSpace=${disk.usableSpace}`,
+          );
         }
       }
       let registeredForMaster = state.registered.get(masterId);
       if (!registeredForMaster) {
-        registeredForMaster = new Map<string, RegisteredWorker>();
+        registeredForMaster = new Map();
         state.registered.set(masterId, registeredForMaster);
       }
-      const key = workerKeyFromReg(reg);
-      registeredForMaster.set(key, { ...reg, masterId, at: Date.now() });
-      const reply = encodeProto(PbRegisterWorkerResponseSchema, { success: true, message: '' });
-      socket.write(encodeRpcResponseFrame(requestId, wrapReply(serdeVersion, MESSAGE_TYPE.REGISTER_WORKER_RESPONSE, reply)));
+      registeredForMaster.set(`${reg.host}:${reg.rpcPort}`, { ...reg, masterId, at: Date.now() });
+      replyTransport(MessageType.REGISTER_WORKER_RESPONSE, encodeProto(PbRegisterWorkerResponseSchema, { success: true }));
       notifyWaiters();
       return;
     }
 
-    if (messageType === MESSAGE_TYPE.HEARTBEAT_FROM_WORKER) {
+    if (messageType === MessageType.HEARTBEAT_FROM_WORKER) {
       const hb = decodeProto(PbHeartbeatFromWorkerSchema, payload);
       const key = `${hb.host}:${hb.rpcPort}`;
-      let heartbeatsForMaster = state.heartbeats.get(masterId);
-      if (!heartbeatsForMaster) {
-        heartbeatsForMaster = [];
-        state.heartbeats.set(masterId, heartbeatsForMaster);
+      let list = state.heartbeats.get(masterId);
+      if (!list) {
+        list = [];
+        state.heartbeats.set(masterId, list);
       }
-      heartbeatsForMaster.push({ ...hb, masterId, at: Date.now() });
-      const registeredMap = state.registered.get(masterId);
-      const isRegistered = Boolean(registeredMap?.has(key));
+      list.push({ ...hb, masterId, at: Date.now() });
+      const isRegistered = Boolean(state.registered.get(masterId)?.has(key));
       const expired = [...state.expiredShuffleKeys];
       if (expired.length > 0) {
         let delivered = state.deliveredExpired.get(key);
         if (!delivered) {
-          delivered = new Set<string>();
+          delivered = new Set();
           state.deliveredExpired.set(key, delivered);
         }
         for (const shuffleKey of expired) delivered.add(shuffleKey);
       }
-      const reply = encodeProto(PbHeartbeatFromWorkerResponseSchema, {
-        expiredShuffleKeys: expired,
-        registered: isRegistered,
-        workerEventType: state.workerEventType,
-      });
-      socket.write(
-        encodeRpcResponseFrame(requestId, wrapReply(serdeVersion, MESSAGE_TYPE.HEARTBEAT_FROM_WORKER_RESPONSE, reply)),
+      replyTransport(
+        MessageType.HEARTBEAT_FROM_WORKER_RESPONSE,
+        encodeProto(PbHeartbeatFromWorkerResponseSchema, {
+          expiredShuffleKeys: expired,
+          registered: isRegistered,
+          workerEventType: state.workerEventType,
+        }),
       );
       notifyWaiters();
       return;
     }
 
-    if (messageType === MESSAGE_TYPE.APPLICATION_META_REQUEST) {
+    if (messageType === MessageType.APPLICATION_META_REQUEST) {
       const req = decodeProto(PbApplicationMetaRequestSchema, payload);
       const secret = state.applicationMetas.get(req.appId);
       if (!secret) {
         socket.write(encodeRpcFailureFrame(requestId, `ApplicationMeta not found for ${req.appId}`));
         return;
       }
-      const reply = encodeProto(PbApplicationMetaSchema, { appId: req.appId, secret });
-      socket.write(encodeRpcResponseFrame(requestId, wrapReply(serdeVersion, MESSAGE_TYPE.APPLICATION_META, reply)));
+      replyTransport(MessageType.APPLICATION_META, encodeProto(PbApplicationMetaSchema, { appId: req.appId, secret }));
       notifyWaiters();
       return;
     }
 
-    if (
-      messageType === MESSAGE_TYPE.REPORT_WORKER_FAILURE ||
-      messageType === MESSAGE_TYPE.REPORT_WORKER_DECOMMISSION
-    ) {
-      if (messageType === MESSAGE_TYPE.REPORT_WORKER_DECOMMISSION) {
-        const report = decodeProto(PbReportWorkerDecommissionSchema, payload);
-        if (report.workers.length === 0) {
-          recordError(`${masterId}: PbReportWorkerDecommission missing workers`);
+    if (messageType === MessageType.REPORT_WORKER_DECOMMISSION) {
+      const report = decodeProto(PbReportWorkerDecommissionSchema, payload);
+      if (report.workers.length === 0) recordError(`${masterId}: PbReportWorkerDecommission missing workers`);
+      for (const w of report.workers) {
+        if (!w.host || hasInvalidPorts(w)) {
+          recordError(`${masterId}: PbReportWorkerDecommission contains invalid worker ${w.host}:${w.rpcPort}`);
         }
-        for (const w of report.workers) {
-          if (!w.host || w.rpcPort <= 0 || w.pushPort <= 0 || w.fetchPort <= 0 || w.replicatePort <= 0) {
-            recordError(`${masterId}: PbReportWorkerDecommission contains invalid worker ${w.host}:${w.rpcPort}`);
-          }
-        }
-        state.decommissionReports.push({ masterId, workers: report.workers, requestId: report.requestId, at: Date.now() });
-      } else {
-        const report = decodeProto(PbReportWorkerUnavailableSchema, payload);
-        if (report.unavailable.length === 0) {
-          recordError(`${masterId}: PbReportWorkerUnavailable missing unavailable workers`);
-        }
-        for (const w of report.unavailable) {
-          if (!w.host || w.rpcPort <= 0 || w.pushPort <= 0 || w.fetchPort <= 0 || w.replicatePort <= 0) {
-            recordError(`${masterId}: PbReportWorkerUnavailable contains invalid worker ${w.host}:${w.rpcPort}`);
-          }
-        }
-        state.unavailableReports.push({ masterId, unavailable: report.unavailable, requestId: report.requestId, at: Date.now() });
       }
-      socket.write(
-        encodeRpcResponseFrame(requestId, wrapReply(serdeVersion, MESSAGE_TYPE.ONE_WAY_MESSAGE_RESPONSE, Buffer.alloc(0))),
-      );
+      state.decommissionReports.push({ masterId, workers: report.workers, requestId: report.requestId, at: Date.now() });
+      replyTransport(MessageType.ONE_WAY_MESSAGE_RESPONSE, Buffer.alloc(0));
       notifyWaiters();
       return;
     }
 
-    if (messageType === MESSAGE_TYPE.WORKER_LOST) {
+    if (messageType === MessageType.REPORT_WORKER_FAILURE) {
+      const report = decodeProto(PbReportWorkerUnavailableSchema, payload);
+      if (report.unavailable.length === 0) {
+        recordError(`${masterId}: PbReportWorkerUnavailable missing unavailable workers`);
+      }
+      for (const w of report.unavailable) {
+        if (!w.host || hasInvalidPorts(w)) {
+          recordError(`${masterId}: PbReportWorkerUnavailable contains invalid worker ${w.host}:${w.rpcPort}`);
+        }
+      }
+      state.unavailableReports.push({
+        masterId,
+        unavailable: report.unavailable,
+        requestId: report.requestId,
+        at: Date.now(),
+      });
+      replyTransport(MessageType.ONE_WAY_MESSAGE_RESPONSE, Buffer.alloc(0));
+      notifyWaiters();
+      return;
+    }
+
+    if (messageType === MessageType.WORKER_LOST) {
       const lost = decodeProto(PbWorkerLostSchema, payload);
-      if (!lost.host || lost.rpcPort <= 0 || lost.pushPort <= 0 || lost.fetchPort <= 0 || lost.replicatePort <= 0) {
+      if (!lost.host || hasInvalidPorts(lost)) {
         recordError(`${masterId}: PbWorkerLost contains invalid worker ${lost.host}:${lost.rpcPort}`);
       }
       state.workerLostReports.push({ ...lost, masterId, at: Date.now() });
-      socket.write(
-        encodeRpcResponseFrame(
-          requestId,
-          wrapReply(serdeVersion, MESSAGE_TYPE.WORKER_LOST_RESPONSE, encodeProto(PbWorkerLostResponseSchema, { success: true })),
-        ),
-      );
+      replyTransport(MessageType.WORKER_LOST_RESPONSE, encodeProto(PbWorkerLostResponseSchema, { success: true }));
       notifyWaiters();
       return;
     }
@@ -333,45 +295,29 @@ export async function startMockMasters(specs: readonly MockMasterSpec[]): Promis
     socket.write(encodeRpcFailureFrame(requestId, `Unsupported master message type ${messageType}`));
   }
 
-  const attachSocket = (masterId: string, socket: Socket): void => {
-    if (state.disabledMasters.has(masterId)) {
-      socket.resetAndDestroy();
-      return;
-    }
-    let active = socketsByMaster.get(masterId);
-    if (!active) {
-      active = new Set<Socket>();
-      socketsByMaster.set(masterId, active);
-    }
-    active.add(socket);
-    socket.setNoDelay(true);
-    socket.on('close', () => active.delete(socket));
-    socket.on('error', () => active.delete(socket));
-    attachFrameParser(socket, frame => handleRpc(masterId, socket, frame));
-  };
-
   for (const spec of specs) {
-    const masterId = spec.masterId;
-    if (!socketsByMaster.has(masterId)) socketsByMaster.set(masterId, new Set<Socket>());
-    const server = createServer(socket => attachSocket(masterId, socket));
+    const { masterId } = spec;
+    if (!socketsByMaster.has(masterId)) socketsByMaster.set(masterId, new Set());
+    const server = createServer(socket => {
+      if (state.disabledMasters.has(masterId)) {
+        socket.resetAndDestroy();
+        return;
+      }
+      const active = socketsByMaster.get(masterId)!;
+      active.add(socket);
+      socket.setNoDelay(true);
+      socket.on('close', () => active.delete(socket));
+      socket.on('error', () => active.delete(socket));
+      attachFrameReader(socket, frame => handleRpc(masterId, socket, frame));
+    });
     await new Promise<void>((resolveListen, rejectListen) => {
       server.once('error', rejectListen);
-      if (spec.fd !== undefined) {
-        server.listen({ fd: spec.fd }, resolveListen);
-      } else {
-        server.listen(spec.port ?? 0, '127.0.0.1', resolveListen);
-      }
+      if (spec.fd !== undefined) server.listen({ fd: spec.fd }, resolveListen);
+      else server.listen(spec.port ?? 0, '127.0.0.1', resolveListen);
     });
-    let port: number;
-    if (spec.port !== undefined) {
-      port = spec.port;
-    } else {
-      const address = server.address();
-      if (address === null || typeof address === 'string') {
-        throw new Error(`Expected TCP address for mock master ${spec.name}`);
-      }
-      port = address.port;
-    }
+    const addr = server.address();
+    const port = spec.port ?? (addr && typeof addr !== 'string' ? addr.port : 0);
+    if (!port) throw new Error(`Expected TCP address for mock master ${spec.name}`);
     servers.set(spec.name, { server, masterId, port });
   }
 
@@ -400,32 +346,14 @@ export async function startMockMasters(specs: readonly MockMasterSpec[]): Promis
     setWorkerEvent(workerEventType) {
       state.workerEventType = workerEventType;
     },
-    decommissionReports() {
-      return [...state.decommissionReports];
-    },
-    unavailableReports() {
-      return [...state.unavailableReports];
-    },
-    workerLostReports() {
-      return [...state.workerLostReports];
-    },
-    registrationsFor(masterId) {
-      return [...(state.registered.get(masterId)?.values() ?? [])];
-    },
-    allRegistrations() {
-      const out: RegisteredWorker[] = [];
-      for (const map of state.registered.values()) out.push(...map.values());
-      return out;
-    },
-    heartbeatsFor(masterId) {
-      return [...(state.heartbeats.get(masterId) ?? [])];
-    },
-    validationErrors() {
-      return [...state.validationErrors];
-    },
-    deliveredExpiredFor(workerKey) {
-      return [...(state.deliveredExpired.get(workerKey) ?? [])];
-    },
+    decommissionReports: () => [...state.decommissionReports],
+    unavailableReports: () => [...state.unavailableReports],
+    workerLostReports: () => [...state.workerLostReports],
+    registrationsFor: masterId => [...(state.registered.get(masterId)?.values() ?? [])],
+    allRegistrations: () => [...state.registered.values()].flatMap(map => [...map.values()]),
+    heartbeatsFor: masterId => [...(state.heartbeats.get(masterId) ?? [])],
+    validationErrors: () => [...state.validationErrors],
+    deliveredExpiredFor: workerKey => [...(state.deliveredExpired.get(workerKey) ?? [])],
     waitFor(predicate, timeoutMs, description) {
       if (predicate()) return Promise.resolve();
       return new Promise<void>((resolveWait, rejectWait) => {
@@ -443,9 +371,7 @@ export async function startMockMasters(specs: readonly MockMasterSpec[]): Promis
         state.waiters.push(waiter);
       });
     },
-    portFor(name) {
-      return servers.get(name)?.port;
-    },
+    portFor: name => servers.get(name)?.port,
     async close() {
       for (const sockets of socketsByMaster.values()) {
         for (const socket of sockets) socket.destroy();
