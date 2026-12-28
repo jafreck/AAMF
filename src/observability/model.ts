@@ -55,7 +55,6 @@ export interface DashboardFinalization {
   readonly reviewConfigured: boolean;
   readonly oracleStatus: StageStepStatus | null;
   readonly latestChecks: readonly CheckResult[];
-  readonly latestOracle: CheckResult | null;
   readonly repairCount: number;
   readonly reviewCount: number;
   readonly cost: number;
@@ -147,4 +146,16 @@ export function invalidationKey(inv: RunInvalidation): string {
     inv.liveDetail,
     inv.liveCheck,
   ]);
+}
+
+export function isBlockingFinding(finding: Pick<Issue, 'severity'>): boolean {
+  return finding.severity !== 'minor' && finding.severity !== 'info';
+}
+
+export function formatDuration(durationMs: number | null, empty = '-'): string {
+  return durationMs !== null ? `${(durationMs / 1000).toFixed(1)}s` : empty;
+}
+
+export function shortCommit(sha: string | null | undefined, length = 8, empty = '-'): string {
+  return sha ? sha.slice(0, length) : empty;
 }

@@ -6,16 +6,36 @@ import type {
   DashboardTask,
   DashboardUnit,
 } from '../model.ts';
-import type { LayoutEdgeInput } from './layout.ts';
+import type { GraphNodeInput, LayoutEdgeInput } from './layout.ts';
 
-const ACTIVE_UNIT_STATES = new Set(['running', 'verifying', 'reviewing', 'paused', 'failed']);
-const ACTIVE_STAGE_STATES = new Set(['running', 'verifying', 'reviewing', 'paused', 'failed']);
+const ACTIVE_STATES = new Set(['running', 'verifying', 'reviewing', 'paused', 'failed']);
 const SETUP_STAGE_KEYWORDS = ['setup', 'stages 0-2', 'stage 0', 'stage 1', 'stage 2', 'skeleton'] as const;
 const FINALIZATION_STAGE_KEYWORDS = ['finalization', 'finalize', 'final', 'stage 4', 'workspace'] as const;
 
 export const AUTO_EXPAND_TASK_LIMIT = 20;
 export const SETUP_NODE_ID = 'stage:setup';
 export const FINALIZATION_NODE_ID = 'stage:finalization';
+
+export const GRAPH_GEOMETRY = {
+  collapsedUnitWidth: 256,
+  collapsedUnitHeight: 84,
+  collapsedUnitFlagsHeight: 106,
+  collapsedStageWidth: 268,
+  collapsedStageHeight: 86,
+  collapsedStageTallHeight: 112,
+  collapsedStageXTallHeight: 132,
+  taskWidth: 220,
+  taskHeight: 70,
+  stepWidth: 204,
+  stepHeight: 70,
+  unitPadding: { top: 48, right: 20, bottom: 20, left: 20 },
+  containerMinWidth: 256,
+  containerFlagsMinWidth: 344,
+  finalizationHeaderMinWidth: 388,
+  containerMinHeight: 136,
+  outerLayout: { layerGap: 96, nodeGap: 48, edgeNodeGap: 24, edgeLayerGap: 28, edgeEdgeGap: 16 },
+  innerLayout: { layerGap: 60, nodeGap: 32, edgeNodeGap: 20, edgeLayerGap: 24, edgeEdgeGap: 12 },
+} as const;
 
 export function unitNodeId(unitId: string): string {
   return `group:${unitId}`;
@@ -27,6 +47,10 @@ export function taskNodeId(taskId: string): string {
 
 export function stageStepNodeId(stepId: string): string {
   return `step:${stepId}`;
+}
+
+export function normalizeSearchQuery(search: string): string {
+  return search.trim().toLowerCase().replaceAll('–', '-').replaceAll('—', '-');
 }
 
 export function expandableUnitIds(snapshot: Pick<DashboardSnapshot, 'units' | 'tasks'>): readonly string[] {
@@ -44,7 +68,7 @@ export function defaultExpandedUnits(snapshot: Pick<DashboardSnapshot, 'units' |
   const initial = new Set<string>();
   const expandableSet = new Set(expandable);
   for (const unit of snapshot.units) {
-    if (expandableSet.has(unit.id) && ACTIVE_UNIT_STATES.has(unit.status)) {
+    if (expandableSet.has(unit.id) && ACTIVE_STATES.has(unit.status)) {
       initial.add(unit.id);
     }
   }
@@ -80,11 +104,85 @@ export function defaultExpandedContainers(
   const fin = snapshot.finalization;
   if (hasVisibleFinalization(snapshot) && fin) {
     const allUnitsDone = snapshot.units.length > 0 && snapshot.units.every(u => u.status === 'done');
-    if (ACTIVE_STAGE_STATES.has(fin.status) || fin.attemptIds.length > 0 || allUnitsDone) {
+    if (ACTIVE_STATES.has(fin.status) || fin.attemptIds.length > 0 || allUnitsDone) {
       initial.add(FINALIZATION_NODE_ID);
     }
   }
   return initial;
+}
+
+export interface ContainerExpansionState {
+  readonly runId: string | null;
+  readonly expanded: ReadonlySet<string>;
+  readonly hadTasks: boolean;
+  readonly setupWasActive: boolean;
+  readonly finalizationAutoExpanded: boolean;
+}
+
+type ExpansionSnapshot = Pick<DashboardSnapshot, 'run' | 'units' | 'tasks' | 'setup' | 'finalization'>;
+
+export function createContainerExpansionState(snapshot: ExpansionSnapshot): ContainerExpansionState {
+  return {
+    runId: snapshot.run?.id ?? null,
+    expanded: defaultExpandedContainers(snapshot),
+    hadTasks: snapshot.tasks.length > 0,
+    setupWasActive: snapshot.setup.status !== 'done',
+    finalizationAutoExpanded: snapshot.finalization.status !== 'pending',
+  };
+}
+
+export function reconcileContainerExpansion(
+  prev: ContainerExpansionState,
+  snapshot: ExpansionSnapshot,
+): ContainerExpansionState {
+  const runId = snapshot.run?.id ?? null;
+  if (prev.runId !== runId) {
+    return createContainerExpansionState(snapshot);
+  }
+
+  let expanded = prev.expanded;
+  let hadTasks = prev.hadTasks;
+  let setupWasActive = prev.setupWasActive;
+  let finalizationAutoExpanded = prev.finalizationAutoExpanded;
+
+  const hasTasks = snapshot.tasks.length > 0;
+  if (hasTasks !== hadTasks) {
+    hadTasks = hasTasks;
+    expanded = defaultExpandedContainers(snapshot);
+  }
+
+  if (snapshot.setup.status !== 'done') {
+    setupWasActive = true;
+  } else if (setupWasActive && snapshot.units.length > 0) {
+    setupWasActive = false;
+    if (expanded.has(SETUP_NODE_ID)) {
+      const next = new Set(expanded);
+      next.delete(SETUP_NODE_ID);
+      expanded = next;
+    }
+  }
+
+  if (snapshot.finalization.status === 'pending') {
+    finalizationAutoExpanded = false;
+  } else if (!finalizationAutoExpanded) {
+    finalizationAutoExpanded = true;
+    if (!expanded.has(FINALIZATION_NODE_ID)) {
+      const next = new Set(expanded);
+      next.add(FINALIZATION_NODE_ID);
+      expanded = next;
+    }
+  }
+
+  if (
+    expanded === prev.expanded
+    && hadTasks === prev.hadTasks
+    && setupWasActive === prev.setupWasActive
+    && finalizationAutoExpanded === prev.finalizationAutoExpanded
+  ) {
+    return prev;
+  }
+
+  return { runId, expanded, hadTasks, setupWasActive, finalizationAutoExpanded };
 }
 
 export interface GraphUnitEntry {
@@ -111,8 +209,46 @@ export interface GraphModel {
   readonly stageEdges: readonly LayoutEdgeInput[];
   readonly unitEdges: readonly LayoutEdgeInput[];
   readonly crossTaskEdges: readonly LayoutEdgeInput[];
+  readonly layoutInputs: readonly GraphNodeInput[];
   readonly topologyKey: string;
   readonly fitKey: string;
+}
+
+interface ContainerVisibility<T> {
+  readonly shown: readonly T[];
+  readonly expanded: boolean;
+  readonly toggleable: boolean;
+}
+
+function resolveContainerVisibility<T>(params: {
+  readonly containerId: string;
+  readonly containerTextMatch: boolean;
+  readonly containerStatus: string;
+  readonly allItems: readonly T[];
+  readonly itemStatus: (item: T) => string;
+  readonly itemMatchesQuery: (item: T) => boolean;
+  readonly expandedContainers: ReadonlySet<string>;
+  readonly statusFilter: ReadonlySet<string>;
+  readonly query: string;
+}): ContainerVisibility<T> | null {
+  const containerStatusMatch = params.statusFilter.size === 0 || params.statusFilter.has(params.containerStatus);
+  const containerMatch = params.containerTextMatch && containerStatusMatch;
+  const matchingItems = params.allItems.filter(item => {
+    if (params.statusFilter.size > 0 && !params.statusFilter.has(params.itemStatus(item))) return false;
+    return params.itemMatchesQuery(item);
+  });
+
+  if (!containerMatch && matchingItems.length === 0) return null;
+
+  const candidateItems = params.statusFilter.size > 0 || (params.query && !params.containerTextMatch)
+    ? matchingItems
+    : params.allItems;
+  const forcedExpanded = !containerMatch && candidateItems.length > 0;
+  const expanded = candidateItems.length > 0 && (params.expandedContainers.has(params.containerId) || forcedExpanded);
+  const shown = expanded ? candidateItems : [];
+  const toggleable = candidateItems.length > 0 && !forcedExpanded;
+
+  return { shown, expanded, toggleable };
 }
 
 function stepMatchesQuery(step: DashboardStageStep, query: string): boolean {
@@ -158,40 +294,153 @@ function buildStageEntry(
   query: string,
 ): GraphStageEntry | null {
   if (!data.steps.length) return null;
-  const stageTextMatch = !query || stageKeywords.some(k => k.includes(query));
-  const stageStatusMatch = statusFilter.size === 0 || statusFilter.has(data.status);
-  const stageMatch = stageTextMatch && stageStatusMatch;
-
-  const matchingSteps = data.steps.filter(step => {
-    if (statusFilter.size > 0 && !statusFilter.has(step.status)) return false;
-    return stepMatchesQuery(step, query);
+  const visibility = resolveContainerVisibility({
+    containerId: id,
+    containerTextMatch: !query || stageKeywords.some(k => k.includes(query)),
+    containerStatus: data.status,
+    allItems: data.steps,
+    itemStatus: step => step.status,
+    itemMatchesQuery: step => stepMatchesQuery(step, query),
+    expandedContainers,
+    statusFilter,
+    query,
   });
-
-  if (!stageMatch && matchingSteps.length === 0) return null;
-
-  const candidateSteps = statusFilter.size > 0 || (query && !stageTextMatch) ? matchingSteps : data.steps;
-  const forcedExpanded = !stageMatch && candidateSteps.length > 0;
-  const expanded = candidateSteps.length > 0 && (expandedContainers.has(id) || forcedExpanded);
-  const shownSteps = expanded ? candidateSteps : [];
-  const toggleable = candidateSteps.length > 0 && !forcedExpanded;
+  if (!visibility) return null;
 
   return {
     id,
     stage,
-    steps: shownSteps,
-    expanded,
-    toggleable,
-    intraStepEdges: expanded ? adjacentStepEdges(stage, data.steps, shownSteps) : [],
+    steps: visibility.shown,
+    expanded: visibility.expanded,
+    toggleable: visibility.toggleable,
+    intraStepEdges: visibility.expanded ? adjacentStepEdges(stage, data.steps, visibility.shown) : [],
   };
 }
 
-function finalizationFlagTier(fin: DashboardFinalization | undefined): number {
-  if (!fin) return 0;
-  let count = 0;
-  if (fin.oracleConfigured && fin.oracleStatus) count++;
-  if (fin.repairCount > 0) count++;
-  if (fin.reviewCount > 0) count++;
-  return count;
+function containerLayoutInput(
+  id: string,
+  childIds: readonly string[],
+  childWidth: number,
+  childHeight: number,
+  edges: readonly LayoutEdgeInput[],
+  minWidth: number,
+): GraphNodeInput {
+  return {
+    id,
+    children: childIds.map(childId => ({ id: childId, width: childWidth, height: childHeight })),
+    edges,
+    padding: GRAPH_GEOMETRY.unitPadding,
+    minWidth,
+    minHeight: GRAPH_GEOMETRY.containerMinHeight,
+    layoutOptions: GRAPH_GEOMETRY.innerLayout,
+  };
+}
+
+function finalizationCollapsedHeight(fin: DashboardFinalization | undefined): number {
+  if (!fin) return GRAPH_GEOMETRY.collapsedStageHeight;
+  let flags = 0;
+  if (fin.oracleConfigured && fin.oracleStatus) flags++;
+  if (fin.repairCount > 0) flags++;
+  if (fin.reviewCount > 0) flags++;
+  if (flags >= 3) return GRAPH_GEOMETRY.collapsedStageXTallHeight;
+  if (flags > 0) return GRAPH_GEOMETRY.collapsedStageTallHeight;
+  return GRAPH_GEOMETRY.collapsedStageHeight;
+}
+
+function buildLayoutInputs(
+  setupEntry: GraphStageEntry | null,
+  entries: readonly GraphUnitEntry[],
+  finalizationEntry: GraphStageEntry | null,
+  setup: DashboardSetup | undefined,
+  finalization: DashboardFinalization | undefined,
+): GraphNodeInput[] {
+  const inputs: GraphNodeInput[] = [];
+
+  if (setupEntry) {
+    const hasFlags = (setup?.repairCount ?? 0) > 0;
+    if (!setupEntry.expanded || !setupEntry.steps.length) {
+      inputs.push({
+        id: SETUP_NODE_ID,
+        width: GRAPH_GEOMETRY.collapsedStageWidth,
+        height: hasFlags ? GRAPH_GEOMETRY.collapsedStageTallHeight : GRAPH_GEOMETRY.collapsedStageHeight,
+      });
+    } else {
+      inputs.push(
+        containerLayoutInput(
+          SETUP_NODE_ID,
+          setupEntry.steps.map(step => stageStepNodeId(step.id)),
+          GRAPH_GEOMETRY.stepWidth,
+          GRAPH_GEOMETRY.stepHeight,
+          setupEntry.intraStepEdges,
+          hasFlags ? GRAPH_GEOMETRY.containerFlagsMinWidth : GRAPH_GEOMETRY.containerMinWidth,
+        ),
+      );
+    }
+  }
+
+  for (const { unit, tasks, expanded, intraTaskEdges } of entries) {
+    const id = unitNodeId(unit.id);
+    const hasFlags = unit.repairAttempts > 0 || unit.reviewRounds > 0 || unit.needsReverify;
+    if (!expanded || !tasks.length) {
+      inputs.push({
+        id,
+        width: GRAPH_GEOMETRY.collapsedUnitWidth,
+        height: hasFlags ? GRAPH_GEOMETRY.collapsedUnitFlagsHeight : GRAPH_GEOMETRY.collapsedUnitHeight,
+      });
+    } else {
+      inputs.push(
+        containerLayoutInput(
+          id,
+          tasks.map(task => taskNodeId(task.id)),
+          GRAPH_GEOMETRY.taskWidth,
+          GRAPH_GEOMETRY.taskHeight,
+          intraTaskEdges,
+          hasFlags ? GRAPH_GEOMETRY.containerFlagsMinWidth : GRAPH_GEOMETRY.containerMinWidth,
+        ),
+      );
+    }
+  }
+
+  if (finalizationEntry) {
+    if (!finalizationEntry.expanded || !finalizationEntry.steps.length) {
+      inputs.push({
+        id: FINALIZATION_NODE_ID,
+        width: GRAPH_GEOMETRY.collapsedStageWidth,
+        height: finalizationCollapsedHeight(finalization),
+      });
+    } else {
+      const hasRichHeader = Boolean(
+        finalization
+        && (
+          (finalization.oracleConfigured && finalization.oracleStatus)
+          || finalization.repairCount > 0
+          || finalization.reviewCount > 0
+          || finalization.checkpointCommit !== null
+        ),
+      );
+      inputs.push(
+        containerLayoutInput(
+          FINALIZATION_NODE_ID,
+          finalizationEntry.steps.map(step => stageStepNodeId(step.id)),
+          GRAPH_GEOMETRY.stepWidth,
+          GRAPH_GEOMETRY.stepHeight,
+          finalizationEntry.intraStepEdges,
+          hasRichHeader ? GRAPH_GEOMETRY.finalizationHeaderMinWidth : GRAPH_GEOMETRY.containerMinWidth,
+        ),
+      );
+    }
+  }
+
+  return inputs;
+}
+
+function serializeLayoutNode(node: GraphNodeInput): string {
+  if ('children' in node) {
+    const kids = node.children.map(c => `${c.id}@${c.width}x${c.height}`).join('/');
+    const edges = node.edges.map(e => e.id).join(',');
+    return `${node.id}:G(${node.minWidth}x${node.minHeight}):${kids}:${edges}`;
+  }
+  return `${node.id}:L(${node.width}x${node.height})`;
 }
 
 export function buildGraphModel(
@@ -200,7 +449,7 @@ export function buildGraphModel(
   statusFilter: ReadonlySet<string>,
   search: string,
 ): GraphModel {
-  const query = search.trim().toLowerCase();
+  const query = normalizeSearchQuery(search);
   const tasksByUnit = new Map<string, DashboardTask[]>();
   for (const task of snapshot.tasks) {
     const bucket = tasksByUnit.get(task.unitId);
@@ -214,33 +463,30 @@ export function buildGraphModel(
 
   for (const unit of snapshot.units) {
     const allTasks = tasksByUnit.get(unit.id) ?? [];
-    const unitTextMatch = !query
-      || unit.id.toLowerCase().includes(query)
-      || unit.root.toLowerCase().includes(query)
-      || unit.contract.toLowerCase().includes(query);
-    const unitStatusMatch = statusFilter.size === 0 || statusFilter.has(unit.status);
-    const unitMatch = unitTextMatch && unitStatusMatch;
-
-    const matchingTasks = allTasks.filter(task => {
-      if (statusFilter.size > 0 && !statusFilter.has(task.status)) return false;
-      if (!query) return true;
-      return task.id.toLowerCase().includes(query)
+    const visibility = resolveContainerVisibility({
+      containerId: unit.id,
+      containerTextMatch: !query
+        || unit.id.toLowerCase().includes(query)
+        || unit.root.toLowerCase().includes(query)
+        || unit.contract.toLowerCase().includes(query),
+      containerStatus: unit.status,
+      allItems: allTasks,
+      itemStatus: task => task.status,
+      itemMatchesQuery: task =>
+        !query
+        || task.id.toLowerCase().includes(query)
         || task.description.toLowerCase().includes(query)
-        || task.paths.some(p => p.toLowerCase().includes(query));
+        || task.paths.some(p => p.toLowerCase().includes(query)),
+      expandedContainers,
+      statusFilter,
+      query,
     });
+    if (!visibility) continue;
 
-    if (!unitMatch && matchingTasks.length === 0) continue;
+    const shownTaskIds = new Set(visibility.shown.map(task => task.id));
+    for (const task of visibility.shown) visibleTaskById.set(task.id, task);
 
-    const candidateTasks = statusFilter.size > 0 || (query && !unitTextMatch) ? matchingTasks : allTasks;
-    const forcedExpanded = !unitMatch && candidateTasks.length > 0;
-    const expanded = candidateTasks.length > 0 && (expandedContainers.has(unit.id) || forcedExpanded);
-    const shownTasks = expanded ? candidateTasks : [];
-    const toggleable = candidateTasks.length > 0 && !forcedExpanded;
-
-    const shownTaskIds = new Set(shownTasks.map(task => task.id));
-    for (const task of shownTasks) visibleTaskById.set(task.id, task);
-
-    const intraTaskEdges: LayoutEdgeInput[] = shownTasks.flatMap(task =>
+    const intraTaskEdges: LayoutEdgeInput[] = visibility.shown.flatMap(task =>
       task.dependsOn
         .filter(dep => shownTaskIds.has(dep))
         .map(dep => ({
@@ -250,7 +496,13 @@ export function buildGraphModel(
         })),
     );
 
-    const entry: GraphUnitEntry = { unit, tasks: shownTasks, expanded, toggleable, intraTaskEdges };
+    const entry: GraphUnitEntry = {
+      unit,
+      tasks: visibility.shown,
+      expanded: visibility.expanded,
+      toggleable: visibility.toggleable,
+      intraTaskEdges,
+    };
     entries.push(entry);
     entryByUnitId.set(unit.id, entry);
   }
@@ -326,27 +578,12 @@ export function buildGraphModel(
     }
   }
 
-  const setupKey = setupEntry
-    ? `S:${setupEntry.expanded ? 'E' : 'C'}${snapshot.setup?.repairCount ? 'F' : ''}:${setupEntry.steps.map(s => s.id).join('/')}`
-    : '';
-  const finTier = finalizationFlagTier(snapshot.finalization);
-  const finCommitFlag = snapshot.finalization?.checkpointCommit ? 'H' : '';
-  const finKey = finalizationEntry
-    ? `F:${finalizationEntry.expanded ? 'E' : 'C'}${finTier}${finCommitFlag}:${finalizationEntry.steps.map(s => s.id).join('/')}`
-    : '';
+  const layoutInputs = buildLayoutInputs(setupEntry, entries, finalizationEntry, snapshot.setup, snapshot.finalization);
 
   const topologyKey = [
-    setupKey,
-    entries.map(entry => {
-      const flags = entry.unit.repairAttempts > 0 || entry.unit.reviewRounds > 0 || entry.unit.needsReverify ? 'F' : '';
-      return `${entry.unit.id}:${entry.expanded ? 'E' : 'C'}${flags}:${entry.tasks.map(t => t.id).join('/')}`;
-    }).join(','),
-    finKey,
+    layoutInputs.map(serializeLayoutNode).join(';'),
     stageEdges.map(edge => edge.id).join(','),
     unitEdges.map(edge => edge.id).join(','),
-    setupEntry?.intraStepEdges.map(edge => edge.id).join(',') ?? '',
-    entries.flatMap(entry => entry.intraTaskEdges.map(edge => edge.id)).join(','),
-    finalizationEntry?.intraStepEdges.map(edge => edge.id).join(',') ?? '',
     crossTaskEdges.map(edge => edge.id).join(','),
   ].join('|');
 
@@ -358,5 +595,15 @@ export function buildGraphModel(
     query,
   ].join('|');
 
-  return { setupEntry, finalizationEntry, entries, stageEdges, unitEdges, crossTaskEdges, topologyKey, fitKey };
+  return {
+    setupEntry,
+    finalizationEntry,
+    entries,
+    stageEdges,
+    unitEdges,
+    crossTaskEdges,
+    layoutInputs,
+    topologyKey,
+    fitKey,
+  };
 }

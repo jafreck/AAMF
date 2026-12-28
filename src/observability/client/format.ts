@@ -1,6 +1,13 @@
 import type { Issue } from '../../contracts.ts';
 import type { AttemptRecord } from '../../state/store.ts';
-import type { StageStepStatus } from '../model.ts';
+import {
+  formatDuration,
+  isBlockingFinding,
+  shortCommit,
+  type StageStepStatus,
+} from '../model.ts';
+
+export { formatDuration, isBlockingFinding, shortCommit };
 
 const kindLabels: Record<string, string> = {
   plan: 'Plan',
@@ -14,10 +21,6 @@ const kindLabels: Record<string, string> = {
   merge: 'Merge',
 };
 
-export function isBlockingFinding(finding: Pick<Issue, 'severity'>): boolean {
-  return finding.severity !== 'minor' && finding.severity !== 'info';
-}
-
 export function formatOracleStatus(status: StageStepStatus | null): string {
   if (status === 'done') return 'pass';
   if (status === 'failed') return 'fail';
@@ -26,6 +29,12 @@ export function formatOracleStatus(status: StageStepStatus | null): string {
 
 export function formatStepStatus(status: StageStepStatus): string {
   return status === 'failed' ? 'fail' : status;
+}
+
+export function formatCompactCount(count: number): string {
+  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M`;
+  if (count >= 1_000) return `${(count / 1_000).toFixed(1)}k`;
+  return String(count);
 }
 
 export function latestReviewFindings(
@@ -86,12 +95,4 @@ export function attemptDurationMs(attempt: Pick<AttemptRecord, 'startedAt' | 'en
   if (attempt.endedAt !== null) return Math.max(0, attempt.endedAt - attempt.startedAt);
   if (attempt.durationMs !== null) return Math.max(0, attempt.durationMs);
   return null;
-}
-
-export function formatDuration(durationMs: number | null): string {
-  return durationMs !== null ? `${(durationMs / 1000).toFixed(1)}s` : '-';
-}
-
-export function shortCommit(sha: string | null | undefined, length = 8): string {
-  return sha ? sha.slice(0, length) : '-';
 }

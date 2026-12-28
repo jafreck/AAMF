@@ -2,17 +2,21 @@ import { describe, expect, it } from 'vitest';
 import {
   AUTO_EXPAND_TASK_LIMIT,
   buildGraphModel,
+  createContainerExpansionState,
   defaultExpandedContainers,
   defaultExpandedUnits,
   expandableContainerIds,
   expandableUnitIds,
   FINALIZATION_NODE_ID,
+  reconcileContainerExpansion,
   SETUP_NODE_ID,
   stageStepNodeId,
   taskNodeId,
   unitNodeId,
 } from '../../../src/observability/client/graph-model.ts';
-import { layoutGraph } from '../../../src/observability/client/layout.ts';
+import { layoutGraph, orthogonalPath } from '../../../src/observability/client/layout.ts';
+import { buildLoreModel } from '../../../src/observability/client/lore-model.ts';
+import type { SourceOverview } from '../../../src/contracts.ts';
 import type {
   DashboardFinalization,
   DashboardSetup,
@@ -99,7 +103,6 @@ function makeFinalization(overrides: Partial<DashboardFinalization> = {}): Dashb
     reviewConfigured: true,
     oracleStatus: 'failed',
     latestChecks: [],
-    latestOracle: null,
     repairCount: 1,
     reviewCount: 0,
     cost: 0,
@@ -292,6 +295,97 @@ describe('observability graph model', () => {
     const grownModel = buildGraphModel({ units, tasks, setup, finalization: grownFin }, defaults, new Set(), '');
     expect(grownModel.topologyKey).not.toBe(model.topologyKey);
     expect(grownModel.fitKey).toBe(model.fitKey);
+
+    const enDashSearch = buildGraphModel(snapshot, new Set(), new Set(), 'Stages 0–2');
+    expect(enDashSearch.setupEntry?.id).toBe(SETUP_NODE_ID);
+  });
+
+  it('reconciles container expansion transitions cleanly across plan, setup, finalization, and run switches', () => {
+    const setupRunning = makeSetup({ status: 'running' });
+    const setupDone = makeSetup({ status: 'done' });
+    const finPending = makeFinalization({ status: 'pending', attemptIds: [] });
+    const finVerifying = makeFinalization({ status: 'verifying', attemptIds: [1] });
+    const runA = { id: 'run-a', name: 'a', status: 'running', headCommit: null, architecture: null, skippedSources: [], error: null, createdAt: 0, updatedAt: 0 };
+    const runB = { ...runA, id: 'run-b' };
+
+    const initial = createContainerExpansionState({
+      run: runA,
+      units: [],
+      tasks: [],
+      setup: setupRunning,
+      finalization: finPending,
+    });
+    expect(initial.expanded.has(SETUP_NODE_ID)).toBe(true);
+    expect(initial.expanded.has(FINALIZATION_NODE_ID)).toBe(false);
+
+    const noop = reconcileContainerExpansion(initial, {
+      run: runA,
+      units: [],
+      tasks: [],
+      setup: setupRunning,
+      finalization: finPending,
+    });
+    expect(noop).toBe(initial);
+
+    const planned = reconcileContainerExpansion(initial, {
+      run: runA,
+      units: [makeUnit({ id: 'money', status: 'running', taskTotal: 1 })],
+      tasks: [makeTask({ id: 'money-a', unitId: 'money', status: 'running' })],
+      setup: setupDone,
+      finalization: finPending,
+    });
+    expect(planned.expanded.has(SETUP_NODE_ID)).toBe(false);
+    expect(planned.expanded.has('money')).toBe(true);
+    expect(planned.expanded.has(FINALIZATION_NODE_ID)).toBe(false);
+
+    const finalizing = reconcileContainerExpansion(planned, {
+      run: runA,
+      units: [makeUnit({ id: 'money', status: 'done', taskTotal: 1 })],
+      tasks: [makeTask({ id: 'money-a', unitId: 'money', status: 'done' })],
+      setup: setupDone,
+      finalization: finVerifying,
+    });
+    expect(finalizing.expanded.has(FINALIZATION_NODE_ID)).toBe(true);
+
+    const switched = reconcileContainerExpansion(finalizing, {
+      run: runB,
+      units: [],
+      tasks: [],
+      setup: setupRunning,
+      finalization: finPending,
+    });
+    expect(switched.runId).toBe('run-b');
+    expect(switched.expanded.has(SETUP_NODE_ID)).toBe(true);
+    expect(switched.expanded.has(FINALIZATION_NODE_ID)).toBe(false);
+  });
+
+  it('preserves mapped units when searching source files in Lore mapping mode', () => {
+    const lore: SourceOverview = {
+      files: { 'src/parser/lexer.ts': 20, 'src/unused.ts': 10 },
+      entryPoints: [],
+      declarations: {},
+      modules: [],
+      cycles: [],
+      seams: [],
+      unresolved: [],
+    };
+    const units = [makeUnit({ id: 'parser', root: 'out/parser', taskTotal: 1 })];
+    const tasks = [makeTask({ id: 't-lexer', unitId: 'parser', sources: ['src/parser/lexer.ts'] })];
+
+    const searched = buildLoreModel(lore, { units, tasks }, 'mapping', 'lexer.ts');
+    const srcNode = searched.items.find(item => item.id === 'src:src/parser/lexer.ts');
+    const unitNode = searched.items.find(item => item.id === 'unit:parser');
+    expect(srcNode?.detail).toBe('→ parser');
+    expect(unitNode?.id).toBe('unit:parser');
+    expect(searched.links).toEqual([
+      { id: 'src:src/parser/lexer.ts->unit:parser', source: 'src:src/parser/lexer.ts', target: 'unit:parser' },
+    ]);
+  });
+
+  it('rounds orthogonal polyline bends while preserving 2-point and collinear paths', () => {
+    expect(orthogonalPath([{ x: 0, y: 0 }, { x: 100, y: 0 }])).toBe('M 0 0 L 100 0');
+    const bent = orthogonalPath([{ x: 0, y: 0 }, { x: 50, y: 0 }, { x: 50, y: 40 }], 6);
+    expect(bent).toBe('M 0 0 L 44 0 Q 50 0 50 6 L 50 40');
   });
 });
 
