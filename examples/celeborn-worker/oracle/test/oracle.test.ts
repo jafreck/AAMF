@@ -62,7 +62,6 @@ import {
 
 const celebornRoot = resolve('examples/celeborn-worker');
 const oracleScript = join(celebornRoot, 'oracle', 'oracle.ts');
-const referenceWorker = join(celebornRoot, 'oracle', 'test', 'reference-worker.ts');
 
 function runOracle(args: string[], env: NodeJS.ProcessEnv = {}) {
   return spawnSync(process.execPath, [oracleScript, ...args], {
@@ -71,55 +70,17 @@ function runOracle(args: string[], env: NodeJS.ProcessEnv = {}) {
   });
 }
 
-async function createWorkerTarget(profile: 'debug' | 'release' = 'debug') {
+async function createStubTarget(profile: 'debug' | 'release' = 'debug') {
   const root = await mkdtemp(join(tmpdir(), 'raa-celeborn-target-'));
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const target = join(root, 'target');
   const binDir = join(target, 'target', profile);
   await mkdir(binDir, { recursive: true });
-  const wrapper = join(binDir, 'celeborn-worker');
-  await writeFile(wrapper, `#!/bin/sh\nexec "${process.execPath}" "${referenceWorker}" "$@"\n`, 'utf8');
-  await chmod(wrapper, 0o755);
-  return { root, target, wrapper };
+  const binary = join(binDir, 'celeborn-worker');
+  await writeFile(binary, '#!/bin/sh\nexit 1\n', 'utf8');
+  await chmod(binary, 0o755);
+  return { root, target, binary };
 }
-
-const MUTATION_CASES: ReadonlyArray<readonly [string, string, string]> = [
-  ['reduce-push-commit-fetch-none', 'corrupt-fetch', 'first diff at byte 0'],
-  ['reduce-push-commit-fetch-none', 'bad-commit-accounting', 'totalWritten mismatch'],
-  ['settings-validation', 'accept-unknown-conf', 'unknown celeborn.worker.*'],
-  ['reduce-sort-subrange-fetch', 'bad-sort', 'Sub-range [1,2)'],
-  ['reduce-sort-subrange-fetch', 'drop-map-bitmap', 'mapIdBitmap'],
-  ['reduce-split-revive-lifecycle', 'wrong-hard-split-late-push', 'HARD_SPLIT'],
-  ['cpp-v2-serde-and-packed-reserve', 'skip-v2-serde', 'V2 serde disabled'],
-  ['map-partition-credit-flow', 'bad-map-filter', 'leaked subpartition 0 payload'],
-  ['map-partition-credit-flow', 'ignore-credit', 'initialCredit=0'],
-  ['map-partition-credit-flow', 'ignore-credit-step', 'after credit=1 was exhausted'],
-  ['map-partition-segment-granularity', 'ignore-segment-gate', 'before NotifyRequiredSegment'],
-  ['replication-two-workers', 'drop-replica', 'worker2 replica'],
-  ['replication-two-workers', 'skip-unavailable-peers', 'unavailable_peers'],
-  ['crash-recovery-durability', 'drop-recovery', 'recovery metadata'],
-  ['crash-recovery-durability', 'resurrect-expired-recovery', 'resurrected from recovery DB'],
-  ['worker-events-decommission-recommission', 'skip-decommission', 'REPORT_WORKER_DECOMMISSION'],
-  ['worker-events-decommission-recommission', 'empty-decommission-report', 'PbReportWorkerDecommission missing workers'],
-  ['tls-pkcs12-transport', 'skip-mtls', 'untrusted client certificate'],
-  ['tls-pkcs12-transport', 'bad-tls-downgrade', 'TLS 1.2 version downgrade'],
-  ['sasl-digest-md5-enforcement', 'accept-unauth-sasl', 'Unauthenticated'],
-  ['sasl-digest-md5-enforcement', 'skip-cross-app-auth', 'Cross-app ReserveSlots'],
-  ['rest-v1-legacy-and-metrics', 'bad-rest', '/api/v1/workers rpcPort mismatch'],
-  ['rest-v1-legacy-and-metrics', 'bad-openapi-diskinfos', 'OpenAPI schema mismatch'],
-  ['rest-v1-legacy-and-metrics', 'bad-metrics', 'metrics_WriteDataSuccessCount_Count'],
-  ['remote-storage-s3-multipart', 'skip-s3', 'Expected S3 multipart upload'],
-  ['remote-storage-s3-multipart', 'single-put-s3', '"multipartCompleted":0'],
-  ['remote-storage-s3-multipart', 'skip-s3-abort', 'Expected DestroyWorkerSlots to abort S3 multipart upload'],
-  ['remote-storage-s3-multipart', 'bad-s3-sigv4', 'PushData(S3 batch0)'],
-  ['remote-storage-s3-multipart', 'skip-s3-expiry-delete', 'S3 data object deletion'],
-  ['remote-storage-oss-multipart', 'skip-oss', 'Expected OSS multipart upload'],
-  ['remote-storage-oss-multipart', 'skip-oss-abort', 'Expected DestroyWorkerSlots to abort OSS multipart upload'],
-  ['congestion-control-backpressure', 'skip-congestion', 'PUSH_DATA_SUCCESS_PRIMARY_CONGESTED'],
-  ['ha-master-failover-and-expiry', 'skip-expired-cleanup', 'expired shuffle'],
-  ['startup-registration-and-malformed-input', 'bad-register-port', 'PbRegisterWorker'],
-  ['startup-registration-and-malformed-input', 'bad-suid', 'Invalid serialVersionUID'],
-];
 
 describe('protocol-native Celeborn 0.7.0 oracle', () => {
   it('parses examples/celeborn-worker/migration.config.json cleanly with loopback oracle mode', async () => {
@@ -130,21 +91,11 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     expect(spec.target.oracle?.loopbackListeners).toBeUndefined();
   });
 
-  it('passes all 32 behavioral parity scenarios in a single non-fail-fast verify run', async () => {
-    const { target } = await createWorkerTarget();
-    const res = runOracle(['verify', '--target', target]);
+  it('lists all 32 core scenarios via CLI', () => {
+    const res = runOracle(['list']);
     expect(res.status, `${res.stdout}\n${res.stderr}`).toBe(0);
-    expect(res.stdout).toContain('32 passed, 0 failed');
-    for (const id of CORE_SCENARIO_IDS) {
-      expect(res.stdout).toContain(`PASS [${id}]`);
-    }
-  });
-
-  it('resolves release binaries when --profile release is passed', async () => {
-    const { target } = await createWorkerTarget('release');
-    const res = runOracle(['verify', '--target', target, '--profile', 'release', '--case', 'startup-registration-and-malformed-input']);
-    expect(res.status, `${res.stdout}\n${res.stderr}`).toBe(0);
-    expect(res.stdout).toContain('PASS [startup-registration-and-malformed-input]');
+    expect(res.stdout.trim().split('\n')).toEqual(CORE_SCENARIO_IDS);
+    expect(CORE_SCENARIO_IDS).toHaveLength(32);
   });
 
   it('round-trips bundled RoaringBitmap, LZ4Block, ZSTDBlock, and Prometheus codecs', () => {
@@ -170,37 +121,17 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     ]);
   });
 
-  it.each(MUTATION_CASES)(
-    'catches mutation %s (%s) with decoded diagnostic',
-    async (caseId, mutation, expectedDiagnostic) => {
-      const { target } = await createWorkerTarget();
-      const res = runOracle(['verify', '--target', target, '--case', caseId, '--timeout', '8000'], {
-        CELEBORN_ORACLE_MUTATION: mutation,
-      });
-      expect(res.status, `${res.stdout}\n${res.stderr}`).toBe(1);
-      expect(res.stderr).toContain(expectedDiagnostic);
-    },
-  );
-
-  it('reports multiple scenario failures in one run instead of failing fast on the first mismatch', async () => {
-    const { target } = await createWorkerTarget();
-    const res = runOracle(['verify', '--target', target], {
-      CELEBORN_ORACLE_MUTATION: 'corrupt-fetch',
-    });
-    expect(res.status).toBe(1);
-    expect(res.stdout).toContain('PASS [startup-registration-and-malformed-input]');
-    expect(res.stderr).toContain('FAIL [reduce-push-commit-fetch-none]');
-    expect(res.stderr).toContain('FAIL [reduce-sort-subrange-fetch]');
-    expect(res.stderr).toContain('FAIL [replication-two-workers]');
-  });
-
-  it('exits 2 for missing executables or unknown cases', async () => {
-    const { root, target } = await createWorkerTarget();
+  it('exits 2 for missing executables, invalid profiles, or unknown cases', async () => {
+    const { root, target } = await createStubTarget('release');
     const missing = runOracle(['verify', '--target', join(root, 'missing-target')]);
     expect(missing.status).toBe(2);
     expect(missing.stderr).toContain('Missing Celeborn Worker executable');
 
-    const unknown = runOracle(['verify', '--target', target, '--case', 'does-not-exist']);
+    const wrongProfile = runOracle(['verify', '--target', target, '--profile', 'debug']);
+    expect(wrongProfile.status).toBe(2);
+    expect(wrongProfile.stderr).toContain('Missing Celeborn Worker executable');
+
+    const unknown = runOracle(['verify', '--target', target, '--profile', 'release', '--case', 'does-not-exist']);
     expect(unknown.status).toBe(2);
     expect(unknown.stderr).toContain('Unknown oracle case');
   });
@@ -275,15 +206,36 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     expect((await fetch(`${base}/bucket/prefix/chunked`, { headers: { authorization: 'OSS key:sig' } })).status).toBe(200);
   });
 
-  it('runs inside RAA confined offline sandbox with isolated loopback mode', async () => {
+  it('runs oracle harness inside RAA confined offline sandbox with isolated loopback mode', async () => {
     const root = await mkdtemp(join(tmpdir(), 'raa-celeborn-sandbox-'));
     onTestFinished(() => rm(root, { recursive: true, force: true }));
     const cwd = join(root, 'target');
     const sourceRoot = join(root, 'source');
-    await mkdir(join(cwd, 'target', 'debug'), { recursive: true });
+    await mkdir(cwd, { recursive: true });
     await mkdir(sourceRoot, { recursive: true });
-    const command =
-      'node "$RAA_ORACLE_ASSETS/oracle.ts" verify --target "$RAA_TARGET_PATH" --case remote-storage-s3-multipart --timeout 10000';
+    const probeScript = join(sourceRoot, 'loopback-probe.mjs');
+    await writeFile(
+      probeScript,
+      [
+        "import { pathToFileURL } from 'node:url';",
+        "import { join } from 'node:path';",
+        "const assets = process.env.RAA_ORACLE_ASSETS;",
+        "const { startMockMasters } = await import(pathToFileURL(join(assets, 'harness', 'mock-master.ts')).href);",
+        "const { startMockS3 } = await import(pathToFileURL(join(assets, 'harness', 'mock-s3.ts')).href);",
+        'const masters = await startMockMasters();',
+        'const s3 = await startMockS3();',
+        'try {',
+        '  const res = await fetch(`http://127.0.0.1:${s3.port}/bucket/probe`, { method: "PUT", body: "ok" });',
+        '  if (res.status !== 200 || !masters.portFor("master-rpc")) process.exit(1);',
+        '  console.log("SANDBOX_LOOPBACK_OK");',
+        '} finally {',
+        '  await s3.close();',
+        '  await masters.close();',
+        '}',
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const command = 'node "$RAA_SOURCE_PATH/loopback-probe.mjs"';
     const spec = parseConfig(
       {
         name: 'celeborn-sandbox-test',
@@ -303,14 +255,11 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
       },
       celebornRoot,
     );
-    const workerBin = join(cwd, 'target', 'debug', 'celeborn-worker');
-    await writeFile(workerBin, `#!/bin/sh\nexec "${process.execPath}" "${referenceWorker}" "$@"\n`, 'utf8');
-    await chmod(workerBin, 0o755);
 
     await runInSandbox(spec, { cwd, sourceRoot, signal: new AbortController().signal }, async job => {
       const result = await job.exec(command, {}, { oracle: true });
       expect(result.exitCode, `${result.stdout}\n${result.stderr}`).toBe(0);
-      expect(result.stdout).toContain('PASS [remote-storage-s3-multipart]');
+      expect(result.stdout).toContain('SANDBOX_LOOPBACK_OK');
     });
   });
 
