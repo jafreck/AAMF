@@ -14,6 +14,7 @@ import {
   decodePbCommitFilesResponse,
   decodePbDestroyWorkerSlotsResponse,
   decodePbOpenStreamListResponse,
+  decodePbPushMergedDataSplitPartitionInfo,
   decodePbReserveSlotsResponse,
   decodePbStreamHandler,
   decodeRpcContent,
@@ -23,10 +24,12 @@ import {
   encodeJavaCheckExistence,
   encodeJavaTransportMessage,
   encodeNettyRpcRequest,
+  encodeOneWayFrame,
   encodePbBufferStreamEnd,
   encodePbChunkFetchRequest,
   encodePbCommitFiles,
   encodePbDestroyWorkerSlots,
+  encodePbNotifyRequiredSegment,
   encodePbOpenStream,
   encodePbOpenStreamList,
   encodePbPushDataHandShake,
@@ -35,10 +38,12 @@ import {
   encodePbRegionStart,
   encodePbReserveSlots,
   encodePbSaslRequest,
+  encodePbSegmentStart,
   encodePushDataFrame,
   encodePushMergedDataFrame,
   encodeRpcRequestFrame,
   encodeTransportMessage,
+  encodeV2TransportMessage,
   summarizeFrame,
 } from './protocol.mjs';
 
@@ -272,7 +277,10 @@ export async function sendWorkerEndpointRpc(port, messageType, payload, options 
   const client = await openConnection(port, options);
   try {
     const reqId = nextRequestId();
-    const content = encodeJavaTransportMessage(messageType, payload);
+    const content =
+      options.serdeVersion === 'V2'
+        ? encodeV2TransportMessage(messageType, payload)
+        : encodeJavaTransportMessage(messageType, payload);
     const body = encodeNettyRpcRequest({
       senderHost: '127.0.0.1',
       senderPort: options.senderPort ?? 0,
@@ -300,6 +308,40 @@ export async function sendWorkerEndpointRpc(port, messageType, payload, options 
       throw new MismatchError(`Worker RPC ${endpoint} expected TransportMessage response, got ${inner.kind}`);
     }
     return inner;
+  } finally {
+    client.close();
+  }
+}
+
+export async function sendWorkerOneWayRpc(port, messageType, payload, options = {}) {
+  const endpoint = options.endpoint ?? RPC_ENDPOINT.WORKER_INTERNAL;
+  const client = await openConnection(port, options);
+  try {
+    const content =
+      options.serdeVersion === 'V2'
+        ? encodeV2TransportMessage(messageType, payload)
+        : encodeJavaTransportMessage(messageType, payload);
+    const body = encodeNettyRpcRequest({
+      senderHost: '127.0.0.1',
+      senderPort: options.senderPort ?? 0,
+      receiverHost: '127.0.0.1',
+      receiverPort: port,
+      endpoint,
+      content,
+    });
+    await new Promise((resolveWrite, rejectWrite) => {
+      client.socket.write(encodeOneWayFrame(body), error => {
+        if (error) rejectWrite(error);
+        else resolveWrite();
+      });
+    });
+    await new Promise(resolveEnd => {
+      const timer = setTimeout(resolveEnd, 200);
+      client.socket.end(() => {
+        clearTimeout(timer);
+        resolveEnd();
+      });
+    });
   } finally {
     client.close();
   }
@@ -371,9 +413,25 @@ export async function pushData(client, { mode = 0, shuffleKey, partitionUniqueId
     throw new MismatchError(`PushData expected RPC_RESPONSE, got ${summarizeFrame(frame)}`);
   }
   const resp = decodeRpcResponseFrame(frame);
-  if (resp.body.length === 0) return { status: STATUS_CODE.SUCCESS, statusName: 'SUCCESS' };
+  if (resp.body.length === 0) return { status: STATUS_CODE.SUCCESS, statusName: 'SUCCESS', splitPartitionIndexes: [], statusCodes: [] };
   const code = resp.body[0];
-  return { status: code, statusName: STATUS_CODE_NAME[code] ?? String(code), rawBody: resp.body };
+  let splitPartitionIndexes = [];
+  let statusCodes = [];
+  if (resp.body.length > 1) {
+    const extra = decodeRpcContent(resp.body.subarray(1));
+    if (extra.kind === 'transport' && extra.messageType === MESSAGE_TYPE.PUSH_MERGED_DATA_SPLIT_PARTITION_INFO) {
+      const info = decodePbPushMergedDataSplitPartitionInfo(extra.payload);
+      splitPartitionIndexes = info.splitPartitionIndexes;
+      statusCodes = info.statusCodes;
+    }
+  }
+  return {
+    status: code,
+    statusName: STATUS_CODE_NAME[code] ?? String(code),
+    splitPartitionIndexes,
+    statusCodes,
+    rawBody: resp.body,
+  };
 }
 
 export async function pushMergedData(
@@ -392,9 +450,25 @@ export async function pushMergedData(
     throw new MismatchError(`PushMergedData expected RPC_RESPONSE, got ${summarizeFrame(frame)}`);
   }
   const resp = decodeRpcResponseFrame(frame);
-  if (resp.body.length === 0) return { status: STATUS_CODE.SUCCESS, statusName: 'SUCCESS' };
+  if (resp.body.length === 0) return { status: STATUS_CODE.SUCCESS, statusName: 'SUCCESS', splitPartitionIndexes: [], statusCodes: [] };
   const code = resp.body[0];
-  return { status: code, statusName: STATUS_CODE_NAME[code] ?? String(code), rawBody: resp.body };
+  let splitPartitionIndexes = [];
+  let statusCodes = [];
+  if (resp.body.length > 1) {
+    const extra = decodeRpcContent(resp.body.subarray(1));
+    if (extra.kind === 'transport' && extra.messageType === MESSAGE_TYPE.PUSH_MERGED_DATA_SPLIT_PARTITION_INFO) {
+      const info = decodePbPushMergedDataSplitPartitionInfo(extra.payload);
+      splitPartitionIndexes = info.splitPartitionIndexes;
+      statusCodes = info.statusCodes;
+    }
+  }
+  return {
+    status: code,
+    statusName: STATUS_CODE_NAME[code] ?? String(code),
+    splitPartitionIndexes,
+    statusCodes,
+    rawBody: resp.body,
+  };
 }
 
 export async function sendDirectTransportRpc(client, messageType, payload, timeoutMs = 15000) {
@@ -515,6 +589,26 @@ export async function mapPartitionRegionFinish(client, params, timeoutMs = 15000
     timeoutMs,
   );
   if (!res.ok) throw new MismatchError(`RegionFinish failed: ${res.error}`);
+}
+
+export async function mapPartitionSegmentStart(client, params, timeoutMs = 15000) {
+  const res = await sendDirectTransportRpc(
+    client,
+    MESSAGE_TYPE.SEGMENT_START,
+    encodePbSegmentStart(params),
+    timeoutMs,
+  );
+  if (!res.ok) throw new MismatchError(`SegmentStart failed: ${res.error}`);
+}
+
+export async function sendNotifyRequiredSegment(client, params) {
+  const requestId = nextRequestId();
+  client.write(
+    encodeRpcRequestFrame(
+      requestId,
+      encodeTransportMessage(MESSAGE_TYPE.NOTIFY_REQUIRED_SEGMENT, encodePbNotifyRequiredSegment(params)),
+    ),
+  );
 }
 
 export function httpRequest(port, { method = 'GET', path = '/', body, contentType }, timeoutMs = 15000) {

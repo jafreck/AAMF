@@ -6,10 +6,10 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
-import { MismatchError, SetupError, commitFiles, openConnection, openStream, pushData, reserveSlots, fetchChunk } from './client.mjs';
+import { MismatchError, SetupError, commitFiles, openConnection, openStream, pushData, pushMergedData, reserveSlots, fetchChunk, sendBufferStreamEnd } from './client.mjs';
 import { startMockMasters } from './mock-master.mjs';
 import { startMockS3 } from './mock-s3.mjs';
-import { STATUS_CODE, buildBatch, deterministicPayload } from './protocol.mjs';
+import { STATUS_CODE, STREAM_TYPE, buildBatch, deterministicPayload, parseBatches } from './protocol.mjs';
 import { SCENARIOS, SCENARIO_IDS } from './scenarios.mjs';
 
 const PINNED_COMMIT = '90d79ff96ed26d3ce9ccac0b0d4f653601d73c23';
@@ -18,6 +18,7 @@ const FLAGS = {
   target: { type: 'string' },
   source: { type: 'string' },
   binary: { type: 'string' },
+  profile: { type: 'string', default: 'debug' },
   case: { type: 'string' },
   timeout: { type: 'string', default: '30000' },
   'skip-build': { type: 'boolean', default: false },
@@ -27,7 +28,7 @@ const FLAGS = {
 function usage() {
   return [
     'oracle.mjs <verify|certify-jvm|qualify-live|list> [options]',
-    '  verify --target <dir> [--case <id>] [--binary <path>] [--timeout <ms>]',
+    '  verify --target <dir> [--case <id>] [--binary <path>] [--profile <debug|release>] [--timeout <ms>]',
     '  certify-jvm --source <celeborn-0.7.0-dir> [--case <id>] [--skip-build] [--timeout <ms>]',
     '  qualify-live --source <celeborn-0.7.0-dir> --target <rust-dir> [--binary <path>] [--timeout <ms>]',
     '  list',
@@ -145,8 +146,12 @@ async function runVerify(options) {
   const target = resolve(requireOption(options.target, 'target'));
   const timeoutMs = Number(options.timeout);
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new SetupError(`Invalid --timeout: ${options.timeout}`);
+  const profile = options.profile ?? 'debug';
+  if (profile !== 'debug' && profile !== 'release') {
+    throw new SetupError(`Invalid --profile: ${profile} (expected debug or release)`);
+  }
   const listeners = readInheritedListeners();
-  const binary = await resolveCandidateBinary(target, options.binary, 'debug');
+  const binary = await resolveCandidateBinary(target, options.binary, profile);
   const selected = selectScenarios(options.case);
 
   let masters = null;
@@ -440,58 +445,126 @@ async function runQualifyLive(options) {
     const runMixedReplication = async (label, primary, replica, shuffleId) => {
       const appId = 'qualify-mixed-cluster';
       const shuffleKey = `${appId}-${shuffleId}`;
-      const replicaLoc = {
-        mode: 1,
-        id: 0,
-        epoch: 0,
-        host: '127.0.0.1',
-        rpcPort: replica.rpc,
-        pushPort: replica.push,
-        fetchPort: replica.fetch,
-        replicatePort: replica.replicate,
+      const makePair = id => {
+        const replicaLoc = {
+          mode: 1,
+          id,
+          epoch: 0,
+          host: '127.0.0.1',
+          rpcPort: replica.rpc,
+          pushPort: replica.push,
+          fetchPort: replica.fetch,
+          replicatePort: replica.replicate,
+        };
+        const primaryLoc = {
+          mode: 0,
+          id,
+          epoch: 0,
+          host: '127.0.0.1',
+          rpcPort: primary.rpc,
+          pushPort: primary.push,
+          fetchPort: primary.fetch,
+          replicatePort: primary.replicate,
+          peer: replicaLoc,
+        };
+        return { primaryLoc, replicaLoc };
       };
-      const primaryLoc = {
-        mode: 0,
-        id: 0,
-        epoch: 0,
-        host: '127.0.0.1',
-        rpcPort: primary.rpc,
-        pushPort: primary.push,
-        fetchPort: primary.fetch,
-        replicatePort: primary.replicate,
-        peer: replicaLoc,
-      };
-      const r1 = await reserveSlots(primary.rpc, { applicationId: appId, shuffleId, primaryLocations: [primaryLoc] });
-      const r2 = await reserveSlots(replica.rpc, { applicationId: appId, shuffleId, replicaLocations: [replicaLoc] });
+      const pair0 = makePair(0);
+      const pair1 = makePair(1);
+      const r1 = await reserveSlots(primary.rpc, {
+        applicationId: appId,
+        shuffleId,
+        primaryLocations: [pair0.primaryLoc, pair1.primaryLoc],
+      });
+      const r2 = await reserveSlots(replica.rpc, {
+        applicationId: appId,
+        shuffleId,
+        replicaLocations: [pair0.replicaLoc, pair1.replicaLoc],
+      });
       if (r1.status !== STATUS_CODE.SUCCESS || r2.status !== STATUS_CODE.SUCCESS) {
         throw new MismatchError(`${label}: ReserveSlots failed (${r1.status}/${r2.status})`);
       }
-      const batch = buildBatch(0, 0, 0, deterministicPayload(label, 65536));
+      const p0m2Payload = deterministicPayload(`${label}-p0-m2`, 32768);
+      const p0m0Payload = deterministicPayload(`${label}-p0-m0`, 16384);
+      const p0m1Payload = deterministicPayload(`${label}-p0-m1`, 16384);
+      const p1m0Payload = deterministicPayload(`${label}-p1-m0`, 12288);
+      const batchA = buildBatch(2, 0, 0, p0m2Payload);
+      const batchB = buildBatch(0, 0, 0, p0m0Payload);
+      const batchC = buildBatch(1, 0, 0, p0m1Payload);
+      const batchP1 = buildBatch(0, 0, 0, p1m0Payload);
       const pc = await openConnection(primary.push, { timeoutMs });
       try {
-        const pushRes = await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: batch }, timeoutMs);
+        const pushRes = await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: batchA }, timeoutMs);
         if (pushRes.status !== STATUS_CODE.SUCCESS) {
-          throw new MismatchError(`${label}: PushData failed with ${pushRes.statusName}`);
+          throw new MismatchError(`${label}: PushData(0-0) failed with ${pushRes.statusName}`);
+        }
+        const merged = Buffer.concat([batchB, batchP1]);
+        const mergeRes = await pushMergedData(
+          pc,
+          { shuffleKey, partitionUniqueIds: ['0-0', '1-0'], batchOffsets: [0, batchB.length], body: merged },
+          timeoutMs,
+        );
+        if (mergeRes.status !== STATUS_CODE.SUCCESS) {
+          throw new MismatchError(`${label}: PushMergedData(0-0, 1-0) failed with ${mergeRes.statusName}`);
+        }
+        const pushResC = await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: batchC }, timeoutMs);
+        if (pushResC.status !== STATUS_CODE.SUCCESS) {
+          throw new MismatchError(`${label}: PushData(0-0, m1) failed with ${pushResC.statusName}`);
         }
       } finally {
         pc.close();
       }
-      const c1 = await commitFiles(primary.rpc, { applicationId: appId, shuffleId, primaryIds: ['0-0'], mapAttempts: [0], epoch: 1 });
-      const c2 = await commitFiles(replica.rpc, { applicationId: appId, shuffleId, replicaIds: ['0-0'], mapAttempts: [0], epoch: 1 });
+      const c1 = await commitFiles(primary.rpc, {
+        applicationId: appId,
+        shuffleId,
+        primaryIds: ['0-0', '1-0'],
+        mapAttempts: [0, 0, 0],
+        epoch: 1,
+      });
+      const c2 = await commitFiles(replica.rpc, {
+        applicationId: appId,
+        shuffleId,
+        replicaIds: ['0-0', '1-0'],
+        mapAttempts: [0, 0, 0],
+        epoch: 1,
+      });
       if (c1.status !== STATUS_CODE.SUCCESS || c2.status !== STATUS_CODE.SUCCESS) {
         throw new MismatchError(`${label}: CommitFiles failed (${c1.status}/${c2.status})`);
       }
-      const fc = await openConnection(replica.fetch, { timeoutMs });
-      try {
-        const replicaFileName = `${replicaLoc.id}-${replicaLoc.epoch}-${replicaLoc.mode}`;
-        const opened = await openStream(fc, { shuffleKey, fileName: replicaFileName }, timeoutMs);
-        if (!opened.ok) throw new MismatchError(`${label}: replica OpenStream failed: ${opened.error}`);
-        const chunk = await fetchChunk(fc, { streamId: opened.handler.streamId, chunkIndex: 0 }, timeoutMs);
-        if (!chunk.ok || !chunk.chunk.body.equals(batch)) {
-          throw new MismatchError(`${label}: replica fetched bytes differed from pushed batch`);
+      const expected0 = Buffer.concat([batchA, batchB, batchC]);
+      for (const [side, ports, mode] of [
+        ['primary', primary, 0],
+        ['replica', replica, 1],
+      ]) {
+        const fc = await openConnection(ports.fetch, { timeoutMs });
+        try {
+          const file0 = `0-0-${mode}`;
+          const opened0 = await openStream(fc, { shuffleKey, fileName: file0 }, timeoutMs);
+          if (!opened0.ok) throw new MismatchError(`${label}: ${side} OpenStream(${file0}) failed: ${opened0.error}`);
+          const chunk0 = await fetchChunk(fc, { streamId: opened0.handler.streamId, chunkIndex: 0 }, timeoutMs);
+          await sendBufferStreamEnd(fc, { streamType: STREAM_TYPE.CHUNK_STREAM, streamId: opened0.handler.streamId });
+          if (!chunk0.ok || !chunk0.chunk.body.equals(expected0)) {
+            throw new MismatchError(`${label}: ${side} fetched bytes for ${file0} differed from pushed batches`);
+          }
+          const file1 = `1-0-${mode}`;
+          const opened1 = await openStream(fc, { shuffleKey, fileName: file1 }, timeoutMs);
+          if (!opened1.ok) throw new MismatchError(`${label}: ${side} OpenStream(${file1}) failed: ${opened1.error}`);
+          const chunk1 = await fetchChunk(fc, { streamId: opened1.handler.streamId, chunkIndex: 0 }, timeoutMs);
+          await sendBufferStreamEnd(fc, { streamType: STREAM_TYPE.CHUNK_STREAM, streamId: opened1.handler.streamId });
+          if (!chunk1.ok || !chunk1.chunk.body.equals(batchP1)) {
+            throw new MismatchError(`${label}: ${side} fetched bytes for ${file1} differed from PushMergedData batch`);
+          }
+          const subOpen = await openStream(fc, { shuffleKey, fileName: file0, startIndex: 1, endIndex: 2 }, timeoutMs);
+          if (!subOpen.ok) throw new MismatchError(`${label}: ${side} sub-range OpenStream failed: ${subOpen.error}`);
+          const subChunk = await fetchChunk(fc, { streamId: subOpen.handler.streamId, chunkIndex: 0 }, timeoutMs);
+          await sendBufferStreamEnd(fc, { streamType: STREAM_TYPE.CHUNK_STREAM, streamId: subOpen.handler.streamId });
+          const subBatches = subChunk.ok ? parseBatches(subChunk.chunk.body) : [];
+          if (!subChunk.ok || subBatches.length !== 1 || subBatches[0].mapId !== 1 || !subBatches[0].payload.equals(p0m1Payload)) {
+            throw new MismatchError(`${label}: ${side} sub-range [1,2) sort/payload verification failed`);
+          }
+        } finally {
+          fc.close();
         }
-      } finally {
-        fc.close();
       }
       console.log(`PASS [qualify-live:${label}]`);
     };

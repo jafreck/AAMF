@@ -6,7 +6,7 @@ import { describe, expect, it, onTestFinished } from 'vitest';
 import { parseConfig } from '../../../../src/config.ts';
 import { runInSandbox } from '../../../../src/verification/sandbox.ts';
 import { startMockS3 } from '../mock-s3.mjs';
-import { lz4DecompressRawBlock } from '../protocol.mjs';
+import { decodeRoaringBitmap, encodeRoaringBitmap, lz4DecompressRawBlock } from '../protocol.mjs';
 
 const celebornRoot = resolve('examples/celeborn-worker');
 const oracleScript = join(celebornRoot, 'oracle', 'oracle.mjs');
@@ -20,11 +20,11 @@ function runOracle(args: string[], env: NodeJS.ProcessEnv = {}) {
   });
 }
 
-async function createWorkerTarget() {
+async function createWorkerTarget(profile: 'debug' | 'release' = 'debug') {
   const root = await mkdtemp(join(tmpdir(), 'aamf-celeborn-target-'));
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const target = join(root, 'target');
-  const binDir = join(target, 'target', 'debug');
+  const binDir = join(target, 'target', profile);
   await mkdir(binDir, { recursive: true });
   const wrapper = join(binDir, 'celeborn-worker');
   await writeFile(
@@ -40,14 +40,25 @@ const MUTATION_CASES: ReadonlyArray<readonly [string, string, string]> = [
   ['reduce-push-commit-fetch-none', 'corrupt-fetch', 'first diff at byte 0'],
   ['settings-validation', 'accept-unknown-conf', 'unknown celeborn.worker.*'],
   ['reduce-sort-subrange-fetch', 'bad-sort', 'Sub-range [1,2)'],
+  ['reduce-sort-subrange-fetch', 'drop-map-bitmap', 'mapIdBitmap'],
+  ['cpp-v2-serde-and-packed-reserve', 'skip-v2-serde', 'V2 serde disabled'],
   ['map-partition-credit-flow', 'bad-map-filter', 'leaked subpartition 0 payload'],
+  ['map-partition-credit-flow', 'ignore-credit', 'initialCredit=0'],
+  ['map-partition-segment-granularity', 'ignore-segment-gate', 'before NotifyRequiredSegment'],
   ['replication-two-workers', 'drop-replica', 'worker2 replica'],
+  ['replication-two-workers', 'skip-unavailable-peers', 'unavailable_peers'],
   ['crash-recovery-durability', 'drop-recovery', 'recovery metadata'],
+  ['worker-events-decommission-recommission', 'skip-decommission', 'REPORT_WORKER_DECOMMISSION'],
+  ['worker-events-decommission-recommission', 'empty-decommission-report', 'PbReportWorkerDecommission missing workers'],
   ['tls-pkcs12-transport', 'skip-mtls', 'untrusted client certificate'],
   ['sasl-digest-md5-enforcement', 'accept-unauth-sasl', 'Unauthenticated PushData'],
+  ['sasl-digest-md5-enforcement', 'skip-cross-app-auth', 'Cross-app ReserveSlots'],
   ['rest-v1-legacy-and-metrics', 'bad-rest', '/api/v1/workers rpcPort mismatch'],
+  ['rest-v1-legacy-and-metrics', 'bad-openapi-diskinfos', 'diskInfos must map mount points to non-empty strings'],
   ['rest-v1-legacy-and-metrics', 'bad-metrics', 'metrics_WriteDataSuccessCount_Count'],
-  ['remote-storage-s3-multipart', 'skip-s3', 'Expected S3 objects uploaded'],
+  ['remote-storage-s3-multipart', 'skip-s3', 'Expected S3 multipart upload'],
+  ['remote-storage-s3-multipart', 'single-put-s3', 'Expected S3 multipart upload'],
+  ['remote-storage-oss-multipart', 'skip-oss', 'Expected OSS multipart upload'],
   ['ha-master-failover-and-expiry', 'skip-expired-cleanup', 'expired shuffle'],
   ['listener-handoff-and-malformed-input', 'bad-register-port', 'PbRegisterWorker'],
 ];
@@ -60,11 +71,11 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     expect(spec.target.oracle?.loopbackListeners?.length).toBeGreaterThanOrEqual(21);
   });
 
-  it('passes all 16 behavioral parity scenarios in a single non-fail-fast verify run', async () => {
+  it('passes all 20 behavioral parity scenarios in a single non-fail-fast verify run', async () => {
     const { target } = await createWorkerTarget();
     const res = runOracle(['verify', '--target', target]);
     expect(res.status, `${res.stdout}\n${res.stderr}`).toBe(0);
-    expect(res.stdout).toContain('16 passed, 0 failed');
+    expect(res.stdout).toContain('20 passed, 0 failed');
     for (const id of [
       'listener-handoff-and-malformed-input',
       'settings-validation',
@@ -72,19 +83,36 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
       'reduce-compression-lz4-zstd',
       'reduce-sort-subrange-fetch',
       'reduce-split-revive-lifecycle',
+      'cpp-v2-serde-and-packed-reserve',
       'map-partition-credit-flow',
+      'map-partition-segment-granularity',
       'memory-hdd-ssd-tiering',
       'replication-two-workers',
       'crash-recovery-durability',
       'ha-master-failover-and-expiry',
       'graceful-drain-active-slot',
+      'worker-events-decommission-recommission',
       'tls-pkcs12-transport',
       'sasl-digest-md5-enforcement',
       'rest-v1-legacy-and-metrics',
       'remote-storage-s3-multipart',
+      'remote-storage-oss-multipart',
     ]) {
       expect(res.stdout).toContain(`PASS [${id}]`);
     }
+  });
+
+  it('resolves release binaries when --profile release is passed', async () => {
+    const { target } = await createWorkerTarget('release');
+    const res = runOracle(['verify', '--target', target, '--profile', 'release', '--case', 'listener-handoff-and-malformed-input']);
+    expect(res.status, `${res.stdout}\n${res.stderr}`).toBe(0);
+    expect(res.stdout).toContain('PASS [listener-handoff-and-malformed-input]');
+  });
+
+  it('round-trips RoaringBitmap encoding and decoding across containers', () => {
+    const encoded = encodeRoaringBitmap([0, 1, 2, 70000]);
+    const decoded = decodeRoaringBitmap(encoded);
+    expect([...decoded].sort((a, b) => a - b)).toEqual([0, 1, 2, 70000]);
   });
 
   it.each(MUTATION_CASES)(

@@ -8,6 +8,8 @@ import {
   decodePbApplicationMetaRequest,
   decodePbHeartbeatFromWorker,
   decodePbRegisterWorker,
+  decodePbReportWorkerDecommission,
+  decodePbReportWorkerUnavailable,
   decodeRpcRequestFrame,
   encodeJavaBoolean,
   encodeJavaTransportMessage,
@@ -60,6 +62,9 @@ export async function startMockMasters(specs) {
       expiredShuffleKeys: new Set(),
       deliveredExpired: new Map(),
       applicationMetas: new Map(),
+      workerEventType: 0,
+      decommissionReports: [],
+      unavailableReports: [],
       waiters: [],
     };
   }
@@ -130,6 +135,12 @@ export async function startMockMasters(specs) {
           `${masterId}: PbRegisterWorker has invalid ports rpc=${reg.rpcPort} push=${reg.pushPort} fetch=${reg.fetchPort} replicate=${reg.replicatePort}`,
         );
       }
+      for (const disk of reg.disks) {
+        if (!disk.mountPoint) recordError(`${masterId}: PbRegisterWorker disk missing mountPoint`);
+        if (disk.usableSpace <= 0n) {
+          recordError(`${masterId}: PbRegisterWorker disk ${disk.mountPoint || '<empty>'} has non-positive usableSpace=${disk.usableSpace}`);
+        }
+      }
       if (!state.registered.has(masterId)) state.registered.set(masterId, new Map());
       const key = workerKeyFromReg(reg);
       state.registered.get(masterId).set(key, { ...reg, masterId, at: Date.now() });
@@ -154,7 +165,7 @@ export async function startMockMasters(specs) {
       const reply = encodePbHeartbeatFromWorkerResponse({
         expiredShuffleKeys: expired,
         registered: isRegistered,
-        workerEventType: 0,
+        workerEventType: state.workerEventType,
       });
       socket.write(
         encodeRpcResponseFrame(requestId, wrapReply(serdeVersion, MESSAGE_TYPE.HEARTBEAT_FROM_WORKER_RESPONSE, reply)),
@@ -180,6 +191,29 @@ export async function startMockMasters(specs) {
       messageType === MESSAGE_TYPE.REPORT_WORKER_FAILURE ||
       messageType === MESSAGE_TYPE.REPORT_WORKER_DECOMMISSION
     ) {
+      if (messageType === MESSAGE_TYPE.REPORT_WORKER_DECOMMISSION) {
+        const report = decodePbReportWorkerDecommission(payload);
+        if (report.workers.length === 0) {
+          recordError(`${masterId}: PbReportWorkerDecommission missing workers`);
+        }
+        for (const w of report.workers) {
+          if (!w.host || w.rpcPort <= 0 || w.pushPort <= 0 || w.fetchPort <= 0 || w.replicatePort <= 0) {
+            recordError(`${masterId}: PbReportWorkerDecommission contains invalid worker ${w.host}:${w.rpcPort}`);
+          }
+        }
+        state.decommissionReports.push({ masterId, workers: report.workers, requestId: report.requestId, at: Date.now() });
+      } else {
+        const report = decodePbReportWorkerUnavailable(payload);
+        if (report.unavailable.length === 0) {
+          recordError(`${masterId}: PbReportWorkerUnavailable missing unavailable workers`);
+        }
+        for (const w of report.unavailable) {
+          if (!w.host || w.rpcPort <= 0 || w.pushPort <= 0 || w.fetchPort <= 0 || w.replicatePort <= 0) {
+            recordError(`${masterId}: PbReportWorkerUnavailable contains invalid worker ${w.host}:${w.rpcPort}`);
+          }
+        }
+        state.unavailableReports.push({ masterId, unavailable: report.unavailable, requestId: report.requestId, at: Date.now() });
+      }
       socket.write(
         encodeRpcResponseFrame(requestId, wrapReply(serdeVersion, MESSAGE_TYPE.ONE_WAY_MESSAGE_RESPONSE, Buffer.alloc(0))),
       );
@@ -239,6 +273,15 @@ export async function startMockMasters(specs) {
     },
     addExpiredShuffle(shuffleKey) {
       state.expiredShuffleKeys.add(shuffleKey);
+    },
+    setWorkerEvent(workerEventType) {
+      state.workerEventType = workerEventType;
+    },
+    decommissionReports() {
+      return [...state.decommissionReports];
+    },
+    unavailableReports() {
+      return [...state.unavailableReports];
     },
     registrationsFor(masterId) {
       return [...(state.registered.get(masterId)?.values() ?? [])];

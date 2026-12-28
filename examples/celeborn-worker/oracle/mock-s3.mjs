@@ -127,6 +127,10 @@ export async function startMockS3(spec) {
       const { bucket, key, searchParams } = parsePath(req.url ?? '/');
       const fullKey = `${bucket}/${key}`;
       const method = req.method ?? 'GET';
+      const isOss =
+        String(req.headers.authorization ?? '').startsWith('OSS ') ||
+        String(req.headers['user-agent'] ?? '').toLowerCase().includes('aliyun');
+      const xmlNs = isOss ? '' : ' xmlns="http://s3.amazonaws.com/doc/2006-03-01/"';
 
       if (!key) {
         if (method === 'HEAD') {
@@ -150,7 +154,7 @@ export async function startMockS3(spec) {
           }
           const xml =
             `<?xml version="1.0" encoding="UTF-8"?>` +
-            `<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">${deletedXml.join('')}</DeleteResult>`;
+            `<DeleteResult${xmlNs}>${deletedXml.join('')}</DeleteResult>`;
           res.writeHead(200, { 'content-type': 'application/xml' });
           res.end(xml);
           return;
@@ -204,7 +208,7 @@ export async function startMockS3(spec) {
               `${nextToken ? `<NextMarker>${escapeXml(nextToken)}</NextMarker>` : ''}`;
           const xml =
             `<?xml version="1.0" encoding="UTF-8"?>` +
-            `<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">` +
+            `<ListBucketResult${xmlNs}>` +
             `<Name>${escapeXml(bucket)}</Name><Prefix>${escapeXml(prefix)}</Prefix>` +
             `${delimiter ? `<Delimiter>${escapeXml(delimiter)}</Delimiter>` : ''}` +
             `<MaxKeys>${maxKeys}</MaxKeys><IsTruncated>${truncated ? 'true' : 'false'}</IsTruncated>` +
@@ -225,7 +229,7 @@ export async function startMockS3(spec) {
         state.multipartInitiated += 1;
         const xml =
           `<?xml version="1.0" encoding="UTF-8"?>` +
-          `<InitiateMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">` +
+          `<InitiateMultipartUploadResult${xmlNs}>` +
           `<Bucket>${escapeXml(bucket)}</Bucket><Key>${escapeXml(key)}</Key>` +
           `<UploadId>${escapeXml(uploadId)}</UploadId></InitiateMultipartUploadResult>`;
         res.writeHead(200, { 'content-type': 'application/xml' });
@@ -244,7 +248,7 @@ export async function startMockS3(spec) {
         }
         const data = await readPayload(req);
         const etag = md5Hex(data);
-        upload.parts.set(partNumber, { data, etag });
+        upload.parts.set(partNumber, { data, etag, lastModified: new Date().toISOString() });
         state.partsUploaded += 1;
         res.writeHead(200, { etag: `"${etag}"` });
         res.end();
@@ -263,14 +267,16 @@ export async function startMockS3(spec) {
           .sort(([a], [b]) => a - b)
           .map(
             ([num, part]) =>
-              `<Part><PartNumber>${num}</PartNumber><ETag>&quot;${part.etag}&quot;</ETag><Size>${part.data.length}</Size></Part>`,
+              `<Part><PartNumber>${num}</PartNumber><LastModified>${escapeXml(part.lastModified)}</LastModified><ETag>&quot;${part.etag}&quot;</ETag><Size>${part.data.length}</Size></Part>`,
           )
           .join('');
         const xml =
           `<?xml version="1.0" encoding="UTF-8"?>` +
-          `<ListPartsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">` +
+          `<ListPartsResult${xmlNs}>` +
           `<Bucket>${escapeXml(bucket)}</Bucket><Key>${escapeXml(key)}</Key>` +
-          `<UploadId>${escapeXml(uploadId)}</UploadId><IsTruncated>false</IsTruncated>${partsXml}</ListPartsResult>`;
+          `<UploadId>${escapeXml(uploadId)}</UploadId><StorageClass>STANDARD</StorageClass>` +
+          `<PartNumberMarker>0</PartNumberMarker><NextPartNumberMarker>0</NextPartNumberMarker>` +
+          `<MaxParts>1000</MaxParts><IsTruncated>false</IsTruncated>${partsXml}</ListPartsResult>`;
         res.writeHead(200, { 'content-type': 'application/xml' });
         res.end(xml);
         return;
@@ -315,7 +321,7 @@ export async function startMockS3(spec) {
         state.multipartCompleted += 1;
         const xml =
           `<?xml version="1.0" encoding="UTF-8"?>` +
-          `<CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">` +
+          `<CompleteMultipartUploadResult${xmlNs}>` +
           `<Location>http://127.0.0.1/${escapeXml(fullKey)}</Location>` +
           `<Bucket>${escapeXml(bucket)}</Bucket><Key>${escapeXml(key)}</Key>` +
           `<ETag>&quot;${etag}&quot;</ETag></CompleteMultipartUploadResult>`;

@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { connect as netConnect, createServer as createNetServer } from 'node:net';
 import { dirname, join } from 'node:path';
-import { createServer as tlsCreateServer } from 'node:tls';
+import { connect as tlsConnect, createServer as tlsCreateServer } from 'node:tls';
 import {
   FRAME_TYPE,
   MESSAGE_TYPE,
@@ -16,6 +16,8 @@ import {
   STORAGE_MASK,
   STORAGE_TYPE,
   STREAM_TYPE,
+  WORKER_EVENT_TYPE,
+  WORKER_STATE,
   buildBatch,
   decodeChunkFetchRequestFrame,
   decodeFrame,
@@ -24,6 +26,7 @@ import {
   decodePbChunkFetchRequest,
   decodePbCommitFiles,
   decodePbDestroyWorkerSlots,
+  decodePbNotifyRequiredSegment,
   decodePbOpenStream,
   decodePbOpenStreamList,
   decodePbPushDataHandShake,
@@ -31,6 +34,7 @@ import {
   decodePbRegionStart,
   decodePbReserveSlots,
   decodePbSaslRequest,
+  decodePbSegmentStart,
   decodeProto,
   decodePushDataFrame,
   decodePushMergedDataFrame,
@@ -45,14 +49,17 @@ import {
   encodeNettyRpcRequest,
   encodePbBufferStreamEnd,
   encodePbCommitFilesResponse,
+  encodePbPushMergedDataSplitPartitionInfo,
   encodePbReserveSlotsResponse,
   encodePbStreamHandler,
   encodePushDataFrame,
   encodePushMergedDataFrame,
   encodeReadDataFrame,
+  encodeRoaringBitmap,
   encodeRpcFailureFrame,
   encodeRpcRequestFrame,
   encodeRpcResponseFrame,
+  encodeSubPartitionReadDataFrame,
   encodeTransportMessage,
   parseBatches,
   pbBytes,
@@ -100,6 +107,8 @@ const KNOWN_WORKER_PROPS = new Set([
   'celeborn.worker.register.timeout',
   'celeborn.worker.heartbeat.timeout',
   'celeborn.worker.flusher.buffer.size',
+  'celeborn.worker.flusher.s3.buffer.size',
+  'celeborn.worker.flusher.oss.buffer.size',
   'celeborn.worker.directMemoryRatioForReadBuffer',
   'celeborn.worker.directMemoryRatioForMemoryFileStorage',
   'celeborn.worker.directMemoryRatioToResume',
@@ -189,15 +198,30 @@ function encodePbRegisterWorker({ host, rpcPort, pushPort, fetchPort, replicateP
   ]);
 }
 
-function encodePbHeartbeatFromWorker({ host, rpcPort, pushPort, fetchPort, replicatePort, activeShuffleKeys }) {
+function encodePbWorkerInfo({ host, rpcPort, pushPort, fetchPort, replicatePort, internalPort = 0 }) {
   return Buffer.concat([
     pbString(1, host),
     pbVarint(2, rpcPort),
     pbVarint(3, pushPort),
     pbVarint(4, fetchPort),
     pbVarint(5, replicatePort),
+    ...(internalPort ? [pbVarint(8, internalPort)] : []),
+  ]);
+}
+
+function encodePbHeartbeatFromWorker({ host, rpcPort, pushPort, fetchPort, replicatePort, disks = [], activeShuffleKeys, workerStateCode = WORKER_STATE.NORMAL }) {
+  return Buffer.concat([
+    pbString(1, host),
+    pbVarint(2, rpcPort),
+    pbVarint(3, pushPort),
+    pbVarint(4, fetchPort),
+    pbVarint(5, replicatePort),
+    ...disks.map(d =>
+      pbMessage(6, [pbString(1, d.path), pbVarint(2, 1024 * 1024 * 1024), pbVarint(7, d.diskType === 'SSD' ? 2 : 1)]),
+    ),
     ...activeShuffleKeys.map(k => pbString(7, k)),
     pbString(8, `hb-${Date.now()}`),
+    pbMessage(12, [pbVarint(1, workerStateCode), pbVarint(2, Date.now())]),
   ]);
 }
 
@@ -318,20 +342,31 @@ async function main() {
 
   const directMemoryRatio = Number(props['celeborn.worker.directMemoryRatioForMemoryFileStorage'] ?? 0);
   const memoryMaxFileSize = parseByteSize(props['celeborn.worker.memoryFileStorage.maxFileSize'], 0);
+  const shuffleChunkSize = parseByteSize(props['celeborn.shuffle.chunk.size'], 8 * 1024 * 1024);
   const availableTypes = (props['celeborn.storage.availableTypes'] ?? 'HDD').split(',').map(s => s.trim().toUpperCase());
   const s3Dir = props['celeborn.storage.s3.dir'] ?? '';
   const s3Endpoint = props['celeborn.hadoop.fs.s3a.endpoint'] ?? '';
+  const ossDir = props['celeborn.storage.oss.dir'] ?? '';
+  const ossEndpoint = props['celeborn.storage.oss.endpoint'] ?? '';
 
   const activeSlots = new Map();
   const committedFiles = new Map();
+  const commitCache = new Map();
+  const registeredShuffles = new Set();
+  const shuffleMapperAttempts = new Map();
+  const unavailablePeers = new Map();
   const streams = new Map();
   let nextStreamId = 100n;
   let isRegistered = false;
   let isShutdown = false;
+  let isDecommissioning = false;
+  let gracefulExitRequested = false;
+  let workerState = 'Normal';
   const metrics = {
     slotsAllocated: 0,
     writeSuccess: 0,
     writeFail: 0,
+    replicateFail: 0,
     commitFail: 0,
     openSuccess: 0,
     openFail: 0,
@@ -361,8 +396,8 @@ async function main() {
     return `${shuffleKey}/${fileName}`;
   }
 
-  function parseS3Target(shuffleKey, fileName) {
-    const match = /^s3a?:\/\/([^/]+)\/?(.*)$/.exec(s3Dir);
+  function parseRemoteTarget(dirUri, shuffleKey, fileName) {
+    const match = /^(?:s3a?|oss):\/\/([^/]+)\/?(.*)$/.exec(dirUri);
     if (!match) return null;
     const bucket = match[1];
     const prefix = match[2].replace(/^\/+|\/+$/g, '');
@@ -370,10 +405,54 @@ async function main() {
     return { bucket, key };
   }
 
+  function extractPkcs12Ca(trustStorePath, trustStorePass) {
+    if (!trustStorePath) return undefined;
+    const extracted = spawnSync('openssl', ['pkcs12', '-in', trustStorePath, '-passin', 'env:CELEBORN_P12_PASS', '-nokeys'], {
+      encoding: 'utf8',
+      env: { ...process.env, CELEBORN_P12_PASS: trustStorePass ?? '' },
+    });
+    if (extracted.status !== 0) {
+      throw new Error(`Failed to load PKCS#12 trustStore ${trustStorePath}: ${extracted.stderr}`);
+    }
+    return extracted.stdout;
+  }
+
+  const replicateTlsEnabled = props['celeborn.ssl.replicate.enabled'] === 'true';
+  const replicateTlsProto = props['celeborn.ssl.replicate.protocol'] ?? 'TLSv1.3';
+  const replicateTlsCa = replicateTlsEnabled
+    ? extractPkcs12Ca(props['celeborn.ssl.replicate.trustStore'], props['celeborn.ssl.replicate.trustStorePassword'])
+    : undefined;
+
   async function replicateToPeer(peer, frameBuf) {
     if (mutation === 'drop-replica') return STATUS_CODE.SUCCESS;
+    const recordFailure = () => {
+      metrics.replicateFail += 1;
+      if (mutation !== 'skip-unavailable-peers') {
+        const pKey = `${peer.host}:${peer.rpcPort}:${peer.replicatePort}`;
+        unavailablePeers.set(pKey, {
+          host: peer.host,
+          rpcPort: peer.rpcPort,
+          pushPort: peer.pushPort,
+          fetchPort: peer.fetchPort,
+          replicatePort: peer.replicatePort,
+          timestamp: Date.now(),
+        });
+      }
+    };
     return new Promise(resolveRep => {
-      const sock = netConnect({ host: peer.host, port: peer.replicatePort });
+      const sock = replicateTlsEnabled
+        ? tlsConnect({
+            host: peer.host,
+            port: peer.replicatePort,
+            servername: 'localhost',
+            pfx: readFileSync(props['celeborn.ssl.replicate.keyStore']),
+            passphrase: props['celeborn.ssl.replicate.keyStorePassword'] ?? '',
+            ca: replicateTlsCa,
+            minVersion: replicateTlsProto,
+            maxVersion: replicateTlsProto,
+            rejectUnauthorized: true,
+          })
+        : netConnect({ host: peer.host, port: peer.replicatePort });
       let pending = Buffer.alloc(0);
       let done = false;
       const finish = code => {
@@ -381,11 +460,12 @@ async function main() {
         done = true;
         clearTimeout(timer);
         sock.destroy();
+        if (code !== STATUS_CODE.SUCCESS) recordFailure();
         resolveRep(code);
       };
       const timer = setTimeout(() => finish(STATUS_CODE.PUSH_DATA_TIMEOUT_REPLICA), 3000);
       sock.on('error', () => finish(STATUS_CODE.PUSH_DATA_CONNECTION_EXCEPTION_REPLICA));
-      sock.on('connect', () => sock.write(frameBuf));
+      sock.on(replicateTlsEnabled ? 'secureConnect' : 'connect', () => sock.write(frameBuf));
       sock.on('data', chunk => {
         pending = Buffer.concat([pending, chunk]);
         if (pending.length < 9) return;
@@ -398,7 +478,8 @@ async function main() {
   }
 
   function maybeExitAfterDrain() {
-    if (isShutdown && activeSlots.size === 0) {
+    if (gracefulExitRequested && activeSlots.size === 0) {
+      persistRecovery();
       setTimeout(() => process.exit(0), 50);
     }
   }
@@ -446,6 +527,37 @@ async function main() {
     return false;
   }
 
+  function workerStateCode() {
+    switch (workerState) {
+      case 'Idle': return WORKER_STATE.IDLE;
+      case 'Exit': return WORKER_STATE.EXIT;
+      case 'InDecommissionThenIdle': return WORKER_STATE.IN_DECOMMISSION_THEN_IDLE;
+      case 'InDecommission': return WORKER_STATE.IN_DECOMMISSION;
+      case 'InGraceFul': return WORKER_STATE.IN_GRACEFUL;
+      case 'InExit': return WORKER_STATE.IN_EXIT;
+      default: return WORKER_STATE.NORMAL;
+    }
+  }
+
+  async function reportWorkerUnavailable() {
+    const target = masterEndpoints[currentMasterIndex];
+    if (!target) return;
+    const workerInfo = encodePbWorkerInfo({
+      host,
+      rpcPort: rolePorts.rpc,
+      pushPort: rolePorts.push,
+      fetchPort: rolePorts.fetch,
+      replicatePort: rolePorts.replicate,
+      internalPort: rolePorts.internal ?? 0,
+    });
+    const payload = Buffer.concat([pbBytes(1, workerInfo), pbString(2, `unavail-${Date.now()}`)]);
+    try {
+      await sendOneShotRpc(target.host, target.port, RPC_ENDPOINT.MASTER, MESSAGE_TYPE.REPORT_WORKER_FAILURE, payload, 1500);
+    } catch {
+      void 0;
+    }
+  }
+
   async function sendHeartbeat() {
     const activeShuffles = [...new Set([...activeSlots.values(), ...committedFiles.values()].map(s => s.shuffleKey))];
     const target = masterEndpoints[currentMasterIndex];
@@ -457,7 +569,9 @@ async function main() {
         pushPort: rolePorts.push,
         fetchPort: rolePorts.fetch,
         replicatePort: rolePorts.replicate,
+        disks: storageDirs,
         activeShuffleKeys: activeShuffles,
+        workerStateCode: workerStateCode(),
       });
       const reply = await sendOneShotRpc(target.host, target.port, RPC_ENDPOINT.MASTER, MESSAGE_TYPE.HEARTBEAT_FROM_WORKER, hbPayload, 1500);
       const decoded = decodePbHeartbeatResponse(reply.payload);
@@ -476,7 +590,43 @@ async function main() {
           for (const [k, v] of activeSlots) {
             if (v.shuffleKey === expired) activeSlots.delete(k);
           }
+          registeredShuffles.delete(expired);
+          shuffleMapperAttempts.delete(expired);
         }
+      }
+      if (decoded.workerEventType === WORKER_EVENT_TYPE.DECOMMISSION_THEN_IDLE && workerState === 'Normal' && mutation !== 'skip-decommission') {
+        isShutdown = true;
+        isDecommissioning = true;
+        workerState = 'InDecommissionThenIdle';
+        const workerInfo = encodePbWorkerInfo({
+          host,
+          rpcPort: rolePorts.rpc,
+          pushPort: rolePorts.push,
+          fetchPort: rolePorts.fetch,
+          replicatePort: rolePorts.replicate,
+          internalPort: rolePorts.internal ?? 0,
+        });
+        const decommPayload =
+          mutation === 'empty-decommission-report'
+            ? Buffer.alloc(0)
+            : Buffer.concat([pbBytes(1, workerInfo), pbString(2, `decomm-${Date.now()}`)]);
+        try {
+          await sendOneShotRpc(target.host, target.port, RPC_ENDPOINT.MASTER, MESSAGE_TYPE.REPORT_WORKER_DECOMMISSION, decommPayload, 1500);
+        } catch {
+          void 0;
+        }
+      }
+      if (workerState === 'InDecommissionThenIdle' && activeSlots.size === 0 && committedFiles.size === 0) {
+        workerState = 'Idle';
+        isDecommissioning = false;
+      }
+      if (
+        decoded.workerEventType === WORKER_EVENT_TYPE.RECOMMISSION &&
+        (workerState === 'InDecommissionThenIdle' || workerState === 'Idle')
+      ) {
+        isShutdown = false;
+        isDecommissioning = false;
+        workerState = 'Normal';
       }
     } catch {
       currentMasterIndex = (currentMasterIndex + 1) % masterEndpoints.length;
@@ -559,12 +709,21 @@ async function main() {
       .update(`${ha1.toString('hex')}:${attrs.nonce}:${attrs.nc}:${attrs.cnonce}:${attrs.qop}:${rspHa2}`)
       .digest('hex');
     state.authenticated = true;
+    state.clientId = appId;
     socket.write(encodeRpcResponseFrame(rpc.requestId, Buffer.from(`rspauth=${rspauth}`, 'utf8')));
     return true;
   }
 
-  async function handleRpcSocketFrame(socket, frame) {
+  async function handleRpcSocketFrame(socket, frame, saslState) {
     const dec = decodeFrame(frame);
+    if (dec.frameType === FRAME_TYPE.ONE_WAY_MESSAGE) {
+      const req = decodeNettyRpcRequest(dec.body);
+      if (req.endpoint === RPC_ENDPOINT.WORKER_INTERNAL && req.content.kind === 'transport' && req.content.messageType === MESSAGE_TYPE.APPLICATION_META) {
+        const meta = decodePbApplicationMeta(req.content.payload);
+        if (meta.appId && meta.secret) secretCache.set(meta.appId, meta.secret);
+      }
+      return;
+    }
     if (dec.frameType !== FRAME_TYPE.RPC_REQUEST) return;
     const rpc = decodeRpcRequestFrame(frame);
     const req = decodeNettyRpcRequest(rpc.body);
@@ -576,8 +735,17 @@ async function main() {
       socket.write(encodeRpcFailureFrame(rpc.requestId, 'Unsupported RPC content'));
       return;
     }
+    if (mutation === 'skip-v2-serde' && req.content.serdeVersion === 'V2') {
+      socket.write(encodeRpcFailureFrame(rpc.requestId, 'V2 serde disabled by mutation'));
+      return;
+    }
     const { messageType, payload } = req.content;
     if (messageType === MESSAGE_TYPE.RESERVE_SLOTS) {
+      const rs = decodePbReserveSlots(payload);
+      if (authEnabled && saslState?.clientId && rs.applicationId !== saslState.clientId && mutation !== 'skip-cross-app-auth') {
+        socket.write(encodeRpcFailureFrame(rpc.requestId, `Access denied: ${saslState.clientId} != ${rs.applicationId}`));
+        return;
+      }
       if (isShutdown) {
         socket.write(
           encodeRpcResponseFrame(
@@ -587,8 +755,8 @@ async function main() {
         );
         return;
       }
-      const rs = decodePbReserveSlots(payload);
       const sk = `${rs.applicationId}-${rs.shuffleId}`;
+      registeredShuffles.add(sk);
       for (const [mode, locs] of [[0, rs.primaryLocations], [1, rs.replicaLocations]]) {
         for (const loc of locs) {
           const uniqueId = `${loc.id}-${loc.epoch}`;
@@ -600,15 +768,20 @@ async function main() {
             mode: loc.mode ?? mode,
             peer: loc.peer,
             partitionType: rs.partitionType,
+            rangeReadFilter: rs.rangeReadFilter,
+            isSegmentGranularityVisible: rs.isSegmentGranularityVisible,
             splitThreshold: Number(rs.splitThreshold),
             splitMode: rs.splitMode,
             partitionSplitEnabled: rs.partitionSplitEnabled,
             availableStorageTypes: rs.availableStorageTypes,
             chunks: [],
+            mapIds: new Set(),
             mapRecords: [],
             currentRegion: null,
+            currentSegments: new Map(),
             bytesWritten: 0,
             useS3: (rs.availableStorageTypes & STORAGE_MASK.S3) > 0 || (availableTypes.length === 1 && availableTypes[0] === 'S3'),
+            useOss: (rs.availableStorageTypes & STORAGE_MASK.OSS) > 0 || (availableTypes.length === 1 && availableTypes[0] === 'OSS'),
             evicted: false,
           });
           metrics.slotsAllocated += 1;
@@ -624,14 +797,61 @@ async function main() {
     }
     if (messageType === MESSAGE_TYPE.COMMIT_FILES) {
       const cf = decodePbCommitFiles(payload);
+      if (authEnabled && saslState?.clientId && cf.applicationId !== saslState.clientId && mutation !== 'skip-cross-app-auth') {
+        socket.write(encodeRpcFailureFrame(rpc.requestId, `Access denied: ${saslState.clientId} != ${cf.applicationId}`));
+        return;
+      }
       const sk = `${cf.applicationId}-${cf.shuffleId}`;
+      const cacheKey = `${sk}:${cf.epoch}`;
+      if (commitCache.has(cacheKey)) {
+        socket.write(encodeRpcResponseFrame(rpc.requestId, commitCache.get(cacheKey)));
+        return;
+      }
+      if (!registeredShuffles.has(sk)) {
+        const respBuf = encodeJavaTransportMessage(
+          MESSAGE_TYPE.COMMIT_FILES_RESPONSE,
+          encodePbCommitFilesResponse({
+            status: STATUS_CODE.SHUFFLE_UNREGISTERED,
+            failedPrimaryIds: cf.primaryIds,
+            failedReplicaIds: cf.replicaIds,
+          }),
+        );
+        socket.write(encodeRpcResponseFrame(rpc.requestId, respBuf));
+        return;
+      }
+      if (cf.mapAttempts.length > 0) shuffleMapperAttempts.set(sk, cf.mapAttempts);
       const committedPrimaryIds = [];
       const committedReplicaIds = [];
       const failedPrimaryIds = [];
       const failedReplicaIds = [];
       const primaryInfos = {};
       const replicaInfos = {};
+      const mapIdBitmap = {};
       let totalWritten = 0;
+
+      const uploadMultipart = async (endpoint, target, combined, extraHeaders, forceSinglePut) => {
+        if (forceSinglePut) {
+          await s3Http(endpoint, 'PUT', `/${target.bucket}/${target.key}`, combined, extraHeaders);
+          return;
+        }
+        const init = await s3Http(endpoint, 'POST', `/${target.bucket}/${target.key}?uploads`, null, extraHeaders);
+        const uploadId = /<UploadId>([^<]+)<\/UploadId>/.exec(init.body.toString('utf8'))?.[1];
+        const mid = Math.max(1, Math.floor(combined.length / 2));
+        const parts = combined.length > 1 ? [combined.subarray(0, mid), combined.subarray(mid)] : [combined];
+        const etags = [];
+        for (let p = 0; p < parts.length; p += 1) {
+          const up = await s3Http(
+            endpoint,
+            'PUT',
+            `/${target.bucket}/${target.key}?partNumber=${p + 1}&uploadId=${uploadId}`,
+            parts[p],
+            extraHeaders,
+          );
+          etags.push({ num: p + 1, etag: up.headers.etag });
+        }
+        const completeXml = `<CompleteMultipartUpload>${etags.map(e => `<Part><PartNumber>${e.num}</PartNumber><ETag>${e.etag}</ETag></Part>`).join('')}</CompleteMultipartUpload>`;
+        await s3Http(endpoint, 'POST', `/${target.bucket}/${target.key}?uploadId=${uploadId}`, Buffer.from(completeXml, 'utf8'), extraHeaders);
+      };
 
       const commitList = async (ids, outIds, failIds, outInfos) => {
         for (const uid of ids) {
@@ -645,22 +865,20 @@ async function main() {
           totalWritten += combined.length;
           let storageType = STORAGE_TYPE.HDD;
           let diskPath = null;
-          let s3Object = null;
+          let remoteObject = null;
+          let remoteEndpointUrl = null;
           if (slot.useS3 && s3Endpoint && mutation !== 'skip-s3') {
-            const target = parseS3Target(sk, slot.fileName);
-            const init = await s3Http(s3Endpoint, 'POST', `/${target.bucket}/${target.key}?uploads`, null);
-            const uploadId = /<UploadId>([^<]+)<\/UploadId>/.exec(init.body.toString('utf8'))?.[1];
-            const mid = Math.max(1, Math.floor(combined.length / 2));
-            const parts = combined.length > 1 ? [combined.subarray(0, mid), combined.subarray(mid)] : [combined];
-            const etags = [];
-            for (let p = 0; p < parts.length; p += 1) {
-              const up = await s3Http(s3Endpoint, 'PUT', `/${target.bucket}/${target.key}?partNumber=${p + 1}&uploadId=${uploadId}`, parts[p]);
-              etags.push({ num: p + 1, etag: up.headers.etag });
-            }
-            const completeXml = `<CompleteMultipartUpload>${etags.map(e => `<Part><PartNumber>${e.num}</PartNumber><ETag>${e.etag}</ETag></Part>`).join('')}</CompleteMultipartUpload>`;
-            await s3Http(s3Endpoint, 'POST', `/${target.bucket}/${target.key}?uploadId=${uploadId}`, Buffer.from(completeXml, 'utf8'));
+            const target = parseRemoteTarget(s3Dir, sk, slot.fileName);
+            await uploadMultipart(s3Endpoint, target, combined, {}, mutation === 'single-put-s3');
             storageType = STORAGE_TYPE.S3;
-            s3Object = target;
+            remoteObject = target;
+            remoteEndpointUrl = s3Endpoint;
+          } else if (slot.useOss && ossEndpoint && mutation !== 'skip-oss') {
+            const target = parseRemoteTarget(ossDir, sk, slot.fileName);
+            await uploadMultipart(ossEndpoint, target, combined, { authorization: 'OSS oracle:sig' }, false);
+            storageType = STORAGE_TYPE.OSS;
+            remoteObject = target;
+            remoteEndpointUrl = ossEndpoint;
           } else if (
             directMemoryRatio > 0 &&
             memoryMaxFileSize > 0 &&
@@ -683,18 +901,24 @@ async function main() {
             writeFileSync(diskPath, combined);
             storageType = targetDir.diskType === 'SSD' ? STORAGE_TYPE.SSD : STORAGE_TYPE.HDD;
           }
+          if (slot.rangeReadFilter && mutation !== 'drop-map-bitmap') {
+            mapIdBitmap[uid] = encodeRoaringBitmap([...slot.mapIds]);
+          }
           committedFiles.set(fileKey(sk, slot.fileName), {
             shuffleKey: sk,
             appId: slot.appId,
             uniqueId: uid,
             fileName: slot.fileName,
             partitionType: slot.partitionType,
+            isSegmentGranularityVisible: slot.isSegmentGranularityVisible,
             storageType,
             diskPath,
-            s3Object,
+            s3Object: remoteObject,
+            remoteEndpointUrl,
             memoryBase64: storageType === STORAGE_TYPE.MEMORY ? combined.toString('base64') : null,
             mapRecords: slot.mapRecords.map(r => ({
               subpartitionId: r.subpartitionId,
+              segmentId: r.segmentId ?? 0,
               isBroadcast: r.isBroadcast,
               base64: r.raw.toString('base64'),
             })),
@@ -702,10 +926,11 @@ async function main() {
           });
           activeSlots.delete(key);
           outIds.push(uid);
+          const scheme = storageType === STORAGE_TYPE.OSS ? 'oss' : 's3a';
           outInfos[uid] = {
             type: storageType,
             finalResult: true,
-            filePath: s3Object ? `s3a://${s3Object.bucket}/${s3Object.key}` : (diskPath ?? ''),
+            filePath: remoteObject ? `${scheme}://${remoteObject.bucket}/${remoteObject.key}` : (diskPath ?? ''),
             fileSize: combined.length,
           };
         }
@@ -716,30 +941,33 @@ async function main() {
       persistRecovery();
 
       const respStatus = failedPrimaryIds.length === 0 && failedReplicaIds.length === 0 ? STATUS_CODE.SUCCESS : STATUS_CODE.PARTIAL_SUCCESS;
-      socket.write(
-        encodeRpcResponseFrame(
-          rpc.requestId,
-          encodeJavaTransportMessage(
-            MESSAGE_TYPE.COMMIT_FILES_RESPONSE,
-            encodePbCommitFilesResponse({
-              status: respStatus,
-              committedPrimaryIds,
-              committedReplicaIds,
-              failedPrimaryIds,
-              failedReplicaIds,
-              committedPrimaryStorageInfos: primaryInfos,
-              committedReplicaStorageInfos: replicaInfos,
-              totalWritten,
-              fileCount: committedPrimaryIds.length + committedReplicaIds.length,
-            }),
-          ),
-        ),
+      const respBuf = encodeJavaTransportMessage(
+        MESSAGE_TYPE.COMMIT_FILES_RESPONSE,
+        encodePbCommitFilesResponse({
+          status: respStatus,
+          committedPrimaryIds,
+          committedReplicaIds,
+          failedPrimaryIds,
+          failedReplicaIds,
+          committedPrimaryStorageInfos: primaryInfos,
+          committedReplicaStorageInfos: replicaInfos,
+          mapIdBitmap,
+          totalWritten,
+          fileCount: committedPrimaryIds.length + committedReplicaIds.length,
+        }),
       );
+      commitCache.set(cacheKey, respBuf);
+      socket.write(encodeRpcResponseFrame(rpc.requestId, respBuf));
       maybeExitAfterDrain();
       return;
     }
     if (messageType === MESSAGE_TYPE.DESTROY) {
       const ds = decodePbDestroyWorkerSlots(payload);
+      const appId = ds.shuffleKey.slice(0, ds.shuffleKey.lastIndexOf('-'));
+      if (authEnabled && saslState?.clientId && appId !== saslState.clientId && mutation !== 'skip-cross-app-auth') {
+        socket.write(encodeRpcFailureFrame(rpc.requestId, `Access denied: ${saslState.clientId} != ${appId}`));
+        return;
+      }
       for (const group of [
         { mode: 0, targets: ds.primaryLocations },
         { mode: 1, targets: ds.replicaLocations },
@@ -762,7 +990,7 @@ async function main() {
     }
   }
 
-  async function handlePushFrame(socket, frame) {
+  async function handlePushFrame(socket, frame, saslState) {
     const dec = decodeFrame(frame);
     if (dec.frameType === FRAME_TYPE.RPC_REQUEST) {
       const rpc = decodeRpcRequestFrame(frame);
@@ -780,6 +1008,10 @@ async function main() {
           const rf = decodePbRegionFinish(inner.payload);
           const slot = activeSlots.get(slotKey(rf.shuffleKey, rf.partitionUniqueId));
           if (slot) slot.currentRegion = null;
+        } else if (inner.messageType === MESSAGE_TYPE.SEGMENT_START) {
+          const ss = decodePbSegmentStart(inner.payload);
+          const slot = activeSlots.get(slotKey(ss.shuffleKey, ss.partitionUniqueId));
+          if (slot) slot.currentSegments.set(ss.subPartitionId, ss.segmentId);
         }
       }
       socket.write(encodeRpcResponseFrame(rpc.requestId, Buffer.alloc(0)));
@@ -787,8 +1019,25 @@ async function main() {
     }
     if (dec.frameType === FRAME_TYPE.PUSH_DATA) {
       const pd = decodePushDataFrame(frame);
+      const pdAppId = pd.shuffleKey.slice(0, pd.shuffleKey.lastIndexOf('-'));
+      if (authEnabled && saslState?.clientId && pdAppId !== saslState.clientId && mutation !== 'skip-cross-app-auth') {
+        socket.write(encodeRpcFailureFrame(pd.requestId, `Access denied: ${saslState.clientId} != ${pdAppId}`));
+        return;
+      }
+      if (isShutdown) {
+        socket.write(encodeRpcResponseFrame(pd.requestId, Buffer.from([STATUS_CODE.HARD_SPLIT])));
+        return;
+      }
       const slot = activeSlots.get(slotKey(pd.shuffleKey, pd.partitionUniqueId));
       if (!slot) {
+        const attempts = shuffleMapperAttempts.get(pd.shuffleKey);
+        if (attempts && pd.body.length >= 16) {
+          const batches = parseBatches(pd.body);
+          if (batches.length > 0 && attempts[batches[0].mapId] !== undefined && attempts[batches[0].mapId] !== -1) {
+            socket.write(encodeRpcResponseFrame(pd.requestId, Buffer.from([STATUS_CODE.MAP_ENDED])));
+            return;
+          }
+        }
         socket.write(encodeRpcResponseFrame(pd.requestId, Buffer.from([STATUS_CODE.PUSH_DATA_FAIL_PARTITION_NOT_FOUND])));
         return;
       }
@@ -805,9 +1054,14 @@ async function main() {
       }
       const copy = Buffer.from(pd.body);
       slot.chunks.push(copy);
+      if (slot.partitionType === PARTITION_TYPE.REDUCE && slot.rangeReadFilter) {
+        for (const b of parseBatches(copy)) slot.mapIds.add(b.mapId);
+      }
       if (slot.partitionType === PARTITION_TYPE.MAP && copy.length >= 16) {
+        const subId = copy.readInt32BE(0);
         slot.mapRecords.push({
-          subpartitionId: copy.readInt32BE(0),
+          subpartitionId: subId,
+          segmentId: slot.currentSegments.get(subId) ?? 0,
           isBroadcast: Boolean(slot.currentRegion?.isBroadcast),
           raw: copy,
         });
@@ -833,6 +1087,13 @@ async function main() {
     }
     if (dec.frameType === FRAME_TYPE.PUSH_MERGED_DATA) {
       const pm = decodePushMergedDataFrame(frame);
+      const pmAppId = pm.shuffleKey.slice(0, pm.shuffleKey.lastIndexOf('-'));
+      if (authEnabled && saslState?.clientId && pmAppId !== saslState.clientId && mutation !== 'skip-cross-app-auth') {
+        socket.write(encodeRpcFailureFrame(pm.requestId, `Access denied: ${saslState.clientId} != ${pmAppId}`));
+        return;
+      }
+      const splitPartitionIndexes = [];
+      const statusCodes = [];
       for (let i = 0; i < pm.partitionUniqueIds.length; i += 1) {
         const uid = pm.partitionUniqueIds[i];
         const start = pm.batchOffsets[i];
@@ -842,6 +1103,12 @@ async function main() {
         if (!slot) {
           socket.write(encodeRpcResponseFrame(pm.requestId, Buffer.from([STATUS_CODE.PUSH_DATA_FAIL_PARTITION_NOT_FOUND])));
           return;
+        }
+        if (slot.partitionSplitEnabled && slot.splitThreshold > 0 && slot.bytesWritten >= slot.splitThreshold) {
+          const code = slot.splitMode === SPLIT_MODE.SOFT ? STATUS_CODE.SOFT_SPLIT : STATUS_CODE.HARD_SPLIT;
+          splitPartitionIndexes.push(i);
+          statusCodes.push(code);
+          if (code === STATUS_CODE.HARD_SPLIT) continue;
         }
         slot.chunks.push(slice);
         slot.bytesWritten += slice.length;
@@ -863,6 +1130,15 @@ async function main() {
           return;
         }
       }
+      if (splitPartitionIndexes.length > 0) {
+        const topCode = statusCodes.includes(STATUS_CODE.HARD_SPLIT) ? STATUS_CODE.HARD_SPLIT : STATUS_CODE.SOFT_SPLIT;
+        const infoBuf = encodeTransportMessage(
+          MESSAGE_TYPE.PUSH_MERGED_DATA_SPLIT_PARTITION_INFO,
+          encodePbPushMergedDataSplitPartitionInfo({ splitPartitionIndexes, statusCodes }),
+        );
+        socket.write(encodeRpcResponseFrame(pm.requestId, Buffer.concat([Buffer.from([topCode]), infoBuf])));
+        return;
+      }
       socket.write(encodeRpcResponseFrame(pm.requestId, Buffer.alloc(0)));
     }
   }
@@ -871,8 +1147,9 @@ async function main() {
     if (meta.memoryBase64 !== null && meta.memoryBase64 !== undefined) {
       return Buffer.from(meta.memoryBase64, 'base64');
     }
-    if (meta.s3Object && s3Endpoint) {
-      const res = await s3Http(s3Endpoint, 'GET', `/${meta.s3Object.bucket}/${meta.s3Object.key}`, null);
+    const remoteEp = meta.remoteEndpointUrl ?? s3Endpoint ?? ossEndpoint;
+    if (meta.s3Object && remoteEp) {
+      const res = await s3Http(remoteEp, 'GET', `/${meta.s3Object.bucket}/${meta.s3Object.key}`, null);
       return res.body;
     }
     if (meta.diskPath && existsSync(meta.diskPath)) {
@@ -896,10 +1173,48 @@ async function main() {
     return Buffer.concat(parts);
   }
 
+  function splitIntoChunks(data) {
+    if (data.length === 0) return { chunks: [], offsets: [0] };
+    const chunks = [];
+    const offsets = [0];
+    let off = 0;
+    while (off < data.length) {
+      const end = Math.min(data.length, off + shuffleChunkSize);
+      chunks.push(data.subarray(off, end));
+      offsets.push(end);
+      off = end;
+    }
+    return { chunks, offsets };
+  }
+
   function deliverCreditStream(socket, stream) {
-    while (stream.credit > 0 && stream.cursor < stream.chunks.length) {
+    if (stream.isSegment) {
+      while (stream.cursor < stream.chunks.length) {
+        const chunk = stream.chunks[stream.cursor];
+        const reqSeg = stream.requiredSegments.get(chunk.subPartitionId);
+        if (mutation !== 'ignore-segment-gate' && reqSeg !== chunk.segmentId) break;
+        if (stream.credit <= 0 && mutation !== 'ignore-credit') break;
+        stream.cursor += 1;
+        if (stream.credit > 0) stream.credit -= 1;
+        socket.write(encodeSubPartitionReadDataFrame(stream.streamId, chunk.subPartitionId, chunk.data));
+      }
+      if (stream.cursor >= stream.chunks.length && !stream.ended) {
+        stream.ended = true;
+        socket.write(
+          encodeRpcRequestFrame(
+            9999n,
+            encodeTransportMessage(
+              MESSAGE_TYPE.BUFFER_STREAM_END,
+              encodePbBufferStreamEnd({ streamType: STREAM_TYPE.CREDIT_STREAM, streamId: stream.streamId }),
+            ),
+          ),
+        );
+      }
+      return;
+    }
+    while ((stream.credit > 0 || mutation === 'ignore-credit') && stream.cursor < stream.chunks.length) {
       const chunk = stream.chunks[stream.cursor++];
-      stream.credit -= 1;
+      if (stream.credit > 0) stream.credit -= 1;
       socket.write(encodeReadDataFrame(stream.streamId, chunk));
     }
     if (stream.cursor >= stream.chunks.length && !stream.ended) {
@@ -920,18 +1235,19 @@ async function main() {
 
   function serveChunkFetch(socket, req) {
     const stream = streams.get(req.streamId);
-    if (!stream || req.chunkIndex !== 0) {
+    if (!stream || !stream.chunks || req.chunkIndex < 0 || req.chunkIndex >= stream.chunks.length) {
       socket.write(encodeChunkFetchFailureFrame(req, 'Stream or chunk not found'));
       return;
     }
-    const end = req.len === 0x7fffffff ? stream.data.length : Math.min(stream.data.length, req.offset + req.len);
-    const slice = Buffer.from(stream.data.subarray(req.offset, end));
+    const chunkBuf = stream.chunks[req.chunkIndex];
+    const end = req.len === 0x7fffffff ? chunkBuf.length : Math.min(chunkBuf.length, req.offset + req.len);
+    const slice = Buffer.from(chunkBuf.subarray(req.offset, end));
     if (mutation === 'corrupt-fetch' && slice.length > 0) slice[0] ^= 0xff;
     metrics.fetchLocalSuccess += 1;
     socket.write(encodeChunkFetchSuccessFrame(req, slice));
   }
 
-  async function handleFetchFrame(socket, frame) {
+  async function handleFetchFrame(socket, frame, saslState) {
     const dec = decodeFrame(frame);
     if (dec.frameType === FRAME_TYPE.CHUNK_FETCH_REQUEST) {
       serveChunkFetch(socket, decodeChunkFetchRequestFrame(frame));
@@ -946,6 +1262,11 @@ async function main() {
     }
     if (inner.messageType === MESSAGE_TYPE.OPEN_STREAM) {
       const req = decodePbOpenStream(inner.payload);
+      const reqAppId = req.shuffleKey.slice(0, req.shuffleKey.lastIndexOf('-'));
+      if (authEnabled && saslState?.clientId && reqAppId !== saslState.clientId && mutation !== 'skip-cross-app-auth') {
+        socket.write(encodeRpcFailureFrame(rpc.requestId, `Access denied: ${saslState.clientId} != ${reqAppId}`));
+        return;
+      }
       const meta = committedFiles.get(fileKey(req.shuffleKey, req.fileName));
       if (!meta) {
         metrics.openFail += 1;
@@ -962,6 +1283,37 @@ async function main() {
       metrics.openSuccess += 1;
       if (meta.partitionType === PARTITION_TYPE.MAP) {
         const records = Array.isArray(meta.mapRecords) && meta.mapRecords.length > 0 ? meta.mapRecords : null;
+        if (meta.isSegmentGranularityVisible && records) {
+          const selected = records
+            .filter(
+              rec =>
+                rec.isBroadcast ||
+                (rec.subpartitionId >= req.startIndex && rec.subpartitionId <= req.endIndex),
+            )
+            .map(rec => ({
+              subPartitionId: rec.subpartitionId,
+              segmentId: rec.segmentId ?? 0,
+              data: Buffer.from(rec.base64, 'base64'),
+            }));
+          const stream = {
+            streamId,
+            isSegment: true,
+            chunks: selected,
+            cursor: 0,
+            credit: Math.max(0, req.initialCredit),
+            requiredSegments: new Map(),
+            ended: false,
+          };
+          streams.set(streamId, stream);
+          socket.write(
+            encodeRpcResponseFrame(
+              rpc.requestId,
+              encodeTransportMessage(MESSAGE_TYPE.STREAM_HANDLER, encodePbStreamHandler({ streamId, numChunks: 0 })),
+            ),
+          );
+          deliverCreditStream(socket, stream);
+          return;
+        }
         const selectedBytes =
           records && mutation !== 'bad-map-filter'
             ? Buffer.concat(
@@ -979,7 +1331,7 @@ async function main() {
         for (let off = 0; off < selectedBytes.length; off += pieceSize) {
           chunks.push(selectedBytes.subarray(off, Math.min(selectedBytes.length, off + pieceSize)));
         }
-        const stream = { streamId, chunks, cursor: 0, credit: Math.max(0, req.initialCredit), ended: false };
+        const stream = { streamId, isSegment: false, chunks, cursor: 0, credit: Math.max(0, req.initialCredit), ended: false };
         streams.set(streamId, stream);
         socket.write(
           encodeRpcResponseFrame(
@@ -991,13 +1343,29 @@ async function main() {
         return;
       }
       const data = applySortAndRange(raw, req.startIndex, req.endIndex);
-      streams.set(streamId, { streamId, data });
+      const { chunks, offsets } = splitIntoChunks(data);
+      let fullPath = '';
+      if (req.readLocalShuffle && meta.diskPath) {
+        if (req.endIndex !== 0x7fffffff && req.endIndex > 0) {
+          const sortedPath = `${meta.diskPath}.sorted.${req.startIndex}.${req.endIndex}`;
+          writeFileSync(sortedPath, data);
+          fullPath = sortedPath;
+        } else {
+          fullPath = meta.diskPath;
+        }
+      }
+      streams.set(streamId, { streamId, chunks, data });
       socket.write(
         encodeRpcResponseFrame(
           rpc.requestId,
           encodeTransportMessage(
             MESSAGE_TYPE.STREAM_HANDLER,
-            encodePbStreamHandler({ streamId, numChunks: 1, chunkOffsets: [0, data.length] }),
+            encodePbStreamHandler({
+              streamId,
+              numChunks: chunks.length,
+              chunkOffsets: offsets,
+              fullPath,
+            }),
           ),
         ),
       );
@@ -1005,6 +1373,11 @@ async function main() {
     }
     if (inner.messageType === MESSAGE_TYPE.BATCH_OPEN_STREAM) {
       const req = decodePbOpenStreamList(inner.payload);
+      const reqAppId = req.shuffleKey.slice(0, req.shuffleKey.lastIndexOf('-'));
+      if (authEnabled && saslState?.clientId && reqAppId !== saslState.clientId && mutation !== 'skip-cross-app-auth') {
+        socket.write(encodeRpcFailureFrame(rpc.requestId, `Access denied: ${saslState.clientId} != ${reqAppId}`));
+        return;
+      }
       const optParts = [];
       for (let i = 0; i < req.fileName.length; i += 1) {
         const meta = committedFiles.get(fileKey(req.shuffleKey, req.fileName[i]));
@@ -1014,13 +1387,14 @@ async function main() {
         }
         const raw = await loadCommittedBytes(meta);
         const data = applySortAndRange(raw, req.startIndex[i] ?? 0, req.endIndex[i] ?? 0x7fffffff);
+        const { chunks, offsets } = splitIntoChunks(data);
         const streamId = nextStreamId++;
-        streams.set(streamId, { streamId, data });
+        streams.set(streamId, { streamId, chunks, data });
         metrics.openSuccess += 1;
         optParts.push(
           pbMessage(2, [
             pbVarint(1, STATUS_CODE.SUCCESS),
-            pbBytes(2, encodePbStreamHandler({ streamId, numChunks: 1, chunkOffsets: [0, data.length] })),
+            pbBytes(2, encodePbStreamHandler({ streamId, numChunks: chunks.length, chunkOffsets: offsets })),
           ]),
         );
       }
@@ -1034,6 +1408,16 @@ async function main() {
     }
     if (inner.messageType === MESSAGE_TYPE.CHUNK_FETCH_REQUEST) {
       serveChunkFetch(socket, decodePbChunkFetchRequest(inner.payload));
+      return;
+    }
+    if (inner.messageType === MESSAGE_TYPE.NOTIFY_REQUIRED_SEGMENT) {
+      const msg = decodePbNotifyRequiredSegment(inner.payload);
+      const stream = streams.get(msg.streamId);
+      socket.write(encodeRpcResponseFrame(rpc.requestId, Buffer.alloc(0)));
+      if (stream && stream.isSegment) {
+        stream.requiredSegments.set(msg.subPartitionId, msg.requiredSegmentId);
+        deliverCreditStream(socket, stream);
+      }
       return;
     }
     if (inner.messageType === MESSAGE_TYPE.READ_ADD_CREDIT) {
@@ -1059,9 +1443,10 @@ async function main() {
 
   async function createTransportServer(role, handler) {
     const sslEnabled = props[`celeborn.ssl.${role}.enabled`] === 'true';
+    const sslProtocol = props[`celeborn.ssl.${role}.protocol`] ?? 'TLSv1.3';
     const onSocket = socket => {
       socket.setNoDelay(true);
-      const saslState = { authenticated: !authEnabled || role === 'replicate' || role === 'internal', nonce: null };
+      const saslState = { authenticated: !authEnabled || role === 'replicate' || role === 'internal', nonce: null, clientId: null };
       attachFrameReader(socket, async frame => {
         try {
           if (!saslState.authenticated) {
@@ -1077,7 +1462,7 @@ async function main() {
               return;
             }
           }
-          await handler(socket, frame);
+          await handler(socket, frame, saslState);
         } catch {
           socket.destroy();
         }
@@ -1085,19 +1470,10 @@ async function main() {
     };
     let server;
     if (sslEnabled) {
-      const trustStorePath = props[`celeborn.ssl.${role}.trustStore`];
-      const trustStorePass = props[`celeborn.ssl.${role}.trustStorePassword`] ?? '';
-      let caPem;
-      if (trustStorePath) {
-        const extracted = spawnSync('openssl', ['pkcs12', '-in', trustStorePath, '-passin', 'env:CELEBORN_P12_PASS', '-nokeys'], {
-          encoding: 'utf8',
-          env: { ...process.env, CELEBORN_P12_PASS: trustStorePass },
-        });
-        if (extracted.status !== 0) {
-          throw new Error(`Failed to load PKCS#12 trustStore ${trustStorePath}: ${extracted.stderr}`);
-        }
-        caPem = extracted.stdout;
-      }
+      const caPem = extractPkcs12Ca(
+        props[`celeborn.ssl.${role}.trustStore`],
+        props[`celeborn.ssl.${role}.trustStorePassword`],
+      );
       server = tlsCreateServer(
         {
           pfx: readFileSync(props[`celeborn.ssl.${role}.keyStore`]),
@@ -1109,8 +1485,8 @@ async function main() {
                 rejectUnauthorized: mutation !== 'skip-mtls',
               }
             : {}),
-          minVersion: 'TLSv1.2',
-          maxVersion: 'TLSv1.2',
+          minVersion: sslProtocol,
+          maxVersion: sslProtocol,
         },
         onSocket,
       );
@@ -1157,18 +1533,42 @@ async function main() {
           internalPort: rolePorts.internal ?? 0,
           isRegistered,
           isShutdown,
-          isDecommissioning: false,
+          isDecommissioning,
+          workerState,
+          diskInfos: Object.fromEntries(
+            storageDirs.map(d => [
+              d.path,
+              mutation === 'bad-openapi-diskinfos'
+                ? { mountPoint: d.path, diskStatus: 'HEALTHY' }
+                : `DiskInfo(mountPoint: ${d.path}, status: HEALTHY, storageType: ${d.diskType})`,
+            ]),
+          ),
         });
         return;
       }
       if (req.method === 'POST' && path === '/api/v1/workers/exit') {
         isShutdown = true;
+        gracefulExitRequested = true;
+        workerState = 'InGraceFul';
+        void reportWorkerUnavailable();
         sendJson(200, { success: true, message: 'Exiting gracefully' });
         maybeExitAfterDrain();
         return;
       }
       if (req.method === 'GET' && path === '/api/v1/conf') {
         sendJson(200, { configs: Object.entries(props).map(([name, value]) => ({ name, value })) });
+        return;
+      }
+      if (req.method === 'GET' && path === '/api/v1/conf/dynamic') {
+        sendJson(503, { message: 'Dynamic config service is not enabled' });
+        return;
+      }
+      if (req.method === 'GET' && path === '/api/v1/container_info') {
+        sendJson(200, { containerAddress: host });
+        return;
+      }
+      if (req.method === 'GET' && path === '/api/v1/loggers') {
+        sendJson(200, { loggers: [] });
         return;
       }
       if (req.method === 'GET' && path === '/api/v1/shuffles') {
@@ -1180,11 +1580,25 @@ async function main() {
         return;
       }
       if (req.method === 'GET' && path === '/api/v1/shuffles/partitions') {
-        sendJson(200, { primaryPartitions: {}, replicaPartitions: {} });
+        const primaryPartitions = {};
+        const replicaPartitions = {};
+        for (const slot of activeSlots.values()) {
+          const target = slot.mode === 1 ? replicaPartitions : primaryPartitions;
+          if (!target[slot.shuffleKey]) target[slot.shuffleKey] = {};
+          target[slot.shuffleKey][slot.uniqueId] = {
+            idEpoch: slot.uniqueId,
+            hostAndPorts: `${host}-${rolePorts.rpc}-${rolePorts.push}-${rolePorts.fetch}-${rolePorts.replicate}`,
+            mode: slot.mode === 1 ? 'REPLICA' : 'PRIMARY',
+            storage: slot.useS3 ? 'S3' : slot.useOss ? 'OSS' : (storageDirs[0]?.diskType ?? 'HDD'),
+          };
+        }
+        sendJson(200, { primaryPartitions, replicaPartitions });
         return;
       }
       if (req.method === 'GET' && path === '/api/v1/workers/unavailable_peers') {
-        sendJson(200, { peers: [] });
+        sendJson(200, {
+          peers: [...unavailablePeers.values()].map(p => ({ worker: p, timestamp: p.timestamp })),
+        });
         return;
       }
       if (req.method === 'GET' && path === '/api/v1/thread_dump') {
@@ -1203,6 +1617,14 @@ async function main() {
         sendText(200, `${isShutdown}\n`);
         return;
       }
+      if (req.method === 'GET' && path === '/isDecommissioning') {
+        sendText(200, `${isDecommissioning}\n`);
+        return;
+      }
+      if (req.method === 'GET' && path === '/unavailablePeers') {
+        sendText(200, `${[...unavailablePeers.keys()].join('\n')}\n`);
+        return;
+      }
       if (req.method === 'GET' && path === '/shuffle') {
         sendText(200, `${allShuffles.join('\n')}\n`);
         return;
@@ -1217,6 +1639,7 @@ async function main() {
       }
       if (req.method === 'POST' && path === '/exit') {
         isShutdown = true;
+        gracefulExitRequested = true;
         sendText(200, `Exit triggered: ${bodyText}\n`);
         maybeExitAfterDrain();
         return;
@@ -1226,6 +1649,8 @@ async function main() {
           `metrics_SlotsAllocated_Count{role="Worker"} ${metrics.slotsAllocated}`,
           `metrics_WriteDataSuccessCount_Count{role="Worker"} ${mutation === 'bad-metrics' ? 0 : metrics.writeSuccess}`,
           `metrics_WriteDataFailCount_Count{role="Worker"} ${metrics.writeFail}`,
+          `metrics_ReplicateDataCreateConnectionFailCount_Count{role="Worker"} ${metrics.replicateFail}`,
+          `metrics_ReplicateDataFailCount_Count{role="Worker"} ${metrics.replicateFail}`,
           `metrics_CommitFilesFailCount_Count{role="Worker"} ${metrics.commitFail}`,
           `metrics_OpenStreamSuccessCount_Count{role="Worker"} ${metrics.openSuccess}`,
           `metrics_OpenStreamFailCount_Count{role="Worker"} ${metrics.openFail}`,
