@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { parseConfig } from '../../../../src/config.ts';
 import { runInSandbox } from '../../../../src/verification/sandbox.ts';
-import { signAwsV4Headers, signOssV1Headers, verifyAwsV4Request, verifyOssV1Request } from '../harness/aws-sigv4.ts';
+import { signAwsV4Headers } from '../harness/aws-sigv4.ts';
 import {
   ARM64_HDFS_IMAGE,
   DEFAULT_HDFS_IMAGE,
@@ -17,7 +17,6 @@ import {
   runtimeSpecForId,
 } from '../harness/hdfs-container.ts';
 import { allocateFreePort, releasePorts } from '../harness/listeners.ts';
-import { startMockS3 } from '../harness/mock-s3.ts';
 import {
   DEFAULT_GARAGE_IMAGE,
   buildGarageConfigToml,
@@ -90,14 +89,16 @@ async function createStubTarget(profile: 'debug' | 'release' = 'debug') {
 }
 
 describe('protocol-native Celeborn 0.7.0 oracle', () => {
-  it('parses examples/celeborn-worker/migration.config.json cleanly with unified verify and loopback oracle mode', async () => {
+  it('parses examples/celeborn-worker/migration.config.json cleanly with unified verify, loopback confinement, and host services', async () => {
     const raw = JSON.parse(await readFile(join(celebornRoot, 'migration.config.json'), 'utf8')) as unknown;
     const spec = parseConfig(raw, celebornRoot);
     expect(spec.name).toBe('celeborn-worker-rs');
+    expect(spec.target.oracle?.confinement).toBe('confined');
     expect(spec.target.oracle?.network).toBe('loopback');
     expect(spec.target.oracle?.loopbackListeners).toBeUndefined();
     expect(spec.target.oracle?.command).toContain('verify');
     expect(spec.target.oracle?.command).toContain('$RAA_SOURCE_PATH');
+    expect(spec.target.oracle?.services?.map(service => service.name)).toEqual(['hdfs', 's3']);
     expect(spec.budgets.maxRepairAttempts).toBe(15);
   });
 
@@ -105,10 +106,22 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     const all = runOracle(['list']);
     expect(all.status, `${all.stdout}\n${all.stderr}`).toBe(0);
     expect(all.stdout.trim().split('\n')).toEqual(ALL_SCENARIO_IDS);
-    expect(CORE_SCENARIO_IDS).toHaveLength(36);
+    expect(CORE_SCENARIO_IDS).toHaveLength(33);
     expect(LIVE_SCENARIO_IDS).toHaveLength(8);
     expect(HDFS_SCENARIO_IDS).toHaveLength(5);
     expect(S3_SCENARIO_IDS).toHaveLength(2);
+
+    const filteredSuite = runOracle(['list'], { RAA_ORACLE_FILTER: 's3' });
+    expect(filteredSuite.status).toBe(0);
+    expect(filteredSuite.stdout.trim().split('\n')).toEqual(S3_SCENARIO_IDS);
+
+    const filteredCase = runOracle(['list'], { RAA_ORACLE_FILTER: 'hdfs-reduce-push-commit-read' });
+    expect(filteredCase.status).toBe(0);
+    expect(filteredCase.stdout.trim().split('\n')).toEqual(['hdfs-reduce-push-commit-read']);
+
+    const badFilter = runOracle(['list'], { RAA_ORACLE_FILTER: 'no-such-scenario' });
+    expect(badFilter.status).toBe(2);
+    expect(badFilter.stderr).toContain('Unknown oracle case');
   });
 
   it('allocates collision-free ports under concurrent calls and releases them cleanly', async () => {
@@ -168,92 +181,15 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     const removedSubcommand = runOracle(['qualify-hdfs']);
     expect(removedSubcommand.status).toBe(2);
     expect(removedSubcommand.stderr).toContain('Unknown oracle command');
-  });
 
-  it('validates CompleteMultipartUpload XML via saxes and supports ListObjectsV2 and batch DeleteObjects in mock-s3', async () => {
-    const s3 = await startMockS3({});
-    onTestFinished(() => s3.close());
-    const base = `http://127.0.0.1:${s3.port}`;
+    const servicesScript = join(celebornRoot, 'oracle', 'services.ts');
+    const servicesHelp = spawnSync(process.execPath, [servicesScript, '--help'], { encoding: 'utf8' });
+    expect(servicesHelp.status).toBe(0);
+    expect(servicesHelp.stdout).toContain('services.ts <hdfs|s3>');
 
-    const init = await fetch(`${base}/bucket/prefix/obj-a?uploads`, { method: 'POST' });
-    expect(init.status).toBe(200);
-    const uploadId = /<UploadId>([^<]+)<\/UploadId>/.exec(await init.text())?.[1];
-    expect(uploadId).toBeTruthy();
-
-    const p1 = await fetch(`${base}/bucket/prefix/obj-a?partNumber=1&uploadId=${uploadId}`, { method: 'PUT', body: 'hello-' });
-    const etag1 = p1.headers.get('etag');
-    const p2 = await fetch(`${base}/bucket/prefix/obj-a?partNumber=2&uploadId=${uploadId}`, { method: 'PUT', body: 'world' });
-    const etag2 = p2.headers.get('etag');
-
-    expect((await fetch(`${base}/bucket/prefix/obj-a?uploadId=${uploadId}`, { method: 'POST', body: '<CompleteMultipartUpload></CompleteMultipartUpload>' })).status).toBe(400);
-    expect((await fetch(`${base}/bucket/prefix/obj-a?uploadId=${uploadId}`, { method: 'POST', body: '<CompleteMultipartUpload><Part><PartNumber>1' })).status).toBe(400);
-    expect((await fetch(`${base}/bucket/prefix/obj-a?uploadId=${uploadId}`, { method: 'POST', body: `<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>"deadbeef"</ETag></Part></CompleteMultipartUpload>` })).status).toBe(400);
-
-    const validComplete = await fetch(`${base}/bucket/prefix/obj-a?uploadId=${uploadId}`, {
-      method: 'POST',
-      body: `<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>${etag1}</ETag></Part><Part><PartNumber>2</PartNumber><ETag>${etag2}</ETag></Part></CompleteMultipartUpload>`,
-    });
-    expect(validComplete.status).toBe(200);
-
-    await fetch(`${base}/bucket/prefix/obj-b`, { method: 'PUT', body: 'second' });
-
-    const listV2 = await fetch(`${base}/bucket?list-type=2&prefix=prefix/&max-keys=1`);
-    expect(listV2.status).toBe(200);
-    const page1 = await listV2.text();
-    expect(page1).toContain('<Key>prefix/obj-a</Key>');
-    expect(page1).toContain('<IsTruncated>true</IsTruncated>');
-    const nextToken = /<NextContinuationToken>([^<]+)<\/NextContinuationToken>/.exec(page1)?.[1];
-    expect(nextToken).toBe('prefix/obj-a');
-
-    const page2 = await (await fetch(`${base}/bucket?list-type=2&prefix=prefix/&continuation-token=${encodeURIComponent(nextToken ?? '')}`)).text();
-    expect(page2).toContain('<Key>prefix/obj-b</Key>');
-    expect(page2).toContain('<IsTruncated>false</IsTruncated>');
-
-    const del = await fetch(`${base}/bucket?delete`, {
-      method: 'POST',
-      body: '<Delete><Object><Key>prefix/obj-a</Key></Object><Object><Key>prefix/obj-b</Key></Object></Delete>',
-    });
-    expect(del.status).toBe(200);
-    const delXml = await del.text();
-    expect(delXml).toContain('<Deleted><Key>prefix/obj-a</Key></Deleted>');
-    expect(delXml).toContain('<Deleted><Key>prefix/obj-b</Key></Deleted>');
-    expect(s3.stats().objectKeys).toEqual([]);
-
-    const mismatchUploadId = /<UploadId>([^<]+)<\/UploadId>/.exec(
-      await (await fetch(`${base}/bucket/prefix/obj-c?uploads`, { method: 'POST' })).text(),
-    )?.[1];
-    expect((await fetch(`${base}/bucket/prefix/other-key?partNumber=1&uploadId=${mismatchUploadId}`, { method: 'PUT', body: 'x' })).status).toBe(404);
-    expect((await fetch(`${base}/bucket/prefix/other-key?uploadId=${mismatchUploadId}`)).status).toBe(404);
-    expect((await fetch(`${base}/bucket/prefix/other-key?uploadId=${mismatchUploadId}`, { method: 'DELETE' })).status).toBe(404);
-
-    const chunkedPut = await fetch(`${base}/bucket/prefix/chunked`, {
-      method: 'PUT',
-      headers: { 'x-amz-content-sha256': 'STREAMING-AWS4-HMAC-SHA256-PAYLOAD' },
-      body: '5;chunk-signature=0000\r\nhello\r\n0;chunk-signature=0000\r\n\r\n',
-    });
-    expect(chunkedPut.status).toBe(200);
-    expect(await (await fetch(`${base}/bucket/prefix/chunked`)).text()).toBe('hello');
-    expect((await fetch(`${base}/bucket/prefix/chunked`, { headers: { range: 'bytes=10-20' } })).status).toBe(416);
-    expect((await fetch(`${base}/bucket/prefix/chunked`, { headers: { range: 'bytes=4-2' } })).status).toBe(416);
-    expect((await fetch(`${base}/bucket/prefix/chunked`, { headers: { authorization: 'Bearer invalid-scheme' } })).status).toBe(403);
-    expect((await fetch(`${base}/bucket/prefix/chunked`, { headers: { authorization: 'AWS4-HMAC-SHA256 Credential=bad' } })).status).toBe(403);
-    expect((await fetch(`${base}/bucket/prefix/chunked`, { headers: { authorization: 'OSS key:sig' } })).status).toBe(403);
-    const ossUrl = new URL(`${base}/bucket/prefix/chunked`);
-    const validOssHeaders = signOssV1Headers({
-      method: 'GET',
-      url: ossUrl,
-      accessKey: 'oracle-oss-key',
-      secretKey: 'oracle-oss-secret',
-    });
-    expect((await fetch(ossUrl, { headers: validOssHeaders })).status).toBe(200);
-    expect(
-      verifyOssV1Request({
-        method: 'GET',
-        rawUrl: '/bucket/prefix/chunked',
-        headers: validOssHeaders,
-        credentials: { 'oracle-oss-key': 'wrong-secret' },
-      }).ok,
-    ).toBe(false);
+    const unknownService = spawnSync(process.execPath, [servicesScript, 'bogus'], { encoding: 'utf8' });
+    expect(unknownService.status).toBe(1);
+    expect(unknownService.stderr).toContain('Unknown service');
   });
 
   it('runs oracle harness inside RAA confined offline sandbox with isolated loopback mode', async () => {
@@ -267,19 +203,21 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     await writeFile(
       probeScript,
       [
+        "import http from 'node:http';",
         "import { pathToFileURL } from 'node:url';",
         "import { join } from 'node:path';",
         "const assets = process.env.RAA_ORACLE_ASSETS;",
         "const { startMockMasters } = await import(pathToFileURL(join(assets, 'harness', 'mock-master.ts')).href);",
-        "const { startMockS3 } = await import(pathToFileURL(join(assets, 'harness', 'mock-s3.ts')).href);",
         'const masters = await startMockMasters();',
-        'const s3 = await startMockS3();',
+        "const server = http.createServer((_req, res) => res.end('ok'));",
+        "await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });",
         'try {',
-        '  const res = await fetch(`http://127.0.0.1:${s3.port}/bucket/probe`, { method: "PUT", body: "ok" });',
+        '  const { port } = server.address();',
+        '  const res = await fetch(`http://127.0.0.1:${port}/probe`);',
         '  if (res.status !== 200 || !masters.portFor("master-rpc")) process.exit(1);',
         '  console.log("SANDBOX_LOOPBACK_OK");',
         '} finally {',
-        '  await s3.close();',
+        '  await new Promise(resolve => server.close(resolve));',
         '  await masters.close();',
         '}',
       ].join('\n') + '\n',
@@ -585,45 +523,6 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     expect(headers.authorization).toMatch(
       /^AWS4-HMAC-SHA256 Credential=GK12345\/20260101\/garage\/s3\/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=[0-9a-f]{64}$/,
     );
-
-    const verified = verifyAwsV4Request({
-      method: 'GET',
-      rawUrl: '/celeborn-oracle?list-type=2&prefix=shuffle%2F',
-      headers: { host: '127.0.0.1:3900', ...headers },
-      rawBody: Buffer.alloc(0),
-      credentials: { GK12345: '99aabbcc' },
-    });
-    expect(verified).toEqual({ ok: true, accessKey: 'GK12345', region: 'garage', service: 's3' });
-
-    const tampered = verifyAwsV4Request({
-      method: 'GET',
-      rawUrl: '/celeborn-oracle?list-type=2&prefix=shuffle%2F',
-      headers: { host: '127.0.0.1:3900', ...headers },
-      rawBody: Buffer.alloc(0),
-      credentials: { GK12345: 'wrong-secret' },
-    });
-    expect(tampered.ok).toBe(false);
-    if (!tampered.ok) expect(tampered.code).toBe('SignatureDoesNotMatch');
-
-    const badPayload = verifyAwsV4Request({
-      method: 'PUT',
-      rawUrl: '/celeborn-oracle/obj',
-      headers: {
-        host: '127.0.0.1:3900',
-        ...signAwsV4Headers({
-          method: 'PUT',
-          url: new URL('http://127.0.0.1:3900/celeborn-oracle/obj'),
-          region: 'garage',
-          accessKey: 'GK12345',
-          secretKey: '99aabbcc',
-          payload: Buffer.from('expected'),
-        }),
-      },
-      rawBody: Buffer.from('tampered'),
-      credentials: { GK12345: '99aabbcc' },
-    });
-    expect(badPayload.ok).toBe(false);
-    if (!badPayload.ok) expect(badPayload.code).toBe('XAmzContentSHA256Mismatch');
   });
 
   it('rejects corrupted Java serialVersionUID and serialization flags in rpc-envelope', () => {

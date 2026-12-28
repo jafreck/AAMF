@@ -20,7 +20,6 @@ import { buildPropertiesText, tailLog, waitFor } from './assert.ts';
 import type { HdfsBackend } from './hdfs-container.ts';
 import { allocateFreePort, releasePorts } from './listeners.ts';
 import type { MockMastersHandle } from './mock-master.ts';
-import type { MockS3Handle } from './mock-s3.ts';
 import type { S3Backend } from './s3-container.ts';
 
 export const PINNED_COMMIT = '90d79ff96ed26d3ce9ccac0b0d4f653601d73c23';
@@ -72,7 +71,6 @@ export interface OracleContext {
   target: string;
   binary: string;
   masters?: MockMastersHandle;
-  mockS3?: MockS3Handle | null;
   hdfs?: HdfsBackend;
   s3?: S3Backend;
   source?: string;
@@ -169,9 +167,9 @@ export function buildCelebornJvmClasspath(source: string, skipBuild: boolean | u
       [
         '-q',
         '-DskipTests',
-        '-Paws,aliyun',
+        '-Paws',
         '-pl',
-        'worker,master,client,multipart-uploader/multipart-uploader-s3,multipart-uploader/multipart-uploader-oss',
+        'worker,master,client,multipart-uploader/multipart-uploader-s3',
         '-am',
         'package',
         'dependency:copy-dependencies',
@@ -190,7 +188,6 @@ export function buildCelebornJvmClasspath(source: string, skipBuild: boolean | u
     join(source, 'service/target/classes'),
     join(source, 'spi/target/classes'),
     join(source, 'multipart-uploader/multipart-uploader-s3/target/classes'),
-    join(source, 'multipart-uploader/multipart-uploader-oss/target/classes'),
     join(source, 'worker/target/scala-2.12/jars/*'),
     join(source, 'client/target/jars/*'),
   ].join(':');

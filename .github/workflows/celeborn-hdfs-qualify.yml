@@ -29,7 +29,7 @@ permissions:
 
 jobs:
   certify-core-and-live:
-    name: certify-jvm & qualify-live (Celeborn 0.7.0 JVM)
+    name: certify-jvm (core & live, Celeborn 0.7.0 JVM)
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -61,9 +61,9 @@ jobs:
           git -C "${CELEBORN_DIR}" remote add origin https://github.com/apache/celeborn.git
           git -C "${CELEBORN_DIR}" fetch --depth 1 origin 90d79ff96ed26d3ce9ccac0b0d4f653601d73c23
           git -C "${CELEBORN_DIR}" checkout --detach FETCH_HEAD
-      - name: Build Celeborn 0.7.0 JVM Worker, Master, Client, and Uploaders
+      - name: Build Celeborn 0.7.0 JVM Worker, Master, Client, and S3 Uploader
         working-directory: ${{ runner.temp }}/celeborn-0.7.0
-        run: mvn -q -DskipTests -Paws,aliyun -pl worker,master,client,multipart-uploader/multipart-uploader-s3,multipart-uploader/multipart-uploader-oss -am package dependency:copy-dependencies -DincludeScope=runtime -DoutputDirectory=target/jars
+        run: mvn -q -DskipTests -Paws -pl worker,master,client,multipart-uploader/multipart-uploader-s3 -am package dependency:copy-dependencies -DincludeScope=runtime -DoutputDirectory=target/jars
       - name: Install dependencies and build Celeborn protobuf bundle
         run: npm ci && npm run build:celeborn-proto
       - name: Certify core oracle scenarios against Celeborn 0.7.0 JVM Worker
@@ -88,8 +88,8 @@ jobs:
             --skip-build \
             --timeout 60000
 
-  qualify-hdfs-and-s3-jvm:
-    name: qualify-hdfs & qualify-s3 (Celeborn 0.7.0 JVM + Hadoop 3.3.6 + Garage 1.1.0)
+  certify-hdfs-and-s3:
+    name: certify-jvm (hdfs & s3, Celeborn 0.7.0 JVM + Hadoop 3.3.6 + Garage 1.1.0)
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:

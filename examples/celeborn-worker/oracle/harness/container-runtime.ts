@@ -182,10 +182,12 @@ export async function waitForContainerCondition<T>(options: {
   timeoutMs: number;
   intervalMs: number;
   description: string;
+  signal?: AbortSignal;
   probe: () => Promise<T | null> | T | null;
 }): Promise<T> {
   const deadline = Date.now() + options.timeoutMs;
   while (Date.now() < deadline) {
+    options.signal?.throwIfAborted();
     const inspect = runRuntime(options.runtime, ['inspect', '-f', '{{.State.Running}}', options.containerName], {
       timeout: 10000,
     });
@@ -196,6 +198,7 @@ export async function waitForContainerCondition<T>(options: {
     }
     const result = await options.probe();
     if (result !== null) return result;
+    options.signal?.throwIfAborted();
     await delay(options.intervalMs);
   }
   throw new SetupError(
