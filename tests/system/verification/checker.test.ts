@@ -568,10 +568,8 @@ describe('sandboxed invariant checks', () => {
           'assert.equal(escaped, false);',
           "const endpoint = process.env.TEST_SERVICE_URL;",
           "assert.ok(endpoint, 'missing TEST_SERVICE_URL');",
-          "if (process.platform === 'darwin') {",
-          "  const response = await fetch(endpoint);",
-          "  assert.equal(await response.text(), 'HOST_SERVICE_PONG');",
-          '}',
+          "const response = await fetch(endpoint);",
+          "assert.equal(await response.text(), 'HOST_SERVICE_PONG');",
           "console.log('service-oracle-ok');",
         ].join('\n') + '\n',
         'utf8',
@@ -613,8 +611,9 @@ describe('sandboxed invariant checks', () => {
         scope: 'workspace' as const,
         includeOracle: true,
       };
-      if (process.platform === 'win32') {
+      if (process.platform === 'win32' || process.platform === 'linux') {
         await expect(checker(req)).rejects.toThrow(SandboxUnavailableError);
+        expect(await readFile(hostMarker, 'utf8')).toBe('closed');
       } else {
         const results = await checker(req);
         const oracle = results.find(r => r.name === 'oracle');
