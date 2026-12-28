@@ -241,8 +241,9 @@ export const REPLICATION_SCENARIOS: readonly Scenario[] = [
     tags: ['replication', 'split'],
     async run(ctx) {
       await using cluster = createClusterHarness(ctx);
-      const w1 = await cluster.startWorker({ id: 'worker1', prefix: 'worker1' });
-      const w2 = await cluster.startWorker({ id: 'worker2', prefix: 'worker2' });
+      const flusherProps = { 'celeborn.worker.flusher.buffer.size': '4k' };
+      const w1 = await cluster.startWorker({ id: 'worker1', prefix: 'worker1', extraProps: flusherProps });
+      const w2 = await cluster.startWorker({ id: 'worker2', prefix: 'worker2', extraProps: flusherProps });
       const appId = 'oracle-rep-split';
       const splitShuffleId = 33;
       const splitKey = `${appId}-${splitShuffleId}`;

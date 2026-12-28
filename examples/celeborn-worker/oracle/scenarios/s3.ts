@@ -30,7 +30,10 @@ function garageBaseProps(ctx: OracleContext, extra: Record<string, string> = {})
     'celeborn.storage.s3.endpoint.region': ctx.s3.region,
     'celeborn.worker.flusher.s3.buffer.size': '5m',
     'celeborn.hadoop.fs.s3a.endpoint': ctx.s3.endpoint,
+    'celeborn.hadoop.fs.s3a.endpoint.region': ctx.s3.region,
     'celeborn.hadoop.fs.s3a.path.style.access': 'true',
+    'celeborn.hadoop.fs.s3a.connection.ssl.enabled': 'false',
+    'celeborn.hadoop.fs.s3a.aws.credentials.provider': 'org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider',
     'celeborn.hadoop.fs.s3a.access.key': ctx.s3.accessKey,
     'celeborn.hadoop.fs.s3a.secret.key': ctx.s3.secretKey,
     'celeborn.worker.heartbeat.timeout': '2000',
@@ -65,12 +68,16 @@ export const S3_SCENARIOS: readonly Scenario[] = [
       const shuffleKey = `${appId}-${shuffleId}`;
       assertStatus(
         (
-          await reserveSlots(worker.ports.rpc, {
-            applicationId: appId,
-            shuffleId,
-            primaryLocations: [makeS3Location(worker, { id: 0 }), makeS3Location(worker, { id: 1 })],
-            availableStorageTypes: STORAGE_MASK.S3,
-          })
+          await reserveSlots(
+            worker.ports.rpc,
+            {
+              applicationId: appId,
+              shuffleId,
+              primaryLocations: [makeS3Location(worker, { id: 0 }), makeS3Location(worker, { id: 1 })],
+              availableStorageTypes: STORAGE_MASK.S3,
+            },
+            { timeoutMs: ctx.timeoutMs },
+          )
         ).status,
         STATUS_CODE.SUCCESS,
         'ReserveSlots(Garage S3)',
@@ -93,18 +100,28 @@ export const S3_SCENARIOS: readonly Scenario[] = [
       }
 
       assertStatus(
-        (await destroyWorkerSlots(worker.ports.rpc, { shuffleKey, primaryLocations: ['1-0'] })).status,
+        (
+          await destroyWorkerSlots(
+            worker.ports.rpc,
+            { shuffleKey, primaryLocations: ['1-0'] },
+            { timeoutMs: ctx.timeoutMs },
+          )
+        ).status,
         STATUS_CODE.SUCCESS,
         'DestroyWorkerSlots(Garage S3 1-0)',
       );
 
-      const commit = await commitFiles(worker.ports.rpc, {
-        applicationId: appId,
-        shuffleId,
-        primaryIds: ['0-0'],
-        mapAttempts: [0, 0],
-        epoch: 1,
-      });
+      const commit = await commitFiles(
+        worker.ports.rpc,
+        {
+          applicationId: appId,
+          shuffleId,
+          primaryIds: ['0-0'],
+          mapAttempts: [0, 0],
+          epoch: 1,
+        },
+        { timeoutMs: ctx.timeoutMs },
+      );
       assertStatus(commit.status, STATUS_CODE.SUCCESS, 'CommitFiles(Garage S3)');
       const info0 = commit.committedPrimaryStorageInfos['0-0'];
       if (info0?.type !== STORAGE_TYPE.S3) {
@@ -179,15 +196,19 @@ export const S3_SCENARIOS: readonly Scenario[] = [
       const memInfo = { type: STORAGE_TYPE.MEMORY, mountPoint: '', availableStorageTypes: mask };
       assertStatus(
         (
-          await reserveSlots(worker.ports.rpc, {
-            applicationId: appId,
-            shuffleId,
-            primaryLocations: [
-              makePartitionLocation(worker, { id: 0, storageInfo: memInfo }),
-              makePartitionLocation(worker, { id: 1, storageInfo: memInfo }),
-            ],
-            availableStorageTypes: mask,
-          })
+          await reserveSlots(
+            worker.ports.rpc,
+            {
+              applicationId: appId,
+              shuffleId,
+              primaryLocations: [
+                makePartitionLocation(worker, { id: 0, storageInfo: memInfo }),
+                makePartitionLocation(worker, { id: 1, storageInfo: memInfo }),
+              ],
+              availableStorageTypes: mask,
+            },
+            { timeoutMs: ctx.timeoutMs },
+          )
         ).status,
         STATUS_CODE.SUCCESS,
         'ReserveSlots(MEMORY,S3 Garage)',
@@ -203,13 +224,17 @@ export const S3_SCENARIOS: readonly Scenario[] = [
         assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '1-0', body: largeB }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(evict large B)');
       }
 
-      const commit = await commitFiles(worker.ports.rpc, {
-        applicationId: appId,
-        shuffleId,
-        primaryIds: ['0-0', '1-0'],
-        mapAttempts: [0],
-        epoch: 1,
-      });
+      const commit = await commitFiles(
+        worker.ports.rpc,
+        {
+          applicationId: appId,
+          shuffleId,
+          primaryIds: ['0-0', '1-0'],
+          mapAttempts: [0],
+          epoch: 1,
+        },
+        { timeoutMs: ctx.timeoutMs },
+      );
       assertStatus(commit.status, STATUS_CODE.SUCCESS, 'CommitFiles(MEMORY,S3 Garage)');
       const smallInfo = commit.committedPrimaryStorageInfos['0-0'];
       const largeInfo = commit.committedPrimaryStorageInfos['1-0'];

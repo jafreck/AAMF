@@ -10,7 +10,7 @@ import { type ContainerRuntimeSpec, detectContainerRuntime, runRuntime } from '.
 import { allocateFreePort } from './listeners.ts';
 
 export const DEFAULT_GARAGE_IMAGE = 'dxflrs/garage:v1.1.0';
-export const DEFAULT_GARAGE_REGION = 'garage';
+export const DEFAULT_GARAGE_REGION = 'us-east-1';
 export const DEFAULT_GARAGE_BUCKET = 'celeborn-oracle';
 
 export interface GaragePorts {
@@ -416,7 +416,7 @@ export async function startGarageBackend({
       throw new SetupError(`Garage bucket allow failed: ${allowRes.stderr || allowRes.stdout}`);
     }
 
-    return createS3ClientBackend({
+    const backend = createS3ClientBackend({
       mode: 'container',
       runtime: runtime.id,
       containerName,
@@ -428,6 +428,18 @@ export async function startGarageBackend({
       secretKey: creds.secretKey,
       close: cleanup,
     });
+    const readyDeadline = Date.now() + 10000;
+    let lastReadyError = '';
+    while (Date.now() < readyDeadline) {
+      try {
+        await backend.listKeys();
+        return backend;
+      } catch (error) {
+        lastReadyError = error instanceof Error ? error.message : String(error);
+        await delay(200);
+      }
+    }
+    throw new SetupError(`Garage S3 API at ${spec.endpoint} did not become ready for bucket ${bucket}: ${lastReadyError}`);
   } catch (error) {
     await cleanup();
     throw error;
