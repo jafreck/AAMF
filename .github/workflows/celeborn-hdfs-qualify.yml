@@ -65,6 +65,8 @@ jobs:
       - name: Build Celeborn 0.7.0 JVM Worker
         working-directory: ${{ runner.temp }}/celeborn-0.7.0
         run: mvn -q -DskipTests -pl worker,master -am package
+      - name: Install dependencies and build Celeborn protobuf bundle
+        run: npm ci && npm run build:celeborn-proto
       - name: Certify HDFS oracle scenarios against Celeborn 0.7.0 JVM Worker
         shell: bash
         run: |
@@ -72,7 +74,7 @@ jobs:
           if [[ -n "${{ inputs.case }}" ]]; then
             CASE_ARGS=(--case "${{ inputs.case }}")
           fi
-          node examples/celeborn-worker/oracle/oracle.mjs qualify-hdfs \
+          node examples/celeborn-worker/oracle/oracle.ts qualify-hdfs \
             --certify-jvm \
             --source "${RUNNER_TEMP}/celeborn-0.7.0" \
             --skip-build \

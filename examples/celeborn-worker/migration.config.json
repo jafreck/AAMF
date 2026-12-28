@@ -112,7 +112,7 @@
       }
     },
     "oracle": {
-      "command": "cargo build --bin celeborn-worker --release --locked && node \"$RAA_ORACLE_ASSETS/oracle.mjs\" verify --target \"$RAA_TARGET_PATH\" --profile release",
+      "command": "cargo build --bin celeborn-worker --release --locked && node \"$RAA_ORACLE_ASSETS/oracle.ts\" verify --target \"$RAA_TARGET_PATH\" --profile release",
       "timeoutMs": 3600000,
       "assetsPath": "oracle",
       "loopbackListeners": [
@@ -149,7 +149,7 @@
     "Use production-ready, policy-compliant Rust dependencies (avoid all prohibited dependencies, including transitively): redb for crash-recovery metadata stored strictly under celeborn.worker.graceful.shutdown.recoverPath (never inside celeborn.worker.storage.dirs); roaring for RoaringBitmap portable serialization in PbCommitFilesResponse.mapIdBitmap; rustls + tokio-rustls with aws-lc-rs and a PBES2/AES-256 pure-Rust PKCS#12 parser (such as p12-keystore) loading modern PKCS#12 .jks-named keystores/truststores without PEM sidecars; hdfs-native for HDFS; and rustls-backed S3/OSS clients (e.g. aws-sdk-s3 or object_store/opendal/reqwest with default-features = false and rustls TLS, never native-tls or openssl-sys).",
     "Design a Rust-native Worker without mirroring JVM-specific internals unless their observable effects are required. Every first-party crate root uses #![forbid(unsafe_code)] with no first-party FFI, mmap, sendfile, io_uring, JNI, or native bindings. Bound all queues, buffers, frame sizes, file handles, and connections, and reject malformed frames or unauthenticated SASL/plaintext-on-TLS traffic without panicking.",
     "With recovery enabled, persist committed recovery metadata synchronously to redb before acknowledging CommitFiles so an immediate SIGKILL loses zero acknowledged commits, and never publish partial, stale, uncommitted, or expired data. Reject unknown or unsupported celeborn.worker.* settings at startup while ignoring non-worker namespaces (celeborn.master.*, celeborn.client.*, celeborn.hadoop.*) and supporting celeborn.metrics.conf.* wildcards.",
-    "Ensure cargo build --release compiles cleanly and design hot paths (push, replicate, sort, fetch) for zero unnecessary copies and bounded allocations. Live mixed-cluster interoperability between a pinned Celeborn 0.7.0 JVM Master/Worker and the Rust --release Worker (registration and bidirectional primary/replica replication) is verified externally via oracle.mjs qualify-live after offline migration completes."
+    "Ensure cargo build --release compiles cleanly and design hot paths (push, replicate, sort, fetch) for zero unnecessary copies and bounded allocations. Live mixed-cluster interoperability between a pinned Celeborn 0.7.0 JVM Master/Worker and the Rust --release Worker (registration and bidirectional primary/replica replication) is verified externally via oracle.ts qualify-live after offline migration completes."
   ],
   "policy": {
     "prohibitedDependencies": [

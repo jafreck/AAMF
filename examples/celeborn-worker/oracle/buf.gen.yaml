@@ -1,0 +1,7 @@
+version: v2
+plugins:
+  - local: protoc-gen-es
+    out: generated/.raw
+    opt:
+      - target=js+dts
+      - import_extension=none
