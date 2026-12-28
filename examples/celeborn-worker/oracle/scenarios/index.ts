@@ -28,7 +28,7 @@ const byId = new Map<string, Scenario>(
 );
 
 const CORE_ORDER: readonly string[] = [
-  'listener-handoff-and-malformed-input',
+  'startup-registration-and-malformed-input',
   'settings-validation',
   'transport-fragmented-and-coalesced-frames',
   'reduce-push-commit-fetch-none',

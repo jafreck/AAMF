@@ -205,7 +205,6 @@ type StreamEntry =
       data: Buffer;
     };
 
-const ROLE_NAMES: readonly RoleName[] = ['rpc', 'push', 'fetch', 'replicate', 'http', 'internal'];
 const mutation = process.env.CELEBORN_ORACLE_MUTATION ?? '';
 
 const KNOWN_WORKER_PROPS = new Set([
@@ -265,15 +264,23 @@ function toSecureVersion(protocol: string): SecureVersion {
   throw new Error(`Unsupported TLS protocol version: ${protocol}`);
 }
 
-function parseCliArgs(argv: string[]): { host: string; propsFile: string | null } {
+function parseCliArgs(argv: string[]): {
+  host: string;
+  port: number | null;
+  internalPort: number | null;
+  propsFile: string | null;
+} {
   let host = '127.0.0.1';
+  let port: number | null = null;
+  let internalPort: number | null = null;
   let propsFile: string | null = null;
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === '--host' || argv[i] === '-h') host = argv[++i] ?? host;
-    else if (argv[i] === '--port' || argv[i] === '-p' || argv[i] === '--internal-port') i += 1;
+    else if (argv[i] === '--port' || argv[i] === '-p') port = Number(argv[++i]);
+    else if (argv[i] === '--internal-port') internalPort = Number(argv[++i]);
     else if (argv[i] === '--properties-file') propsFile = argv[++i] ?? null;
   }
-  return { host, propsFile };
+  return { host, port, internalPort, propsFile };
 }
 
 function loadProperties(filePath: string): Properties {
@@ -411,7 +418,7 @@ function s3Http(
 }
 
 async function main(): Promise<void> {
-  const { host, propsFile } = parseCliArgs(process.argv.slice(2));
+  const { host, port: cliPort, internalPort: cliInternalPort, propsFile } = parseCliArgs(process.argv.slice(2));
   if (!propsFile) throw new Error('Missing --properties-file');
   const props = loadProperties(propsFile);
   if (mutation !== 'accept-unknown-conf') {
@@ -422,25 +429,23 @@ async function main(): Promise<void> {
     }
   }
 
-  if (process.platform !== 'win32' && process.env.LISTEN_PID !== String(process.pid)) {
-    throw new Error(`LISTEN_PID ${process.env.LISTEN_PID} != pid ${process.pid}`);
-  }
-  const fdNames = (process.env.LISTEN_FDNAMES ?? '').split(':').filter(Boolean);
-  const rawPortMap: unknown = JSON.parse(process.env.CADRE_LOOPBACK_PORTS ?? '{}');
-  const portMap: Record<string, number> = {};
-  if (isRecord(rawPortMap)) {
-    for (const [k, v] of Object.entries(rawPortMap)) if (typeof v === 'number') portMap[k] = v;
-  }
-
-  const roleFds: Partial<Record<RoleName, number>> = {};
-  const rolePorts: Partial<Record<RoleName, number>> = {};
-  fdNames.forEach((name, idx) => {
-    const role = ROLE_NAMES.find(r => name.endsWith(`-${r}`));
-    if (role) {
-      roleFds[role] = 3 + idx;
-      rolePorts[role] = portMap[name];
-    }
-  });
+  const readPort = (key: string, override?: number | null): number | undefined => {
+    if (override !== undefined && override !== null && Number.isInteger(override) && override > 0) return override;
+    const raw = props[key];
+    if (!raw) return undefined;
+    const parsed = Number(raw);
+    return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
+  };
+  const rolePorts: Partial<Record<RoleName, number>> = {
+    rpc: readPort('celeborn.worker.rpc.port', cliPort),
+    push: readPort('celeborn.worker.push.port'),
+    fetch: readPort('celeborn.worker.fetch.port'),
+    replicate: readPort('celeborn.worker.replicate.port'),
+    http: readPort('celeborn.worker.http.port'),
+    ...(props['celeborn.internal.port.enabled'] === 'true'
+      ? { internal: readPort('celeborn.worker.internal.port', cliInternalPort) }
+      : {}),
+  };
 
   const storageDirs = parseStorageDirs(props['celeborn.worker.storage.dirs']);
   for (const dir of storageDirs) mkdirSync(dir.path, { recursive: true });
@@ -1707,11 +1712,11 @@ async function main(): Promise<void> {
           );
         })()
       : createNetServer(onSocket);
-    const fd = roleFds[role];
-    if (fd === undefined) throw new Error(`Missing listening fd for role ${role}`);
+    const port = rolePorts[role];
+    if (port === undefined) throw new Error(`Missing configured port for role ${role}`);
     await new Promise<void>((resolveListen, rejectListen) => {
       server.once('error', rejectListen);
-      server.listen({ fd }, resolveListen);
+      server.listen(port, host, resolveListen);
     });
     return server;
   }
@@ -1720,7 +1725,7 @@ async function main(): Promise<void> {
   await createTransportServer('push', handlePushFrame);
   await createTransportServer('replicate', handlePushFrame);
   await createTransportServer('fetch', handleFetchFrame);
-  if (roleFds.internal !== undefined) await createTransportServer('internal', handleRpcSocketFrame);
+  if (rolePorts.internal !== undefined) await createTransportServer('internal', handleRpcSocketFrame);
 
   const httpServer = createHttpServer((req, res) => {
     const chunks: Buffer[] = [];
@@ -1880,11 +1885,11 @@ async function main(): Promise<void> {
       sendText(404, 'Not Found\n');
     });
   });
-  const httpFd = roleFds.http;
-  if (httpFd === undefined) throw new Error('Missing listening fd for role http');
+  const httpPort = rolePorts.http;
+  if (httpPort === undefined) throw new Error('Missing configured port for role http');
   await new Promise<void>((resolveListen, rejectListen) => {
     httpServer.once('error', rejectListen);
-    httpServer.listen({ fd: httpFd }, resolveListen);
+    httpServer.listen(httpPort, host, resolveListen);
   });
 
   await registerWithMaster();

@@ -146,9 +146,14 @@ jobs:
       - name: Certify Garage S3 oracle scenarios against Celeborn 0.7.0 JVM Worker
         shell: bash
         run: |
+          CASE_ARGS=()
+          if [[ -n "${{ inputs.case }}" ]]; then
+            CASE_ARGS=(--case "${{ inputs.case }}")
+          fi
           node examples/celeborn-worker/oracle/oracle.ts qualify-s3 \
             --certify-jvm \
             --source "${RUNNER_TEMP}/celeborn-0.7.0" \
             --skip-build \
             --container-runtime docker \
-            --timeout 60000
+            --timeout 60000 \
+            "${CASE_ARGS[@]}"

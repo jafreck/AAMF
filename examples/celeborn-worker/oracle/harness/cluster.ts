@@ -18,7 +18,7 @@ import { STORAGE_MASK, STORAGE_TYPE } from '../wire/frame.ts';
 import type { PartitionLocationInit } from '../wire/transport.ts';
 import { buildPropertiesText, tailLog, waitFor } from './assert.ts';
 import type { HdfsBackend } from './hdfs-container.ts';
-import { type InheritedListeners, allocateFreePort, stripInheritedListenerEnv } from './listeners.ts';
+import { allocateFreePort } from './listeners.ts';
 import type { MockMastersHandle } from './mock-master.ts';
 import type { MockS3Handle } from './mock-s3.ts';
 import type { S3Backend } from './s3-container.ts';
@@ -60,13 +60,17 @@ export interface WorkerLaunchSpec {
   stdio: StdioOptions;
 }
 
-export type WorkerLauncher = (workerArgs: string[], env: NodeJS.ProcessEnv, fds: number[]) => WorkerLaunchSpec;
+export type WorkerLauncher = (workerArgs: string[], env: NodeJS.ProcessEnv) => WorkerLaunchSpec;
+
+export interface ProcessLogSnapshot {
+  label: string;
+  output: string;
+}
 
 export interface OracleContext {
   subjectKind: SubjectKind;
   target: string;
   binary: string;
-  listeners?: InheritedListeners;
   masters?: MockMastersHandle;
   mockS3?: MockS3Handle | null;
   hdfs?: HdfsBackend;
@@ -75,6 +79,7 @@ export interface OracleContext {
   classpath?: string;
   timeoutMs: number;
   workerLauncher?: WorkerLauncher;
+  recordProcessLogs?: (logs: readonly ProcessLogSnapshot[]) => void;
 }
 
 export interface ManagedProcess {
@@ -130,7 +135,6 @@ export interface ClusterHarness extends AsyncDisposable {
   cleanup(): Promise<void>;
 }
 
-const WORKER_ROLES: readonly WorkerPortRole[] = ['rpc', 'push', 'fetch', 'replicate', 'http'];
 const MAX_CAPTURED_LOG_BYTES = 32768;
 
 export function verifyPinnedCelebornSource(source: string): void {
@@ -213,7 +217,7 @@ export function createJvmWorkerLauncher(classpath: string, extraEnv: NodeJS.Proc
   return (workerArgs, env) => ({
     command: 'java',
     args: [...JVM_FLAGS, '-cp', classpath, 'org.apache.celeborn.service.deploy.worker.Worker', ...workerArgs],
-    env: { ...stripInheritedListenerEnv(env), CELEBORN_LOCAL_HOSTNAME: '127.0.0.1', ...extraEnv },
+    env: { ...env, CELEBORN_LOCAL_HOSTNAME: '127.0.0.1', ...extraEnv },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 }
@@ -222,7 +226,7 @@ export function createDirectBinaryLauncher(binary: string, extraEnv: NodeJS.Proc
   return (workerArgs, env) => ({
     command: binary,
     args: workerArgs,
-    env: { ...stripInheritedListenerEnv(env), ...extraEnv },
+    env: { ...env, ...extraEnv },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 }
@@ -426,7 +430,7 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
           '--properties-file',
           confPath,
         ],
-        env: { ...stripInheritedListenerEnv(process.env), CELEBORN_LOCAL_HOSTNAME: '127.0.0.1' },
+        env: { ...process.env, CELEBORN_LOCAL_HOSTNAME: '127.0.0.1' },
         stdio: ['ignore', 'pipe', 'pipe'],
       },
       ctx.source,
@@ -509,56 +513,35 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
     await mkdir(storage, { recursive: true });
     await mkdir(recovery, { recursive: true });
 
-    let ports: WorkerPorts;
-    let fds: number[] = [];
-    let listenerEnv: NodeJS.ProcessEnv = stripInheritedListenerEnv(process.env);
+    const ports: WorkerPorts = fixedPorts ?? {
+      rpc: await allocateFreePort(),
+      push: await allocateFreePort(),
+      fetch: await allocateFreePort(),
+      replicate: await allocateFreePort(),
+      http: await allocateFreePort(),
+      ...(includeInternal ? { internal: await allocateFreePort() } : {}),
+    };
     let masterEndpoints: string;
     let internalEndpoints: string;
     let primaryMasterPort: number;
 
     if (master) {
-      ports = fixedPorts ?? {
-        rpc: await allocateFreePort(),
-        push: await allocateFreePort(),
-        fetch: await allocateFreePort(),
-        replicate: await allocateFreePort(),
-        http: await allocateFreePort(),
-        ...(includeInternal ? { internal: await allocateFreePort() } : {}),
-      };
       masterEndpoints = `127.0.0.1:${master.ports.rpc}`;
       internalEndpoints = `127.0.0.1:${master.ports.internal ?? master.ports.rpc}`;
       primaryMasterPort = master.ports.rpc;
     } else {
-      const listeners = ctx.listeners;
-      if (!listeners) throw new SetupError('startWorker requires either a live master or inherited listeners');
-      const roleNames = [...WORKER_ROLES.map(role => `${prefix}-${role}`), ...(includeInternal ? [`${prefix}-internal`] : [])];
-      const listenerPortMap: Record<string, number> = {};
-      fds = [];
-      for (const name of roleNames) {
-        const idx = listeners.names.indexOf(name);
-        if (idx < 0) throw new SetupError(`Required listener ${name} not provided by harness`);
-        listenerPortMap[name] = listeners.ports[name];
-        fds.push(3 + idx);
-      }
-      ports = {
-        rpc: listeners.ports[`${prefix}-rpc`],
-        push: listeners.ports[`${prefix}-push`],
-        fetch: listeners.ports[`${prefix}-fetch`],
-        replicate: listeners.ports[`${prefix}-replicate`],
-        http: listeners.ports[`${prefix}-http`],
-        ...(includeInternal ? { internal: listeners.ports[`${prefix}-internal`] } : {}),
+      const masters = ctx.masters;
+      if (!masters) throw new SetupError('startWorker requires either a live master or mock masters');
+      const resolveMasterPort = (name: string): number => {
+        const port = masters.portFor(name);
+        if (port === undefined) throw new SetupError(`Required mock master listener ${name} not started`);
+        return port;
       };
-      listenerEnv = {
-        ...process.env,
-        LISTEN_FDS: String(roleNames.length),
-        LISTEN_FDNAMES: roleNames.join(':'),
-        CADRE_LOOPBACK_PORTS: JSON.stringify(listenerPortMap),
-      };
-      masterEndpoints = masterListeners.map(name => `127.0.0.1:${listeners.ports[name]}`).join(',');
+      masterEndpoints = masterListeners.map(name => `127.0.0.1:${resolveMasterPort(name)}`).join(',');
       internalEndpoints = (internalMasterListeners ?? masterListeners)
-        .map(name => `127.0.0.1:${listeners.ports[name]}`)
+        .map(name => `127.0.0.1:${resolveMasterPort(name)}`)
         .join(',');
-      primaryMasterPort = listeners.ports[masterListeners[0]];
+      primaryMasterPort = resolveMasterPort(masterListeners[0]);
     }
 
     const props: Record<string, string> = {
@@ -592,25 +575,17 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
     if (master) {
       if (kind === 'jvm') {
         if (!ctx.source || !ctx.classpath) throw new SetupError(`${id} requires JVM source and classpath`);
-        spawnSpec = createJvmWorkerLauncher(ctx.classpath)(workerArgs, listenerEnv, []);
+        spawnSpec = createJvmWorkerLauncher(ctx.classpath)(workerArgs, process.env);
         cwd = ctx.source;
       } else {
-        spawnSpec = createDirectBinaryLauncher(ctx.binary)(workerArgs, listenerEnv, []);
+        spawnSpec = createDirectBinaryLauncher(ctx.binary)(workerArgs, process.env);
         cwd = ctx.target;
       }
     } else if (ctx.workerLauncher) {
-      spawnSpec = ctx.workerLauncher(workerArgs, listenerEnv, fds);
+      spawnSpec = ctx.workerLauncher(workerArgs, process.env);
       cwd = ctx.target;
     } else {
-      spawnSpec = {
-        command: process.platform === 'win32' ? ctx.binary : '/bin/sh',
-        args:
-          process.platform === 'win32'
-            ? workerArgs
-            : ['-c', 'LISTEN_PID="$$" exec "$@"', 'sh', ctx.binary, ...workerArgs],
-        env: listenerEnv,
-        stdio: ['ignore', 'pipe', 'pipe', ...fds],
-      };
+      spawnSpec = createDirectBinaryLauncher(ctx.binary)(workerArgs, process.env);
       cwd = ctx.target;
     }
 
@@ -689,6 +664,9 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
 
   async function cleanup(): Promise<void> {
     await Promise.all(processes.map(proc => stopProcessGroup(proc.child)));
+    if (processes.length > 0) {
+      ctx.recordProcessLogs?.(processes.map(proc => ({ label: proc.label, output: proc.output })));
+    }
     processes.length = 0;
     workers.length = 0;
     if (workDir) {

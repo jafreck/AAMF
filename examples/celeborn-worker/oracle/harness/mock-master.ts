@@ -33,7 +33,6 @@ import {
 export interface MockMasterSpec {
   name: string;
   masterId: string;
-  fd?: number;
   port?: number;
 }
 
@@ -116,7 +115,14 @@ function hasInvalidPorts(w: { rpcPort: number; pushPort: number; fetchPort: numb
   return w.rpcPort <= 0 || w.pushPort <= 0 || w.fetchPort <= 0 || w.replicatePort <= 0;
 }
 
-export async function startMockMasters(specs: readonly MockMasterSpec[]): Promise<MockMastersHandle> {
+export async function startMockMasters(
+  specs: readonly MockMasterSpec[] = [
+    { name: 'master-rpc', masterId: 'master' },
+    { name: 'master-internal-rpc', masterId: 'master' },
+    { name: 'master1-rpc', masterId: 'master1' },
+    { name: 'master2-rpc', masterId: 'master2' },
+  ],
+): Promise<MockMastersHandle> {
   const servers = new Map<string, { server: Server; masterId: string; port: number }>();
   const socketsByMaster = new Map<string, Set<Socket>>();
   let state = createEmptyState();
@@ -313,8 +319,7 @@ export async function startMockMasters(specs: readonly MockMasterSpec[]): Promis
     });
     await new Promise<void>((resolveListen, rejectListen) => {
       server.once('error', rejectListen);
-      if (spec.fd !== undefined) server.listen({ fd: spec.fd }, resolveListen);
-      else server.listen(spec.port ?? 0, '127.0.0.1', resolveListen);
+      server.listen(spec.port ?? 0, '127.0.0.1', resolveListen);
     });
     const addr = server.address();
     const port = spec.port ?? (addr && typeof addr !== 'string' ? addr.port : 0);
