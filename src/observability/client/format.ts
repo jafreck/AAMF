@@ -1,13 +1,14 @@
 import type { Issue } from '../../contracts.ts';
 import type { AttemptRecord } from '../../state/store.ts';
 import {
+  formatCost,
   formatDuration,
   isBlockingFinding,
   shortCommit,
   type StageStepStatus,
 } from '../model.ts';
 
-export { formatDuration, isBlockingFinding, shortCommit };
+export { formatCost, formatDuration, isBlockingFinding, shortCommit };
 
 const kindLabels: Record<string, string> = {
   plan: 'Plan',

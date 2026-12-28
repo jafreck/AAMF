@@ -119,7 +119,7 @@ function remapTaskCommits(
   }
 }
 
-export interface UndoResult {
+export interface UndoPreview {
   readonly targetKind: 'unit' | 'task';
   readonly unitId: string;
   readonly taskId: string | null;
@@ -127,9 +127,57 @@ export interface UndoResult {
   readonly invalidatedTasks: readonly string[];
   readonly preservedUnits: readonly string[];
   readonly preservedTasks: readonly string[];
+}
+
+export interface UndoResult extends UndoPreview {
   readonly conflictResolved: readonly string[];
   readonly archiveRef: string | null;
   readonly head: Revision;
+}
+
+export function previewUndo(db: Parameters<typeof listUnits>[0], selector: string): UndoPreview {
+  const resolved = resolveSelector(db, selector);
+  const allUnits = listUnits(db);
+  const allTasks = listTasks(db);
+  const unitEdges = new Map(allUnits.map(u => [u.id, u.dependsOn]));
+  if (resolved.kind === 'unit') {
+    const invalidatedSet = transitiveDependents(unitEdges, [resolved.unitId]);
+    const invalidatedUnits = allUnits.filter(u => invalidatedSet.has(u.id)).map(u => u.id);
+    const invalidatedTasks = allTasks.filter(t => invalidatedSet.has(t.unitId)).map(t => t.id);
+    const preservedUnits = allUnits.filter(u => !invalidatedSet.has(u.id) && u.status === 'done').map(u => u.id);
+    const preservedTasks = allTasks.filter(t => !invalidatedSet.has(t.unitId) && t.status === 'done').map(t => t.id);
+    return {
+      targetKind: 'unit',
+      unitId: resolved.unitId,
+      taskId: null,
+      invalidatedUnits,
+      invalidatedTasks,
+      preservedUnits,
+      preservedTasks,
+    };
+  }
+  const unitTasks = allTasks.filter(t => t.unitId === resolved.unitId);
+  const taskEdges = new Map(unitTasks.map(t => [t.id, t.dependsOn]));
+  const invalidatedTaskSet = transitiveDependents(taskEdges, [resolved.taskId]);
+  const unitInvalidatedTasks = unitTasks.filter(t => invalidatedTaskSet.has(t.id)).map(t => t.id);
+  const impactedUnits = transitiveDependents(unitEdges, [resolved.unitId]);
+  const dependentUnits = new Set(impactedUnits);
+  dependentUnits.delete(resolved.unitId);
+  const invalidatedUnits = [resolved.unitId, ...allUnits.filter(u => dependentUnits.has(u.id)).map(u => u.id)];
+  const dependentTasks = allTasks.filter(t => dependentUnits.has(t.unitId)).map(t => t.id);
+  const preservedUnits = allUnits.filter(u => !impactedUnits.has(u.id) && u.status === 'done').map(u => u.id);
+  const preservedTasks = allTasks
+    .filter(t => t.status === 'done' && !invalidatedTaskSet.has(t.id) && !dependentUnits.has(t.unitId))
+    .map(t => t.id);
+  return {
+    targetKind: 'task',
+    unitId: resolved.unitId,
+    taskId: resolved.taskId,
+    invalidatedUnits,
+    invalidatedTasks: [...unitInvalidatedTasks, ...dependentTasks],
+    preservedUnits,
+    preservedTasks,
+  };
 }
 
 async function replayHeadExcludingUnits(

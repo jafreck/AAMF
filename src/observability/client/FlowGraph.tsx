@@ -5,6 +5,7 @@ import type {
   DashboardStageStep,
   DashboardTask,
   DashboardUnit,
+  RetryPreview,
   StageStepStatus,
 } from '../model.ts';
 import { formatOracleStatus, formatStepStatus, shortCommit } from './format.ts';
@@ -33,8 +34,10 @@ export interface FlowGraphProps {
   readonly search: string;
   readonly selected: GraphSelection | null;
   readonly expandedContainers: ReadonlySet<string>;
+  readonly retryPreview?: RetryPreview | null;
   readonly onToggleContainer: (containerId: string) => void;
   readonly onSelect: (selection: GraphSelection) => void;
+  readonly onOpenTaskCode?: (taskId: string) => void;
 }
 
 const edgeStyles = {
@@ -72,6 +75,7 @@ interface ContainerNodeData extends Record<string, unknown> {
   readonly expanded: boolean;
   readonly dashed: boolean;
   readonly isSelected: boolean;
+  readonly retryRole?: 'target' | 'impact' | null;
 }
 
 interface LeafCardData extends Record<string, unknown> {
@@ -84,6 +88,7 @@ interface LeafCardData extends Record<string, unknown> {
   readonly metaRightMono?: boolean;
   readonly isOracle?: boolean;
   readonly isSelected: boolean;
+  readonly retryRole?: 'target' | 'impact' | null;
 }
 
 const ToggleContainerContext = createContext<(containerId: string) => void>(() => undefined);
@@ -119,9 +124,15 @@ function StatusBadge({ status, label }: { readonly status: string; readonly labe
   );
 }
 
+function retryClass(role: 'target' | 'impact' | null | undefined): string {
+  if (role === 'target') return ' rf-retry-target';
+  if (role === 'impact') return ' rf-retry-impact';
+  return '';
+}
+
 function ContainerCardNode({ data }: NodeProps<Node<ContainerNodeData>>) {
   return (
-    <div className={`rf-card${data.dashed ? ' rf-stage-dashed' : ''}${data.isSelected ? ' rf-selected' : ''}`} data-status={data.status}>
+    <div className={`rf-card${data.dashed ? ' rf-stage-dashed' : ''}${data.isSelected ? ' rf-selected' : ''}${retryClass(data.retryRole)}`} data-status={data.status}>
       <Handle type="target" position={Position.Left} />
       <div className="rf-node-body">
         <div className="rf-node-head">
@@ -151,7 +162,7 @@ function ContainerCardNode({ data }: NodeProps<Node<ContainerNodeData>>) {
 
 function ContainerGroupNode({ data }: NodeProps<Node<ContainerNodeData>>) {
   return (
-    <div className={`rf-group${data.dashed ? ' rf-stage-dashed' : ''}${data.isSelected ? ' rf-selected' : ''}`} data-status={data.status}>
+    <div className={`rf-group${data.dashed ? ' rf-stage-dashed' : ''}${data.isSelected ? ' rf-selected' : ''}${retryClass(data.retryRole)}`} data-status={data.status}>
       <Handle type="target" position={Position.Left} />
       <div className="rf-unit-group-head">
         <div className="rf-unit-group-title">
@@ -175,7 +186,7 @@ function ContainerGroupNode({ data }: NodeProps<Node<ContainerNodeData>>) {
 
 function LeafCardNode({ data }: NodeProps<Node<LeafCardData>>) {
   return (
-    <div className={`rf-card${data.isOracle ? ' rf-oracle-card' : ''}${data.isSelected ? ' rf-selected' : ''}`} data-status={data.status}>
+    <div className={`rf-card${data.isOracle ? ' rf-oracle-card' : ''}${data.isSelected ? ' rf-selected' : ''}${retryClass(data.retryRole)}`} data-status={data.status}>
       <Handle type="target" position={Position.Left} />
       <div className="rf-node-body">
         <div className="rf-node-head">
@@ -242,8 +253,10 @@ export function FlowGraph({
   search,
   selected,
   expandedContainers,
+  retryPreview,
   onToggleContainer,
   onSelect,
+  onOpenTaskCode,
 }: FlowGraphProps) {
   const unitById = useMemo(() => new Map<string, DashboardUnit>(snapshot.units.map(u => [u.id, u])), [snapshot.units]);
   const taskById = useMemo(() => new Map<string, DashboardTask>(snapshot.tasks.map(t => [t.id, t])), [snapshot.tasks]);
@@ -315,10 +328,20 @@ export function FlowGraph({
       }
     }
 
+    const retryUnits = retryPreview ? new Set(retryPreview.invalidatedUnits) : null;
+    const retryTasks = retryPreview ? new Set(retryPreview.invalidatedTasks) : null;
+
     for (const entry of activeModel.entries) {
       const unit = unitById.get(entry.unit.id);
       const box = unit ? committed.layout.nodes.get(unitNodeId(unit.id)) : undefined;
       if (!unit || !box) continue;
+      const unitRetryRole = retryPreview
+        ? retryPreview.targetKind === 'unit' && retryPreview.unitId === unit.id
+          ? 'target'
+          : retryUnits?.has(unit.id)
+            ? 'impact'
+            : null
+        : null;
       computedNodes.push(buildContainerNode(box, {
         selection: { kind: 'unit', id: unit.id },
         containerId: unit.id,
@@ -331,12 +354,20 @@ export function FlowGraph({
         expanded: entry.expanded,
         dashed: false,
         isSelected: selected?.kind === 'unit' && selected.id === unit.id,
+        retryRole: unitRetryRole,
       }));
       if (entry.expanded) {
         for (const entryTask of entry.tasks) {
           const task = taskById.get(entryTask.id);
           if (!task) continue;
           const pos = box.children.get(taskNodeId(task.id)) ?? fallbackPos;
+          const taskRetryRole = retryPreview
+            ? retryPreview.targetKind === 'task' && retryPreview.taskId === task.id
+              ? 'target'
+              : retryTasks?.has(task.id)
+                ? 'impact'
+                : null
+            : null;
           computedNodes.push(buildLeafNode(taskNodeId(task.id), box.id, pos, GRAPH_GEOMETRY.taskWidth, GRAPH_GEOMETRY.taskHeight, {
             selection: { kind: 'task', id: task.id },
             title: task.id,
@@ -346,6 +377,7 @@ export function FlowGraph({
             metaRight: shortCommit(task.commitSha, 7),
             metaRightMono: true,
             isSelected: selected?.kind === 'task' && selected.id === task.id,
+            retryRole: taskRetryRole,
           }));
         }
       }
@@ -391,7 +423,7 @@ export function FlowGraph({
       ...buildOrthogonalEdges(activeModel.crossTaskEdges, committed.layout.routes, edgeStyles.cross),
     ];
     return { nodes: computedNodes, edges: computedEdges };
-  }, [committed, snapshot.setup, snapshot.finalization, setupStepById, finStepById, unitById, taskById, selected]);
+  }, [committed, snapshot.setup, snapshot.finalization, setupStepById, finStepById, unitById, taskById, selected, retryPreview]);
 
   if (!model.setupEntry && !model.entries.length && !model.finalizationEntry) {
     return <div className="empty-pane">No stages, units, or tasks match the current view.</div>;
@@ -409,6 +441,11 @@ export function FlowGraph({
         onNodeClick={node => {
           if (isEntityData(node.data)) onSelect(node.data.selection);
         }}
+        onNodeDoubleClick={onOpenTaskCode ? node => {
+          if (isEntityData(node.data) && node.data.selection.kind === 'task') {
+            onOpenTaskCode(node.data.selection.id);
+          }
+        } : undefined}
       />
     </ToggleContainerContext.Provider>
   );

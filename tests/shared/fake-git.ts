@@ -244,6 +244,11 @@ export class FakeGit implements Git {
     return [...this.commits.get(rev.commit)!.files.keys()].sort();
   }
 
+  async readFile(rev: Revision, filePath: string): Promise<Buffer | null> {
+    const value = this.commits.get(rev.commit)?.files.get(filePath);
+    return value === undefined ? null : Buffer.from(value, 'utf8');
+  }
+
   async diff(base: Revision, head: Revision, paths?: readonly string[]): Promise<string> {
     const a = this.commits.get(base.commit)!.files;
     const b = this.commits.get(head.commit)!.files;

@@ -25,7 +25,7 @@ export function emptySnapshot(
     attempts: [],
     checkpoints: [],
     events: [],
-    totals: { calls: 0, inputTokens: 0, outputTokens: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
+    totals: { calls: 0, inputTokens: 0, outputTokens: 0, cacheRead: 0, cacheWrite: 0, cost: null },
   };
 }
 
@@ -54,18 +54,21 @@ export function projectFacts(
     return item;
   });
 
-  const attemptsByUnit = new Map<string, { count: number; cost: number }>();
+  const attemptsByUnit = new Map<string, { count: number; cost: number; priced: boolean }>();
   for (const attempt of facts.attempts) {
     if (!attempt.unitId) continue;
-    const entry = attemptsByUnit.get(attempt.unitId) ?? { count: 0, cost: 0 };
+    const entry = attemptsByUnit.get(attempt.unitId) ?? { count: 0, cost: 0, priced: false };
     entry.count++;
-    entry.cost += attempt.cost ?? 0;
+    if (attempt.cost !== null) {
+      entry.cost += attempt.cost;
+      entry.priced = true;
+    }
     attemptsByUnit.set(attempt.unitId, entry);
   }
 
   const units: DashboardUnit[] = facts.units.map(u => {
     const unitTasks = tasksByUnit.get(u.id) ?? [];
-    const stats = attemptsByUnit.get(u.id) ?? { count: 0, cost: 0 };
+    const stats = attemptsByUnit.get(u.id) ?? { count: 0, cost: 0, priced: false };
     return {
       id: u.id,
       root: u.root,
@@ -82,7 +85,7 @@ export function projectFacts(
       taskTotal: unitTasks.length,
       taskDone: unitTasks.filter(t => t.status === 'done').length,
       attemptCount: stats.count,
-      cost: stats.cost,
+      cost: stats.priced ? stats.cost : null,
     };
   });
 
