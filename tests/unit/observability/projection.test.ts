@@ -8,7 +8,9 @@ import { claim, finish, open } from '../../../src/state/schema.ts';
 import {
   addGuidance,
   recordCheckpoint,
+  recordEvent,
   savePlan,
+  setOracleDigest,
   setRunHead,
   updateTask,
   updateUnit,
@@ -140,5 +142,67 @@ describe('observability projection and reporting', () => {
     expect(html).toContain('<title>RAA · demo &lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt; &amp; co</title>');
     expect(html).not.toContain('<title>RAA · demo <script>');
     expect(html).toContain('.pill-verifying');
+  });
+
+  it('surfaces oracle summary from run.db events in JSON report, markdown report, and dashboard snapshot', () => {
+    const spec = makeSpec('/tmp/obs-oracle');
+    using db = open(':memory:');
+    const writer = claim(db, spec);
+    setOracleDigest(writer, 'sha256:abc123');
+    recordEvent(db, {
+      sessionId: writer.session,
+      kind: 'oracle',
+      target: '/tmp/oracle',
+      detail: {
+        action: 'generated',
+        archetype: 'service',
+        confinement: 'confined',
+        network: 'loopback',
+        status: 'certified',
+        oracleDigest: 'sha256:abc123',
+        scenarioCount: 6,
+        passedScenarios: 6,
+        traceability: {
+          entryPointsMapped: 1,
+          entryPointsTotal: 1,
+          modulesMapped: 4,
+          modulesTotal: 5,
+          unmappedModules: ['src/debug'],
+          runtimeCoverage: { tool: 'node-v8', linePercent: 82.4 },
+        },
+        stubProbe: {
+          applicable: true,
+          garbageStubFailedIds: ['s1', 's2'],
+          garbageStubPassedIds: [],
+          benignStubFailedIds: ['s1'],
+          benignStubPassedIds: ['neg1'],
+        },
+        outOfScope: ['Load testing'],
+        unbuiltGroups: [],
+      },
+    });
+    finish(writer, 'completed');
+
+    const facts = readFacts(db)!;
+    const generator = new ReportGenerator();
+    const json = generator.generate(facts, 'json');
+    expect(json.oracleDigest).toBe('sha256:abc123');
+    expect(json.oracle).toMatchObject({
+      archetype: 'service',
+      network: 'loopback',
+      status: 'certified',
+      passedScenarios: 6,
+      scenarioCount: 6,
+      outOfScope: ['Load testing'],
+    });
+    const md = generator.generate(facts, 'markdown');
+    expect(md).toContain('## Oracle');
+    expect(md).toContain('loopback');
+    expect(md).toContain('82.4% line');
+    expect(md).toContain('Load testing');
+
+    const snapshot = projectFacts(facts, { active: false, status: null });
+    expect(snapshot.run?.oracleDigest).toBe('sha256:abc123');
+    expect(snapshot.oracle?.archetype).toBe('service');
   });
 });

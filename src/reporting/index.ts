@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import type { RunFacts } from '../state/read-model.ts';
 
 export interface StatusCounts {
@@ -9,11 +10,86 @@ export interface StatusCounts {
   readonly pending: number;
 }
 
+const oracleEventDetailSchema = z.object({
+  action: z.string().optional(),
+  archetype: z.string(),
+  summary: z.string().optional(),
+  confinement: z.string(),
+  network: z.string(),
+  status: z.string(),
+  oracleDigest: z.string().nullable().optional(),
+  scenarioCount: z.number(),
+  passedScenarios: z.number(),
+  traceability: z.object({
+    entryPointsMapped: z.number(),
+    entryPointsTotal: z.number(),
+    modulesMapped: z.number(),
+    modulesTotal: z.number(),
+    unmappedModules: z.array(z.string()).default([]),
+    runtimeCoverage: z.object({
+      tool: z.string(),
+      linePercent: z.number(),
+      branchPercent: z.number().optional(),
+    }).nullable().optional(),
+  }).nullable().optional(),
+  stubProbe: z.object({
+    applicable: z.boolean(),
+    garbageStubFailedIds: z.array(z.string()).default([]),
+    garbageStubPassedIds: z.array(z.string()).default([]),
+    benignStubFailedIds: z.array(z.string()).default([]),
+    benignStubPassedIds: z.array(z.string()).default([]),
+  }).nullable().optional(),
+  outOfScope: z.array(z.string()).default([]),
+  unbuiltGroups: z.array(z.object({ id: z.string(), reason: z.string() })).default([]),
+});
+
+export interface ReportOracleSummary {
+  readonly digest: string | null;
+  readonly target: string | null;
+  readonly archetype: string;
+  readonly confinement: string;
+  readonly network: string;
+  readonly status: string;
+  readonly scenarioCount: number;
+  readonly passedScenarios: number;
+  readonly traceability: z.infer<typeof oracleEventDetailSchema>['traceability'];
+  readonly stubProbe: z.infer<typeof oracleEventDetailSchema>['stubProbe'];
+  readonly outOfScope: readonly string[];
+  readonly unbuiltGroups: readonly { readonly id: string; readonly reason: string }[];
+}
+
+export function extractOracleSummary(facts: RunFacts): ReportOracleSummary | null {
+  for (let i = facts.events.length - 1; i >= 0; i--) {
+    const event = facts.events[i]!;
+    if (event.kind !== 'oracle') continue;
+    const parsed = oracleEventDetailSchema.safeParse(event.detail);
+    if (!parsed.success) continue;
+    const data = parsed.data;
+    return {
+      digest: facts.run.oracleDigest ?? data.oracleDigest ?? null,
+      target: event.target,
+      archetype: data.archetype,
+      confinement: data.confinement,
+      network: data.network,
+      status: data.status,
+      scenarioCount: data.scenarioCount,
+      passedScenarios: data.passedScenarios,
+      traceability: data.traceability ?? null,
+      stubProbe: data.stubProbe ?? null,
+      outOfScope: data.outOfScope,
+      unbuiltGroups: data.unbuiltGroups,
+    };
+  }
+  return null;
+}
+
 export interface ReportJson {
   readonly runId: string;
   readonly name: string;
   readonly status: string;
   readonly headCommit: string | null;
+  readonly oracleDigest: string | null;
+  readonly oracle: ReportOracleSummary | null;
   readonly error: string | null;
   readonly units: StatusCounts;
   readonly tasks: StatusCounts;
@@ -73,11 +149,14 @@ export class ReportGenerator {
   generate(facts: RunFacts, format: 'json' | 'markdown' = 'markdown'): ReportJson | string {
     const unitCounts = countStatuses(facts.units);
     const taskCounts = countStatuses(facts.tasks);
+    const oracle = extractOracleSummary(facts);
     const json: ReportJson = {
       runId: facts.run.id,
       name: facts.run.name,
       status: facts.run.status,
       headCommit: facts.run.headCommit,
+      oracleDigest: facts.run.oracleDigest,
+      oracle,
       error: facts.run.error,
       units: unitCounts,
       tasks: taskCounts,
@@ -105,6 +184,28 @@ export class ReportGenerator {
       `- **Tasks:** ${taskCounts.done}/${taskCounts.total} done (${taskCounts.inProgress} in progress, ${taskCounts.paused} paused, ${taskCounts.failed} failed, ${taskCounts.pending} pending)`,
       `- **Agent Calls:** ${facts.totals.calls} (${facts.totals.inputTokens} in / ${facts.totals.outputTokens} out, $${facts.totals.cost.toFixed(4)})`,
     ];
+    if (json.oracle) {
+      lines.push('', '## Oracle');
+      lines.push(`- **Archetype:** \`${json.oracle.archetype}\` (\`${json.oracle.confinement}\` / network \`${json.oracle.network}\`)`);
+      lines.push(`- **Certification:** \`${json.oracle.status}\` (${json.oracle.passedScenarios}/${json.oracle.scenarioCount} scenarios)`);
+      if (json.oracle.digest) lines.push(`- **Digest:** \`${json.oracle.digest}\``);
+      if (json.oracle.traceability) {
+        const tr = json.oracle.traceability;
+        const cov = tr.runtimeCoverage
+          ? `; runtime coverage (${tr.runtimeCoverage.tool}): ${tr.runtimeCoverage.linePercent}% line`
+          : '';
+        lines.push(`- **Traceability:** ${tr.entryPointsMapped}/${tr.entryPointsTotal} entry points, ${tr.modulesMapped}/${tr.modulesTotal} modules${cov}`);
+      }
+      if (json.oracle.stubProbe?.applicable) {
+        lines.push(`- **Stub Probe:** garbage failed ${json.oracle.stubProbe.garbageStubFailedIds.length}, benign failed ${json.oracle.stubProbe.benignStubFailedIds.length}, benign passed ${json.oracle.stubProbe.benignStubPassedIds.length}`);
+      }
+      if (json.oracle.unbuiltGroups.length) {
+        lines.push(`- **Unbuilt Groups:** ${json.oracle.unbuiltGroups.map(g => `${g.id} (${g.reason})`).join('; ')}`);
+      }
+      if (json.oracle.outOfScope.length) {
+        lines.push(`- **Out of Scope:** ${json.oracle.outOfScope.join('; ')}`);
+      }
+    }
     if (json.error) {
       const fence = markdownFence(json.error);
       lines.push('', '## Error', '', fence, json.error, fence);

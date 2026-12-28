@@ -4,14 +4,30 @@ import type { Spec } from './config.ts';
 import type { GuidanceRecord, GuidanceScope, Plan, Stop } from './contracts.ts';
 import type { RewindResult, UndoResult } from './migration/recovery.ts';
 import { createObservations, type RunObservations } from './observability/observations.ts';
+import {
+  certifyOracle,
+  inspectOracle,
+  verifyOracle,
+  type CertifyOptions,
+  type CertifyReport,
+  type GenerateOracleOptions,
+  type OracleGenerateReport,
+  type OracleInspectOptions,
+  type OracleInspectReport,
+  type OracleVerifyOptions,
+  type OracleVerifyReport,
+  type RefineOracleOptions,
+} from './oracle/index.ts';
 import { preflight as runPreflight } from './preflight.ts';
 import {
   addRunGuidance,
   database,
   deliver,
+  generateOracleStandalone,
   listRunGuidance,
   migrate,
   preview,
+  refineOracleStandalone,
   replan,
   rewind,
   toggleRunGuidance,
@@ -28,6 +44,17 @@ export type { DashboardSnapshot, RunInvalidation } from './observability/model.t
 export { ReportGenerator, type ReportJson } from './reporting/index.ts';
 export { runAvailability, type CostTotals, type RunAvailability, type RunFacts, type RunMarker } from './state/read-model.ts';
 export type { RewindResult, UndoResult } from './migration/recovery.ts';
+export type {
+  CertifyOptions,
+  CertifyReport,
+  GenerateOracleOptions,
+  OracleGenerateReport,
+  OracleInspectOptions,
+  OracleInspectReport,
+  OracleVerifyOptions,
+  OracleVerifyReport,
+  RefineOracleOptions,
+} from './oracle/index.ts';
 
 export type MigrationSpec = Spec;
 export type PreflightReport = Awaited<ReturnType<typeof runPreflight>>;
@@ -74,7 +101,16 @@ export interface MigrationRun {
   export(source: string, options: ExportOptions): Promise<CheckpointRecord>;
 }
 
+export interface OracleBackend {
+  generate(spec: MigrationSpec, options?: GenerateOracleOptions & { readonly signal?: AbortSignal }): Promise<OracleGenerateReport>;
+  refine(spec: MigrationSpec, options: RefineOracleOptions & { readonly signal?: AbortSignal }): Promise<OracleGenerateReport>;
+  certify(spec: MigrationSpec, options?: CertifyOptions & { readonly signal?: AbortSignal }): Promise<CertifyReport>;
+  inspect(spec: MigrationSpec, options?: OracleInspectOptions): Promise<OracleInspectReport>;
+  verify(spec: MigrationSpec, options?: OracleVerifyOptions & { readonly signal?: AbortSignal }): Promise<OracleVerifyReport>;
+}
+
 export interface MigrationBackend {
+  readonly oracle: OracleBackend;
   preflight(spec: MigrationSpec, options?: PreflightOptions): Promise<PreflightReport>;
   open(spec: MigrationSpec): MigrationRun;
   inspect(path: string): RunObservations;
@@ -151,6 +187,14 @@ class RuntimeRun implements MigrationRun {
 }
 
 export class RaaRuntime implements MigrationBackend {
+  readonly oracle: OracleBackend = {
+    generate: (spec, options = {}) => generateOracleStandalone(spec, options, signalOf(options)),
+    refine: (spec, options) => refineOracleStandalone(spec, options, signalOf(options)),
+    certify: (spec, options = {}) => certifyOracle(spec, signalOf(options), options),
+    inspect: (spec, options = {}) => inspectOracle(spec, options),
+    verify: (spec, options = {}) => verifyOracle(spec, signalOf(options), options),
+  };
+
   preflight(spec: MigrationSpec, options: PreflightOptions = {}): Promise<PreflightReport> {
     return runPreflight(spec, options.skipIndex ?? false, signalOf(options));
   }

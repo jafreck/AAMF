@@ -13,6 +13,7 @@ import {
   symlink,
   writeFile,
 } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { Sandbox, type LoopbackListener, type NetworkPolicy, type SandboxExecResult } from '@cadre-dev/framework/sandbox';
 import { cloneDirCow } from '@cadre-dev/workspace';
@@ -23,11 +24,13 @@ import {
   isIgnoredPath,
   language,
   sharedCacheEnvironment,
+  sourceAdapters,
   type CommandOutput,
   type LanguageAdapter,
   type SandboxCommandRunner,
 } from '../languages/index.ts';
 import { containsPath, errorCode, makeWritableRecursive, preservesPosixMode, verifyConfinement } from '../platform.ts';
+import { resolveRuntimeOracle, type ResolvedRuntimeOracle } from './oracle-manifest.ts';
 
 const SHELL_BUILTINS = new Set([
   'assoc', 'break', 'call', 'cd', 'chdir', 'cls', 'color', 'copy', 'date', 'del', 'dir',
@@ -411,9 +414,12 @@ export async function runInSandbox<T>(
   spec: Spec,
   env: Environment,
   fn: (job: SandboxJob) => Promise<T>,
+  oracleOverride?: ResolvedRuntimeOracle,
 ): Promise<T> {
-  const oracleAssets = spec.target.oracle?.assetsPath;
-  const oracleNetwork = spec.target.oracle?.network === 'unix-socket';
+  const oracle = oracleOverride ?? resolveRuntimeOracle(spec, { allowMissingAuto: true });
+  const oracleAssets = oracle?.assetsPath;
+  const oracleHarness = oracle?.harnessPath;
+  const oracleNetwork = oracle?.network === 'unix-socket';
   let oracleSocketDir: string | undefined;
   let oracleNetworkDir: string | undefined;
   return withSandbox(spec, 'check-', env.cwd, env.signal, {
@@ -438,17 +444,19 @@ export async function runInSandbox<T>(
           readableRoots: [
             env.sourceRoot,
             ...(oracleAssets ? [oracleAssets] : []),
+            ...(oracleHarness ? [oracleHarness] : []),
             ...(options.readableRoots ?? []),
           ],
-          timeoutMs: options.oracle ? spec.target.oracle?.timeoutMs : undefined,
-          network: options.oracle ? spec.target.oracle?.network : undefined,
-          confinement: options.oracle ? spec.target.oracle?.confinement : undefined,
+          timeoutMs: options.oracle ? oracle?.timeoutMs : undefined,
+          network: options.oracle ? oracle?.network : undefined,
+          confinement: options.oracle ? oracle?.confinement : undefined,
           unixSocketDir: options.oracle ? oracleSocketDir : undefined,
-          loopbackListeners: options.oracle ? spec.target.oracle?.loopbackListeners : undefined,
+          loopbackListeners: options.oracle ? oracle?.loopbackListeners : undefined,
           vars: {
             RAA_SOURCE_PATH: env.sourceRoot,
             RAA_TARGET_PATH: ctx.cwd,
             RAA_ORACLE_ASSETS: oracleAssets,
+            RAA_ORACLE_HARNESS: options.oracle ? oracleHarness : undefined,
             RAA_ORACLE_SOCKET_DIR: options.oracle ? oracleSocketDir : undefined,
             ...vars,
           },
@@ -456,6 +464,281 @@ export async function runInSandbox<T>(
       },
     });
   });
+}
+
+async function collectLocalBinContext(
+  sourceRoot: string,
+  adapters: readonly LanguageAdapter[],
+): Promise<{ readonly pathDirs: string[]; readonly readRoots: string[] }> {
+  const pathDirs: string[] = [];
+  const readRoots = new Set<string>();
+  const userHome = resolve(homedir());
+  const seenDirs = new Set<string>();
+
+  for (const adapter of adapters) {
+    for (const rel of adapter.env.localBinDirs) {
+      const binDir = join(sourceRoot, rel);
+      if (seenDirs.has(binDir)) continue;
+      seenDirs.add(binDir);
+      const binStat = await statIfPresent(binDir);
+      if (!binStat?.isDirectory()) continue;
+      pathDirs.push(binDir);
+      let entries;
+      try {
+        entries = await readdir(binDir, { withFileTypes: true });
+      } catch (error) {
+        if (errorCode(error) === 'ENOENT' || errorCode(error) === 'EACCES') continue;
+        throw error;
+      }
+      for (const entry of entries) {
+        if (!entry.isSymbolicLink()) continue;
+        let resolvedTarget: string;
+        try {
+          resolvedTarget = await realpath(join(binDir, entry.name));
+        } catch (error) {
+          if (errorCode(error) === 'ENOENT' || errorCode(error) === 'ENOTDIR') continue;
+          throw error;
+        }
+        if (containsPath(sourceRoot, resolvedTarget)) continue;
+        const targetDir = dirname(resolvedTarget);
+        if (targetDir !== userHome && !containsPath(targetDir, userHome)) {
+          readRoots.add(targetDir);
+        }
+        const dirName = basename(targetDir).toLowerCase();
+        if (dirName === 'bin' || dirName === 'scripts') {
+          const prefixDir = dirname(targetDir);
+          if (
+            prefixDir !== targetDir
+            && prefixDir !== userHome
+            && dirname(prefixDir) !== userHome
+            && !containsPath(prefixDir, userHome)
+            && dirname(prefixDir) !== prefixDir
+          ) {
+            readRoots.add(prefixDir);
+          }
+        }
+      }
+    }
+  }
+  return { pathDirs, readRoots: [...readRoots] };
+}
+
+async function copyCaptureTree(stagingDir: string, destDir: string, signal: AbortSignal): Promise<string[]> {
+  const copied: string[] = [];
+  async function walk(relDir: string): Promise<void> {
+    const current = relDir ? join(stagingDir, relDir) : stagingDir;
+    for (const entry of await readdir(current, { withFileTypes: true })) {
+      signal.throwIfAborted();
+      const rel = relDir ? posix.join(relDir, entry.name) : entry.name;
+      const src = join(current, entry.name);
+      if (entry.isSymbolicLink()) {
+        throw new Error(`Refusing to copy symlink from capture directory: ${rel}`);
+      }
+      if (entry.isDirectory()) {
+        await walk(rel);
+      } else if (entry.isFile()) {
+        const safeRel = relPath.parse(rel);
+        const dst = join(destDir, safeRel);
+        const dstStat = await statIfPresent(dst);
+        if (dstStat && (dstStat.isSymbolicLink() || !dstStat.isFile())) {
+          throw new Error(`Refusing to overwrite non-file path during capture copy-back: ${safeRel}`);
+        }
+        await mkdir(dirname(dst), { recursive: true });
+        await copyFile(src, dst);
+        copied.push(safeRel);
+      }
+    }
+  }
+  await walk('');
+  return copied.sort();
+}
+
+export interface CertifySandboxOptions {
+  readonly oracleAssets?: string;
+  readonly captureDestDir?: string;
+  readonly network?: OracleNetwork;
+  readonly confinement?: OracleConfinement;
+  readonly loopbackListeners?: readonly LoopbackListener[];
+  readonly timeoutMs?: number;
+  readonly readableRoots?: readonly string[];
+  readonly extraEnv?: Readonly<Record<string, string | undefined>>;
+}
+
+export interface CertifySandboxJob {
+  readonly cwd: string;
+  readonly sourceRoot: string;
+  readonly scratch: string;
+  readonly captureDir?: string;
+  exec(
+    command: string,
+    options?: {
+      readonly cwd?: string;
+      readonly vars?: Readonly<Record<string, string | undefined>>;
+      readonly timeoutMs?: number;
+      readonly network?: OracleNetwork;
+      readonly confinement?: OracleConfinement;
+      readonly loopbackListeners?: readonly LoopbackListener[];
+      readonly readableRoots?: readonly string[];
+    },
+  ): Promise<SandboxExecResult>;
+  commitCapture(): Promise<readonly string[]>;
+}
+
+export async function runCertifyInSandbox<T>(
+  spec: Spec,
+  signal: AbortSignal,
+  options: CertifySandboxOptions,
+  fn: (job: CertifySandboxJob) => Promise<T>,
+): Promise<T> {
+  signal.throwIfAborted();
+  const state = resolve(spec.stateDir);
+  const sourceRoot = await realpath(spec.source.path);
+  const base = join(state, 'checks');
+  await mkdir(base, { recursive: true, mode: 0o700 });
+  const root = await mkdtemp(join(base, 'certify-'));
+  try {
+    const workDir = join(root, 'work');
+    const scratch = join(root, 'scratch');
+    await mkdir(workDir, { mode: 0o700 });
+    await mkdir(scratch, { mode: 0o700 });
+    const captureStagingDir = options.captureDestDir ? join(root, 'capture') : undefined;
+    if (captureStagingDir) await mkdir(captureStagingDir, { mode: 0o700 });
+    const oracleNetworkDir = options.network === 'unix-socket' ? join(root, 'oracle-network') : undefined;
+    const oracleSocketDir = oracleNetworkDir ? join(oracleNetworkDir, 'sockets') : undefined;
+    if (oracleSocketDir) await mkdir(oracleSocketDir, { recursive: true, mode: 0o700 });
+
+    const adapters = sourceAdapters(spec);
+    const localBin = await collectLocalBinContext(sourceRoot, adapters);
+    const cacheEnv: Record<string, string> = {};
+    const offlineEnv: Record<string, string> = {};
+    for (const adapter of adapters) {
+      Object.assign(cacheEnv, cacheEnvironment(adapter, join(scratch, 'cache', adapter.id)));
+      Object.assign(offlineEnv, adapter.env.offline);
+    }
+
+    const sharedCacheSource = join(state, 'sandbox', 'shared-cache');
+    const hasSharedCache = adapters.some(adapter => Object.keys(adapter.env.sharedCache).length > 0);
+    const sharedCacheStat = !spec.checks.offline && hasSharedCache
+      ? await statIfPresent(sharedCacheSource)
+      : undefined;
+    if (sharedCacheStat?.isSymbolicLink()) {
+      throw new Error(`Refusing to clone symlinked shared cache: ${sharedCacheSource}`);
+    }
+    const sharedCacheRoot = sharedCacheStat?.isDirectory() ? join(root, 'shared-cache') : undefined;
+    if (sharedCacheRoot) {
+      const canonicalShared = await realpath(sharedCacheSource);
+      if (!await cloneDirCow(canonicalShared, sharedCacheRoot, { fallbackToCopy: true })) {
+        throw new Error(`Cannot clone shared cache ${sharedCacheSource}`);
+      }
+    }
+    const sharedCacheEnv: Record<string, string> = {};
+    if (sharedCacheRoot) {
+      for (const adapter of adapters) {
+        Object.assign(sharedCacheEnv, sharedCacheEnvironment(adapter, sharedCacheRoot));
+      }
+    }
+
+    let confinedSandbox: Sandbox | undefined;
+    let unconfinedSandbox: Sandbox | undefined;
+    const getConfinedSandbox = async () => {
+      if (!confinedSandbox) {
+        confinedSandbox = new Sandbox({
+          mode: 'auto',
+          scratchBaseDir: scratch,
+          protectedRoots: {
+            defaultDenyParentRoots: [state],
+            deniedWriteRoots: [spec.target.path, spec.source.path, sourceRoot],
+          },
+        });
+        await verifyConfinement(confinedSandbox, state);
+      }
+      return confinedSandbox;
+    };
+
+    const job: CertifySandboxJob = {
+      cwd: workDir,
+      sourceRoot,
+      scratch,
+      captureDir: captureStagingDir,
+      async exec(command, execOptions = {}) {
+        signal.throwIfAborted();
+        const direct = directCommand(command);
+        const effectiveConfinement = execOptions.confinement ?? options.confinement ?? 'confined';
+        const effectiveNetwork = execOptions.network ?? options.network;
+        const effectiveListeners = execOptions.loopbackListeners ?? options.loopbackListeners;
+        const effectiveTimeout = execOptions.timeoutMs ?? options.timeoutMs ?? spec.checks.timeoutMs;
+        const execCwd = execOptions.cwd ?? workDir;
+        const env: Record<string, string | undefined> = {
+          CI: '1',
+          ...cacheEnv,
+          ...sharedCacheEnv,
+          PATH: [
+            ...localBin.pathDirs,
+            dirname(process.execPath),
+            process.env.PATH ?? '',
+          ].join(delimiter),
+          ...(effectiveConfinement === 'none' && !spec.checks.offline ? undefined : offlineEnv),
+          RAA_SOURCE_PATH: sourceRoot,
+          RAA_ORACLE_ASSETS: options.oracleAssets,
+          RAA_ORACLE_CAPTURE_DIR: captureStagingDir,
+          RAA_ORACLE_SOCKET_DIR: oracleSocketDir,
+          ...options.extraEnv,
+          ...execOptions.vars,
+        };
+        if (effectiveConfinement === 'none') {
+          if (effectiveListeners?.length) {
+            throw new Error('loopbackListeners requires OS confinement');
+          }
+          unconfinedSandbox ??= new Sandbox({ mode: 'disabled', scratchBaseDir: scratch });
+          return unconfinedSandbox.exec({
+            command: direct ? direct.command : command,
+            args: direct?.args,
+            cwd: execCwd,
+            shell: !direct,
+            signal,
+            network: { mode: 'none' },
+            timeout: { totalMs: effectiveTimeout },
+            env,
+          });
+        }
+        const sandbox = await getConfinedSandbox();
+        return sandbox.exec({
+          command: direct ? direct.command : command,
+          args: direct?.args,
+          cwd: execCwd,
+          shell: !direct,
+          signal,
+          network: resolveSandboxNetwork(effectiveNetwork, effectiveListeners),
+          writableRoots: [
+            workDir,
+            scratch,
+            ...(captureStagingDir ? [captureStagingDir] : []),
+            ...(sharedCacheRoot ? [sharedCacheRoot] : []),
+            ...(oracleNetworkDir ? [oracleNetworkDir] : []),
+          ],
+          readableRoots: [
+            root,
+            sourceRoot,
+            ...localBin.readRoots,
+            ...(options.oracleAssets ? [options.oracleAssets] : []),
+            ...(options.readableRoots ?? []),
+            ...(execOptions.readableRoots ?? []),
+          ],
+          timeout: { totalMs: effectiveTimeout },
+          unixSocketDir: oracleSocketDir,
+          env,
+        });
+      },
+      async commitCapture() {
+        if (!captureStagingDir || !options.captureDestDir) return [];
+        return copyCaptureTree(captureStagingDir, options.captureDestDir, signal);
+      },
+    };
+
+    return await fn(job);
+  } finally {
+    await removeTree(root);
+  }
 }
 
 export async function formatInSandbox(

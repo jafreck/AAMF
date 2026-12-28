@@ -1,4 +1,5 @@
 import { planDag, task, type DagPlan, type GraphNode } from '@cadre-dev/framework/graph';
+import { isAutoOracle } from '../config.ts';
 import {
   pathsOverlap,
   SemanticCorrection,
@@ -19,12 +20,15 @@ import {
   getUnit,
   loadPlan,
   recordCheckpoint,
+  recordEvent,
   savePlan,
   setAttemptCommit,
+  setOracleDigest,
   setRunHead,
   setSourceBinding,
   startAttempt,
   syncConfigGuidance,
+  syncOracleGuidance,
   updateTask,
   updateUnit,
   type CheckpointRecord,
@@ -810,11 +814,64 @@ export async function finalize(s: Services, signal: AbortSignal): Promise<void> 
   recordCheckpoint(s.writer, { name: 'final', stage: 4, revision: headRev });
 }
 
+async function prepareOracle(s: Services, stop: Stop, signal: AbortSignal): Promise<CheckpointRecord | null> {
+  if (!isAutoOracle(s.spec.target.oracle)) {
+    if (stop === 'oracle') {
+      throw new Error('--until oracle requires target.oracle.mode = "auto"');
+    }
+    return null;
+  }
+  if (!s.ensureOracle) {
+    throw new Error('Auto oracle bootstrap service is unavailable');
+  }
+  const initCp = getCheckpoint(s.writer.db, 'init');
+  if (!initCp) throw new Error('Oracle bootstrap requires init checkpoint');
+  const initRev: Revision = { commit: initCp.commit, tree: initCp.tree };
+
+  s.onPhase?.('oracle', 'Ensuring certified migration oracle');
+  const outcome = await s.ensureOracle(signal);
+  if (!outcome) return null;
+
+  setOracleDigest(s.writer, outcome.digest);
+  syncOracleGuidance(s.writer, outcome.guidance);
+  recordEvent(s.writer.db, {
+    sessionId: s.writer.session,
+    kind: 'oracle',
+    target: outcome.oracleDir,
+    detail: { action: outcome.action, ...outcome.summary },
+  });
+  await s.git.setRef(`${s.git.runPrefix}/checkpoints/oracle`, initRev);
+  const cp = recordCheckpoint(s.writer, { name: 'oracle', stage: 0, revision: initRev });
+
+  if (stop === 'oracle') return cp;
+
+  if (
+    outcome.action === 'generated'
+    && outcome.status === 'partial'
+    && s.spec.budgets.onExhausted === 'pause'
+  ) {
+    const skipped = outcome.unbuiltGroups.map(g => g.id).join(', ');
+    throw new MigrationPausedError(
+      'oracle',
+      null,
+      outcome.unbuiltGroups.length,
+      `Partial oracle promoted (unbuilt groups: ${skipped}); inspect or refine before resuming`,
+    );
+  }
+  return cp;
+}
+
 export async function execute(s: Services, stop: Stop, signal: AbortSignal): Promise<CheckpointRecord> {
   signal.throwIfAborted();
   await initialize(s);
   syncConfigGuidance(s.writer, s.spec.guidance);
   if (stop === 'init') return getCheckpoint(s.writer.db, 'init')!;
+
+  const oracleCp = await prepareOracle(s, stop, signal);
+  if (stop === 'oracle') {
+    if (!oracleCp) throw new Error('Oracle checkpoint not reached');
+    return oracleCp;
+  }
 
   await planMigration(s, signal);
   if (stop === 'plan') return getCheckpoint(s.writer.db, 'plan')!;

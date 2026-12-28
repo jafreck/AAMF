@@ -6,10 +6,11 @@ import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { Sandbox } from '@cadre-dev/framework/sandbox';
 import { defaultCliForRuntime } from './agents/provider.ts';
-import { explain, type Spec } from './config.ts';
+import { explain, isAutoOracle, resolveOracleDir, type Spec } from './config.ts';
 import { probeSource } from './knowledge/index.ts';
 import { checkCapabilities, language, resolveCommands } from './languages/index.ts';
 import { containsPath, errorCode, nullDevice, preservesPosixMode, resolveExecutable } from './platform.ts';
+import { resolveRuntimeOracle } from './verification/oracle-manifest.ts';
 import { isShellBuiltin } from './verification/sandbox.ts';
 
 const exec = promisify(execFile);
@@ -54,7 +55,18 @@ export async function checkPaths(spec: Spec) {
     await access(dir, writeMode);
     if (!(await statfs(dir)).bavail) throw new Error(`No disk space at ${dir}`);
   }
-  if (spec.target.oracle?.assetsPath) {
+  if (isAutoOracle(spec.target.oracle)) {
+    const oracleLoc = await location(resolveOracleDir(spec));
+    if (
+      containsPath(source.path, oracleLoc.path)
+      || containsPath(oracleLoc.path, source.path)
+      || containsPath(target.path, oracleLoc.path)
+      || containsPath(oracleLoc.path, target.path)
+    ) {
+      throw new Error('Oracle directory must not overlap with source or target directories');
+    }
+    await access(oracleLoc.existing, writeMode);
+  } else if (spec.target.oracle?.assetsPath) {
     const dir = spec.target.oracle.assetsPath;
     if (!(await stat(dir)).isDirectory()) throw new Error(`Missing oracle assets directory: ${dir}`);
     await access(dir, readMode);
@@ -99,6 +111,7 @@ async function gitHealth(target: string, autoInit: boolean, signal: AbortSignal)
 export function targetTools(spec: Spec): string[] {
   const adapter = language(spec, spec.target.language);
   const commands = resolveCommands(spec);
+  const oracleCommand = resolveRuntimeOracle(spec, { allowMissingAuto: true })?.command;
   const raw = [
     commands.build?.workspace,
     commands.build?.unit,
@@ -107,7 +120,7 @@ export function targetTools(spec: Spec): string[] {
     ...(spec.checks.lint !== 'off' ? [commands.lint?.workspace, commands.lint?.unit] : []),
     ...(spec.checks.autoFormat ? [commands.format?.fix] : []),
     commands.format?.check,
-    spec.target.oracle?.command,
+    oracleCommand,
   ].filter((cmd): cmd is string => Boolean(cmd));
   const env = adapter.env.localBinDirs.length
     ? {

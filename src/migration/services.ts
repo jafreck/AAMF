@@ -22,11 +22,22 @@ export interface UndoServices extends RecoverySession {
   readonly source?: Source;
 }
 
+export interface EnsureOracleOutcome {
+  readonly oracleDir: string;
+  readonly action: 'generated' | 'recertified' | 'reused';
+  readonly status: 'certified' | 'partial' | 'static-grounded' | 'unverified' | 'failed';
+  readonly digest: string;
+  readonly guidance: readonly string[];
+  readonly unbuiltGroups: readonly { readonly id: string; readonly reason: string }[];
+  readonly summary: Record<string, unknown>;
+}
+
 export interface Services extends UndoServices {
   readonly source: Source;
   readonly check: CheckRunner;
   readonly format?: (cwd: string, paths: readonly string[], signal: AbortSignal) => Promise<void>;
   readonly validatePlan?: typeof validatePlan;
+  readonly ensureOracle?: (signal: AbortSignal) => Promise<EnsureOracleOutcome | null>;
   readonly locks: FileLockManager;
   readonly mainQueue: CommitQueue;
 }

@@ -11,6 +11,10 @@ const kindLabels: Record<string, string> = {
   conflict: 'Conflict Resolution',
   merge: 'Merge',
   finalize: 'Finalize',
+  'oracle-plan': 'Oracle Plan',
+  'oracle-work': 'Oracle Work',
+  'oracle-certify': 'Oracle Certify',
+  'oracle-review': 'Oracle Review',
 };
 
 export function formatAttemptKind(kind: string): string {

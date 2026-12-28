@@ -1,5 +1,5 @@
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
-import { basename, dirname, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { digest, id, immutable, path, scope } from './contracts.ts';
 
@@ -121,16 +121,24 @@ export type OracleNetwork = z.infer<typeof oracleNetworkSchema>;
 const oracleConfinementSchema = z.enum(['confined', 'none']);
 export type OracleConfinement = z.infer<typeof oracleConfinementSchema>;
 
-const oracleSchema = z.strictObject({
+const oracleArchetypeChoiceSchema = z.enum(['auto', 'cli', 'service', 'library', 'custom']);
+export type OracleArchetypeChoice = z.infer<typeof oracleArchetypeChoiceSchema>;
+
+const oracleCertificationModeSchema = z.enum(['required', 'best-effort', 'skip']);
+export type OracleCertificationMode = z.infer<typeof oracleCertificationModeSchema>;
+
+const loopbackListenerSchema = z.strictObject({
+  name: z.string().regex(/^[A-Za-z][A-Za-z0-9_.-]{0,63}$/),
+  host: z.literal('127.0.0.1').default('127.0.0.1'),
+});
+
+const manualOracleSchema = z.strictObject({
   command: text,
   timeoutMs: timeout.optional(),
   assetsPath: text.optional(),
   network: oracleNetworkSchema.optional(),
   confinement: oracleConfinementSchema.default('confined'),
-  loopbackListeners: z.array(z.strictObject({
-    name: z.string().regex(/^[A-Za-z][A-Za-z0-9_.-]{0,63}$/),
-    host: z.literal('127.0.0.1').default('127.0.0.1'),
-  })).nonempty().refine(
+  loopbackListeners: z.array(loopbackListenerSchema).nonempty().refine(
     listeners => new Set(listeners.map(item => item.name)).size === listeners.length,
     'Duplicate loopback listener name',
   ).optional(),
@@ -150,6 +158,43 @@ const oracleSchema = z.strictObject({
     });
   }
 });
+
+const autoOracleSchema = z.strictObject({
+  mode: z.literal('auto'),
+  dir: text.optional(),
+  archetype: oracleArchetypeChoiceSchema.default('auto'),
+  confinement: oracleConfinementSchema.default('confined'),
+  certification: oracleCertificationModeSchema.default('required'),
+  sourceBuild: text.nullable().optional(),
+  sourceRun: text.nullable().optional(),
+  testSources: z.array(glob).min(1).nullable().optional(),
+  guidance: z.union([text, z.array(text)]).default([]).transform(value => Array.isArray(value) ? value : [value]),
+  review: z.boolean().default(true),
+  certifyOnStale: z.boolean().default(true),
+  maxSpineAttempts: positive.default(3),
+  maxGroupAttempts: positive.default(2),
+  maxReviewRounds: nonNegInt.default(2),
+});
+
+const oracleSchema = z.union([autoOracleSchema, manualOracleSchema]);
+
+export type ManualOracleConfig = z.infer<typeof manualOracleSchema>;
+export type AutoOracleConfig = z.infer<typeof autoOracleSchema>;
+export type OracleConfig = z.infer<typeof oracleSchema>;
+
+export function isAutoOracle(oracle: OracleConfig | undefined): oracle is AutoOracleConfig {
+  return oracle !== undefined && 'mode' in oracle && oracle.mode === 'auto';
+}
+
+export function isManualOracle(oracle: OracleConfig | undefined): oracle is ManualOracleConfig {
+  return oracle !== undefined && !isAutoOracle(oracle);
+}
+
+export function resolveOracleDir(spec: Pick<Spec, 'stateDir' | 'target'>): string {
+  const oracle = spec.target.oracle;
+  if (isAutoOracle(oracle) && oracle.dir) return oracle.dir;
+  return join(spec.stateDir, 'oracle');
+}
 
 const targetSchema = z.strictObject({
   path: text,
@@ -307,14 +352,48 @@ export function explain(spec: Spec) {
   };
 }
 
+function flattenOracleUnionIssues(
+  input: unknown,
+  issues: readonly z.core.$ZodIssue[],
+): { path: PropertyKey[]; message: string }[] {
+  const rawOracle = typeof input === 'object' && input !== null && 'target' in input
+    && typeof input.target === 'object' && input.target !== null && 'oracle' in input.target
+    ? input.target.oracle
+    : undefined;
+  const wantAuto = typeof rawOracle === 'object' && rawOracle !== null && 'mode' in rawOracle && rawOracle.mode === 'auto';
+  const result: { path: PropertyKey[]; message: string }[] = [];
+  for (const issue of issues) {
+    if (
+      issue.code === 'invalid_union'
+      && issue.path.length === 2
+      && issue.path[0] === 'target'
+      && issue.path[1] === 'oracle'
+    ) {
+      const branch = issue.errors[wantAuto ? 0 : 1];
+      if (branch?.length) {
+        for (const sub of branch) {
+          result.push({ path: ['target', 'oracle', ...sub.path], message: sub.message });
+        }
+        continue;
+      }
+    }
+    result.push({ path: issue.path, message: issue.message });
+  }
+  return result;
+}
+
 export function parseConfig(input: unknown, baseDir = process.cwd()): Spec {
   const parsed = schema.safeParse(input);
-  if (!parsed.success) throw new ConfigurationError(parsed.error.issues);
+  if (!parsed.success) throw new ConfigurationError(flattenOracleUnionIssues(input, parsed.error.issues));
   const spec = parsed.data;
   spec.source.path = absolute(baseDir, spec.source.path);
   spec.target.path = absolute(baseDir, spec.target.path);
   spec.stateDir = absolute(baseDir, spec.stateDir);
-  if (spec.target.oracle?.assetsPath) {
+  if (isAutoOracle(spec.target.oracle)) {
+    if (spec.target.oracle.dir) {
+      spec.target.oracle.dir = absolute(baseDir, spec.target.oracle.dir);
+    }
+  } else if (spec.target.oracle?.assetsPath) {
     spec.target.oracle.assetsPath = absolute(baseDir, spec.target.oracle.assetsPath);
   }
   if (spec.agents.replayDir) {

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SandboxUnavailableError } from '@cadre-dev/framework/sandbox';
 import { describe, expect, it } from 'vitest';
-import { parseConfig } from '../../../src/config.ts';
+import { isManualOracle, parseConfig } from '../../../src/config.ts';
 import { createChecker, createFormatter } from '../../../src/verification/index.ts';
 import { formatInSandbox, reconcileInSandbox } from '../../../src/verification/sandbox.ts';
 
@@ -390,7 +390,7 @@ describe('sandboxed invariant checks', () => {
       expect(observed.built).toBe('fresh-artifact');
       expect(observed).toMatchObject({
         sourcePath: sourceDir,
-        assetsPath: spec.target.oracle?.assetsPath,
+        assetsPath: isManualOracle(spec.target.oracle) ? spec.target.oracle.assetsPath : undefined,
         scope: 'workspace',
         ci: '1',
       });

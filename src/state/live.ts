@@ -6,7 +6,7 @@ import { probeAdvisoryLock } from '../advisory-lock.ts';
 const sessionLockPath = (runDbFile: string) => join(dirname(runDbFile), 'session.lock');
 const liveStatusPath = (runDbFile: string) => join(dirname(runDbFile), 'live.json');
 
-export type LivePhase = 'starting' | 'indexing' | 'planning' | 'scaffolding' | 'executing' | 'finalizing' | 'recovery' | 'finishing';
+export type LivePhase = 'starting' | 'indexing' | 'oracle' | 'planning' | 'scaffolding' | 'executing' | 'finalizing' | 'recovery' | 'finishing';
 
 export interface LiveStatus {
   readonly phase: LivePhase;
@@ -31,7 +31,7 @@ export interface LiveSession {
 const liveStatusSchema = z.strictObject({
   runId: z.string().min(1),
   session: z.string().min(1),
-  phase: z.enum(['starting', 'indexing', 'planning', 'scaffolding', 'executing', 'finalizing', 'recovery', 'finishing']),
+  phase: z.enum(['starting', 'indexing', 'oracle', 'planning', 'scaffolding', 'executing', 'finalizing', 'recovery', 'finishing']),
   detail: z.string().optional(),
   started: z.number(),
   updated: z.number(),

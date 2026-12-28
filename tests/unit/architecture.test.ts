@@ -11,6 +11,7 @@ type Layer =
   | 'languages'
   | 'knowledge'
   | 'verification'
+  | 'oracle'
   | 'workspace'
   | 'agents'
   | 'state'
@@ -31,6 +32,7 @@ const dirLayers: Readonly<Record<string, Layer>> = {
   languages: 'languages',
   knowledge: 'knowledge',
   verification: 'verification',
+  oracle: 'oracle',
   workspace: 'workspace',
   agents: 'agents',
   state: 'state',
@@ -44,6 +46,7 @@ const allowedLayers: Readonly<Record<Layer, readonly Layer[]>> = {
   languages: ['shared'],
   knowledge: ['shared', 'languages'],
   verification: ['shared', 'languages'],
+  oracle: ['shared', 'languages', 'knowledge', 'verification', 'state'],
   workspace: ['shared', 'languages'],
   agents: ['shared', 'languages'],
   state: ['shared'],
@@ -53,8 +56,8 @@ const allowedLayers: Readonly<Record<Layer, readonly Layer[]>> = {
   observability: ['shared', 'knowledge', 'reporting', 'read-model', 'client-bundle'],
   client: ['shared', 'observability'],
   'client-bundle': [],
-  run: ['shared', 'languages', 'knowledge', 'verification', 'workspace', 'agents', 'state', 'read-model', 'migration', 'reporting'],
-  backend: ['shared', 'run', 'migration', 'state', 'read-model', 'reporting', 'observability'],
+  run: ['shared', 'languages', 'knowledge', 'verification', 'oracle', 'workspace', 'agents', 'state', 'read-model', 'migration', 'reporting'],
+  backend: ['shared', 'run', 'oracle', 'migration', 'state', 'read-model', 'reporting', 'observability'],
   entry: ['shared', 'backend', 'observability'],
 };
 
@@ -66,6 +69,7 @@ const allowedTypeOnlyLayers: Partial<Readonly<Record<Layer, readonly Layer[]>>> 
 const forbiddenExternals: Partial<Readonly<Record<Layer, ReadonlySet<string>>>> = {
   backend: new Set(['commander', 'node:process', 'process']),
   migration: new Set(['node:sqlite', 'sqlite', 'node:child_process', 'child_process', '@cadre-dev/framework/sandbox']),
+  oracle: new Set(['node:sqlite', 'sqlite', 'node:child_process', 'child_process', '@cadre-dev/framework/sandbox']),
   observability: new Set(['node:sqlite', 'sqlite']),
   reporting: new Set(['node:sqlite', 'sqlite']),
 };

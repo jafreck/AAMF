@@ -116,6 +116,70 @@ export const planPatchSchema = z.strictObject({
 });
 export type PlanPatch = z.infer<typeof planPatchSchema>;
 
+export const oracleArchetypeSchema = z.enum(['cli', 'service', 'library', 'custom']);
+export type OracleArchetype = z.infer<typeof oracleArchetypeSchema>;
+
+export const oraclePolaritySchema = z.enum(['positive', 'negative']);
+export type OraclePolarity = z.infer<typeof oraclePolaritySchema>;
+
+export const oracleBoundaryModeSchema = z.enum(['driver', 'harness', 'c-abi']);
+export type OracleBoundaryMode = z.infer<typeof oracleBoundaryModeSchema>;
+
+const oracleText = z.string().regex(/\S/).refine(value => !value.includes('\0'), 'Unexpected NUL');
+
+export const oracleTargetContractSchema = z.strictObject({
+  summary: oracleText,
+  entrypoint: oracleText.nullable().default(null),
+  boundaryMode: oracleBoundaryModeSchema.nullable().default(null),
+  invariants: z.array(oracleText).default([]),
+  outOfScope: z.array(oracleText).default([]),
+});
+export type OracleTargetContract = z.infer<typeof oracleTargetContractSchema>;
+
+export const oraclePlanScenarioSchema = z.strictObject({
+  id,
+  kind: oracleText,
+  polarity: oraclePolaritySchema.default('positive'),
+  sourceFiles: z.array(path).default([]),
+  description: oracleText,
+});
+export type OraclePlanScenario = z.infer<typeof oraclePlanScenarioSchema>;
+
+export const oraclePlanGroupSchema = z.strictObject({
+  id,
+  description: oracleText,
+  file: path.optional(),
+  scenarios: z.array(oraclePlanScenarioSchema).min(1),
+});
+export type OraclePlanGroup = z.infer<typeof oraclePlanGroupSchema>;
+
+export const oraclePlanSchema = z.strictObject({
+  archetype: oracleArchetypeSchema,
+  runtime: oracleText,
+  network: z.enum(['none', 'loopback', 'unix-socket']).default('none'),
+  confinement: z.enum(['confined', 'none']).default('confined'),
+  boundaryMode: oracleBoundaryModeSchema.nullable().default(null),
+  sourceBuild: oracleText.nullable().default(null),
+  targetContract: oracleTargetContractSchema,
+  smokeScenario: oraclePlanScenarioSchema.extend({
+    group: id.default('smoke'),
+    acceptanceCriteria: oracleText,
+  }),
+  scenarioGroups: z.array(oraclePlanGroupSchema).default([]),
+  testVectorMining: z.strictObject({
+    sources: z.array(z.string()).default([]),
+    strategy: oracleText,
+  }).optional(),
+  fuzzStrategy: z.strictObject({
+    enabled: z.boolean(),
+    seed: z.int().optional(),
+    targets: z.array(z.string()).default([]),
+    description: oracleText,
+  }).optional(),
+  normalizationRules: z.array(oracleText).default([]),
+});
+export type OraclePlan = z.infer<typeof oraclePlanSchema>;
+
 export const roleSchema = z.enum(['planner', 'worker', 'reviewer']);
 export type Role = z.infer<typeof roleSchema>;
 
@@ -127,6 +191,9 @@ export const agentJobSchema = z.enum([
   'repair',
   'conflict',
   'review',
+  'oracle-plan',
+  'oracle-work',
+  'oracle-review',
 ]);
 export type AgentJob = z.infer<typeof agentJobSchema>;
 
@@ -136,11 +203,12 @@ export const agentResultSchema = z.strictObject({
   findings: z.array(issue).default([]),
   plan: planSchema.optional(),
   planPatch: planPatchSchema.optional(),
+  oraclePlan: oraclePlanSchema.optional(),
   replanReason: z.string().trim().min(1).optional(),
 });
 export type AgentResult = z.infer<typeof agentResultSchema>;
 
-export type Stop = 'init' | 'plan' | 'skeleton' | `unit:${string}` | 'final';
+export type Stop = 'init' | 'oracle' | 'plan' | 'skeleton' | `unit:${string}` | 'final';
 
 export interface Revision {
   readonly commit: string;
@@ -162,7 +230,7 @@ export const checkResultSchema = z.strictObject({
 export type CheckResult = z.infer<typeof checkResultSchema>;
 
 export type GuidanceScope = 'global' | 'unit' | 'task';
-export type GuidanceOrigin = 'config' | 'operator' | 'replan';
+export type GuidanceOrigin = 'config' | 'operator' | 'replan' | 'oracle';
 
 export interface GuidanceRecord {
   readonly id: number;

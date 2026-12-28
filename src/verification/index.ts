@@ -8,6 +8,7 @@ import {
   resolveCommands,
   type ParsedPackageManifest,
 } from '../languages/index.ts';
+import { resolveRuntimeOracle } from './oracle-manifest.ts';
 import { formatInSandbox, reconcileInSandbox, runInSandbox, type SandboxJob } from './sandbox.ts';
 
 const MAX_OUTPUT_BYTES = 32 * 1024;
@@ -265,7 +266,10 @@ export function createChecker(spec: Spec): CheckRunner {
       }
 
       if (request.scope === 'workspace' && request.includeOracle !== false && spec.target.oracle) {
-        results.push(await runCommandCheck(job, 'oracle', spec.target.oracle.command, 'hard', vars, true));
+        const oracle = resolveRuntimeOracle(spec);
+        if (oracle) {
+          results.push(await runCommandCheck(job, 'oracle', oracle.command, 'hard', vars, true));
+        }
       }
     });
     return results;

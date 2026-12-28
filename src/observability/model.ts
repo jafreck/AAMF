@@ -1,4 +1,5 @@
 import type { GuidanceRecord } from '../contracts.ts';
+import type { ReportOracleSummary } from '../reporting/index.ts';
 import type { LiveStatus } from '../state/live.ts';
 import type { CostTotals, RunAvailability, RunMarker } from '../state/read-model.ts';
 import type { AttemptRecord, CheckpointRecord, EventRecord, TaskRecord } from '../state/store.ts';
@@ -45,11 +46,13 @@ export interface DashboardSnapshot {
     readonly name: string;
     readonly status: string;
     readonly headCommit: string | null;
+    readonly oracleDigest: string | null;
     readonly architecture: string | null;
     readonly error: string | null;
     readonly createdAt: number;
     readonly updatedAt: number;
   } | null;
+  readonly oracle: ReportOracleSummary | null;
   readonly live: {
     readonly active: boolean;
     readonly phase: LiveStatus['phase'] | null;

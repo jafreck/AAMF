@@ -28,6 +28,16 @@ import { CommitQueue, FileLockManager } from './migration/locks.ts';
 import { replanUnit, rewindTarget, undoTarget, type RewindResult, type UndoResult } from './migration/recovery.ts';
 import { execute } from './migration/runner.ts';
 import { MigrationPausedError, type RecoverySession, type Services, type UndoServices } from './migration/services.ts';
+import {
+  ensureOracle,
+  generateOracle as runGenerateOracle,
+  refineOracle as runRefineOracle,
+  type GenerateOracleOptions,
+  type OracleGenerateReport,
+  type OracleGeneratorDeps,
+  type OracleTelemetry,
+  type RefineOracleOptions,
+} from './oracle/index.ts';
 import { checkPaths } from './preflight.ts';
 import { ReportGenerator } from './reporting/index.ts';
 import { openLiveSession } from './state/live.ts';
@@ -35,6 +45,7 @@ import { readFacts, runAvailability } from './state/read-model.ts';
 import { claim, finish, open, snapshot } from './state/schema.ts';
 import {
   addGuidance,
+  finishAttempt,
   getCheckpoint,
   getRun,
   latestCheckpoint,
@@ -42,6 +53,7 @@ import {
   recordEvent,
   resolveSelector,
   setGuidanceActive,
+  startAttempt,
   type CheckpointRecord,
 } from './state/store.ts';
 import { createChecker, createFormatter, createReconciler } from './verification/index.ts';
@@ -60,6 +72,7 @@ export interface Adapters {
   readonly git?: Git;
   readonly format?: (cwd: string, paths: readonly string[], signal: AbortSignal) => Promise<void>;
   readonly reconcile?: (cwd: string, signal: AbortSignal) => Promise<readonly string[]>;
+  readonly oracle?: Partial<Pick<OracleGeneratorDeps, 'probe' | 'certify' | 'index'>>;
 }
 
 export const database = (spec: Pick<Spec, 'stateDir'>) => join(spec.stateDir, 'run.db');
@@ -238,6 +251,25 @@ async function withExecutionServices<T>(
       if (expectedFingerprint && source.fingerprint !== expectedFingerprint) {
         throw new Error('Source identity changed');
       }
+      const dispatch = adapters.dispatch ?? createDispatch(spec);
+      const oracleTelemetry: OracleTelemetry = {
+        recordAttempt(entry) {
+          const attemptId = startAttempt(session.writer, {
+            kind: entry.kind,
+            role: entry.role,
+            model: entry.model ?? null,
+            promptHash: entry.promptHash ?? null,
+          });
+          finishAttempt(session.writer, attemptId, {
+            status: entry.status,
+            summary: entry.summary ?? null,
+            diagnostics: entry.diagnostics ?? null,
+            findings: entry.findings,
+            usage: entry.usage,
+            durationMs: entry.durationMs,
+          });
+        },
+      };
       const services: Services = {
         ...session,
         source,
@@ -245,7 +277,27 @@ async function withExecutionServices<T>(
         format: adapters.format ?? (adapters.check ? undefined : createFormatter(spec)),
         reconcile: adapters.reconcile ?? (adapters.check ? undefined : createReconciler(spec)),
         validatePlan: adapters.validatePlan,
-        dispatch: adapters.dispatch ?? createDispatch(spec),
+        ensureOracle: async oracleSignal => {
+          const outcome = await ensureOracle(spec, oracleSignal, {
+            dispatch,
+            source,
+            telemetry: oracleTelemetry,
+            probe: adapters.oracle?.probe,
+            certify: adapters.oracle?.certify,
+            index: adapters.oracle?.index,
+          });
+          if (!outcome) return null;
+          return {
+            oracleDir: outcome.oracleDir,
+            action: outcome.action,
+            status: outcome.status,
+            digest: outcome.digest,
+            guidance: outcome.guidance,
+            unbuiltGroups: outcome.unbuiltGroups,
+            summary: { ...outcome.summary },
+          };
+        },
+        dispatch,
         scheduler: new Scheduler(migrationLanes(spec.agents.concurrency)),
         locks: new FileLockManager(),
         mainQueue: new CommitQueue(),
@@ -369,6 +421,34 @@ export function listRunGuidance(spec: Spec, activeOnly = false): GuidanceRecord[
   if (!existsSync(file)) throw new Error('No run exists');
   using db = open(file, true);
   return listGuidance(db, activeOnly);
+}
+
+export async function generateOracleStandalone(
+  spec: Spec,
+  options: GenerateOracleOptions = {},
+  signal: AbortSignal = new AbortController().signal,
+  deps: Partial<OracleGeneratorDeps> = {},
+): Promise<OracleGenerateReport> {
+  return runGenerateOracle(
+    spec,
+    signal,
+    { ...deps, dispatch: deps.dispatch ?? createDispatch(spec) },
+    options,
+  );
+}
+
+export async function refineOracleStandalone(
+  spec: Spec,
+  options: RefineOracleOptions,
+  signal: AbortSignal = new AbortController().signal,
+  deps: Partial<OracleGeneratorDeps> = {},
+): Promise<OracleGenerateReport> {
+  return runRefineOracle(
+    spec,
+    signal,
+    { ...deps, dispatch: deps.dispatch ?? createDispatch(spec) },
+    options,
+  );
 }
 
 export async function deliver(

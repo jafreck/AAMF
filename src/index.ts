@@ -20,7 +20,7 @@ function openBrowser(url: string) {
 }
 
 const stopSchema = z.union([
-  z.enum(['init', 'plan', 'skeleton', 'final']),
+  z.enum(['init', 'oracle', 'plan', 'skeleton', 'final']),
   z.templateLiteral(['unit:', id]),
 ]);
 
@@ -66,7 +66,7 @@ export async function main(argv: string[]): Promise<number> {
 
   cli.command('run')
     .description('Start a fresh migration')
-    .option('--until <boundary>', 'init, plan, skeleton, unit:<id>, or final', 'final')
+    .option('--until <boundary>', 'init, oracle, plan, skeleton, unit:<id>, or final', 'final')
     .option('--dry-run', 'preview without dispatching agents')
     .action(opts => controlled(async signal => {
       const spec = config();
@@ -80,7 +80,7 @@ export async function main(argv: string[]): Promise<number> {
 
   cli.command('resume')
     .description('Resume a paused or interrupted migration')
-    .option('--until <boundary>', 'init, plan, skeleton, unit:<id>, or final', 'final')
+    .option('--until <boundary>', 'init, oracle, plan, skeleton, unit:<id>, or final', 'final')
     .option('--dry-run', 'preview without dispatching agents')
     .action(opts => controlled(signal =>
       backend.open(config()).resume({ until: parseStop(opts.until), dryRun: Boolean(opts.dryRun), signal }),
@@ -96,7 +96,7 @@ export async function main(argv: string[]): Promise<number> {
 
   cli.command('retry <target>')
     .description('Undo target if committed, optionally record guidance, and re-run')
-    .option('--until <boundary>', 'init, plan, skeleton, unit:<id>, or final', 'final')
+    .option('--until <boundary>', 'init, oracle, plan, skeleton, unit:<id>, or final', 'final')
     .option('--model <name>', 'override model for this retry session')
     .option('--guidance <text>', 'persist guidance on the target (repeatable)', (text: string, list: string[]) => [...list, text], [])
     .option('--dry-run', 'preview without executing')
@@ -117,6 +117,97 @@ export async function main(argv: string[]): Promise<number> {
     .action((unitId, opts) => controlled(signal =>
       backend.open(config()).replan(unitId, { reason: opts.reason, guidance: opts.guidance, signal }),
     ));
+
+  const collect = (value: string, list: string[]) => [...list, value];
+
+  const oracleCmd = cli.command('oracle').description('Generate, refine, certify, inspect, and verify migration oracles');
+  oracleCmd.command('generate')
+    .description('Generate and source-certify a migration oracle using the spine-first pipeline')
+    .option('--out <dir>', 'output directory for the generated oracle')
+    .option('--archetype <type>', 'auto, cli, service, library, or custom')
+    .option('--confinement <mode>', 'confined or none')
+    .option('--certification <mode>', 'required, best-effort, or skip')
+    .option('--guidance <text>', 'oracle authoring guidance (repeatable)', collect, [])
+    .option('--no-review', 'skip Stage 5 oracle-review audit')
+    .option('--skip-index', 'skip fresh Lore SCIP indexing if lore.db is absent')
+    .action(opts => controlled(signal => backend.oracle.generate(config(), {
+      oracleDir: opts.out,
+      archetype: opts.archetype ? z.enum(['auto', 'cli', 'service', 'library', 'custom']).parse(opts.archetype) : undefined,
+      confinement: opts.confinement ? z.enum(['confined', 'none']).parse(opts.confinement) : undefined,
+      certificationMode: opts.certification ? z.enum(['required', 'best-effort', 'skip']).parse(opts.certification) : undefined,
+      guidance: opts.guidance.length ? opts.guidance : undefined,
+      review: opts.review === false ? false : undefined,
+      skipIndex: Boolean(opts.skipIndex),
+      signal,
+    })));
+  oracleCmd.command('refine')
+    .description('Iteratively refine an existing oracle with operator guidance and backup')
+    .option('--dir <dir>', 'oracle directory override')
+    .requiredOption('--guidance <text>', 'refinement guidance (repeatable)', collect, [])
+    .option('--focus <target>', 'optional group or scenario id to focus refinement on')
+    .option('--confinement <mode>', 'confined or none')
+    .option('--certification <mode>', 'required, best-effort, or skip')
+    .option('--no-review', 'skip Stage 5 oracle-review audit')
+    .option('--skip-index', 'skip fresh Lore SCIP indexing if lore.db is absent')
+    .action(opts => controlled(signal => backend.oracle.refine(config(), {
+      oracleDir: opts.dir,
+      guidance: opts.guidance,
+      focus: opts.focus,
+      confinement: opts.confinement ? z.enum(['confined', 'none']).parse(opts.confinement) : undefined,
+      certificationMode: opts.certification ? z.enum(['required', 'best-effort', 'skip']).parse(opts.certification) : undefined,
+      review: opts.review === false ? false : undefined,
+      skipIndex: Boolean(opts.skipIndex),
+      signal,
+    })));
+  oracleCmd.command('certify')
+    .description('Deterministically certify an oracle against the source codebase')
+    .option('--dir <dir>', 'oracle directory override')
+    .option('--case <id>', 'filter to specific scenario id (repeatable)', collect, [])
+    .option('--group <name>', 'filter to specific scenario group (repeatable)', collect, [])
+    .option('--capture', 'capture golden fixtures via RAA_ORACLE_CAPTURE_DIR and re-verify determinism')
+    .option('--confinement <mode>', 'confined or none')
+    .option('--certification <mode>', 'required, best-effort, or skip')
+    .action(opts => controlled(async signal => {
+      const report = await backend.oracle.certify(config(), {
+        oracleDir: opts.dir,
+        cases: opts.case.length ? opts.case : undefined,
+        groups: opts.group.length ? opts.group : undefined,
+        capture: Boolean(opts.capture),
+        confinement: opts.confinement ? z.enum(['confined', 'none']).parse(opts.confinement) : undefined,
+        certificationMode: opts.certification ? z.enum(['required', 'best-effort', 'skip']).parse(opts.certification) : undefined,
+        signal,
+      });
+      if (!report.ok) code = 1;
+      return report;
+    }));
+  oracleCmd.command('inspect')
+    .description('Inspect oracle manifest, staleness, traceability, and target contract')
+    .option('--dir <dir>', 'oracle directory override')
+    .option('--json', 'output JSON report')
+    .action(opts => controlled(async () => backend.oracle.inspect(config(), { oracleDir: opts.dir })));
+  oracleCmd.command('verify')
+    .description('Run oracle verification against a target directory inside the configured sandbox')
+    .option('--dir <dir>', 'oracle directory override')
+    .option('--target <dir>', 'target directory override')
+    .option('--case <id>', 'filter to specific scenario id (repeatable)', collect, [])
+    .option('--group <name>', 'filter to specific scenario group (repeatable)', collect, [])
+    .option('--no-fail-fast', 'evaluate all scenarios without stopping on first failure')
+    .option('--json', 'pass --json to the oracle')
+    .option('--confinement <mode>', 'confined or none')
+    .action(opts => controlled(async signal => {
+      const report = await backend.oracle.verify(config(), {
+        oracleDir: opts.dir,
+        targetDir: opts.target,
+        cases: opts.case.length ? opts.case : undefined,
+        groups: opts.group.length ? opts.group : undefined,
+        noFailFast: opts.failFast === false,
+        json: Boolean(opts.json),
+        confinement: opts.confinement ? z.enum(['confined', 'none']).parse(opts.confinement) : undefined,
+        signal,
+      });
+      if (!report.passed) code = report.exitCode && report.exitCode > 0 ? report.exitCode : 1;
+      return report;
+    }));
 
   const guidanceCmd = cli.command('guidance').description('Manage persistent scoped guidance in SQLite');
   guidanceCmd.command('add <text>')

@@ -35,9 +35,13 @@ type AttemptKind =
   | 'review'
   | 'conflict'
   | 'merge'
-  | 'finalize';
+  | 'finalize'
+  | 'oracle-plan'
+  | 'oracle-work'
+  | 'oracle-certify'
+  | 'oracle-review';
 type AttemptStatus = 'running' | 'passed' | 'failed' | 'paused' | 'cancelled' | 'interrupted';
-type EventKind = 'session' | 'checkpoint' | 'undo' | 'rewind' | 'retry' | 'replan' | 'guidance' | 'export';
+type EventKind = 'session' | 'checkpoint' | 'undo' | 'rewind' | 'retry' | 'replan' | 'guidance' | 'export' | 'oracle';
 
 export interface RunRecord {
   readonly id: string;
@@ -50,6 +54,7 @@ export interface RunRecord {
   readonly headTree: string | null;
   readonly sourceFingerprint: string | null;
   readonly sourceManifest: string | null;
+  readonly oracleDigest: string | null;
   readonly architecture: string | null;
   readonly skippedSources: readonly SkippedSource[];
   readonly error: string | null;
@@ -150,6 +155,7 @@ const runRowSchema = z.object({
   head_tree: z.string().nullable(),
   source_fingerprint: z.string().nullable(),
   source_manifest: z.string().nullable(),
+  oracle_digest: z.string().nullable(),
   architecture: z.string().nullable(),
   skipped_sources_json: z.string(),
   error: z.string().nullable(),
@@ -196,7 +202,7 @@ const guidanceRowSchema = z.object({
   target_id: z.string().nullable(),
   body: z.string(),
   active: z.number(),
-  origin: z.enum(['config', 'operator', 'replan']),
+  origin: z.enum(['config', 'operator', 'replan', 'oracle']),
   created_at: z.number(),
 });
 
@@ -205,7 +211,22 @@ const attemptRowSchema = z.object({
   session_id: z.string(),
   unit_id: z.string().nullable(),
   task_id: z.string().nullable(),
-  kind: z.enum(['plan', 'replan', 'scaffold', 'task', 'check', 'repair', 'review', 'conflict', 'merge', 'finalize']),
+  kind: z.enum([
+    'plan',
+    'replan',
+    'scaffold',
+    'task',
+    'check',
+    'repair',
+    'review',
+    'conflict',
+    'merge',
+    'finalize',
+    'oracle-plan',
+    'oracle-work',
+    'oracle-certify',
+    'oracle-review',
+  ]),
   role: z.enum(['planner', 'worker', 'reviewer']).nullable(),
   model: z.string().nullable(),
   prompt_hash: z.string().nullable(),
@@ -238,7 +259,7 @@ const checkpointRowSchema = z.object({
 const eventRowSchema = z.object({
   id: z.number(),
   session_id: z.string().nullable(),
-  kind: z.enum(['session', 'checkpoint', 'undo', 'rewind', 'retry', 'replan', 'guidance', 'export']),
+  kind: z.enum(['session', 'checkpoint', 'undo', 'rewind', 'retry', 'replan', 'guidance', 'export', 'oracle']),
   target: z.string().nullable(),
   from_commit: z.string().nullable(),
   to_commit: z.string().nullable(),
@@ -266,6 +287,7 @@ export function mapRun(raw: unknown): RunRecord {
     headTree: row.head_tree,
     sourceFingerprint: row.source_fingerprint,
     sourceManifest: row.source_manifest,
+    oracleDigest: row.oracle_digest,
     architecture: row.architecture,
     skippedSources: z.array(skippedSourceSchema).parse(JSON.parse(row.skipped_sources_json)),
     error: row.error,
@@ -400,6 +422,13 @@ export function setSourceBinding(
     }
     db.prepare('UPDATE runs SET source_fingerprint = ?, source_manifest = ?, updated_at = ? WHERE id = ?')
       .run(input.fingerprint, input.manifest, Date.now(), writer.runId);
+  });
+}
+
+export function setOracleDigest(writer: Writer, oracleDigest: string | null): void {
+  write(writer, db => {
+    db.prepare('UPDATE runs SET oracle_digest = ?, updated_at = ? WHERE id = ?')
+      .run(oracleDigest, Date.now(), writer.runId);
   });
 }
 
@@ -636,10 +665,14 @@ export function updateTask(
   });
 }
 
-export function syncConfigGuidance(writer: Writer, entries: readonly string[]): void {
+function syncGlobalGuidanceByOrigin(
+  writer: Writer,
+  origin: 'config' | 'oracle',
+  entries: readonly string[],
+): void {
   write(writer, db => {
     const desired = new Set(entries);
-    const existing = listGuidance(db).filter(item => item.scope === 'global' && item.origin === 'config');
+    const existing = listGuidance(db).filter(item => item.scope === 'global' && item.origin === origin);
     const byBody = new Map(existing.map(item => [item.body, item]));
     const now = Date.now();
     const updateActive = db.prepare('UPDATE guidance SET active = ? WHERE id = ?');
@@ -648,12 +681,20 @@ export function syncConfigGuidance(writer: Writer, entries: readonly string[]): 
       if (item.active !== wantActive) updateActive.run(wantActive ? 1 : 0, item.id);
     }
     const insert = db.prepare(
-      "INSERT INTO guidance(scope, target_id, body, active, origin, created_at) VALUES('global', NULL, ?, 1, 'config', ?)",
+      'INSERT INTO guidance(scope, target_id, body, active, origin, created_at) VALUES(\'global\', NULL, ?, 1, ?, ?)',
     );
     for (const body of desired) {
-      if (!byBody.has(body)) insert.run(body, now);
+      if (!byBody.has(body)) insert.run(body, origin, now);
     }
   });
+}
+
+export function syncConfigGuidance(writer: Writer, entries: readonly string[]): void {
+  syncGlobalGuidanceByOrigin(writer, 'config', entries);
+}
+
+export function syncOracleGuidance(writer: Writer, entries: readonly string[]): void {
+  syncGlobalGuidanceByOrigin(writer, 'oracle', entries);
 }
 
 export function addGuidance(

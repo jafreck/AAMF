@@ -20,5 +20,8 @@ export const phpAdapter = defineAdapter({
       return { name: nonEmpty.optional().parse(json.name), dependencies };
     },
   },
-  env: { cache: { COMPOSER_CACHE_DIR: 'composer' } },
+  env: {
+    cache: { COMPOSER_CACHE_DIR: 'composer' },
+    localBinDirs: ['vendor/bin'],
+  },
 });

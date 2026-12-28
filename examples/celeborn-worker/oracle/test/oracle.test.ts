@@ -3,7 +3,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, expect, it, onTestFinished } from 'vitest';
-import { parseConfig } from '../../../../src/config.ts';
+import { isManualOracle, parseConfig } from '../../../../src/config.ts';
 import { runInSandbox } from '../../../../src/verification/sandbox.ts';
 import {
   ARM64_HDFS_IMAGE,
@@ -107,7 +107,10 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     const raw = JSON.parse(await readFile(join(celebornRoot, 'migration.config.json'), 'utf8')) as unknown;
     const spec = parseConfig(raw, celebornRoot);
     expect(spec.name).toBe('celeborn-worker-rs');
-    expect(spec.target.oracle?.loopbackListeners?.map(l => l.name)).toEqual(ALL_LISTENER_NAMES);
+    expect(isManualOracle(spec.target.oracle)).toBe(true);
+    if (isManualOracle(spec.target.oracle)) {
+      expect(spec.target.oracle.loopbackListeners?.map(l => l.name)).toEqual(ALL_LISTENER_NAMES);
+    }
   });
 
   it('passes all 22 behavioral parity scenarios in a single non-fail-fast verify run', async () => {

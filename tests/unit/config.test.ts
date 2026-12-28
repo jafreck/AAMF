@@ -1,6 +1,14 @@
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { ConfigurationError, load, parseConfig, runIdentityDigest } from '../../src/config.ts';
+import {
+  ConfigurationError,
+  isAutoOracle,
+  isManualOracle,
+  load,
+  parseConfig,
+  resolveOracleDir,
+  runIdentityDigest,
+} from '../../src/config.ts';
 
 describe('config schema', () => {
   it('parses minimal config with clean defaults', () => {
@@ -95,7 +103,10 @@ describe('config schema', () => {
       },
     }, '/workspace/project');
 
-    expect(first.target.oracle?.assetsPath).toBe('/workspace/fixtures/oracle-data');
+    expect(isManualOracle(first.target.oracle)).toBe(true);
+    if (isManualOracle(first.target.oracle)) {
+      expect(first.target.oracle.assetsPath).toBe('/workspace/fixtures/oracle-data');
+    }
     expect(first.target.oracle?.confinement).toBe('confined');
     const roundTripped = parseConfig(first, '/workspace/project');
     expect(roundTripped).toEqual(first);
@@ -163,5 +174,51 @@ describe('config schema', () => {
       target: { path: './out', language: 'javascript' },
     }, '/workspace');
     expect(withCwd.source.indexers.typescript?.cwd).toBe('sub');
+  });
+
+  it('parses target.oracle mode auto with defaults, explicit dir, and budget bounds', () => {
+    const minimal = parseConfig({
+      name: 'demo',
+      source: { path: './src', languages: ['python'] },
+      target: { path: './out', language: 'rust', oracle: { mode: 'auto' } },
+    }, '/workspace');
+    expect(isAutoOracle(minimal.target.oracle)).toBe(true);
+    expect(resolveOracleDir(minimal)).toBe('/workspace/.raa/oracle');
+    if (isAutoOracle(minimal.target.oracle)) {
+      expect(minimal.target.oracle).toMatchObject({
+        mode: 'auto',
+        archetype: 'auto',
+        confinement: 'confined',
+        certification: 'required',
+        guidance: [],
+        review: true,
+        certifyOnStale: true,
+        maxSpineAttempts: 3,
+        maxGroupAttempts: 2,
+        maxReviewRounds: 2,
+      });
+    }
+
+    const managed = parseConfig({
+      name: 'demo',
+      source: { path: './src', languages: ['python'] },
+      target: {
+        path: './out',
+        language: 'rust',
+        oracle: {
+          mode: 'auto',
+          dir: './oracle',
+          archetype: 'service',
+          confinement: 'none',
+          certification: 'best-effort',
+          guidance: 'Check error codes only',
+          maxSpineAttempts: 4,
+          maxGroupAttempts: 3,
+          maxReviewRounds: 1,
+        },
+      },
+    }, '/workspace');
+    expect(resolveOracleDir(managed)).toBe('/workspace/oracle');
+    expect(parseConfig(managed, '/workspace')).toEqual(managed);
   });
 });

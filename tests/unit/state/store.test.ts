@@ -18,8 +18,10 @@ import {
   resolveSelector,
   savePlan,
   setGuidanceActive,
+  setOracleDigest,
   startAttempt,
   syncConfigGuidance,
+  syncOracleGuidance,
   totalTokensUsed,
   transitiveDependents,
   updateTask,
@@ -233,5 +235,39 @@ describe('relational SQLite plan and guidance store', () => {
       ['unrelated', []],
     ]);
     expect([...transitiveDependents(edges, ['alpha'])].sort()).toEqual(['alpha', 'beta', 'gamma']);
+  });
+
+  it('persists schema 301 oracle_digest, origin=oracle guidance, oracle-* attempts, and oracle events', () => {
+    const spec = makeSpec('/tmp/store-oracle-301');
+    using db = open(':memory:');
+    const writer = claim(db, spec);
+
+    setOracleDigest(writer, 'sha256:oracle123');
+    syncOracleGuidance(writer, ['Oracle invariant A', 'Oracle invariant B']);
+    expect(activeGuidanceFor(db)).toEqual(['Oracle invariant A', 'Oracle invariant B']);
+    syncOracleGuidance(writer, ['Oracle invariant B']);
+    expect(activeGuidanceFor(db)).toEqual(['Oracle invariant B']);
+
+    for (const kind of ['oracle-plan', 'oracle-work', 'oracle-certify', 'oracle-review'] as const) {
+      const id = startAttempt(writer, { kind, role: kind === 'oracle-certify' ? null : 'worker' });
+      finishAttempt(writer, id, { status: 'passed', summary: kind });
+    }
+    recordEvent(db, {
+      sessionId: writer.session,
+      kind: 'oracle',
+      target: '/tmp/oracle',
+      detail: { archetype: 'cli', status: 'certified' },
+    });
+
+    const facts = readFacts(db)!;
+    expect(facts.run.oracleDigest).toBe('sha256:oracle123');
+    expect(facts.guidance.some(g => g.origin === 'oracle' && g.active)).toBe(true);
+    expect(facts.attempts.map(a => a.kind)).toEqual([
+      'oracle-plan',
+      'oracle-work',
+      'oracle-certify',
+      'oracle-review',
+    ]);
+    expect(facts.events.some(e => e.kind === 'oracle')).toBe(true);
   });
 });

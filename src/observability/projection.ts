@@ -1,3 +1,4 @@
+import { extractOracleSummary } from '../reporting/index.ts';
 import type { LiveObservation } from '../state/live.ts';
 import type { RunAvailability, RunFacts } from '../state/read-model.ts';
 import type { DashboardSnapshot, DashboardTask, DashboardUnit } from './model.ts';
@@ -7,6 +8,7 @@ export function emptySnapshot(availability: RunAvailability): DashboardSnapshot 
     availability,
     marker: null,
     run: null,
+    oracle: null,
     live: { active: false, phase: null, detail: null },
     units: [],
     tasks: [],
@@ -79,11 +81,13 @@ export function projectFacts(facts: RunFacts, live?: LiveObservation): Dashboard
       name: facts.run.name,
       status: facts.run.status,
       headCommit: facts.run.headCommit,
+      oracleDigest: facts.run.oracleDigest,
       architecture: facts.run.architecture,
       error: facts.run.error,
       createdAt: facts.run.createdAt,
       updatedAt: facts.run.updatedAt,
     },
+    oracle: extractOracleSummary(facts),
     live: {
       active: live?.active === true,
       phase: live?.status?.phase ?? null,

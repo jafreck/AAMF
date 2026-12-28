@@ -284,4 +284,17 @@ describe('unified LanguageAdapter registry', () => {
     expect(isLockfile(adapter, 'sub/Cargo.lock')).toBe(true);
     expect(isLockfile(adapter, 'src/lib.rs')).toBe(false);
   });
+
+  it('declares localBinDirs on Python and PHP language packs', () => {
+    const spec = parseConfig({
+      name: 'bin-dirs-check',
+      source: { path: './src', languages: ['python', 'php'] },
+      target: { path: './out', language: 'rust' },
+    }, '/workspace');
+    const python = language(spec, 'python');
+    const php = language(spec, 'php');
+    expect(python.env.localBinDirs.length).toBe(2);
+    expect(python.env.localBinDirs.every(dir => dir.startsWith('.venv/') || dir.startsWith('venv/'))).toBe(true);
+    expect(php.env.localBinDirs).toEqual(['vendor/bin']);
+  });
 });

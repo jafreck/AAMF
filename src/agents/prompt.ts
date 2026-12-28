@@ -57,8 +57,16 @@ export function buildPrompt(
   const commands = resolveCommands(spec);
   const attachments: PromptAttachment[] = [];
 
+  const workspaceIntro = assignment.job === 'oracle-plan'
+    ? 'Original source files are read-only in $RAA_SOURCE_PATH. Design a source-certified black-box parity oracle plan without modifying any files.'
+    : assignment.job === 'oracle-work'
+      ? 'The staging oracle directory is the current working directory. Original source files are read-only in $RAA_SOURCE_PATH. Never modify source or target repositories.'
+      : assignment.job === 'oracle-review'
+        ? 'The staging oracle directory is the current working directory (read-only). Original source files are read-only in $RAA_SOURCE_PATH.'
+        : 'Target checkout is the current working directory. Original source files are read-only in $RAA_SOURCE_PATH.';
+
   const system = [
-    'Target checkout is the current working directory. Original source files are read-only in $RAA_SOURCE_PATH.',
+    workspaceIntro,
     ...(spec.source.assets.length
       ? ['Project assets list paths relative to $RAA_SOURCE_PATH; deliverable assets are pre-copied to targetPath in the target checkout.']
       : []),

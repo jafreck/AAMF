@@ -56,6 +56,48 @@ export function Inspector({ snapshot, selection, onSelect }: InspectorProps) {
           <span>Checkpoints</span><strong>{snapshot.checkpoints.length}</strong>
           <span>Active Guidance</span><strong>{snapshot.guidance.filter(g => g.active).length}</strong>
         </div>
+        {snapshot.oracle ? (
+          <>
+            <h4>Oracle</h4>
+            <div className="kv">
+              <span>Archetype</span><strong>{snapshot.oracle.archetype}</strong>
+              <span>Status</span><strong>{snapshot.oracle.status}</strong>
+              <span>Sandbox</span><code>{snapshot.oracle.confinement} / {snapshot.oracle.network}</code>
+              <span>Scenarios</span><strong>{snapshot.oracle.passedScenarios}/{snapshot.oracle.scenarioCount}</strong>
+              {snapshot.oracle.digest ? (
+                <>
+                  <span>Digest</span><code>{snapshot.oracle.digest.slice(0, 19)}</code>
+                </>
+              ) : null}
+              {snapshot.oracle.traceability ? (
+                <>
+                  <span>Traceability</span>
+                  <span>
+                    {snapshot.oracle.traceability.modulesMapped}/{snapshot.oracle.traceability.modulesTotal} modules
+                    {snapshot.oracle.traceability.runtimeCoverage
+                      ? ` (${snapshot.oracle.traceability.runtimeCoverage.tool}: ${snapshot.oracle.traceability.runtimeCoverage.linePercent}%)`
+                      : ''}
+                  </span>
+                </>
+              ) : null}
+              {snapshot.oracle.stubProbe?.applicable ? (
+                <>
+                  <span>Stub Probe</span>
+                  <span>
+                    garbage failed {snapshot.oracle.stubProbe.garbageStubFailedIds.length}, benign failed {snapshot.oracle.stubProbe.benignStubFailedIds.length}
+                  </span>
+                </>
+              ) : null}
+            </div>
+            {snapshot.oracle.outOfScope.length ? (
+              <ul className="compact-list">
+                {snapshot.oracle.outOfScope.map((item, idx) => (
+                  <li key={idx}><strong>[out-of-scope]</strong> {item}</li>
+                ))}
+              </ul>
+            ) : null}
+          </>
+        ) : null}
         {snapshot.run?.architecture ? (
           <>
             <h4>Architecture</h4>

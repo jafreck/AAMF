@@ -3,6 +3,7 @@ import type { ModelRoute, Spec } from '../config.ts';
 import {
   agentResultSchema,
   issue,
+  oraclePlanSchema,
   planPatchSchema,
   planSchema,
   type AgentAssignment,
@@ -32,6 +33,11 @@ const planOutput = z.discriminatedUnion('status', [
 
 const replanOutput = z.discriminatedUnion('status', [
   baseResult.extend({ status: z.literal('pass'), planPatch: planPatchSchema }),
+  baseResult.extend({ status: z.literal('failed') }),
+]);
+
+const oraclePlanOutput = z.discriminatedUnion('status', [
+  baseResult.extend({ status: z.literal('pass'), oraclePlan: oraclePlanSchema }),
   baseResult.extend({ status: z.literal('failed') }),
 ]);
 
@@ -82,7 +88,8 @@ export const ROLES: Record<Role, RoleDefinition> = {
 export function outputSchemaFor(job: AgentJob) {
   if (job === 'plan') return planOutput;
   if (job === 'replan') return replanOutput;
-  if (job === 'review') return reviewOutput;
+  if (job === 'oracle-plan') return oraclePlanOutput;
+  if (job === 'review' || job === 'oracle-review') return reviewOutput;
   return workOutput;
 }
 
@@ -102,6 +109,24 @@ export function jobInstruction(job: AgentJob): string {
       return 'Resolve every 3-way merge conflict marker in the listed files, preserving valid changes from both sides.';
     case 'review':
       return 'Review the target implementation against the source code, contract, and active guidance; report actionable gaps.';
+    case 'oracle-plan':
+      return [
+        'Return the complete black-box parity oracle plan in "oraclePlan".',
+        'Choose the archetype (cli, service, library, custom), runtime (zero-dependency Node ESM by default or domain-appropriate tooling), network mode ("loopback" for services), and library boundaryMode (Mode A "driver", Mode B "harness" preferred for zero-dep/generic/callback libs, or Mode C "c-abi").',
+        'Define a clear targetContract (entrypoint, invariants, outOfScope), a minimal smokeScenario, incremental scenarioGroups, test-vector mining from discovered source tests/fixtures/IDLs, deterministic PRNG-seeded fuzzing where appropriate, and minimal normalizationRules.',
+      ].join(' ');
+    case 'oracle-work':
+      return [
+        'Author, extend, repair, or refine the migration oracle inside the staging directory.',
+        'Maintain a valid oracle.manifest.json, ORACLE.md, and universal CLI contract supporting verify (--target, --case, --group, --no-fail-fast, --timeout, --json), certify (--source, --case, --group, --capture, --no-fail-fast, --timeout, --json), and list (--json).',
+        'Use standardized exit codes: 0 pass, 1 behavioral mismatch, 2 setup/missing-target error, never >=3 on valid inputs.',
+        'Write captured golden fixtures to $RAA_ORACLE_CAPTURE_DIR when --capture is set. Preserve untouched user edits during refine.',
+      ].join(' ');
+    case 'oracle-review':
+      return [
+        'Audit the staging oracle against the source overview, Stage 4 stub-probe results, Lore traceability/runtime coverage, determinism diagnostics, normalizers in lib/ (flagging over-normalization or brittle prose assertions), mock fidelity (fault injection vs happy-path only), and targetContract completeness.',
+        'Report concrete, actionable gaps in findings with severity (critical/major block promotion; minor/info are advisory).',
+      ].join(' ');
   }
 }
 

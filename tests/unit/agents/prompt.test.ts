@@ -311,4 +311,48 @@ describe('3-role agents and prompt builder', () => {
     expect(isProgressAgentEvent({ type: 'text', text: 'working' })).toBe(true);
     expect(isProgressAgentEvent({ type: 'raw', stream: 'stderr', text: 'debug' })).toBe(false);
   });
+
+  it('builds structured prompts and output schemas for oracle-plan, oracle-work, and oracle-review', () => {
+    const planPrompt = buildPrompt(spec, {
+      role: 'planner',
+      job: 'oracle-plan',
+      workId: 'oracle-plan',
+      attempt: 1,
+      architecture: '',
+      scope: [],
+      guidance: ['Ignore exact stderr wording'],
+      details: { archetypePreference: 'auto' },
+    });
+    expect(planPrompt.prompt).toContain('## Job (oracle-plan)');
+    expect(planPrompt.prompt).toContain('## Output JSON Schema');
+    expect(planPrompt.prompt).toContain('oraclePlan');
+    expect(planPrompt.schema.safeParse({ status: 'pass', summary: 'missing plan' }).success).toBe(false);
+
+    const workPrompt = buildPrompt(spec, {
+      role: 'worker',
+      job: 'oracle-work',
+      workId: 'oracle-spine',
+      attempt: 1,
+      architecture: '',
+      scope: ['.'],
+      guidance: [],
+      details: { phase: 'spine' },
+    });
+    expect(workPrompt.prompt).toContain('## Job (oracle-work)');
+    expect(workPrompt.system).not.toBe(planPrompt.system);
+    expect(workPrompt.schema.safeParse({ status: 'pass', summary: 'built spine' }).success).toBe(true);
+
+    const reviewPrompt = buildPrompt(spec, {
+      role: 'reviewer',
+      job: 'oracle-review',
+      workId: 'oracle-review',
+      attempt: 1,
+      architecture: '',
+      scope: ['.'],
+      guidance: [],
+      details: { phase: 'review' },
+    });
+    expect(reviewPrompt.prompt).toContain('## Job (oracle-review)');
+    expect(reviewPrompt.promptHash).not.toBe(workPrompt.promptHash);
+  });
 });
