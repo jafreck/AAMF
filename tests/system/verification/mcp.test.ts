@@ -11,7 +11,7 @@ describe('host-side verify MCP HTTP server', () => {
     try {
       const workDir = join(root, 'work');
       const logDir = join(root, 'oracle-logs');
-      const outsideFile = join(root, 'escape.txt');
+      const outsideFile = join(logDir, 'escape.txt');
       await mkdir(workDir, { recursive: true });
       await mkdir(logDir, { recursive: true });
       await writeFile(join(logDir, 'scenario.log'), 'line-a\nFAIL_TOKEN\nline-c\n', 'utf8');
@@ -77,6 +77,7 @@ describe('host-side verify MCP HTTP server', () => {
             args: ['-e', clientScript],
             cwd: workDir,
             writableRoots: [workDir],
+            readableRoots: [logDir],
             network: { mode: 'online', allowedLoopbackPorts: [port] },
             timeout: { totalMs: 15_000 },
           });
