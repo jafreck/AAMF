@@ -75,7 +75,9 @@ function parseCliArgs(argv) {
   let host = '127.0.0.1';
   let propsFile = null;
   for (let i = 0; i < argv.length; i += 1) {
-    if (argv[i] === '--host') host = argv[++i];
+    if (argv[i] === '--host' || argv[i] === '-h') host = argv[++i];
+    else if (argv[i] === '--port' || argv[i] === '-p') i += 1;
+    else if (argv[i] === '--internal-port') i += 1;
     else if (argv[i] === '--properties-file') propsFile = argv[++i];
   }
   return { host, propsFile };
@@ -124,6 +126,15 @@ const KNOWN_WORKER_PROPS = new Set([
   'celeborn.worker.graceful.shutdown.checkSlotsFinished.interval',
   'celeborn.worker.graceful.shutdown.checkSlotsFinished.timeout',
   'celeborn.worker.graceful.shutdown.timeout',
+  'celeborn.worker.decommission.checkInterval',
+  'celeborn.worker.decommission.forceExitTimeout',
+  'celeborn.worker.congestionControl.enabled',
+  'celeborn.worker.congestionControl.sample.time.window',
+  'celeborn.worker.congestionControl.check.interval',
+  'celeborn.worker.congestionControl.userProduceSpeed.high.watermark',
+  'celeborn.worker.congestionControl.userProduceSpeed.low.watermark',
+  'celeborn.worker.congestionControl.workerProduceSpeed.high.watermark',
+  'celeborn.worker.congestionControl.workerProduceSpeed.low.watermark',
 ]);
 
 function validateProperties(props) {
@@ -209,7 +220,7 @@ function encodePbWorkerInfo({ host, rpcPort, pushPort, fetchPort, replicatePort,
   ]);
 }
 
-function encodePbHeartbeatFromWorker({ host, rpcPort, pushPort, fetchPort, replicatePort, disks = [], activeShuffleKeys, workerStateCode = WORKER_STATE.NORMAL }) {
+function encodePbHeartbeatFromWorker({ host, rpcPort, pushPort, fetchPort, replicatePort, disks = [], activeShuffleKeys, highWorkload = false, workerStateCode = WORKER_STATE.NORMAL }) {
   return Buffer.concat([
     pbString(1, host),
     pbVarint(2, rpcPort),
@@ -221,6 +232,7 @@ function encodePbHeartbeatFromWorker({ host, rpcPort, pushPort, fetchPort, repli
     ),
     ...activeShuffleKeys.map(k => pbString(7, k)),
     pbString(8, `hb-${Date.now()}`),
+    ...(highWorkload ? [pbVarint(11, 1)] : []),
     pbMessage(12, [pbVarint(1, workerStateCode), pbVarint(2, Date.now())]),
   ]);
 }
@@ -348,6 +360,12 @@ async function main() {
   const s3Endpoint = props['celeborn.hadoop.fs.s3a.endpoint'] ?? '';
   const ossDir = props['celeborn.storage.oss.dir'] ?? '';
   const ossEndpoint = props['celeborn.storage.oss.endpoint'] ?? '';
+  const congestionEnabled = props['celeborn.worker.congestionControl.enabled'] === 'true' && mutation !== 'skip-congestion';
+  const userHighWatermark = parseByteSize(props['celeborn.worker.congestionControl.userProduceSpeed.high.watermark'], Number.MAX_SAFE_INTEGER);
+  const workerHighWatermark = parseByteSize(props['celeborn.worker.congestionControl.workerProduceSpeed.high.watermark'], Number.MAX_SAFE_INTEGER);
+  let producedBytesTotal = 0;
+  let highWorkload = false;
+  let decommissionExitRequested = false;
 
   const activeSlots = new Map();
   const committedFiles = new Map();
@@ -460,7 +478,13 @@ async function main() {
         done = true;
         clearTimeout(timer);
         sock.destroy();
-        if (code !== STATUS_CODE.SUCCESS) recordFailure();
+        if (
+          code !== STATUS_CODE.SUCCESS &&
+          code !== STATUS_CODE.PUSH_DATA_SUCCESS_REPLICA_CONGESTED &&
+          code !== STATUS_CODE.PUSH_DATA_SUCCESS_PRIMARY_CONGESTED
+        ) {
+          recordFailure();
+        }
         resolveRep(code);
       };
       const timer = setTimeout(() => finish(STATUS_CODE.PUSH_DATA_TIMEOUT_REPLICA), 3000);
@@ -539,6 +563,24 @@ async function main() {
     }
   }
 
+  async function reportWorkerLost() {
+    const target = masterEndpoints[currentMasterIndex];
+    if (!target) return;
+    const payload = Buffer.concat([
+      pbString(1, host),
+      pbVarint(2, rolePorts.rpc),
+      pbVarint(3, rolePorts.push),
+      pbVarint(4, rolePorts.fetch),
+      pbVarint(5, rolePorts.replicate),
+      pbString(6, `lost-${Date.now()}`),
+    ]);
+    try {
+      await sendOneShotRpc(target.host, target.port, RPC_ENDPOINT.MASTER, MESSAGE_TYPE.WORKER_LOST, payload, 1500);
+    } catch {
+      void 0;
+    }
+  }
+
   async function reportWorkerUnavailable() {
     const target = masterEndpoints[currentMasterIndex];
     if (!target) return;
@@ -571,6 +613,7 @@ async function main() {
         replicatePort: rolePorts.replicate,
         disks: storageDirs,
         activeShuffleKeys: activeShuffles,
+        highWorkload,
         workerStateCode: workerStateCode(),
       });
       const reply = await sendOneShotRpc(target.host, target.port, RPC_ENDPOINT.MASTER, MESSAGE_TYPE.HEARTBEAT_FROM_WORKER, hbPayload, 1500);
@@ -580,11 +623,22 @@ async function main() {
         return;
       }
       if (mutation !== 'skip-expired-cleanup') {
+        let removedAny = false;
         for (const expired of decoded.expiredShuffleKeys) {
           for (const [k, v] of committedFiles) {
             if (v.shuffleKey === expired) {
-              if (v.diskPath && existsSync(v.diskPath)) rmSync(v.diskPath, { force: true });
+              if (mutation !== 'resurrect-expired-recovery' && v.diskPath && existsSync(v.diskPath)) {
+                rmSync(v.diskPath, { force: true });
+              }
+              if (v.s3Object && v.remoteEndpointUrl && mutation !== 'skip-s3-expiry-delete') {
+                try {
+                  await s3Http(v.remoteEndpointUrl, 'DELETE', `/${v.s3Object.bucket}/${v.s3Object.key}`, null);
+                } catch {
+                  void 0;
+                }
+              }
               committedFiles.delete(k);
+              removedAny = true;
             }
           }
           for (const [k, v] of activeSlots) {
@@ -593,11 +647,21 @@ async function main() {
           registeredShuffles.delete(expired);
           shuffleMapperAttempts.delete(expired);
         }
+        if (removedAny && mutation !== 'resurrect-expired-recovery') {
+          persistRecovery();
+        }
       }
-      if (decoded.workerEventType === WORKER_EVENT_TYPE.DECOMMISSION_THEN_IDLE && workerState === 'Normal' && mutation !== 'skip-decommission') {
+      if (
+        (decoded.workerEventType === WORKER_EVENT_TYPE.DECOMMISSION_THEN_IDLE ||
+          decoded.workerEventType === WORKER_EVENT_TYPE.DECOMMISSION) &&
+        workerState === 'Normal' &&
+        mutation !== 'skip-decommission'
+      ) {
         isShutdown = true;
         isDecommissioning = true;
-        workerState = 'InDecommissionThenIdle';
+        workerState =
+          decoded.workerEventType === WORKER_EVENT_TYPE.DECOMMISSION ? 'InDecommission' : 'InDecommissionThenIdle';
+        if (decoded.workerEventType === WORKER_EVENT_TYPE.DECOMMISSION) decommissionExitRequested = true;
         const workerInfo = encodePbWorkerInfo({
           host,
           rpcPort: rolePorts.rpc,
@@ -615,6 +679,10 @@ async function main() {
         } catch {
           void 0;
         }
+      }
+      if (decommissionExitRequested && activeSlots.size === 0 && committedFiles.size === 0) {
+        setTimeout(() => process.exit(0), 50);
+        return;
       }
       if (workerState === 'InDecommissionThenIdle' && activeSlots.size === 0 && committedFiles.size === 0) {
         workerState = 'Idle';
@@ -819,7 +887,18 @@ async function main() {
         socket.write(encodeRpcResponseFrame(rpc.requestId, respBuf));
         return;
       }
-      if (cf.mapAttempts.length > 0) shuffleMapperAttempts.set(sk, cf.mapAttempts);
+      if (cf.mapAttempts.length > 0) {
+        const existing = shuffleMapperAttempts.get(sk);
+        if (!existing) {
+          shuffleMapperAttempts.set(sk, [...cf.mapAttempts]);
+        } else {
+          for (let i = 0; i < cf.mapAttempts.length; i += 1) {
+            if (cf.mapAttempts[i] !== -1 && (existing[i] === undefined || existing[i] === -1)) {
+              existing[i] = cf.mapAttempts[i];
+            }
+          }
+        }
+      }
       const committedPrimaryIds = [];
       const committedReplicaIds = [];
       const failedPrimaryIds = [];
@@ -829,13 +908,16 @@ async function main() {
       const mapIdBitmap = {};
       let totalWritten = 0;
 
-      const uploadMultipart = async (endpoint, target, combined, extraHeaders, forceSinglePut) => {
+      const uploadMultipart = async (endpoint, target, combined, extraHeaders, forceSinglePut, existingUploadId = null) => {
         if (forceSinglePut) {
           await s3Http(endpoint, 'PUT', `/${target.bucket}/${target.key}`, combined, extraHeaders);
           return;
         }
-        const init = await s3Http(endpoint, 'POST', `/${target.bucket}/${target.key}?uploads`, null, extraHeaders);
-        const uploadId = /<UploadId>([^<]+)<\/UploadId>/.exec(init.body.toString('utf8'))?.[1];
+        let uploadId = existingUploadId;
+        if (!uploadId) {
+          const init = await s3Http(endpoint, 'POST', `/${target.bucket}/${target.key}?uploads`, null, extraHeaders);
+          uploadId = /<UploadId>([^<]+)<\/UploadId>/.exec(init.body.toString('utf8'))?.[1];
+        }
         const mid = Math.max(1, Math.floor(combined.length / 2));
         const parts = combined.length > 1 ? [combined.subarray(0, mid), combined.subarray(mid)] : [combined];
         const etags = [];
@@ -869,13 +951,13 @@ async function main() {
           let remoteEndpointUrl = null;
           if (slot.useS3 && s3Endpoint && mutation !== 'skip-s3') {
             const target = parseRemoteTarget(s3Dir, sk, slot.fileName);
-            await uploadMultipart(s3Endpoint, target, combined, {}, mutation === 'single-put-s3');
+            await uploadMultipart(s3Endpoint, target, combined, {}, mutation === 'single-put-s3', slot.uploadId ?? null);
             storageType = STORAGE_TYPE.S3;
             remoteObject = target;
             remoteEndpointUrl = s3Endpoint;
           } else if (slot.useOss && ossEndpoint && mutation !== 'skip-oss') {
             const target = parseRemoteTarget(ossDir, sk, slot.fileName);
-            await uploadMultipart(ossEndpoint, target, combined, { authorization: 'OSS oracle:sig' }, false);
+            await uploadMultipart(ossEndpoint, target, combined, { authorization: 'OSS oracle:sig' }, false, slot.uploadId ?? null);
             storageType = STORAGE_TYPE.OSS;
             remoteObject = target;
             remoteEndpointUrl = ossEndpoint;
@@ -974,7 +1056,21 @@ async function main() {
       ]) {
         for (const uid of group.targets) {
           const idText = String(uid);
-          activeSlots.delete(slotKey(ds.shuffleKey, idText));
+          const sKey = slotKey(ds.shuffleKey, idText);
+          const active = activeSlots.get(sKey);
+          if (active?.uploadId && active.uploadTarget && active.uploadEndpoint && mutation !== 'skip-s3-abort') {
+            try {
+              await s3Http(
+                active.uploadEndpoint,
+                'DELETE',
+                `/${active.uploadTarget.bucket}/${active.uploadTarget.key}?uploadId=${active.uploadId}`,
+                null,
+              );
+            } catch {
+              void 0;
+            }
+          }
+          activeSlots.delete(sKey);
           const fk = fileKey(ds.shuffleKey, `${idText}-${group.mode}`);
           const file = committedFiles.get(fk);
           if (file?.diskPath && existsSync(file.diskPath)) rmSync(file.diskPath, { force: true });
@@ -1033,7 +1129,11 @@ async function main() {
         const attempts = shuffleMapperAttempts.get(pd.shuffleKey);
         if (attempts && pd.body.length >= 16) {
           const batches = parseBatches(pd.body);
-          if (batches.length > 0 && attempts[batches[0].mapId] !== undefined && attempts[batches[0].mapId] !== -1) {
+          if (batches.length > 0 && attempts[batches[0].mapId] !== undefined) {
+            if (attempts[batches[0].mapId] === -1 && mutation !== 'wrong-hard-split-late-push') {
+              socket.write(encodeRpcResponseFrame(pd.requestId, Buffer.from([STATUS_CODE.HARD_SPLIT])));
+              return;
+            }
             socket.write(encodeRpcResponseFrame(pd.requestId, Buffer.from([STATUS_CODE.MAP_ENDED])));
             return;
           }
@@ -1067,7 +1167,24 @@ async function main() {
         });
       }
       slot.bytesWritten += copy.length;
+      producedBytesTotal += copy.length;
+      if (congestionEnabled && producedBytesTotal > workerHighWatermark) {
+        highWorkload = true;
+      }
+      if (slot.useS3 && s3Endpoint && !slot.uploadId && mutation !== 'skip-s3' && mutation !== 'single-put-s3') {
+        const target = parseRemoteTarget(s3Dir, slot.shuffleKey, slot.fileName);
+        if (target) {
+          const init = await s3Http(s3Endpoint, 'POST', `/${target.bucket}/${target.key}?uploads`, null);
+          const uploadId = /<UploadId>([^<]+)<\/UploadId>/.exec(init.body.toString('utf8'))?.[1];
+          if (uploadId) {
+            slot.uploadId = uploadId;
+            slot.uploadTarget = target;
+            slot.uploadEndpoint = s3Endpoint;
+          }
+        }
+      }
       metrics.writeSuccess += 1;
+      let replicaCongested = false;
       if (pd.mode === 0 && slot.peer) {
         const repFrame = encodePushDataFrame({
           requestId: pd.requestId,
@@ -1077,10 +1194,24 @@ async function main() {
           body: pd.body,
         });
         const repStatus = await replicateToPeer(slot.peer, repFrame);
-        if (repStatus !== STATUS_CODE.SUCCESS) {
+        if (repStatus === STATUS_CODE.PUSH_DATA_SUCCESS_REPLICA_CONGESTED) {
+          replicaCongested = true;
+        } else if (repStatus !== STATUS_CODE.SUCCESS) {
           socket.write(encodeRpcResponseFrame(pd.requestId, Buffer.from([repStatus])));
           return;
         }
+      }
+      if (congestionEnabled && producedBytesTotal > userHighWatermark) {
+        const code =
+          pd.mode === 0
+            ? STATUS_CODE.PUSH_DATA_SUCCESS_PRIMARY_CONGESTED
+            : STATUS_CODE.PUSH_DATA_SUCCESS_REPLICA_CONGESTED;
+        socket.write(encodeRpcResponseFrame(pd.requestId, Buffer.from([code])));
+        return;
+      }
+      if (replicaCongested) {
+        socket.write(encodeRpcResponseFrame(pd.requestId, Buffer.from([STATUS_CODE.PUSH_DATA_SUCCESS_REPLICA_CONGESTED])));
+        return;
       }
       socket.write(encodeRpcResponseFrame(pd.requestId, Buffer.alloc(0)));
       return;
@@ -1446,6 +1577,9 @@ async function main() {
     const sslProtocol = props[`celeborn.ssl.${role}.protocol`] ?? 'TLSv1.3';
     const onSocket = socket => {
       socket.setNoDelay(true);
+      socket.on('error', () => {
+        socket.destroy();
+      });
       const saslState = { authenticated: !authEnabled || role === 'replicate' || role === 'internal', nonce: null, clientId: null };
       attachFrameReader(socket, async frame => {
         try {
@@ -1547,7 +1681,21 @@ async function main() {
         return;
       }
       if (req.method === 'POST' && path === '/api/v1/workers/exit') {
+        let exitType = 'GRACEFUL';
+        try {
+          exitType = String(JSON.parse(bodyText)?.type ?? 'GRACEFUL').toUpperCase();
+        } catch {
+          exitType = 'GRACEFUL';
+        }
         isShutdown = true;
+        if (exitType === 'IMMEDIATELY') {
+          workerState = 'InExit';
+          sendJson(200, { success: true, message: 'Exiting immediately' });
+          void reportWorkerLost().finally(() => {
+            setTimeout(() => process.exit(0), 20);
+          });
+          return;
+        }
         gracefulExitRequested = true;
         workerState = 'InGraceFul';
         void reportWorkerUnavailable();

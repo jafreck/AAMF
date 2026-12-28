@@ -41,6 +41,7 @@ const MUTATION_CASES: ReadonlyArray<readonly [string, string, string]> = [
   ['settings-validation', 'accept-unknown-conf', 'unknown celeborn.worker.*'],
   ['reduce-sort-subrange-fetch', 'bad-sort', 'Sub-range [1,2)'],
   ['reduce-sort-subrange-fetch', 'drop-map-bitmap', 'mapIdBitmap'],
+  ['reduce-split-revive-lifecycle', 'wrong-hard-split-late-push', 'HARD_SPLIT'],
   ['cpp-v2-serde-and-packed-reserve', 'skip-v2-serde', 'V2 serde disabled'],
   ['map-partition-credit-flow', 'bad-map-filter', 'leaked subpartition 0 payload'],
   ['map-partition-credit-flow', 'ignore-credit', 'initialCredit=0'],
@@ -48,6 +49,7 @@ const MUTATION_CASES: ReadonlyArray<readonly [string, string, string]> = [
   ['replication-two-workers', 'drop-replica', 'worker2 replica'],
   ['replication-two-workers', 'skip-unavailable-peers', 'unavailable_peers'],
   ['crash-recovery-durability', 'drop-recovery', 'recovery metadata'],
+  ['crash-recovery-durability', 'resurrect-expired-recovery', 'resurrected from recovery DB'],
   ['worker-events-decommission-recommission', 'skip-decommission', 'REPORT_WORKER_DECOMMISSION'],
   ['worker-events-decommission-recommission', 'empty-decommission-report', 'PbReportWorkerDecommission missing workers'],
   ['tls-pkcs12-transport', 'skip-mtls', 'untrusted client certificate'],
@@ -56,9 +58,12 @@ const MUTATION_CASES: ReadonlyArray<readonly [string, string, string]> = [
   ['rest-v1-legacy-and-metrics', 'bad-rest', '/api/v1/workers rpcPort mismatch'],
   ['rest-v1-legacy-and-metrics', 'bad-openapi-diskinfos', 'diskInfos must map mount points to non-empty strings'],
   ['rest-v1-legacy-and-metrics', 'bad-metrics', 'metrics_WriteDataSuccessCount_Count'],
-  ['remote-storage-s3-multipart', 'skip-s3', 'Expected S3 multipart upload'],
-  ['remote-storage-s3-multipart', 'single-put-s3', 'Expected S3 multipart upload'],
+  ['remote-storage-s3-multipart', 'skip-s3', 'Expected DestroyWorkerSlots to abort S3 multipart upload'],
+  ['remote-storage-s3-multipart', 'single-put-s3', 'Expected DestroyWorkerSlots to abort S3 multipart upload'],
+  ['remote-storage-s3-multipart', 'skip-s3-abort', 'Expected DestroyWorkerSlots to abort S3 multipart upload'],
+  ['remote-storage-s3-multipart', 'skip-s3-expiry-delete', 'S3 data object was not deleted'],
   ['remote-storage-oss-multipart', 'skip-oss', 'Expected OSS multipart upload'],
+  ['congestion-control-backpressure', 'skip-congestion', 'PUSH_DATA_SUCCESS_PRIMARY_CONGESTED'],
   ['ha-master-failover-and-expiry', 'skip-expired-cleanup', 'expired shuffle'],
   ['listener-handoff-and-malformed-input', 'bad-register-port', 'PbRegisterWorker'],
 ];
@@ -71,11 +76,11 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     expect(spec.target.oracle?.loopbackListeners?.length).toBeGreaterThanOrEqual(21);
   });
 
-  it('passes all 20 behavioral parity scenarios in a single non-fail-fast verify run', async () => {
+  it('passes all 22 behavioral parity scenarios in a single non-fail-fast verify run', async () => {
     const { target } = await createWorkerTarget();
     const res = runOracle(['verify', '--target', target]);
     expect(res.status, `${res.stdout}\n${res.stderr}`).toBe(0);
-    expect(res.stdout).toContain('20 passed, 0 failed');
+    expect(res.stdout).toContain('22 passed, 0 failed');
     for (const id of [
       'listener-handoff-and-malformed-input',
       'settings-validation',
@@ -97,6 +102,8 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
       'rest-v1-legacy-and-metrics',
       'remote-storage-s3-multipart',
       'remote-storage-oss-multipart',
+      'congestion-control-backpressure',
+      'exit-modes-and-cli-flags',
     ]) {
       expect(res.stdout).toContain(`PASS [${id}]`);
     }
