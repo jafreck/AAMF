@@ -2110,4 +2110,78 @@ describe('end-to-end vNext migration engine', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it('pauses on scaffold budget exhaustion with onExhausted pause and fails hard with onExhausted continue', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aamf-fi-scaffold-exhaust-'));
+    try {
+      const source = makeSource(root, {
+        'a.ts': 'export const a = 1;\n',
+        'b.ts': 'export const b = 2;\n',
+        'c.ts': 'export const c = 3;\n',
+        'main.ts': 'export const main = 4;\n',
+      });
+      const plan = makeMultiUnitPlan();
+      const check = async (): Promise<CheckResult[]> => [
+        { name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' },
+      ];
+
+      const pauseSpec = makeSpec(join(root, 'pause-run'), {
+        checks: { review: 'none' },
+        budgets: { maxRepairAttempts: 1, onExhausted: 'pause' },
+      });
+      const pauseGit = new FakeGit('scaffold-pause-run');
+      let allowPass = false;
+      const pauseDispatch: Dispatch = async (assignment, env) => {
+        if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+        if (assignment.job === 'scaffold') {
+          if (!allowPass) {
+            return { status: 'failed', summary: `Scaffold attempt ${assignment.attempt} failed`, findings: [] };
+          }
+          await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
+          return { status: 'pass', summary: 'Scaffolded', findings: [] };
+        }
+        return { status: 'pass', summary: 'OK', findings: [] };
+      };
+
+      const pausedError = await migrate(pauseSpec, 'run', 'skeleton', new AbortController().signal, {
+        index: async () => source,
+        dispatch: pauseDispatch,
+        check,
+        git: pauseGit,
+      }).catch(error => error);
+      expect(pausedError).toBeInstanceOf(MigrationPausedError);
+      expect((pausedError as MigrationPausedError).scope).toBe('scaffold');
+      expect((pausedError as MigrationPausedError).attempts).toBe(2);
+      expect(queryRun(database(pauseSpec), readFacts)!.run.status).toBe('paused');
+
+      allowPass = true;
+      const resumedHead = await migrate(pauseSpec, 'resume', 'skeleton', new AbortController().signal, {
+        index: async () => source,
+        dispatch: pauseDispatch,
+        check,
+        git: pauseGit,
+      });
+      expect(resumedHead.name).toBe('skeleton');
+
+      const continueSpec = makeSpec(join(root, 'continue-run'), {
+        checks: { review: 'none' },
+        budgets: { maxRepairAttempts: 0, onExhausted: 'continue' },
+      });
+      const continueGit = new FakeGit('scaffold-continue-run');
+      const continueError = await migrate(continueSpec, 'run', 'skeleton', new AbortController().signal, {
+        index: async () => source,
+        dispatch: async assignment => {
+          if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+          return { status: 'failed', summary: 'Broken workspace', findings: [] };
+        },
+        check,
+        git: continueGit,
+      }).catch(error => error);
+      expect(continueError).toBeInstanceOf(Error);
+      expect(continueError).not.toBeInstanceOf(MigrationPausedError);
+      expect(queryRun(database(continueSpec), readFacts)!.run.status).toBe('failed');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });
