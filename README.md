@@ -1,6 +1,6 @@
 <h1 align="center">Rewrite Almost Anything</h1>
 
-<p align="center"><strong>Rewrite Almost Anything migrates codebases between programming languages by structurally decomposing the source codebase and deterministically orchestrating swarms of agents that iteratively build an idiomatic rewrite in the target language.</strong></p>
+<p align="center"><strong>Rewrite Almost Anything migrates codebases between programming languages by structurally decomposing the reference codebase and deterministically orchestrating swarms of agents that iteratively build an idiomatic rewrite in the target language.</strong></p>
 
 <p align="center">
   <a href="https://github.com/jafreck/RewriteAlmostAnything/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/jafreck/RewriteAlmostAnything/actions/workflows/ci.yml/badge.svg"></a>
