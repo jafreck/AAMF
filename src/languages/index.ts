@@ -5,6 +5,7 @@ import type { Spec } from '../config.ts';
 import { path } from '../contracts.ts';
 import { cacheEnvironment, sharedCacheEnvironment } from './cache.ts';
 import type {
+  DependencyEntry,
   FormatCapability,
   LanguageAdapter,
   ParsedPackageManifest,
@@ -277,8 +278,35 @@ export async function checkDependencyPolicy(
       }
     }
   }
+  const { matchesLockfile, parseLockfile } = adapter.dependencies;
+  let checkedLockfiles = 0;
+  if (matchesLockfile && parseLockfile) {
+    for (const lockfile of files.filter(item => matchesLockfile(item))) {
+      checkedLockfiles += 1;
+      let lockedDeps: readonly DependencyEntry[];
+      try {
+        const text = await readFile(join(cwd, path.parse(lockfile)), 'utf8');
+        lockedDeps = parseLockfile(text, lockfile);
+      } catch (error) {
+        return {
+          ok: false,
+          output: `Invalid lockfile ${lockfile}: ${error instanceof Error ? error.message : String(error)}`,
+        };
+      }
+      for (const dep of lockedDeps) {
+        const key = normalizeDep(dep.name);
+        const isLocal = Boolean(dep.workspace && workspacePackages.has(key));
+        if (forbidden.has(key)) {
+          violations.push(`${lockfile}: prohibited transitive dependency ${dep.name}`);
+        } else if (!isLocal && !allowExternalDependencies && !allowed.has(key)) {
+          violations.push(`${lockfile}: external transitive dependency not allowed: ${dep.name}`);
+        }
+      }
+    }
+  }
   if (violations.length) {
     return { ok: false, output: violations.join('\n') };
   }
-  return { ok: true, output: `Checked ${parsed.size} manifests` };
+  const lockSuffix = checkedLockfiles ? ` and ${checkedLockfiles} lockfile(s)` : '';
+  return { ok: true, output: `Checked ${parsed.size} manifests${lockSuffix}` };
 }

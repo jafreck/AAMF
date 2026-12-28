@@ -273,4 +273,87 @@ describe('unified LanguageAdapter registry', () => {
     expect(isLockfile(adapter, 'sub/Cargo.lock')).toBe(true);
     expect(isLockfile(adapter, 'src/lib.rs')).toBe(false);
   });
+
+  it('enforces prohibited and external transitive dependencies in Cargo.lock while allowing workspace crates', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aamf-rust-lock-policy-'));
+    try {
+      await writeFile(
+        join(root, 'Cargo.toml'),
+        '[package]\nname = "worker"\nversion = "0.1.0"\n[dependencies]\nreqwest = "0.12"\n',
+      );
+      await writeFile(
+        join(root, 'Cargo.lock'),
+        [
+          'version = 3',
+          '',
+          '[[package]]',
+          'name = "worker"',
+          'version = "0.1.0"',
+          '',
+          '[[package]]',
+          'name = "reqwest"',
+          'version = "0.12.0"',
+          'source = "registry+https://github.com/rust-lang/crates.io-index"',
+          '',
+          '[[package]]',
+          'name = "openssl-sys"',
+          'version = "0.9.104"',
+          'source = "registry+https://github.com/rust-lang/crates.io-index"',
+        ].join('\n') + '\n',
+      );
+      const spec = parseConfig({
+        name: 'rust-transitive',
+        source: { path: root, languages: ['scala'] },
+        target: { path: root, language: 'rust' },
+        policy: { prohibitedDependencies: ['openssl-sys', 'native-tls'] },
+      }, root);
+      const result = await checkDependencyPolicy(spec, language(spec, 'rust'), root, ['Cargo.toml', 'Cargo.lock']);
+      expect(result.ok).toBe(false);
+      expect(result.output).toContain('Cargo.lock: prohibited transitive dependency openssl-sys');
+
+      await writeFile(
+        join(root, 'Cargo.lock'),
+        'version = 3\n\n[[package]]\nname = "worker"\nversion = "0.1.0"\n',
+      );
+      const cleanSpec = parseConfig({
+        name: 'rust-workspace-only',
+        source: { path: root, languages: ['scala'] },
+        target: { path: root, language: 'rust' },
+        policy: { allowExternalDependencies: false, allowedDependencies: ['reqwest'] },
+      }, root);
+      const clean = await checkDependencyPolicy(cleanSpec, language(cleanSpec, 'rust'), root, ['Cargo.toml', 'Cargo.lock']);
+      expect(clean.ok, clean.output).toBe(true);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('generates missing root Cargo.lock during reconcile', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aamf-rust-missing-lock-'));
+    try {
+      await writeFile(join(root, 'Cargo.toml'), '[package]\nname = "demo"\nversion = "0.1.0"\n');
+      const spec = parseConfig({
+        name: 'rust-missing-lock',
+        stateDir: join(root, 'state'),
+        source: { path: root, languages: ['c'] },
+        target: { path: root, language: 'rust' },
+      }, root);
+      const rust = language(spec, 'rust');
+      const commands: string[] = [];
+      const updated = await rust.lockfile!.reconcile!(
+        root,
+        ['Cargo.toml'],
+        async cmd => {
+          commands.push(cmd);
+          await writeFile(join(root, 'Cargo.lock'), 'version = 3\n');
+          return { stdout: '{}', stderr: '', exitCode: 0 };
+        },
+        true,
+      );
+      expect(commands).toEqual(['cargo metadata --format-version 1 --offline']);
+      expect(updated).toEqual(['Cargo.lock']);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });
