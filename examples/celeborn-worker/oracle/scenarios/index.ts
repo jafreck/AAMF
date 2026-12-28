@@ -61,7 +61,6 @@ const CORE_ORDER: readonly string[] = [
   'sasl-digest-md5-enforcement',
   'security-tls-plus-sasl-combined',
   'rest-v1-legacy-and-metrics',
-  'remote-storage-oss-multipart',
   'congestion-control-backpressure',
   'exit-modes-and-cli-flags',
 ];

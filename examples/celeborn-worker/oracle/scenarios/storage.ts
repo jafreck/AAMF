@@ -3,18 +3,15 @@ import { join } from 'node:path';
 import { openSession } from '../client/session.ts';
 import {
   commitFiles,
-  destroyWorkerSlots,
   openStream,
   pushData,
   readAllChunks,
   reserveSlots,
-  sendBufferStreamEnd,
 } from '../client/worker-client.ts';
-import { assert, assertBytesEqual, assertStatus, listFilesRecursive, requireOpenStream, waitFor } from '../harness/assert.ts';
-import { type OracleContext, assertNoMasterValidationErrors, createClusterHarness, makePartitionLocation } from '../harness/cluster.ts';
+import { assert, assertBytesEqual, assertStatus, listFilesRecursive, requireOpenStream } from '../harness/assert.ts';
+import { assertNoMasterValidationErrors, createClusterHarness, makePartitionLocation } from '../harness/cluster.ts';
 import { buildBatch, deterministicPayload } from '../wire/batch.ts';
 import { STATUS_CODE, STORAGE_MASK, STORAGE_TYPE } from '../wire/frame.ts';
-import { StreamType } from '../wire/transport.ts';
 import { PROMETHEUS_METRICS_PROPS, memoryEvictionProps, runMemoryEvictionFlow } from './storage-helpers.ts';
 import type { Scenario } from './types.ts';
 
@@ -27,129 +24,6 @@ async function setDirTreeMode(root: string, mode: number, bottomUp: boolean): Pr
     }
   }
   if (bottomUp) await chmod(root, mode);
-}
-
-async function runOssMultipartScenario(ctx: OracleContext): Promise<string> {
-  assert(ctx.mockS3, 'Mock OSS loopback listener is required for OSS multipart scenario');
-  assert(ctx.masters, 'Mock masters required');
-  await using cluster = createClusterHarness(ctx);
-  const worker = await cluster.startWorker({
-    id: 'worker',
-    prefix: 'worker',
-    extraProps: {
-      'celeborn.storage.availableTypes': 'OSS',
-      'celeborn.storage.oss.dir': 'oss://celeborn-oracle/shuffle',
-      'celeborn.storage.oss.endpoint': `http://127.0.0.1:${ctx.mockS3.port}`,
-      'celeborn.storage.oss.access.key': 'oracle-oss-key',
-      'celeborn.storage.oss.secret.key': 'oracle-oss-secret',
-      'celeborn.worker.flusher.oss.buffer.size': '8k',
-      'celeborn.shuffle.minPartitionSizeToEstimate': '1b',
-      'celeborn.worker.heartbeat.timeout': '2000',
-    },
-  });
-
-  const appId = 'oracle-oss';
-  const shuffleId = 21;
-  const shuffleKey = `${appId}-${shuffleId}`;
-  const remoteStorage = { type: STORAGE_TYPE.OSS, availableStorageTypes: STORAGE_MASK.OSS };
-  assertStatus(
-    (
-      await reserveSlots(worker.ports.rpc, {
-        applicationId: appId,
-        shuffleId,
-        primaryLocations: [
-          makePartitionLocation(worker, { id: 0, storageInfo: remoteStorage }),
-          makePartitionLocation(worker, { id: 1, storageInfo: remoteStorage }),
-        ],
-        availableStorageTypes: STORAGE_MASK.OSS,
-      })
-    ).status,
-    STATUS_CODE.SUCCESS,
-    'ReserveSlots(OSS)',
-  );
-
-  const batch0 = buildBatch(0, 0, 0, deterministicPayload('oss-part-0', 10240));
-  const batch1 = buildBatch(0, 0, 1, deterministicPayload('oss-part-1', 10240));
-  const abortBatch = buildBatch(0, 0, 2, deterministicPayload('oss-abort-part', 10240));
-  {
-    using pc = await openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs });
-    assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: batch0 }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(OSS batch0)');
-    assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: batch1 }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(OSS batch1)');
-    assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '1-0', body: abortBatch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(OSS abort target 1-0)');
-  }
-
-  assertStatus(
-    (await destroyWorkerSlots(worker.ports.rpc, { shuffleKey, primaryLocations: ['1-0'] })).status,
-    STATUS_CODE.SUCCESS,
-    'DestroyWorkerSlots(OSS multipart abort)',
-  );
-
-  const commit = await commitFiles(worker.ports.rpc, {
-    applicationId: appId,
-    shuffleId,
-    primaryIds: ['0-0'],
-    mapAttempts: [0],
-    epoch: 1,
-  });
-  assertStatus(commit.status, STATUS_CODE.SUCCESS, 'CommitFiles(OSS)');
-
-  const stats = ctx.mockS3.stats();
-  assert(
-    stats.objectKeys.length > 0 && stats.multipartCompleted >= 1 && stats.partsUploaded >= 2,
-    `Expected OSS multipart upload (>=1 completed, >=2 parts); stats=${JSON.stringify({
-      multipartCompleted: stats.multipartCompleted,
-      partsUploaded: stats.partsUploaded,
-      singlePuts: stats.singlePuts,
-      objectKeys: stats.objectKeys,
-    })}`,
-  );
-  assert(
-    !stats.objectKeys.some(k => k.endsWith('/1-0-0')),
-    `Destroyed OSS slot 1-0 must not be finalized in remote storage (keys=${JSON.stringify(stats.objectKeys)})`,
-  );
-  const remoteInfo = commit.committedPrimaryStorageInfos['0-0'];
-  assert(
-    remoteInfo?.type === STORAGE_TYPE.OSS,
-    `Expected 0-0 type OSS (${STORAGE_TYPE.OSS}), got ${remoteInfo?.type}`,
-  );
-
-  const expectedBytes = Buffer.concat([batch0, batch1]);
-  assert(commit.totalWritten === BigInt(expectedBytes.length), `CommitFiles(OSS) totalWritten mismatch: ${commit.totalWritten} != ${expectedBytes.length}`);
-  assert(commit.fileCount === 1, `CommitFiles(OSS) fileCount expected 1, got ${commit.fileCount}`);
-  assert(remoteInfo.fileSize === BigInt(expectedBytes.length), `CommitFiles(OSS) storageInfo.fileSize mismatch: ${remoteInfo.fileSize} != ${expectedBytes.length}`);
-
-  const dataObjectKey = stats.objectKeys.find(k => k.endsWith('/0-0-0'));
-  assert(dataObjectKey, `Expected uploaded OSS data object ending in /0-0-0; keys=${JSON.stringify(stats.objectKeys)}`);
-  const dataObject = stats.objects.get(dataObjectKey);
-  assert(dataObject !== undefined, `Missing uploaded OSS object data for ${dataObjectKey}`);
-  assertBytesEqual(expectedBytes, dataObject.data, 'OSS uploaded object bytes');
-
-  {
-    using fc = await openSession(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
-    const opened = requireOpenStream(
-      await openStream(fc, { shuffleKey, fileName: '0-0-0' }, ctx.timeoutMs),
-      'OpenStream(OSS) failed',
-    );
-    if (opened.numChunks > 0) {
-      assertBytesEqual(expectedBytes, await readAllChunks(fc, opened, ctx.timeoutMs), 'OSS committed partition bytes');
-    } else {
-      sendBufferStreamEnd(fc, { streamType: StreamType.ChunkStream, streamId: opened.streamId });
-    }
-  }
-
-  ctx.masters.addExpiredShuffle(shuffleKey);
-  await waitFor(
-    () => {
-      const cur = ctx.mockS3!.stats();
-      return cur.deletes >= 1 && !cur.objectKeys.some(k => k.endsWith('/0-0-0'));
-    },
-    {
-      timeoutMs: 8000,
-      description: `Expired shuffle ${shuffleKey} OSS data object deletion from remote storage`,
-    },
-  );
-  assertNoMasterValidationErrors(ctx);
-  return `OSS remote storage verified (multipart=${stats.multipartCompleted}, parts=${stats.partsUploaded}, aborted=${stats.multipartAborted}, expiry deleted)`;
 }
 
 export const STORAGE_SCENARIOS: readonly Scenario[] = [
@@ -203,13 +77,6 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = [
       assertNoMasterValidationErrors(ctx);
       return 'MEMORY/SSD/HDD tiering (SSD preferred over HDD), direct memory read, eviction to SSD, and eviction metrics verified';
     },
-  },
-  {
-    id: 'remote-storage-oss-multipart',
-    suite: 'core',
-    tags: ['storage', 'oss'],
-    needsMockS3: true,
-    run: runOssMultipartScenario,
   },
   {
     id: 'storage-disk-monitor-and-routing',

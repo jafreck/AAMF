@@ -16,7 +16,6 @@ import {
 } from './harness/cluster.ts';
 import { type HdfsBackend, startHdfsBackend } from './harness/hdfs-container.ts';
 import { type MockMastersHandle, startMockMasters } from './harness/mock-master.ts';
-import { type MockS3Handle, startMockS3 } from './harness/mock-s3.ts';
 import { type S3Backend, startGarageBackend } from './harness/s3-container.ts';
 import {
   type Scenario,
@@ -180,14 +179,11 @@ async function runSingleScenario(
   logDir: string | undefined,
 ): Promise<ScenarioOutcome> {
   const needsMockMasters = scenario.suite !== 'live';
-  const needsMockS3 = scenario.needsMockS3 === true;
   let masters: MockMastersHandle | undefined;
-  let mockS3: MockS3Handle | null | undefined;
   const capturedLogs: ProcessLogSnapshot[] = [];
   const start = Date.now();
   try {
     if (needsMockMasters) masters = await startMockMasters();
-    if (needsMockS3) mockS3 = await startMockS3({ requireAuth: true });
     const workerLauncher =
       scenario.suite === 'hdfs'
         ? baseCtx.subjectKind === 'jvm'
@@ -197,7 +193,6 @@ async function runSingleScenario(
     const scenarioCtx: OracleContext = {
       ...baseCtx,
       masters,
-      mockS3,
       workerLauncher,
       recordProcessLogs: logs => {
         capturedLogs.push(...logs);
@@ -231,7 +226,6 @@ async function runSingleScenario(
       setup: error instanceof SetupError,
     };
   } finally {
-    if (mockS3) await mockS3.close();
     if (masters) await masters.close();
   }
 }
