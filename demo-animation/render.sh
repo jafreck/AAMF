@@ -2,7 +2,30 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BLENDER="/Applications/Blender.app/Contents/MacOS/blender"
+
+resolve_blender() {
+  if [[ -n "${BLENDER:-}" ]]; then
+    printf '%s\n' "$BLENDER"
+    return
+  fi
+  if [[ -x "/Applications/Blender.app/Contents/MacOS/blender" ]]; then
+    printf '%s\n' "/Applications/Blender.app/Contents/MacOS/blender"
+    return
+  fi
+  if command -v blender >/dev/null 2>&1; then
+    command -v blender
+    return
+  fi
+  echo "Error: Blender executable not found (set BLENDER or add blender to PATH)" >&2
+  exit 1
+}
+
+require_cmd() {
+  if ! command -v "$1" >/dev/null 2>&1; then
+    echo "Error: required command '$1' not found in PATH" >&2
+    exit 1
+  fi
+}
 
 THEME="${THEME:-dark}"
 MODE="full"
@@ -11,6 +34,10 @@ EXTRA_FRAMES=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --theme)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --theme requires a value (dark, light, or both)" >&2
+        exit 1
+      fi
       THEME="$2"
       shift 2
       ;;
@@ -22,12 +49,42 @@ while [[ $# -gt 0 ]]; do
       MODE="$1"
       shift
       ;;
+    -*)
+      echo "Error: unknown option '$1'" >&2
+      exit 1
+      ;;
     *)
+      if [[ ! "$1" =~ ^[0-9]+$ ]]; then
+        echo "Error: expected numeric frame number, got '$1'" >&2
+        exit 1
+      fi
       EXTRA_FRAMES+=("$1")
       shift
       ;;
   esac
 done
+
+case "$THEME" in
+  dark|light|both) ;;
+  *)
+    echo "Error: invalid theme '$THEME' (expected dark, light, or both)" >&2
+    exit 1
+    ;;
+esac
+
+BLENDER_BIN="$(resolve_blender)"
+if [[ "$MODE" == "full" ]]; then
+  require_cmd ffmpeg
+  require_cmd img2webp
+fi
+
+CLEANUP_PATHS=()
+cleanup() {
+  if [[ ${#CLEANUP_PATHS[@]} -gt 0 ]]; then
+    rm -rf "${CLEANUP_PATHS[@]}"
+  fi
+}
+trap cleanup EXIT
 
 encode_webp() {
   local in_mp4="$1"
@@ -37,7 +94,8 @@ encode_webp() {
   local webp_q="${WEBP_Q:-72}"
   local frame_ms=$(( (1000 + webp_fps / 2) / webp_fps ))
   local tmpd
-  tmpd="$(mktemp -d /tmp/aamf_webp_XXXXXX)"
+  tmpd="$(mktemp -d "${TMPDIR:-/tmp}/aamf_webp_XXXXXX")"
+  CLEANUP_PATHS+=("$tmpd")
 
   ffmpeg -y -v error -i "$in_mp4" \
     -vf "fps=${webp_fps},scale=${webp_width}:-1:flags=lanczos" \
@@ -53,7 +111,8 @@ encode_gif() {
   local in_mp4="$1"
   local out_gif="$2"
   local palette_png
-  palette_png="$(mktemp /tmp/aamf_palette_XXXXXX.png)"
+  palette_png="$(mktemp "${TMPDIR:-/tmp}/aamf_palette_XXXXXX.png")"
+  CLEANUP_PATHS+=("$palette_png")
   local gif_fps="${GIF_FPS:-10}"
   local gif_width="${GIF_WIDTH:-720}"
 
@@ -70,57 +129,28 @@ encode_gif() {
 
 render_theme() {
   local theme="$1"
-  local suffix=""
-  if [[ "$theme" != "dark" ]]; then
-    suffix="_$theme"
-  fi
-
-  local blend_file="$DIR/aamf_demo${suffix}.blend"
-  local stills_dir="${STILLS_DIR:-$DIR/.stills${suffix}}"
-  local out_mp4="${OUT_MP4:-$DIR/aamf_demo${suffix}.mp4}"
-  local out_webp="${OUT_WEBP:-$DIR/aamf_demo${suffix}.webp}"
-  local out_gif="${OUT_GIF:-$DIR/aamf_demo${suffix}.gif}"
-
-  "$BLENDER" --background --python "$DIR/build_scene.py" -- --theme "$theme" --out "$blend_file"
+  local blend_file="$DIR/aamf_demo_${theme}.blend"
+  local stills_dir="${STILLS_DIR:-${STILLS_DIR_BASE:-$DIR/.stills}_${theme}}"
+  local out_mp4="${OUT_MP4:-$DIR/aamf_demo_${theme}.mp4}"
+  local out_webp="${OUT_WEBP:-$DIR/aamf_demo_${theme}.webp}"
+  local out_gif="${OUT_GIF:-$DIR/aamf_demo_${theme}.gif}"
 
   if [[ "$MODE" == "stills" ]]; then
-    mkdir -p "$stills_dir"
-    local frames
+    local blender_args=(--theme "$theme" --out "$blend_file" --render-stills "$stills_dir")
     if [[ ${#EXTRA_FRAMES[@]} -gt 0 ]]; then
-      frames=("${EXTRA_FRAMES[@]}")
-    else
-      frames=(28 175 280 542 676 735 798 995 1080)
+      blender_args+=(--frames "${EXTRA_FRAMES[@]}")
     fi
-    local frame_csv
-    frame_csv="$(IFS=,; echo "${frames[*]}")"
-    "$BLENDER" --background "$blend_file" --python-expr "
-import bpy
-scene = bpy.context.scene
-for f in [${frame_csv}]:
-    scene.frame_set(f)
-    scene.render.filepath = '${stills_dir}/frame_' + f'{f:04d}.png'
-    bpy.ops.render.render(write_still=True)
-"
+    "$BLENDER_BIN" --background --python "$DIR/build_scene.py" -- "${blender_args[@]}"
     echo "Rendered $theme stills to $stills_dir"
     return
   fi
 
   local raw_mp4="${out_mp4%.mp4}.raw.mp4"
+  CLEANUP_PATHS+=("$raw_mp4")
   rm -f "$raw_mp4" "$out_mp4"
-  "$BLENDER" --background "$blend_file" --python-expr "
-import bpy
-s = bpy.context.scene
-if hasattr(s.render.image_settings, 'media_type'):
-    s.render.image_settings.media_type = 'VIDEO'
-else:
-    s.render.image_settings.file_format = 'FFMPEG'
-s.render.ffmpeg.format = 'MPEG4'
-s.render.ffmpeg.codec = 'H264'
-s.render.ffmpeg.constant_rate_factor = 'HIGH'
-s.render.ffmpeg.ffmpeg_preset = 'GOOD'
-s.render.filepath = '${raw_mp4}'
-bpy.ops.render.render(animation=True)
-"
+
+  "$BLENDER_BIN" --background --python "$DIR/build_scene.py" -- \
+    --theme "$theme" --out "$blend_file" --render-mp4 "$raw_mp4"
 
   ffmpeg -y -v error -i "$raw_mp4" -c copy -movflags +faststart "$out_mp4"
   rm -f "$raw_mp4"
@@ -137,11 +167,7 @@ bpy.ops.render.render(animation=True)
 
 if [[ "$THEME" == "both" ]]; then
   for t in dark light; do
-    STILLS_DIR="${STILLS_DIR_BASE:-$DIR/.stills}_$t" \
-    OUT_MP4="" \
-    OUT_WEBP="" \
-    OUT_GIF="" \
-      render_theme "$t"
+    STILLS_DIR="" OUT_MP4="" OUT_WEBP="" OUT_GIF="" render_theme "$t"
   done
 else
   render_theme "$THEME"

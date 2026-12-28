@@ -3,6 +3,8 @@
 *.mp4
 *.gif
 *.webp
+__pycache__/
+*.pyc
 .frames/
 .frames_*/
 .stills/
