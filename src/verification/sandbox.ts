@@ -14,9 +14,9 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { basename, delimiter, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
-import { Sandbox, type LoopbackListener, type SandboxExecResult } from '@cadre-dev/framework/sandbox';
+import { Sandbox, type LoopbackListener, type NetworkPolicy, type SandboxExecResult } from '@cadre-dev/framework/sandbox';
 import { cloneDirCow } from '@cadre-dev/workspace';
-import type { Spec } from '../config.ts';
+import type { OracleConfinement, OracleNetwork, Spec } from '../config.ts';
 import { path as relPath, type Environment } from '../contracts.ts';
 import {
   cacheEnvironment,
@@ -259,6 +259,19 @@ export interface SandboxJob {
   ): Promise<SandboxExecResult>;
 }
 
+function resolveSandboxNetwork(
+  network: OracleNetwork | undefined,
+  loopbackListeners: readonly LoopbackListener[] | undefined,
+): NetworkPolicy {
+  if (network === 'loopback') {
+    if (loopbackListeners?.length) {
+      throw new Error('loopback network mode cannot be combined with explicit loopbackListeners');
+    }
+    return { mode: 'loopback' };
+  }
+  return { mode: 'none', listeners: loopbackListeners };
+}
+
 interface SandboxContext {
   readonly root: string;
   readonly cwd: string;
@@ -271,6 +284,8 @@ interface SandboxContext {
       readonly writableRoots?: readonly string[];
       readonly readableRoots?: readonly string[];
       readonly timeoutMs?: number;
+      readonly network?: OracleNetwork;
+      readonly confinement?: OracleConfinement;
       readonly unixSocketDir?: string;
       readonly loopbackListeners?: readonly LoopbackListener[];
     },
@@ -331,6 +346,7 @@ async function withSandbox<T>(
       },
     });
     await verifyConfinement(sandbox, state);
+    let unconfinedSandbox: Sandbox | undefined;
     return await fn({
       root,
       cwd,
@@ -339,13 +355,41 @@ async function withSandbox<T>(
       async exec(command, execOptions = {}) {
         signal.throwIfAborted();
         const direct = directCommand(command);
+        const env = {
+          CI: '1',
+          ...cacheEnvironment(adapter, scratch),
+          ...sharedCache,
+          PATH: [
+            ...adapter.env.localBinDirs.map(dir => join(cwd, dir)),
+            dirname(process.execPath),
+            process.env.PATH ?? '',
+          ].join(delimiter),
+          ...(execOptions.confinement === 'none' && !spec.checks.offline ? undefined : adapter.env.offline),
+          ...execOptions.vars,
+        };
+        if (execOptions.confinement === 'none') {
+          if (execOptions.loopbackListeners?.length) {
+            throw new Error('loopbackListeners requires OS confinement');
+          }
+          unconfinedSandbox ??= new Sandbox({ mode: 'disabled', scratchBaseDir: scratch });
+          return unconfinedSandbox.exec({
+            command: direct ? direct.command : command,
+            args: direct?.args,
+            cwd,
+            shell: !direct,
+            signal,
+            network: { mode: 'none' },
+            timeout: { totalMs: execOptions.timeoutMs ?? spec.checks.timeoutMs },
+            env,
+          });
+        }
         return sandbox.exec({
           command: direct ? direct.command : command,
           args: direct?.args,
           cwd,
           shell: !direct,
           signal,
-          network: { mode: 'none', listeners: execOptions.loopbackListeners },
+          network: resolveSandboxNetwork(execOptions.network, execOptions.loopbackListeners),
           writableRoots: [
             scratch,
             ...(sharedCacheRoot ? [sharedCacheRoot] : []),
@@ -354,18 +398,7 @@ async function withSandbox<T>(
           readableRoots: [root, ...(execOptions.readableRoots ?? [])],
           timeout: { totalMs: execOptions.timeoutMs ?? spec.checks.timeoutMs },
           unixSocketDir: execOptions.unixSocketDir,
-          env: {
-            CI: '1',
-            ...cacheEnvironment(adapter, scratch),
-            ...sharedCache,
-            PATH: [
-              ...adapter.env.localBinDirs.map(dir => join(cwd, dir)),
-              dirname(process.execPath),
-              process.env.PATH ?? '',
-            ].join(delimiter),
-            ...adapter.env.offline,
-            ...execOptions.vars,
-          },
+          env,
         });
       },
     });
@@ -408,6 +441,8 @@ export async function runInSandbox<T>(
             ...(options.readableRoots ?? []),
           ],
           timeoutMs: options.oracle ? spec.target.oracle?.timeoutMs : undefined,
+          network: options.oracle ? spec.target.oracle?.network : undefined,
+          confinement: options.oracle ? spec.target.oracle?.confinement : undefined,
           unixSocketDir: options.oracle ? oracleSocketDir : undefined,
           loopbackListeners: options.oracle ? spec.target.oracle?.loopbackListeners : undefined,
           vars: {

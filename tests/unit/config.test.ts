@@ -96,8 +96,39 @@ describe('config schema', () => {
     }, '/workspace/project');
 
     expect(first.target.oracle?.assetsPath).toBe('/workspace/fixtures/oracle-data');
+    expect(first.target.oracle?.confinement).toBe('confined');
     const roundTripped = parseConfig(first, '/workspace/project');
     expect(roundTripped).toEqual(first);
+  });
+
+  it('supports oracle network loopback and confinement modes while rejecting invalid combinations', () => {
+    const parseOracle = (oracle: Record<string, unknown>) => parseConfig({
+      name: 'demo',
+      source: { path: './src', languages: ['python'] },
+      target: { path: './out', language: 'rust', oracle: { command: 'run-oracle', ...oracle } },
+    }, '/workspace');
+
+    expect(parseOracle({ network: 'loopback' }).target.oracle).toMatchObject({
+      network: 'loopback',
+      confinement: 'confined',
+    });
+    expect(parseOracle({ confinement: 'none' }).target.oracle?.confinement).toBe('none');
+
+    for (const invalid of [
+      { network: 'loopback', loopbackListeners: [{ name: 'api' }] },
+      { confinement: 'none', loopbackListeners: [{ name: 'api' }] },
+    ]) {
+      let caught: unknown;
+      try {
+        parseOracle(invalid);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(ConfigurationError);
+      expect((caught as ConfigurationError).issues).toContainEqual(
+        expect.objectContaining({ path: ['target', 'oracle', 'loopbackListeners'] }),
+      );
+    }
   });
 
   it('rejects removed target.oracle.differentialCommand', () => {

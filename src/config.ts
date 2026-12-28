@@ -115,11 +115,18 @@ const sourceSchema = z.strictObject({
   );
 });
 
+const oracleNetworkSchema = z.enum(['none', 'loopback', 'unix-socket']);
+export type OracleNetwork = z.infer<typeof oracleNetworkSchema>;
+
+const oracleConfinementSchema = z.enum(['confined', 'none']);
+export type OracleConfinement = z.infer<typeof oracleConfinementSchema>;
+
 const oracleSchema = z.strictObject({
   command: text,
   timeoutMs: timeout.optional(),
   assetsPath: text.optional(),
-  network: z.enum(['none', 'unix-socket']).optional(),
+  network: oracleNetworkSchema.optional(),
+  confinement: oracleConfinementSchema.default('confined'),
   loopbackListeners: z.array(z.strictObject({
     name: z.string().regex(/^[A-Za-z][A-Za-z0-9_.-]{0,63}$/),
     host: z.literal('127.0.0.1').default('127.0.0.1'),
@@ -127,6 +134,21 @@ const oracleSchema = z.strictObject({
     listeners => new Set(listeners.map(item => item.name)).size === listeners.length,
     'Duplicate loopback listener name',
   ).optional(),
+}).superRefine((value, ctx) => {
+  if (value.network === 'loopback' && value.loopbackListeners?.length) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['loopbackListeners'],
+      message: 'loopback network mode cannot be combined with explicit loopbackListeners',
+    });
+  }
+  if (value.confinement === 'none' && value.loopbackListeners?.length) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['loopbackListeners'],
+      message: 'loopbackListeners requires OS confinement',
+    });
+  }
 });
 
 const targetSchema = z.strictObject({
