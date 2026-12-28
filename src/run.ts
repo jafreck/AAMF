@@ -45,6 +45,7 @@ import {
   type CheckpointRecord,
 } from './state/store.ts';
 import { createChecker, createFormatter, createReconciler } from './verification/index.ts';
+import { startVerifyMcpServer, type VerifyMcpOptions, type VerifyMcpServer } from './verification/mcp.ts';
 import { lock, openGit, type Git } from './workspace/index.ts';
 
 export type Action =
@@ -60,6 +61,7 @@ export interface Adapters {
   readonly git?: Git;
   readonly format?: (cwd: string, paths: readonly string[], signal: AbortSignal) => Promise<void>;
   readonly reconcile?: (cwd: string, signal: AbortSignal) => Promise<readonly string[]>;
+  readonly startVerifyMcp?: (options: VerifyMcpOptions) => Promise<VerifyMcpServer>;
 }
 
 export const database = (spec: Pick<Spec, 'stateDir'>) => join(spec.stateDir, 'run.db');
@@ -244,6 +246,7 @@ async function withExecutionServices<T>(
         check: adapters.check ?? createChecker(spec),
         format: adapters.format ?? (adapters.check ? undefined : createFormatter(spec)),
         reconcile: adapters.reconcile ?? (adapters.check ? undefined : createReconciler(spec)),
+        startVerifyMcp: adapters.startVerifyMcp ?? (adapters.dispatch ? undefined : startVerifyMcpServer),
         validatePlan: adapters.validatePlan,
         dispatch: adapters.dispatch ?? createDispatch(spec),
         scheduler: new Scheduler(migrationLanes(spec.agents.concurrency)),

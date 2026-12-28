@@ -179,38 +179,57 @@ export async function runCheckAndRepair(
     const oracleLogDir = oracleLogDirs.at(-1);
 
     current = await s.git.checkout(current, async cwd => {
-      const { attemptId } = await dispatchAttempt(s, {
-        kind: 'repair',
-        unitId: params.unit?.id ?? null,
-        base: current,
-        cwd,
-        priority: params.priority,
-        readableRoots: oracleLogDirs.length ? oracleLogDirs : undefined,
-        oracleLogDir,
-        signal,
-        assignment: {
-          role: 'worker',
-          job: 'repair',
-          workId: `${params.name}:repair:${round + 1}`,
-          attempt: round + 1,
-          architecture: params.plan.architecture,
-          unit: params.unit ? toUnitRef(params.unit) : undefined,
-          upstreamContracts: params.unit ? upstreamContractsFor(params.plan, params.unit) : undefined,
-          scope: params.unit ? [params.unit.root] : ['.'],
-          guidance,
-          sourceContext,
-          targetDiff: diff,
-          diagnostics,
-          ...(oracleLogDir ? { details: { oracleLogDir, oracleLogDirs } } : {}),
-        },
-      });
-      const { revision } = await s.git.commitWorktree(cwd, current, `${params.name}:repair:${round + 1}`, {
-        unitId: params.unit?.id,
-        attemptId,
-        kind: repairKind,
-      });
-      if (revision.commit !== current.commit) setAttemptCommit(s.writer, attemptId, revision.commit);
-      return revision;
+      const verifyMcp = params.scope === 'workspace' && s.startVerifyMcp
+        ? await s.startVerifyMcp({
+            cwd,
+            sourceRoot: s.source.root,
+            check: s.check,
+            signal,
+            oracleLogDirs,
+            includeOracle: params.includeOracle,
+          })
+        : undefined;
+      const details: Record<string, unknown> = {
+        ...(oracleLogDir ? { oracleLogDir, oracleLogDirs } : {}),
+        ...(verifyMcp ? { verifyMcp: true } : {}),
+      };
+      try {
+        const { attemptId } = await dispatchAttempt(s, {
+          kind: 'repair',
+          unitId: params.unit?.id ?? null,
+          base: current,
+          cwd,
+          priority: params.priority,
+          readableRoots: oracleLogDirs.length ? oracleLogDirs : undefined,
+          oracleLogDir,
+          verifyMcp: verifyMcp?.endpoint,
+          signal,
+          assignment: {
+            role: 'worker',
+            job: 'repair',
+            workId: `${params.name}:repair:${round + 1}`,
+            attempt: round + 1,
+            architecture: params.plan.architecture,
+            unit: params.unit ? toUnitRef(params.unit) : undefined,
+            upstreamContracts: params.unit ? upstreamContractsFor(params.plan, params.unit) : undefined,
+            scope: params.unit ? [params.unit.root] : ['.'],
+            guidance,
+            sourceContext,
+            targetDiff: diff,
+            diagnostics,
+            ...(Object.keys(details).length ? { details } : {}),
+          },
+        });
+        const { revision } = await s.git.commitWorktree(cwd, current, `${params.name}:repair:${round + 1}`, {
+          unitId: params.unit?.id,
+          attemptId,
+          kind: repairKind,
+        });
+        if (revision.commit !== current.commit) setAttemptCommit(s.writer, attemptId, revision.commit);
+        return revision;
+      } finally {
+        await verifyMcp?.close();
+      }
     });
   }
   throw new Error(`Unreachable check loop exit for ${params.name}`);

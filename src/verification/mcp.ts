@@ -1,0 +1,507 @@
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { readdir, readFile, realpath } from 'node:fs/promises';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { Socket } from 'node:net';
+import { isAbsolute, join, posix, resolve } from 'node:path';
+import { z } from 'zod';
+import type { CheckResult, VerifyMcpOptions, VerifyMcpServer } from '../contracts.ts';
+import { containsPath, errorCode } from '../platform.ts';
+
+const PROTOCOL_VERSION = '2025-03-26';
+const MAX_BODY_BYTES = 256 * 1024;
+const MAX_READ_BYTES = 64 * 1024;
+const DEFAULT_LIMIT_LINES = 200;
+const MAX_LIMIT_LINES = 500;
+
+export type { VerifyMcpOptions, VerifyMcpServer };
+
+interface JsonRpcResponse {
+  readonly jsonrpc: '2.0';
+  readonly id: string | number | null;
+  readonly result?: unknown;
+  readonly error?: { readonly code: number; readonly message: string };
+}
+
+const jsonRpcRequestSchema = z.object({
+  jsonrpc: z.literal('2.0'),
+  id: z.union([z.string(), z.number(), z.null()]).optional(),
+  method: z.string().min(1),
+  params: z.record(z.string(), z.unknown()).optional(),
+});
+
+const verifyWorkspaceArgsSchema = z.strictObject({
+  includeOracle: z.boolean().optional(),
+  includeLint: z.boolean().optional(),
+});
+
+const listOracleLogsArgsSchema = z.strictObject({
+  logDir: z.string().min(1).optional(),
+});
+
+const readOracleLogArgsSchema = z.strictObject({
+  file: z.string().min(1),
+  logDir: z.string().min(1).optional(),
+  offsetLine: z.int().min(1).optional(),
+  limitLines: z.int().min(1).max(MAX_LIMIT_LINES).optional(),
+  contains: z.string().optional(),
+});
+
+const TOOL_DEFINITIONS = [
+  {
+    name: 'verify_workspace',
+    description: 'Run host-managed workspace verification checks (build, test, lint, and oracle) against the current target checkout.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        includeOracle: { type: 'boolean', description: 'Run the verification oracle when configured (default: true)' },
+        includeLint: { type: 'boolean', description: 'Run lint checks when configured (default: true)' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'list_oracle_logs',
+    description: 'List files stored in the latest or specified oracle log directory.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        logDir: { type: 'string', description: 'Known oracle log directory path (defaults to latest)' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'read_oracle_log',
+    description: 'Read a line slice or filtered lines from a file in an oracle log directory.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        file: { type: 'string', description: 'Relative path inside the oracle log directory' },
+        logDir: { type: 'string', description: 'Known oracle log directory path (defaults to latest)' },
+        offsetLine: { type: 'integer', minimum: 1, description: '1-based start line (default: 1)' },
+        limitLines: { type: 'integer', minimum: 1, maximum: MAX_LIMIT_LINES, description: 'Maximum lines to return (default: 200)' },
+        contains: { type: 'string', description: 'Optional case-sensitive substring filter' },
+      },
+      required: ['file'],
+      additionalProperties: false,
+    },
+  },
+] as const;
+
+function toolTextResult(payload: unknown, isError = false) {
+  return {
+    content: [{ type: 'text', text: JSON.stringify(payload) }],
+    ...(isError ? { isError: true } : {}),
+  };
+}
+
+async function listFilesRecursive(
+  rootDir: string,
+): Promise<readonly { readonly path: string; readonly bytes: number }[]> {
+  const entries: { path: string; bytes: number }[] = [];
+  async function walk(rel: string): Promise<void> {
+    const dir = rel ? join(rootDir, rel) : rootDir;
+    const dirents = await readdir(dir, { withFileTypes: true });
+    for (const dirent of dirents) {
+      const nextRel = rel ? posix.join(rel, dirent.name) : dirent.name;
+      if (dirent.isDirectory()) {
+        await walk(nextRel);
+      } else if (dirent.isFile()) {
+        const content = await readFile(join(rootDir, nextRel));
+        entries.push({ path: nextRel, bytes: content.byteLength });
+      }
+    }
+  }
+  await walk('');
+  return entries.sort((a, b) => a.path.localeCompare(b.path));
+}
+
+function resolveAllowedLogDir(
+  allowedDirs: readonly string[],
+  requested: string | undefined,
+): string | undefined {
+  if (allowedDirs.length === 0) return undefined;
+  if (requested === undefined) return allowedDirs.at(-1);
+  const normalized = resolve(requested);
+  return allowedDirs.find(dir => dir === normalized);
+}
+
+async function readSafeLogFile(
+  allowedDir: string,
+  relFile: string,
+): Promise<string> {
+  if (
+    !relFile
+    || relFile.includes('\0')
+    || relFile.includes('\\')
+    || isAbsolute(relFile)
+    || relFile.split('/').some(part => part === '' || part === '.' || part === '..')
+  ) {
+    throw new Error(`Invalid relative log path: ${relFile}`);
+  }
+  const canonicalRoot = await realpath(allowedDir);
+  const candidate = resolve(canonicalRoot, relFile);
+  if (!containsPath(canonicalRoot, candidate)) {
+    throw new Error(`Path escapes oracle log directory: ${relFile}`);
+  }
+  const canonicalFile = await realpath(candidate);
+  if (!containsPath(canonicalRoot, canonicalFile)) {
+    throw new Error(`Symlink escapes oracle log directory: ${relFile}`);
+  }
+  return readFile(canonicalFile, 'utf8');
+}
+
+function sliceLogContent(
+  text: string,
+  options: { readonly offsetLine: number; readonly limitLines: number; readonly contains?: string },
+) {
+  const rawLines = text.length === 0 ? [] : text.split(/\r?\n/);
+  const matched = options.contains !== undefined
+    ? rawLines.filter(line => line.includes(options.contains!))
+    : rawLines;
+  const startIndex = Math.max(0, options.offsetLine - 1);
+  const selected = matched.slice(startIndex, startIndex + options.limitLines);
+  let output = '';
+  let returnedLines = 0;
+  let truncated = startIndex + selected.length < matched.length;
+  for (const line of selected) {
+    const next = returnedLines === 0 ? line : `${output}\n${line}`;
+    if (Buffer.byteLength(next, 'utf8') > MAX_READ_BYTES) {
+      truncated = true;
+      break;
+    }
+    output = next;
+    returnedLines += 1;
+  }
+  return {
+    totalLines: rawLines.length,
+    matchedLines: matched.length,
+    offsetLine: options.offsetLine,
+    returnedLines,
+    truncated,
+    content: output,
+  };
+}
+
+export function createVerifyMcpHandler(
+  options: VerifyMcpOptions,
+): (rawRequest: unknown) => Promise<JsonRpcResponse | null> {
+  const allowedLogDirs: string[] = [];
+  const rememberLogDir = (dir: string | undefined): void => {
+    if (!dir) return;
+    const normalized = resolve(dir);
+    if (!allowedLogDirs.includes(normalized)) allowedLogDirs.push(normalized);
+  };
+  for (const dir of options.oracleLogDirs ?? []) rememberLogDir(dir);
+
+  let verifyChain: Promise<void> = Promise.resolve();
+  const runSerializedVerify = async (
+    includeOracle: boolean,
+    includeLint: boolean,
+  ): Promise<CheckResult[]> => {
+    let release!: () => void;
+    const prev = verifyChain;
+    verifyChain = new Promise<void>(resolveLock => {
+      release = resolveLock;
+    });
+    await prev;
+    try {
+      const checks = await options.check({
+        cwd: options.cwd,
+        sourceRoot: options.sourceRoot,
+        signal: options.signal,
+        scope: 'workspace',
+        includeOracle,
+        includeLint,
+      });
+      for (const check of checks) rememberLogDir(check.logDir);
+      return checks;
+    } finally {
+      release();
+    }
+  };
+
+  return async (rawRequest: unknown): Promise<JsonRpcResponse | null> => {
+    const parsed = jsonRpcRequestSchema.safeParse(rawRequest);
+    if (!parsed.success) {
+      return {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'Invalid JSON-RPC request' },
+      };
+    }
+    const req = parsed.data;
+    if (req.id === undefined) {
+      return null;
+    }
+    const id = req.id;
+
+    if (req.method === 'initialize') {
+      const requestedVersion = typeof req.params?.protocolVersion === 'string'
+        ? req.params.protocolVersion
+        : PROTOCOL_VERSION;
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          protocolVersion: requestedVersion,
+          capabilities: { tools: {} },
+          serverInfo: { name: 'raa-verify', version: '0.1.0' },
+        },
+      };
+    }
+
+    if (req.method === 'ping') {
+      return { jsonrpc: '2.0', id, result: {} };
+    }
+
+    if (req.method === 'tools/list') {
+      return { jsonrpc: '2.0', id, result: { tools: TOOL_DEFINITIONS } };
+    }
+
+    if (req.method === 'tools/call') {
+      const toolName = typeof req.params?.name === 'string' ? req.params.name : '';
+      const rawArgs = req.params?.arguments ?? {};
+
+      if (toolName === 'verify_workspace') {
+        const args = verifyWorkspaceArgsSchema.safeParse(rawArgs);
+        if (!args.success) {
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: toolTextResult({ error: args.error.message }, true),
+          };
+        }
+        try {
+          const checks = await runSerializedVerify(
+            args.data.includeOracle ?? options.includeOracle ?? true,
+            args.data.includeLint ?? true,
+          );
+          const passed = checks.every(item => item.passed || item.severity !== 'hard');
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: toolTextResult({ passed, checks }),
+          };
+        } catch (error) {
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: toolTextResult(
+              { error: error instanceof Error ? error.message : String(error) },
+              true,
+            ),
+          };
+        }
+      }
+
+      if (toolName === 'list_oracle_logs') {
+        const args = listOracleLogsArgsSchema.safeParse(rawArgs);
+        if (!args.success) {
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: toolTextResult({ error: args.error.message }, true),
+          };
+        }
+        const dir = resolveAllowedLogDir(allowedLogDirs, args.data.logDir);
+        if (!dir) {
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: toolTextResult({ error: 'No permitted oracle log directory available', allowedLogDirs }, true),
+          };
+        }
+        try {
+          const files = await listFilesRecursive(dir);
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: toolTextResult({ logDir: dir, files }),
+          };
+        } catch (error) {
+          const code = errorCode(error);
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: toolTextResult(
+              { error: code === 'ENOENT' ? `Oracle log directory not found: ${dir}` : (error instanceof Error ? error.message : String(error)) },
+              true,
+            ),
+          };
+        }
+      }
+
+      if (toolName === 'read_oracle_log') {
+        const args = readOracleLogArgsSchema.safeParse(rawArgs);
+        if (!args.success) {
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: toolTextResult({ error: args.error.message }, true),
+          };
+        }
+        const dir = resolveAllowedLogDir(allowedLogDirs, args.data.logDir);
+        if (!dir) {
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: toolTextResult({ error: 'No permitted oracle log directory available', allowedLogDirs }, true),
+          };
+        }
+        try {
+          const text = await readSafeLogFile(dir, args.data.file);
+          const sliced = sliceLogContent(text, {
+            offsetLine: args.data.offsetLine ?? 1,
+            limitLines: args.data.limitLines ?? DEFAULT_LIMIT_LINES,
+            contains: args.data.contains,
+          });
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: toolTextResult({ logDir: dir, file: args.data.file, ...sliced }),
+          };
+        } catch (error) {
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: toolTextResult(
+              { error: error instanceof Error ? error.message : String(error) },
+              true,
+            ),
+          };
+        }
+      }
+
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32601, message: `Unknown tool: ${toolName}` },
+      };
+    }
+
+    return {
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32601, message: `Method not found: ${req.method}` },
+    };
+  };
+}
+
+function checkBearerAuth(header: string | undefined, expectedToken: Buffer): boolean {
+  if (!header || !header.startsWith('Bearer ')) return false;
+  const candidate = Buffer.from(header.slice('Bearer '.length), 'utf8');
+  return candidate.length === expectedToken.length && timingSafeEqual(candidate, expectedToken);
+}
+
+function readJsonBody(req: IncomingMessage): Promise<unknown> {
+  return new Promise((resolveBody, rejectBody) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    req.on('data', (chunk: Buffer) => {
+      total += chunk.length;
+      if (total > MAX_BODY_BYTES) {
+        rejectBody(new Error('Request body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      try {
+        resolveBody(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      } catch {
+        rejectBody(new Error('Invalid JSON body'));
+      }
+    });
+    req.on('error', rejectBody);
+  });
+}
+
+function writeJson(res: ServerResponse, status: number, payload: unknown): void {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    'content-type': 'application/json',
+    'content-length': String(Buffer.byteLength(body, 'utf8')),
+  });
+  res.end(body);
+}
+
+export async function startVerifyMcpServer(options: VerifyMcpOptions): Promise<VerifyMcpServer> {
+  const token = randomBytes(32).toString('hex');
+  const expectedToken = Buffer.from(token, 'utf8');
+  const handleRpc = createVerifyMcpHandler(options);
+  const sockets = new Set<Socket>();
+
+  const server = createServer((req, res) => {
+    const urlPath = (req.url ?? '').split('?')[0];
+    if (urlPath !== '/mcp') {
+      res.writeHead(404).end();
+      return;
+    }
+    if (!checkBearerAuth(req.headers.authorization, expectedToken)) {
+      res.writeHead(401).end();
+      return;
+    }
+    if (req.method === 'DELETE') {
+      res.writeHead(204).end();
+      return;
+    }
+    if (req.method !== 'POST') {
+      res.writeHead(405, { allow: 'POST, DELETE' }).end();
+      return;
+    }
+    void readJsonBody(req)
+      .then(body => handleRpc(body))
+      .then(response => {
+        if (response === null) {
+          res.writeHead(202).end();
+          return;
+        }
+        writeJson(res, 200, response);
+      })
+      .catch(error => {
+        writeJson(res, 400, {
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32700, message: error instanceof Error ? error.message : String(error) },
+        });
+      });
+  });
+
+  server.on('connection', socket => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+  });
+
+  await new Promise<void>((resolveListen, rejectListen) => {
+    server.once('error', rejectListen);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', rejectListen);
+      resolveListen();
+    });
+  });
+
+  const addr = server.address();
+  if (!addr || typeof addr === 'string') {
+    server.close();
+    throw new Error('Verify MCP server failed to bind TCP port');
+  }
+
+  const url = `http://127.0.0.1:${addr.port}/mcp`;
+  const headers: Readonly<Record<string, string>> = { Authorization: `Bearer ${token}` };
+  let closed = false;
+
+  return {
+    url,
+    headers,
+    endpoint: { url, headers },
+    close: async () => {
+      if (closed) return;
+      closed = true;
+      for (const socket of sockets) socket.destroy();
+      sockets.clear();
+      await new Promise<void>(resolveClose => server.close(() => resolveClose()));
+    },
+  };
+}

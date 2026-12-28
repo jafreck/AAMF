@@ -189,6 +189,27 @@ export interface SourceRetrieval {
   readonly readable: readonly string[];
 }
 
+export interface HttpMcpServer {
+  readonly url: string;
+  readonly headers?: Readonly<Record<string, string>>;
+}
+
+export interface VerifyMcpOptions {
+  readonly cwd: string;
+  readonly sourceRoot: string;
+  readonly check: CheckRunner;
+  readonly signal: AbortSignal;
+  readonly oracleLogDirs?: readonly string[];
+  readonly includeOracle?: boolean;
+}
+
+export interface VerifyMcpServer {
+  readonly url: string;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly endpoint: HttpMcpServer;
+  close(): Promise<void>;
+}
+
 export const usageCoverage = z.enum(['unknown', 'complete', 'partial', 'estimated']);
 export type UsageCoverage = z.infer<typeof usageCoverage>;
 
@@ -227,6 +248,7 @@ export interface Environment {
 export interface DispatchEnvironment extends Environment {
   readonly validateResponse?: (response: AgentResult) => Promise<void> | void;
   readonly retrieval?: SourceRetrieval;
+  readonly verifyMcp?: HttpMcpServer;
   readonly readableRoots?: readonly string[];
   readonly oracleLogDir?: string;
 }
