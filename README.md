@@ -21,12 +21,12 @@
 </p>
 
 **Core design**
-- **Deterministic orchestration:** [Cadre](https://github.com/jafreck/cadre) weighted DAG scheduling, `FileLockManager` exclusive write locks, and `CommitQueue` serialized merges coordinate concurrent work.
-- **Git-native state & surgical undo:** Every task, repair, conflict resolution, and unit merge is a native Git commit with structured trailers (`RAA-*`) under `refs/raa/<runId>/`. Undoing a task or unit replays unrelated sibling commits via `git merge-tree --write-tree`.
-- **Relational SQLite ledger:** A 9-table `STRICT` SQLite database (`run.db`) stores the migration plan, DAG edges, persistent scoped guidance, attempt telemetry, checkpoints, and recovery events.
-- **3-role agents:** Only `planner`, `worker`, and `reviewer` roles exist, driven by one prompt builder (`buildPrompt`) and backed by [Lore](https://github.com/jafreck/lore) SCIP source indexing and MCP symbol retrieval.
-- **Opt-in language adapters & invariant checks:** 21 built-in `LanguageAdapter` packs (plus custom config packs) run standard toolchains inside an OS-confined sandbox and verify exit codes directly, with no brittle test-output parsers.
-- **Live React Flow dashboard:** Local HTTP + SSE dashboard (`raa visualize`) powered by React 19, `@xyflow/react`, ELK, and an HTML/CSS attempt timeline.
+- **Coordinated parallel execution:** RAA maps dependencies up front, runs independent modules in parallel prioritizing the critical path, prevents agents from editing the same files at once, and merges completed work sequentially.
+- **Isolated checkpoints and selective undo:** Your checked-out branch is never modified; you decide what to publish with `raa export`. Every task, repair, and merge is saved as a reviewable Git step, so you can rewind or undo a single task or module without losing unrelated completed work.
+- **Durable, steerable runs:** Pause, stop, or recover from a crash and pick up where you left off. Plan state, costs, failures, and history persist across restarts, and you can add targeted guidance, adjust checks, or switch models between resumes without starting over.
+- **Focused, codebase-aware agents:** A simple three-role workflow (plan, build, review) keeps migrations predictable. Instead of stuffing your whole repo into prompts, agents query a structural index of your source code to pull in exact symbols and relationships on demand.
+- **Verified with your real toolchain:** Start with 21 built-in languages or configure your own. Each module is built, tested, and optionally checked against an oracle inside an isolated sandbox, and real failures feed directly into bounded repair loops.
+- **Real-time visibility:** Watch migrations unfold in a local dashboard (`raa visualize`). Explore module dependencies, source-to-target mappings, attempt timelines, errors, and token cost live, or pull snapshots and summary reports from the CLI.
 
 ## Requirements
 
