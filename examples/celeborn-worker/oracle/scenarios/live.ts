@@ -40,7 +40,7 @@ import {
   waitForExitOrTimeout,
 } from '../harness/cluster.ts';
 import { allocateFreePort } from '../harness/listeners.ts';
-import { generateTlsFixtures } from '../harness/tls.ts';
+import { getSharedTlsFixtures, sslPropsFor } from '../harness/tls.ts';
 import { buildBatch, decodeRoaringBitmap, deterministicPayload, parseBatches } from '../wire/batch.ts';
 import { STATUS_CODE, STORAGE_MASK } from '../wire/frame.ts';
 import type { DecodedRequestSlotsResponse, PbPartitionLocation } from '../wire/transport.ts';
@@ -62,28 +62,25 @@ function findMasterAllocatedLocations(resp: DecodedRequestSlotsResponse, worker:
   return { primaries, replicas };
 }
 
-function sslPropsFor(keyStore: string, trustStore: string): Record<string, string> {
-  const props: Record<string, string> = {};
-  for (const mod of ['push', 'fetch', 'replicate']) {
-    props[`celeborn.ssl.${mod}.enabled`] = 'true';
-    props[`celeborn.ssl.${mod}.protocol`] = 'TLSv1.3';
-    props[`celeborn.ssl.${mod}.keyStore`] = keyStore;
-    props[`celeborn.ssl.${mod}.keyStorePassword`] = 'password';
-    props[`celeborn.ssl.${mod}.trustStore`] = trustStore;
-    props[`celeborn.ssl.${mod}.trustStorePassword`] = 'password';
-    props[`celeborn.ssl.${mod}.trustStoreReloadingEnabled`] = 'false';
-  }
-  return props;
-}
-
 function runJvmShuffleClientDriver(
   classpath: string,
   masterEndpoint: string,
   codec: 'LZ4' | 'ZSTD',
   timeoutMs: number,
+  options: { replicate?: boolean; splitThreshold?: string } = {},
 ): Promise<string> {
+  const args = [
+    ...JVM_FLAGS,
+    '-cp',
+    classpath,
+    SHUFFLE_CLIENT_DRIVER_PATH,
+    masterEndpoint,
+    codec,
+    String(Boolean(options.replicate)),
+    options.splitThreshold ?? '',
+  ];
   return new Promise((resolveOut, rejectOut) => {
-    const child = spawn('java', [...JVM_FLAGS, '-cp', classpath, SHUFFLE_CLIENT_DRIVER_PATH, masterEndpoint, codec], {
+    const child = spawn('java', args, {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let output = '';
@@ -93,13 +90,14 @@ function runJvmShuffleClientDriver(
     child.stderr?.on('data', (chunk: Buffer) => {
       output += chunk.toString('utf8');
     });
+    const label = `${codec}, replicate=${Boolean(options.replicate)}${options.splitThreshold ? `, split=${options.splitThreshold}` : ''}`;
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
-      rejectOut(new MismatchError(`ShuffleClientDriver (${codec}) timed out after ${timeoutMs}ms\n${output}`));
+      rejectOut(new MismatchError(`ShuffleClientDriver (${label}) timed out after ${timeoutMs}ms\n${output}`));
     }, timeoutMs);
     child.once('error', error => {
       clearTimeout(timer);
-      rejectOut(new MismatchError(`ShuffleClientDriver (${codec}) failed to spawn: ${error.message}`));
+      rejectOut(new MismatchError(`ShuffleClientDriver (${label}) failed to spawn: ${error.message}`));
     });
     child.once('exit', (code, signal) => {
       clearTimeout(timer);
@@ -107,7 +105,7 @@ function runJvmShuffleClientDriver(
         resolveOut(output);
       } else {
         rejectOut(
-          new MismatchError(`ShuffleClientDriver (${codec}) failed (code=${code}, signal=${signal}):\n${output}`),
+          new MismatchError(`ShuffleClientDriver (${label}) failed (code=${code}, signal=${signal}):\n${output}`),
         );
       }
     });
@@ -604,18 +602,37 @@ export const LIVE_SCENARIOS: readonly Scenario[] = [
   {
     id: 'live-jvm-shuffle-client-interop',
     suite: 'live',
-    tags: ['live', 'client', 'compression'],
+    tags: ['live', 'client', 'compression', 'replication', 'split'],
     async run(ctx) {
       assert(ctx.classpath, 'Celeborn JVM classpath is required for live-jvm-shuffle-client-interop');
       await using cluster = createClusterHarness(ctx);
       const master = await cluster.startMaster();
-      await cluster.startWorker({ kind: ctx.subjectKind, id: `${ctx.subjectKind}-client-interop`, master });
+      const splitWorkerProps = {
+        'celeborn.worker.shuffle.partitionSplit.min': '4k',
+        'celeborn.worker.flusher.buffer.size': '4k',
+      };
+      await cluster.startWorker({
+        kind: ctx.subjectKind,
+        id: `${ctx.subjectKind}-client-interop-1`,
+        master,
+        extraProps: splitWorkerProps,
+      });
+      await cluster.startWorker({
+        kind: 'jvm',
+        id: ctx.subjectKind === 'jvm' ? 'jvm-client-interop-2' : 'jvm-client-interop-peer',
+        master,
+        extraProps: splitWorkerProps,
+      });
 
       const masterEndpoint = `127.0.0.1:${master.ports.rpc}`;
-      const driverTimeout = Math.max(ctx.timeoutMs, 45000);
-      await runJvmShuffleClientDriver(ctx.classpath, masterEndpoint, 'LZ4', driverTimeout);
-      await runJvmShuffleClientDriver(ctx.classpath, masterEndpoint, 'ZSTD', driverTimeout);
-      return 'Real Celeborn 0.7.0 JVM LifecycleManager + ShuffleClient push/merge/commit/read/range-read verified for LZ4 and ZSTD';
+      const driverTimeout = Math.max(ctx.timeoutMs, 60000);
+      await runJvmShuffleClientDriver(ctx.classpath, masterEndpoint, 'LZ4', driverTimeout, { replicate: false });
+      await runJvmShuffleClientDriver(ctx.classpath, masterEndpoint, 'ZSTD', driverTimeout, { replicate: false });
+      await runJvmShuffleClientDriver(ctx.classpath, masterEndpoint, 'LZ4', driverTimeout, {
+        replicate: true,
+        splitThreshold: '16k',
+      });
+      return 'Real Celeborn 0.7.0 JVM LifecycleManager + ShuffleClient verified for LZ4, ZSTD, and replicated 2-worker split/revive';
     },
   },
   {
@@ -631,8 +648,8 @@ export const LIVE_SCENARIOS: readonly Scenario[] = [
       await runReplicationPair('jvm-primary-to-rust-replica', jvmWorker, rustWorker, 100, ctx.timeoutMs);
       await runReplicationPair('rust-primary-to-jvm-replica', rustWorker, jvmWorker, 101, ctx.timeoutMs);
 
-      const tls = await generateTlsFixtures(await cluster.ensureWorkDir());
-      const sslProps = sslPropsFor(tls.serverKeyStore, tls.trustStore);
+      const tls = await getSharedTlsFixtures();
+      const sslProps = sslPropsFor(tls.serverKeyStore, tls.trustStore, 'TLSv1.3');
       const validTls: TlsConnectionOptions = {
         ca: tls.ca,
         cert: tls.clientCert,

@@ -1,6 +1,8 @@
 import { type SpawnSyncReturns, spawnSync } from 'node:child_process';
 import { X509Certificate } from 'node:crypto';
-import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { rmSync } from 'node:fs';
+import { mkdir, mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SetupError } from '../client/session.ts';
 
@@ -174,4 +176,42 @@ export async function generateTlsFixtures(baseDir: string): Promise<TlsFixtures>
     untrustedKey: await readFile(untrustedKey, 'utf8'),
     serverFingerprint,
   };
+}
+
+let cachedTlsFixtures: Promise<TlsFixtures> | null = null;
+
+export function getSharedTlsFixtures(): Promise<TlsFixtures> {
+  if (!cachedTlsFixtures) {
+    cachedTlsFixtures = (async () => {
+      const cacheDir = await mkdtemp(join(tmpdir(), 'celeborn-oracle-tls-'));
+      process.once('exit', () => {
+        try {
+          rmSync(cacheDir, { recursive: true, force: true });
+        } catch {
+          return;
+        }
+      });
+      return generateTlsFixtures(cacheDir);
+    })();
+  }
+  return cachedTlsFixtures;
+}
+
+export function sslPropsFor(
+  keyStore: string,
+  trustStore: string,
+  protocol: 'TLSv1.2' | 'TLSv1.3' = 'TLSv1.3',
+  modules: readonly string[] = ['push', 'fetch', 'replicate'],
+): Record<string, string> {
+  const props: Record<string, string> = {};
+  for (const mod of modules) {
+    props[`celeborn.ssl.${mod}.enabled`] = 'true';
+    props[`celeborn.ssl.${mod}.protocol`] = protocol;
+    props[`celeborn.ssl.${mod}.keyStore`] = keyStore;
+    props[`celeborn.ssl.${mod}.keyStorePassword`] = 'password';
+    props[`celeborn.ssl.${mod}.trustStore`] = trustStore;
+    props[`celeborn.ssl.${mod}.trustStorePassword`] = 'password';
+    props[`celeborn.ssl.${mod}.trustStoreReloadingEnabled`] = 'false';
+  }
+  return props;
 }

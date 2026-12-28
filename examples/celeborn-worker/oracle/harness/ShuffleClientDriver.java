@@ -39,18 +39,25 @@ public class ShuffleClientDriver {
 
   public static void main(String[] args) throws Exception {
     if (args.length < 2) {
-      throw new IllegalArgumentException("Usage: ShuffleClientDriver <masterEndpoint> <codec>");
+      throw new IllegalArgumentException(
+          "Usage: ShuffleClientDriver <masterEndpoint> <codec> [replicate] [splitThreshold]");
     }
     String masterEndpoint = args[0];
     String codec = args[1];
-    String appId = "live-jvm-client-" + codec.toLowerCase() + "-" + System.currentTimeMillis();
+    boolean replicate = args.length >= 3 && Boolean.parseBoolean(args[2]);
+    String splitThreshold = args.length >= 4 && !args[3].isEmpty() ? args[3] : null;
+    String appId = "live-jvm-client-" + codec.toLowerCase() + "-" + (replicate ? "rep-" : "") + System.currentTimeMillis();
 
     CelebornConf conf = new CelebornConf();
     conf.set("celeborn.master.endpoints", masterEndpoint);
-    conf.set("celeborn.client.push.replicate.enabled", "false");
+    conf.set("celeborn.client.push.replicate.enabled", String.valueOf(replicate));
     conf.set("celeborn.client.shuffle.compression.codec", codec);
     conf.set("celeborn.client.shuffle.rangeReadFilter.enabled", "true");
     conf.set("celeborn.client.push.buffer.max.size", "8k");
+    if (splitThreshold != null) {
+      conf.set("celeborn.client.shuffle.partitionSplit.threshold", splitThreshold);
+      conf.set("celeborn.client.shuffle.partitionSplit.mode", "HARD");
+    }
 
     LifecycleManager lm = new LifecycleManager(appId, conf);
     ShuffleClient client = ShuffleClient.get(
@@ -64,20 +71,24 @@ public class ShuffleClientDriver {
       int shuffleId = 1;
       int numMappers = 3;
       int numPartitions = 2;
+      int repeatPerPush = splitThreshold != null ? 1024 : 128;
+      int rounds = splitThreshold != null ? 4 : 1;
       Map<String, String> expectedTokens = new HashMap<>();
 
       for (int mapId = 0; mapId < numMappers; mapId++) {
-        for (int partId = 0; partId < numPartitions; partId++) {
-          String token = "M" + mapId + "-P" + partId + "-" + codec;
-          expectedTokens.put(mapId + ":" + partId, token);
-          byte[] data = makeRecord(token, 128);
-          if (partId == 0) {
-            client.pushData(shuffleId, mapId, 0, partId, data, 0, data.length, numMappers, numPartitions);
-          } else {
-            client.mergeData(shuffleId, mapId, 0, partId, data, 0, data.length, numMappers, numPartitions);
+        for (int round = 0; round < rounds; round++) {
+          for (int partId = 0; partId < numPartitions; partId++) {
+            String token = "M" + mapId + "-R" + round + "-P" + partId + "-" + codec;
+            expectedTokens.put(mapId + ":" + round + ":" + partId, token);
+            byte[] data = makeRecord(token, repeatPerPush);
+            if (partId == 0) {
+              client.pushData(shuffleId, mapId, 0, partId, data, 0, data.length, numMappers, numPartitions);
+            } else {
+              client.mergeData(shuffleId, mapId, 0, partId, data, 0, data.length, numMappers, numPartitions);
+            }
           }
+          client.pushMergedData(shuffleId, mapId, 0);
         }
-        client.pushMergedData(shuffleId, mapId, 0);
         client.mapperEnd(shuffleId, mapId, 0, numMappers, numPartitions);
       }
 
@@ -86,9 +97,11 @@ public class ShuffleClientDriver {
             readFully(client.readPartition(shuffleId, partId, 0, partId, 0, Integer.MAX_VALUE, NOOP_METRICS)),
             StandardCharsets.UTF_8);
         for (int mapId = 0; mapId < numMappers; mapId++) {
-          String token = expectedTokens.get(mapId + ":" + partId);
-          if (!full.contains(token)) {
-            throw new AssertionError("Full read missing token " + token + " for partition " + partId);
+          for (int round = 0; round < rounds; round++) {
+            String token = expectedTokens.get(mapId + ":" + round + ":" + partId);
+            if (!full.contains(token)) {
+              throw new AssertionError("Full read missing token " + token + " for partition " + partId);
+            }
           }
         }
       }
@@ -96,15 +109,18 @@ public class ShuffleClientDriver {
       String sub = new String(
           readFully(client.readPartition(shuffleId, 0, 0, 100L, 1, 2, NOOP_METRICS)),
           StandardCharsets.UTF_8);
-      if (!sub.contains(expectedTokens.get("1:0"))) {
-        throw new AssertionError("Sub-range [1,2) read missing map 1 token");
-      }
-      if (sub.contains(expectedTokens.get("0:0")) || sub.contains(expectedTokens.get("2:0"))) {
-        throw new AssertionError("Sub-range [1,2) read leaked out-of-range mapper data");
+      for (int round = 0; round < rounds; round++) {
+        if (!sub.contains(expectedTokens.get("1:" + round + ":0"))) {
+          throw new AssertionError("Sub-range [1,2) read missing map 1 token for round " + round);
+        }
+        if (sub.contains(expectedTokens.get("0:" + round + ":0")) || sub.contains(expectedTokens.get("2:" + round + ":0"))) {
+          throw new AssertionError("Sub-range [1,2) read leaked out-of-range mapper data for round " + round);
+        }
       }
 
       client.cleanupShuffle(shuffleId);
-      System.out.println("JVM_SHUFFLE_CLIENT_OK codec=" + codec + " appId=" + appId);
+      System.out.println(
+          "JVM_SHUFFLE_CLIENT_OK codec=" + codec + " replicate=" + replicate + " split=" + splitThreshold + " appId=" + appId);
     } finally {
       client.shutdown();
       lm.stop();

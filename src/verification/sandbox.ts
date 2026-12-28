@@ -407,6 +407,19 @@ async function withSandbox<T>(
   }
 }
 
+async function resolveExistingReadableRoots(rawPath: string | undefined): Promise<string[]> {
+  if (!rawPath) return [];
+  const resolved = resolve(rawPath);
+  try {
+    const canonical = await realpath(resolved);
+    return canonical === resolved ? [resolved] : [resolved, canonical];
+  } catch (error) {
+    const code = errorCode(error);
+    if (code === 'ENOENT' || code === 'ENOTDIR') return [];
+    throw error;
+  }
+}
+
 export async function runInSandbox<T>(
   spec: Spec,
   env: Environment,
@@ -414,6 +427,8 @@ export async function runInSandbox<T>(
 ): Promise<T> {
   const oracleAssets = spec.target.oracle?.assetsPath;
   const oracleNetwork = spec.target.oracle?.network === 'unix-socket';
+  const javaHomeRoots = await resolveExistingReadableRoots(process.env.JAVA_HOME);
+  const oracleLogsBase = join(resolve(spec.stateDir), 'oracle-logs');
   let oracleSocketDir: string | undefined;
   let oracleNetworkDir: string | undefined;
   return withSandbox(spec, 'check-', env.cwd, env.signal, {
@@ -429,15 +444,23 @@ export async function runInSandbox<T>(
       cwd: ctx.cwd,
       files,
       adapter: ctx.adapter,
-      exec(command, vars, options = {}) {
-        return ctx.exec(command, {
+      async exec(command, vars, options = {}) {
+        let oracleLogDir: string | undefined;
+        if (options.oracle) {
+          await mkdir(oracleLogsBase, { recursive: true, mode: 0o700 });
+          oracleLogDir = await mkdtemp(join(oracleLogsBase, 'run-'));
+        }
+        const result = await ctx.exec(command, {
           writableRoots: [
             ctx.cwd,
             ...(options.oracle && oracleNetworkDir ? [oracleNetworkDir] : []),
+            ...(oracleLogDir ? [oracleLogDir] : []),
           ],
           readableRoots: [
             env.sourceRoot,
             ...(oracleAssets ? [oracleAssets] : []),
+            ...(options.oracle ? javaHomeRoots : []),
+            ...(oracleLogDir ? [oracleLogDir] : []),
             ...(options.readableRoots ?? []),
           ],
           timeoutMs: options.oracle ? spec.target.oracle?.timeoutMs : undefined,
@@ -450,9 +473,21 @@ export async function runInSandbox<T>(
             RAA_TARGET_PATH: ctx.cwd,
             RAA_ORACLE_ASSETS: oracleAssets,
             RAA_ORACLE_SOCKET_DIR: options.oracle ? oracleSocketDir : undefined,
+            RAA_ORACLE_LOG_DIR: oracleLogDir,
+            ...(options.oracle && javaHomeRoots.length > 0 ? { JAVA_HOME: process.env.JAVA_HOME } : undefined),
             ...vars,
           },
         });
+        if (
+          oracleLogDir
+          && !result.timedOut
+          && !result.cancelled
+          && !result.signal
+          && result.exitCode === 0
+        ) {
+          await removeTree(oracleLogDir);
+        }
+        return result;
       },
     });
   });
