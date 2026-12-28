@@ -1402,7 +1402,11 @@ async function main(): Promise<void> {
         );
         if (repStatus === STATUS_CODE.PUSH_DATA_SUCCESS_REPLICA_CONGESTED) {
           mergedReplicaCongested = true;
-        } else if (repStatus !== STATUS_CODE.SUCCESS) {
+        } else if (
+          repStatus !== STATUS_CODE.SUCCESS &&
+          repStatus !== STATUS_CODE.HARD_SPLIT &&
+          repStatus !== STATUS_CODE.SOFT_SPLIT
+        ) {
           socket.write(encodeRpcResponseFrame(pm.requestId, Buffer.from([repStatus])));
           return;
         }
@@ -1832,7 +1836,9 @@ async function main(): Promise<void> {
       if (req.method === 'GET' && path === '/applications') return sendText(200, `${allApps.join('\n')}\n`);
       if (req.method === 'GET' && path === '/listPartitionLocationInfo') return sendText(200, 'Primary:\nReplica:\n');
       if (req.method === 'POST' && path === '/exit') {
-        const legacyType = new URL(req.url ?? '/', 'http://127.0.0.1').searchParams.get('type')?.toUpperCase() ?? 'GRACEFUL';
+        const formType = new URLSearchParams(bodyText).get('type');
+        const queryType = new URL(req.url ?? '/', 'http://127.0.0.1').searchParams.get('type');
+        const legacyType = (formType ?? queryType ?? 'GRACEFUL').toUpperCase();
         isShutdown = true;
         if (legacyType === 'IMMEDIATELY') {
           workerState = 'InExit';
@@ -1848,7 +1854,9 @@ async function main(): Promise<void> {
         return;
       }
       if (req.method === 'GET' && path === '/metrics/prometheus') {
-        const activeShuffleSize = [...activeSlots.values()].reduce((acc, s) => acc + s.bytesWritten, 0);
+        const activeShuffleSize =
+          [...activeSlots.values()].reduce((acc, s) => acc + s.bytesWritten, 0) +
+          [...committedFiles.values()].reduce((acc, f) => acc + f.size, 0);
         return sendText(
           200,
           [

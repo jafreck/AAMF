@@ -304,12 +304,14 @@ export const SECURITY_SCENARIOS: readonly Scenario[] = [
       const combinedProps = {
         ...sslPropsFor(tls.serverKeyStore, tls.trustStore, 'TLSv1.3'),
         'celeborn.auth.enabled': 'true',
+        'celeborn.internal.port.enabled': 'true',
       };
       const w1 = await cluster.startWorker({
         id: 'worker1',
         prefix: 'worker1',
         masterListeners: ['master-rpc'],
         internalMasterListeners: ['master-internal-rpc'],
+        includeInternal: true,
         extraProps: combinedProps,
       });
       const w2 = await cluster.startWorker({
@@ -317,6 +319,7 @@ export const SECURITY_SCENARIOS: readonly Scenario[] = [
         prefix: 'worker2',
         masterListeners: ['master-rpc'],
         internalMasterListeners: ['master-internal-rpc'],
+        includeInternal: true,
         extraProps: combinedProps,
       });
 

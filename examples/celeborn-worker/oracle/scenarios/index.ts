@@ -45,7 +45,7 @@ const CORE_ORDER: readonly string[] = [
   'storage-disk-monitor-and-routing',
   'storage-memory-eviction-to-s3',
   'replication-two-workers',
-  'replication-map-partition-and-errors',
+  'replication-split-and-error-paths',
   'crash-recovery-durability',
   'ha-master-failover-and-expiry',
   'graceful-drain-active-slot',

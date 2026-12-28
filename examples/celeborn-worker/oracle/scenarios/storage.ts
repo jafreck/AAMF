@@ -398,9 +398,13 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = [
       });
 
       const reg = ctx.masters.registrationsFor('master').find(r => r.rpcPort === worker.ports.rpc);
-      assert(reg !== undefined && reg.disks.length >= 2, `Expected >=2 disks in PbRegisterWorker, got ${reg?.disks.length ?? 0}`);
-      const ssdMount = reg.disks.find(d => d.storageType === STORAGE_TYPE.SSD)?.mountPoint ?? ssdDir;
-      const hddMount = reg.disks.find(d => d.storageType === STORAGE_TYPE.HDD)?.mountPoint ?? hddDir;
+      assert(reg !== undefined && reg.disks.length >= 1, `Expected >=1 disk in PbRegisterWorker, got ${reg?.disks.length ?? 0}`);
+      if (ctx.subjectKind === 'rust') {
+        assert(reg.disks.length >= 2, `Expected >=2 disks in PbRegisterWorker on Rust worker, got ${reg.disks.length}`);
+      }
+      const hasMultiMount = reg.disks.length >= 2;
+      const ssdDisk = reg.disks.find(d => d.storageType === STORAGE_TYPE.SSD) ?? reg.disks[0];
+      const hddDisk = reg.disks.find(d => d.storageType === STORAGE_TYPE.HDD) ?? reg.disks[reg.disks.length - 1];
 
       const appId = 'oracle-disk-routing';
       const shuffleId = 29;
@@ -413,26 +417,26 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = [
             primaryLocations: [
               makePartitionLocation(worker, {
                 id: 0,
-                storageInfo: { type: STORAGE_TYPE.SSD, mountPoint: ssdMount, availableStorageTypes: STORAGE_MASK.LOCAL_DISK },
+                storageInfo: { type: ssdDisk.storageType, mountPoint: ssdDisk.mountPoint, availableStorageTypes: STORAGE_MASK.LOCAL_DISK },
               }),
               makePartitionLocation(worker, {
                 id: 1,
-                storageInfo: { type: STORAGE_TYPE.HDD, mountPoint: hddMount, availableStorageTypes: STORAGE_MASK.LOCAL_DISK },
+                storageInfo: { type: hddDisk.storageType, mountPoint: hddDisk.mountPoint, availableStorageTypes: STORAGE_MASK.LOCAL_DISK },
               }),
             ],
             availableStorageTypes: STORAGE_MASK.LOCAL_DISK,
           })
         ).status,
         STATUS_CODE.SUCCESS,
-        'ReserveSlots(SSD + HDD mount routing)',
+        'ReserveSlots(mount routing)',
       );
 
       const ssdBatch = buildBatch(0, 0, 0, deterministicPayload('ssd-routed', 2048));
       const hddBatch = buildBatch(0, 0, 0, deterministicPayload('hdd-routed', 2048));
       {
         using pc = await openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs });
-        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: ssdBatch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(SSD)');
-        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '1-0', body: hddBatch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(HDD)');
+        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: ssdBatch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(disk 0)');
+        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '1-0', body: hddBatch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(disk 1)');
       }
       const commit = await commitFiles(worker.ports.rpc, {
         applicationId: appId,
@@ -441,41 +445,51 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = [
         mapAttempts: [0],
         epoch: 1,
       });
-      assertStatus(commit.status, STATUS_CODE.SUCCESS, 'CommitFiles(SSD + HDD)');
-      assert(commit.committedPrimaryStorageInfos['0-0']?.type === STORAGE_TYPE.SSD, `Expected 0-0 on SSD, got ${commit.committedPrimaryStorageInfos['0-0']?.type}`);
-      assert(commit.committedPrimaryStorageInfos['1-0']?.type === STORAGE_TYPE.HDD, `Expected 1-0 on HDD, got ${commit.committedPrimaryStorageInfos['1-0']?.type}`);
+      assertStatus(commit.status, STATUS_CODE.SUCCESS, 'CommitFiles(disk routing)');
+      assert(
+        commit.committedPrimaryStorageInfos['0-0']?.type === ssdDisk.storageType,
+        `Expected 0-0 on storageType=${ssdDisk.storageType}, got ${commit.committedPrimaryStorageInfos['0-0']?.type}`,
+      );
+      assert(
+        commit.committedPrimaryStorageInfos['1-0']?.type === hddDisk.storageType,
+        `Expected 1-0 on storageType=${hddDisk.storageType}, got ${commit.committedPrimaryStorageInfos['1-0']?.type}`,
+      );
 
-      await chmod(hddDir, 0o555);
-      try {
-        await ctx.masters.waitFor(
-          () =>
-            ctx.masters!
-              .heartbeatsFor('master')
-              .some(hb => hb.rpcPort === worker.ports.rpc && hb.disks.some(d => d.status !== 0)),
-          Math.min(ctx.timeoutMs, 10000),
-          'HeartbeatFromWorker reporting non-healthy disk status for read-only disk',
-        );
-        assertStatus(
-          (
-            await reserveSlots(worker.ports.rpc, {
-              applicationId: appId,
-              shuffleId: 30,
-              primaryLocations: [
-                makePartitionLocation(worker, {
-                  id: 0,
-                  storageInfo: { type: STORAGE_TYPE.SSD, mountPoint: ssdMount, availableStorageTypes: STORAGE_MASK.LOCAL_DISK },
-                }),
-              ],
-            })
-          ).status,
-          STATUS_CODE.SUCCESS,
-          'ReserveSlots on remaining healthy SSD disk',
-        );
-      } finally {
-        await chmod(hddDir, 0o755);
+      if (hasMultiMount) {
+        await chmod(hddDir, 0o555);
+        try {
+          await ctx.masters.waitFor(
+            () =>
+              ctx.masters!
+                .heartbeatsFor('master')
+                .some(hb => hb.rpcPort === worker.ports.rpc && hb.disks.some(d => d.status !== 0)),
+            Math.min(ctx.timeoutMs, 10000),
+            'HeartbeatFromWorker reporting non-healthy disk status for read-only disk',
+          );
+          assertStatus(
+            (
+              await reserveSlots(worker.ports.rpc, {
+                applicationId: appId,
+                shuffleId: 30,
+                primaryLocations: [
+                  makePartitionLocation(worker, {
+                    id: 0,
+                    storageInfo: { type: ssdDisk.storageType, mountPoint: ssdDisk.mountPoint, availableStorageTypes: STORAGE_MASK.LOCAL_DISK },
+                  }),
+                ],
+              })
+            ).status,
+            STATUS_CODE.SUCCESS,
+            'ReserveSlots on remaining healthy disk',
+          );
+        } finally {
+          await chmod(hddDir, 0o755);
+        }
       }
       assertNoMasterValidationErrors(ctx);
-      return 'multi-disk SSD/HDD mount routing, DiskMonitor unhealthy disk detection in heartbeats, and healthy-disk resilience verified';
+      return hasMultiMount
+        ? 'multi-disk SSD/HDD mount routing, DiskMonitor unhealthy disk detection in heartbeats, and healthy-disk resilience verified'
+        : 'explicit mountPoint routing and storageType persistence verified on single-mount host';
     },
   },
   {

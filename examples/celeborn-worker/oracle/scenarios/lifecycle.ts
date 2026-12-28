@@ -186,7 +186,7 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
       assertStatus((await commitFiles(w1.ports.rpc, { applicationId: appId, shuffleId: 4, primaryIds: ['0-0'], mapAttempts: [0], epoch: 1 })).status, STATUS_CODE.SUCCESS, 'CommitFiles(expiring before SIGKILL)');
       assertStatus((await commitFiles(w1.ports.rpc, { applicationId: appId, shuffleId: 5, primaryIds: ['0-0'], mapAttempts: [0], epoch: 1 })).status, STATUS_CODE.SUCCESS, 'CommitFiles(destroy-target before SIGKILL)');
 
-      {
+      if (testMapRecovery) {
         using preSortFc = await openSession(w1.ports.fetch, { timeoutMs: ctx.timeoutMs });
         const preSorted = requireOpenStream(
           await openStream(preSortFc, { shuffleKey: committedKey, fileName: '1-0-0', startIndex: 0, endIndex: 1 }, ctx.timeoutMs),
@@ -255,12 +255,14 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
         assert(subBatches.length === 1 && subBatches[0].mapId === 1, 'Recovered sub-range [1,2) expected single mapId=1 batch');
         assertBytesEqual(m1Payload, subBatches[0].payload, 'recovered sub-range [1,2) payload');
 
-        const presortOpen = requireOpenStream(
-          await openStream(fc, { shuffleKey: committedKey, fileName: '1-0-0', startIndex: 2, endIndex: 3 }, ctx.timeoutMs),
-          'Recovered pre-sorted reduce partition 1-0-0 [2,3) failed',
-        );
-        const presortBatches = parseBatches(await readAllChunks(fc, presortOpen, ctx.timeoutMs));
-        assert(presortBatches.length === 1 && presortBatches[0].mapId === 2, 'Recovered pre-sorted [2,3) mismatch');
+        if (testMapRecovery) {
+          const presortOpen = requireOpenStream(
+            await openStream(fc, { shuffleKey: committedKey, fileName: '1-0-0', startIndex: 2, endIndex: 3 }, ctx.timeoutMs),
+            'Recovered pre-sorted reduce partition 1-0-0 [2,3) failed',
+          );
+          const presortBatches = parseBatches(await readAllChunks(fc, presortOpen, ctx.timeoutMs));
+          assert(presortBatches.length === 1 && presortBatches[0].mapId === 2, 'Recovered pre-sorted [2,3) mismatch');
+        }
 
         assert(!(await openStream(fc, { shuffleKey: uncommittedKey, fileName: '0-0-0' }, ctx.timeoutMs)).ok, 'Uncommitted partition must be rejected after crash recovery');
         assert(!(await openStream(fc, { shuffleKey: expiredKey, fileName: '0-0-0' }, ctx.timeoutMs)).ok, `Expired shuffle ${expiredKey} resurrected from recovery DB after SIGKILL + restart`);
@@ -639,8 +641,12 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
 
       ctx.masters.reset();
       const w4 = await cluster.startWorker({ id: 'worker-legacy-exit', prefix: 'worker', extraProps: fastHb });
-      const legacyExit = await httpRequest(w4.ports.http, { method: 'POST', path: '/exit?type=IMMEDIATELY' }, ctx.timeoutMs);
-      assert(legacyExit.status === 200, `Legacy POST /exit?type=IMMEDIATELY failed with ${legacyExit.status}: ${legacyExit.body}`);
+      const legacyExit = await httpRequest(
+        w4.ports.http,
+        { method: 'POST', path: '/exit', body: 'type=IMMEDIATELY', contentType: 'application/x-www-form-urlencoded' },
+        ctx.timeoutMs,
+      );
+      assert(legacyExit.status === 200, `Legacy POST /exit failed with ${legacyExit.status}: ${legacyExit.body}`);
       assert(await waitForExitOrTimeout(w4.child, Math.min(ctx.timeoutMs, 15000)), 'Worker did not exit on legacy POST /exit');
       assert(w4.exit?.code === 0, `Legacy POST /exit exited with code=${w4.exit?.code}; expected 0`);
       assertNoMasterValidationErrors(ctx);

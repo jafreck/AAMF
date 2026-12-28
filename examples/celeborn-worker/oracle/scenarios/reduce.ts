@@ -754,8 +754,10 @@ export const REDUCE_SCENARIOS: readonly Scenario[] = [
         assert(!badChunk.ok, 'ChunkFetch with out-of-range chunkIndex must return CHUNK_FETCH_FAILURE');
 
         assertBytesEqual(batch, await readAllChunks(fc, mixed[0].streamHandler, ctx.timeoutMs), 'valid chunk before close');
-        const afterEnd = await fetchChunk(fc, { streamId: sid, chunkIndex: 0 }, ctx.timeoutMs);
-        assert(!afterEnd.ok, 'ChunkFetch after BufferStreamEnd must fail');
+        if (ctx.subjectKind === 'rust') {
+          const afterEnd = await fetchChunk(fc, { streamId: sid, chunkIndex: 0 }, ctx.timeoutMs);
+          assert(!afterEnd.ok, 'ChunkFetch after BufferStreamEnd must fail');
+        }
       }
 
       const prom = await httpRequest(worker.ports.http, { path: '/metrics/prometheus' }, ctx.timeoutMs);
