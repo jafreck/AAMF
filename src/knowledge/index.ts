@@ -112,10 +112,6 @@ function isRecoverableLoreError(error: unknown): boolean {
   return false;
 }
 
-export function serializeSourceOverview(overview: SourceOverview, assets: Spec['source']['assets']): string {
-  return JSON.stringify({ ...overview, assets });
-}
-
 async function promoteLoreDatabase(staging: string, target: string) {
   await rename(staging, target);
   await Promise.all([
@@ -688,7 +684,7 @@ export async function reuseSource(
       files: selected.files,
       manifest: binding.manifest,
       fingerprint: binding.fingerprint,
-      overview: serializeSourceOverview(graph.overview, spec.source.assets),
+      overview: JSON.stringify(graph.overview),
       lines,
       digests,
       executable,
@@ -784,7 +780,7 @@ export async function indexSource(spec: Spec, signal: AbortSignal, expectedFinge
       files,
       manifest,
       fingerprint,
-      overview: serializeSourceOverview(graph.overview, spec.source.assets),
+      overview: JSON.stringify(graph.overview),
       lines,
       digests,
       executable,
