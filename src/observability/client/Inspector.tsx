@@ -21,8 +21,6 @@ import {
 } from './inspector-primitives.tsx';
 import type { Selection } from './selection.ts';
 
-export type { Selection };
-
 export interface InspectorProps {
   readonly snapshot: DashboardSnapshot;
   readonly selection: Selection;
@@ -213,13 +211,11 @@ function StageStepInspector({
         {attemptId !== null ? (
           <>
             <span>Attempt</span>
-            <button
-              type="button"
-              className="link-btn"
-              onClick={() => onSelect({ kind: 'attempt', id: attemptId })}
-            >
-              #{attemptId}
-            </button>
+            <span>
+              <button type="button" className="link-btn" onClick={() => onSelect({ kind: 'attempt', id: attemptId })}>
+                #{attemptId}
+              </button>
+            </span>
           </>
         ) : null}
       </div>

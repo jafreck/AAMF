@@ -68,7 +68,7 @@ describe('React Flow dashboard HTTP and SSE server', () => {
         const html = await htmlRes.text();
         expect(html).toContain('id="snapshot"');
         expect(html).toContain('<title>AAMF · sample</title>');
-        expect(html).toContain('.pill-verifying');
+        expect(html).toContain('[data-status="verifying"]');
 
         const snapRes = await fetch(`${baseUrl}/api/snapshot`);
         expect(snapRes.status).toBe(200);
