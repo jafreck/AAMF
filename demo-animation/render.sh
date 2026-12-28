@@ -29,6 +29,26 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+encode_webp() {
+  local in_mp4="$1"
+  local out_webp="$2"
+  local webp_fps="${WEBP_FPS:-14}"
+  local webp_width="${WEBP_WIDTH:-1120}"
+  local webp_q="${WEBP_Q:-72}"
+  local frame_ms=$(( (1000 + webp_fps / 2) / webp_fps ))
+  local tmpd
+  tmpd="$(mktemp -d /tmp/aamf_webp_XXXXXX)"
+
+  ffmpeg -y -v error -i "$in_mp4" \
+    -vf "fps=${webp_fps},scale=${webp_width}:-1:flags=lanczos" \
+    "$tmpd/f_%04d.png"
+
+  img2webp -loop 0 -min_size -d "$frame_ms" -lossy -q "$webp_q" -m 4 \
+    "$tmpd"/f_*.png -o "$out_webp"
+
+  rm -rf "$tmpd"
+}
+
 encode_gif() {
   local in_mp4="$1"
   local out_gif="$2"
@@ -58,6 +78,7 @@ render_theme() {
   local blend_file="$DIR/aamf_demo${suffix}.blend"
   local stills_dir="${STILLS_DIR:-$DIR/.stills${suffix}}"
   local out_mp4="${OUT_MP4:-$DIR/aamf_demo${suffix}.mp4}"
+  local out_webp="${OUT_WEBP:-$DIR/aamf_demo${suffix}.webp}"
   local out_gif="${OUT_GIF:-$DIR/aamf_demo${suffix}.gif}"
 
   "$BLENDER" --background --python "$DIR/build_scene.py" -- --theme "$theme" --out "$blend_file"
@@ -104,16 +125,21 @@ bpy.ops.render.render(animation=True)
   ffmpeg -y -v error -i "$raw_mp4" -c copy -movflags +faststart "$out_mp4"
   rm -f "$raw_mp4"
 
-  encode_gif "$out_mp4" "$out_gif"
+  encode_webp "$out_mp4" "$out_webp"
+  if [[ "${GENERATE_GIF:-0}" == "1" ]]; then
+    encode_gif "$out_mp4" "$out_gif"
+    echo "Rendered $theme GIF:   $out_gif"
+  fi
 
   echo "Rendered $theme video: $out_mp4"
-  echo "Rendered $theme GIF:   $out_gif"
+  echo "Rendered $theme WebP:  $out_webp"
 }
 
 if [[ "$THEME" == "both" ]]; then
   for t in dark light; do
     STILLS_DIR="${STILLS_DIR_BASE:-$DIR/.stills}_$t" \
     OUT_MP4="" \
+    OUT_WEBP="" \
     OUT_GIF="" \
       render_theme "$t"
   done

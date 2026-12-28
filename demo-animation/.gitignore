@@ -2,6 +2,7 @@
 *.blend1
 *.mp4
 *.gif
+*.webp
 .frames/
 .frames_*/
 .stills/
