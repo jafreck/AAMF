@@ -1,18 +1,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { SourceOverview } from '../../contracts.ts';
 import type { DashboardSnapshot } from '../model.ts';
-import { FlowGraph, type GraphSelection } from './FlowGraph.tsx';
-import { formatOracleStatus } from './format.ts';
+import { FlowGraph } from './FlowGraph.tsx';
+import { formatCompactCount, formatOracleStatus } from './format.ts';
 import {
-  defaultExpandedContainers,
+  createContainerExpansionState,
   expandableContainerIds,
-  FINALIZATION_NODE_ID,
-  SETUP_NODE_ID,
+  hasVisibleFinalization,
+  reconcileContainerExpansion,
 } from './graph-model.ts';
-import { Inspector, type Selection } from './Inspector.tsx';
+import { Inspector } from './Inspector.tsx';
 import { Ledger } from './Ledger.tsx';
 import { LoreGraph, type LoreViewMode } from './LoreGraph.tsx';
+import type { GraphSelection, Selection } from './selection.ts';
 import { TimelineView } from './TimelineView.tsx';
+import { isDashboardSnapshot, isSourceOverview } from './validation.ts';
+
+export { isDashboardSnapshot, isSourceOverview };
 
 type View = 'graph' | 'lore' | 'timeline' | 'ledger';
 
@@ -34,6 +38,13 @@ const statusOptions = [
   'interrupted',
 ] as const;
 
+const searchPlaceholders: Record<View, string> = {
+  graph: 'Filter stages, units, tasks, oracle...',
+  lore: 'Filter modules, files, units...',
+  timeline: 'Filter timeline lanes, kinds, checks...',
+  ledger: 'Filter attempts, events, guidance...',
+};
+
 function toggleSetItem<T>(prev: ReadonlySet<T>, item: T): ReadonlySet<T> {
   const next = new Set(prev);
   if (next.has(item)) next.delete(item);
@@ -41,38 +52,22 @@ function toggleSetItem<T>(prev: ReadonlySet<T>, item: T): ReadonlySet<T> {
   return next;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null;
-}
-
-export function isDashboardSnapshot(value: unknown): value is DashboardSnapshot {
-  return isRecord(value)
-    && typeof value.availability === 'string'
-    && isRecord(value.live)
-    && typeof value.live.active === 'boolean'
-    && (value.live.check === undefined || value.live.check === null || typeof value.live.check === 'string')
-    && isRecord(value.setup)
-    && Array.isArray(value.setup.steps)
-    && isRecord(value.finalization)
-    && Array.isArray(value.finalization.steps)
-    && Array.isArray(value.units)
-    && Array.isArray(value.tasks)
-    && Array.isArray(value.guidance)
-    && Array.isArray(value.attempts)
-    && Array.isArray(value.checkpoints)
-    && Array.isArray(value.events)
-    && isRecord(value.totals);
-}
-
-export function isSourceOverview(value: unknown): value is SourceOverview {
-  return isRecord(value)
-    && isRecord(value.files)
-    && Array.isArray(value.entryPoints)
-    && isRecord(value.declarations)
-    && Array.isArray(value.modules)
-    && Array.isArray(value.cycles)
-    && Array.isArray(value.seams)
-    && Array.isArray(value.unresolved);
+function countGraphStatuses(snapshot: DashboardSnapshot): ReadonlyMap<string, number> {
+  const counts = new Map<string, number>();
+  const bump = (status: string) => {
+    counts.set(status, (counts.get(status) ?? 0) + 1);
+  };
+  if (snapshot.setup.steps.length) {
+    bump(snapshot.setup.status);
+    for (const step of snapshot.setup.steps) bump(step.status);
+  }
+  for (const unit of snapshot.units) bump(unit.status);
+  for (const task of snapshot.tasks) bump(task.status);
+  if (hasVisibleFinalization(snapshot)) {
+    bump(snapshot.finalization.status);
+    for (const step of snapshot.finalization.steps) bump(step.status);
+  }
+  return counts;
 }
 
 export function App({ initialRun, initialLore, live }: AppProps) {
@@ -87,57 +82,11 @@ export function App({ initialRun, initialLore, live }: AppProps) {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<ReadonlySet<string>>(new Set());
   const [selection, setSelection] = useState<Selection>(null);
-  const [expandedContainers, setExpandedContainers] = useState<ReadonlySet<string>>(
-    () => defaultExpandedContainers(initialRun),
-  );
-  const expandedInitRef = useRef(initialRun.tasks.length > 0);
-  const setupWasActiveRef = useRef(initialRun.setup.status !== 'done');
-  const finAutoExpandedRef = useRef(initialRun.finalization.status !== 'pending');
+  const [expansion, setExpansion] = useState(() => createContainerExpansionState(initialRun));
 
   useEffect(() => {
-    if (!snapshot.tasks.length) {
-      if (expandedInitRef.current) {
-        expandedInitRef.current = false;
-        setExpandedContainers(defaultExpandedContainers(snapshot));
-      }
-      return;
-    }
-    if (expandedInitRef.current) return;
-    expandedInitRef.current = true;
-    setExpandedContainers(defaultExpandedContainers(snapshot));
+    setExpansion(prev => reconcileContainerExpansion(prev, snapshot));
   }, [snapshot]);
-
-  useEffect(() => {
-    if (snapshot.setup.status !== 'done') {
-      setupWasActiveRef.current = true;
-      return;
-    }
-    if (setupWasActiveRef.current && snapshot.units.length > 0) {
-      setupWasActiveRef.current = false;
-      setExpandedContainers(prev => {
-        if (!prev.has(SETUP_NODE_ID)) return prev;
-        const next = new Set(prev);
-        next.delete(SETUP_NODE_ID);
-        return next;
-      });
-    }
-  }, [snapshot.setup.status, snapshot.units.length]);
-
-  useEffect(() => {
-    if (snapshot.finalization.status === 'pending') {
-      finAutoExpandedRef.current = false;
-      return;
-    }
-    if (!finAutoExpandedRef.current) {
-      finAutoExpandedRef.current = true;
-      setExpandedContainers(prev => {
-        if (prev.has(FINALIZATION_NODE_ID)) return prev;
-        const next = new Set(prev);
-        next.add(FINALIZATION_NODE_ID);
-        return next;
-      });
-    }
-  }, [snapshot.finalization.status]);
 
   useEffect(() => {
     if (!live) return;
@@ -212,12 +161,19 @@ export function App({ initialRun, initialLore, live }: AppProps) {
   const unitsDone = snapshot.units.filter(u => u.status === 'done').length;
   const tasksDone = snapshot.tasks.filter(t => t.status === 'done').length;
   const activeGuidanceCount = snapshot.guidance.filter(g => g.active).length;
+  const totalTokens = snapshot.totals.inputTokens + snapshot.totals.outputTokens;
+  const statusCounts = useMemo(() => countGraphStatuses(snapshot), [snapshot]);
   const expandableIds = useMemo(() => expandableContainerIds(snapshot), [snapshot]);
-  const expandedCount = expandableIds.filter(id => expandedContainers.has(id)).length;
+  const expandedCount = expandableIds.filter(id => expansion.expanded.has(id)).length;
   const allCollapsed = expandableIds.length === 0 || expandedCount === 0;
   const allExpanded = expandableIds.length > 0 && expandedCount === expandableIds.length;
+  const hasActiveFilters = statusFilter.size > 0 || search.trim().length > 0;
+
+  const setExpandedSet = useCallback((next: ReadonlySet<string>) => {
+    setExpansion(prev => ({ ...prev, expanded: next }));
+  }, []);
   const toggleContainerExpanded = useCallback((containerId: string) => {
-    setExpandedContainers(prev => toggleSetItem(prev, containerId));
+    setExpansion(prev => ({ ...prev, expanded: toggleSetItem(prev.expanded, containerId) }));
   }, []);
   const handleGraphSelect = useCallback((next: GraphSelection) => {
     setSelection(next);
@@ -229,33 +185,41 @@ export function App({ initialRun, initialLore, live }: AppProps) {
       <header className="topbar">
         <div className="brand">
           <strong>AAMF</strong>
-          <span>{snapshot.run?.name ?? 'Waiting for run'}</span>
+          <span className="brand-name">{snapshot.run?.name ?? 'Waiting for run'}</span>
           <span className={`live-dot ${snapshot.live.active ? 'on' : ''}`}>
+            {snapshot.live.active ? <span className="status-dot" aria-hidden="true" /> : null}
             {snapshot.live.active ? (snapshot.live.phase ?? 'running') : (snapshot.run?.status ?? snapshot.availability)}
           </span>
+          {snapshot.live.active && snapshot.live.detail ? (
+            <span className="live-detail" title={snapshot.live.detail}>{snapshot.live.detail}</span>
+          ) : null}
         </div>
-        <div className="metrics">
-          <span>Units {unitsDone}/{snapshot.units.length}</span>
-          <span>Tasks {tasksDone}/{snapshot.tasks.length}</span>
-          <span>
-            Final{' '}
-            <button type="button" className="link-btn" onClick={() => setSelection({ kind: 'finalization' })}>
-              <span className={`pill pill-${snapshot.finalization.status}`}>{snapshot.finalization.status}</span>
+        <div className="metrics tabular-nums">
+          <span>Units <strong>{unitsDone}/{snapshot.units.length}</strong></span>
+          <span>Tasks <strong>{tasksDone}/{snapshot.tasks.length}</strong></span>
+          <span className="metric-group">
+            <span>Final</span>
+            <button type="button" className="pill-btn" onClick={() => setSelection({ kind: 'finalization' })}>
+              <span className="pill" data-status={snapshot.finalization.status}>
+                {snapshot.finalization.status}
+              </span>
             </button>
           </span>
           {snapshot.finalization.oracleConfigured && snapshot.finalization.oracleStatus ? (
-            <span>
-              <button type="button" className="link-btn" onClick={() => setSelection({ kind: 'finalization' })}>
-                <span className={`pill pill-${snapshot.finalization.oracleStatus}`}>
-                  ◆ oracle {formatOracleStatus(snapshot.finalization.oracleStatus)}
-                </span>
-              </button>
-            </span>
+            <button type="button" className="pill-btn" onClick={() => setSelection({ kind: 'finalization' })}>
+              <span className="pill" data-status={snapshot.finalization.oracleStatus}>
+                ◆ oracle {formatOracleStatus(snapshot.finalization.oracleStatus)}
+              </span>
+            </button>
           ) : null}
-          <span>Guidance {activeGuidanceCount}</span>
-          <span>Calls {snapshot.totals.calls}</span>
-          <span>Tokens {snapshot.totals.inputTokens + snapshot.totals.outputTokens}</span>
-          <span>${snapshot.totals.cost.toFixed(4)}</span>
+          <span>Guidance <strong>{activeGuidanceCount}</strong></span>
+          <span>Calls <strong>{snapshot.totals.calls}</strong></span>
+          <span
+            title={`Input ${snapshot.totals.inputTokens.toLocaleString()} · Output ${snapshot.totals.outputTokens.toLocaleString()} · Cache R ${snapshot.totals.cacheRead.toLocaleString()} / W ${snapshot.totals.cacheWrite.toLocaleString()}`}
+          >
+            Tokens <strong>{formatCompactCount(totalTokens)}</strong>
+          </span>
+          <span><strong>${snapshot.totals.cost.toFixed(4)}</strong></span>
         </div>
       </header>
 
@@ -288,14 +252,14 @@ export function App({ initialRun, initialLore, live }: AppProps) {
             <button
               type="button"
               className={allCollapsed ? 'on' : ''}
-              onClick={() => setExpandedContainers(new Set())}
+              onClick={() => setExpandedSet(new Set())}
             >
               Overview
             </button>
             <button
               type="button"
               className={allExpanded ? 'on' : ''}
-              onClick={() => setExpandedContainers(new Set(expandableIds))}
+              onClick={() => setExpandedSet(new Set(expandableIds))}
             >
               Detailed
             </button>
@@ -304,35 +268,55 @@ export function App({ initialRun, initialLore, live }: AppProps) {
 
         {view === 'lore' ? (
           <div className="seg">
-            <button type="button" className={loreMode === 'modules' ? 'on' : ''} onClick={() => setLoreMode('modules')}>Modules</button>
-            <button type="button" className={loreMode === 'mapping' ? 'on' : ''} onClick={() => setLoreMode('mapping')}>Mapping</button>
+            <button type="button" className={loreMode === 'modules' ? 'on' : ''} onClick={() => setLoreMode('modules')}>
+              Modules
+            </button>
+            <button type="button" className={loreMode === 'mapping' ? 'on' : ''} onClick={() => setLoreMode('mapping')}>
+              Mapping
+            </button>
           </div>
         ) : null}
 
         {view === 'graph' ? (
           <div className="filters">
-            {statusOptions.map(st => (
+            {statusOptions.map(st => {
+              const count = statusCounts.get(st) ?? 0;
+              const active = statusFilter.has(st);
+              return (
+                <button
+                  key={st}
+                  type="button"
+                  className={`chip${active ? ' on' : ''}${!active && count === 0 ? ' muted' : ''}`}
+                  data-status={active ? st : undefined}
+                  onClick={() => toggleStatus(st)}
+                >
+                  {st}
+                  {count > 0 ? <span className="chip-count tabular-nums">{count}</span> : null}
+                </button>
+              );
+            })}
+            {hasActiveFilters ? (
               <button
-                key={st}
                 type="button"
-                className={statusFilter.has(st) ? 'chip on' : 'chip'}
-                onClick={() => toggleStatus(st)}
+                className="chip chip-reset"
+                onClick={() => {
+                  setStatusFilter(new Set());
+                  setSearch('');
+                }}
               >
-                {st}
+                Reset
               </button>
-            ))}
+            ) : null}
           </div>
         ) : null}
 
-        {view !== 'timeline' ? (
-          <input
-            className="search"
-            type="search"
-            placeholder="Filter stages, units, tasks, oracle..."
-            value={search}
-            onChange={e => setSearch(e.target.value)}
-          />
-        ) : null}
+        <input
+          className="search"
+          type="search"
+          placeholder={searchPlaceholders[view]}
+          value={search}
+          onChange={e => setSearch(e.target.value)}
+        />
       </nav>
 
       <div className="workspace">
@@ -343,7 +327,7 @@ export function App({ initialRun, initialLore, live }: AppProps) {
               statusFilter={statusFilter}
               search={search}
               selected={selection && selection.kind !== 'attempt' ? selection : null}
-              expandedContainers={expandedContainers}
+              expandedContainers={expansion.expanded}
               onToggleContainer={toggleContainerExpanded}
               onSelect={handleGraphSelect}
             />
@@ -360,6 +344,7 @@ export function App({ initialRun, initialLore, live }: AppProps) {
           {view === 'timeline' ? (
             <TimelineView
               attempts={snapshot.attempts}
+              search={search}
               selectedAttemptId={selection?.kind === 'attempt' ? selection.id : null}
               onSelectAttempt={id => setSelection({ kind: 'attempt', id })}
             />

@@ -18,6 +18,18 @@ export const inspectViews = [
 
 export type InspectView = (typeof inspectViews)[number];
 
+function inactiveInvalidation(availability: RunInvalidation['availability']): RunInvalidation {
+  return {
+    revision: 0,
+    runId: null,
+    availability,
+    liveActive: false,
+    livePhase: null,
+    liveDetail: null,
+    liveCheck: null,
+  };
+}
+
 export class RunObservations {
   readonly dbPath: string;
   private readonly capabilities?: DashboardCapabilities;
@@ -47,29 +59,9 @@ export class RunObservations {
 
   invalidation(): RunInvalidation {
     const availability = runAvailability(this.dbPath);
-    if (availability !== 'ready') {
-      return {
-        revision: 0,
-        runId: null,
-        availability,
-        liveActive: false,
-        livePhase: null,
-        liveDetail: null,
-        liveCheck: null,
-      };
-    }
+    if (availability !== 'ready') return inactiveInvalidation(availability);
     const marker = queryRun(this.dbPath, readHeadMarker);
-    if (!marker) {
-      return {
-        revision: 0,
-        runId: null,
-        availability: 'uninitialized',
-        liveActive: false,
-        livePhase: null,
-        liveDetail: null,
-        liveCheck: null,
-      };
-    }
+    if (!marker) return inactiveInvalidation('uninitialized');
     const live = readLiveObservation(this.dbPath, { runId: marker.runId, owner: marker.owner });
     return {
       revision: marker.revision,

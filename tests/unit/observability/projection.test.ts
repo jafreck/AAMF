@@ -358,7 +358,19 @@ describe('observability projection and reporting', () => {
     const scafId = startAttempt(writer, { scope: 'setup', kind: 'scaffold', role: 'worker', baseCommit: rev.commit });
     finishAttempt(writer, scafId, { status: 'passed', resultCommit: rev.commit });
 
-    const preCheckSnap = projectFacts(readFacts(db)!, { active: true, status: null });
+    const preCheckSnap = projectFacts(readFacts(db)!, {
+      active: true,
+      status: {
+        runId: writer.runId,
+        session: writer.session,
+        phase: 'scaffolding',
+        detail: 'Preparing skeleton build check',
+        started: 1,
+        updated: 2,
+        pid: 42,
+      },
+    });
+    expect(preCheckSnap.setup.steps.find(s => s.id === 'setup:scaffold')?.status).toBe('done');
     expect(preCheckSnap.setup.steps.at(-1)?.id).toBe('setup:check:1');
 
     const failCheck = startAttempt(writer, { scope: 'setup', kind: 'check', baseCommit: rev.commit });

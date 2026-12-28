@@ -1,65 +1,33 @@
-import { useMemo, type ReactNode } from 'react';
-import { Position, type Edge, type Node } from '@xyflow/react';
+import { createContext, memo, useContext, useMemo } from 'react';
+import { Handle, Position, type Edge, type Node, type NodeProps, type NodeTypes } from '@xyflow/react';
 import type {
-  DashboardFinalization,
-  DashboardSetup,
   DashboardSnapshot,
   DashboardStageStep,
   DashboardTask,
   DashboardUnit,
+  StageStepStatus,
 } from '../model.ts';
 import { formatOracleStatus, formatStepStatus, shortCommit } from './format.ts';
 import {
   buildGraphModel,
   FINALIZATION_NODE_ID,
+  GRAPH_GEOMETRY,
   SETUP_NODE_ID,
   stageStepNodeId,
   taskNodeId,
   unitNodeId,
-  type GraphModel,
 } from './graph-model.ts';
 import {
   buildOrthogonalEdges,
-  cardStyle,
   GraphCanvas,
-  paletteFor,
+  isActiveNodeStatus,
   useAsyncLayout,
   type EdgeStyleConfig,
 } from './graph-shared.tsx';
-import {
-  layoutGraph,
-  type GraphNodeInput,
-  type LayoutEdgeInput,
-  type NodeLayout,
-  type Point,
-} from './layout.ts';
+import { layoutGraph, type NodeLayout, type Point } from './layout.ts';
+import type { GraphSelection } from './selection.ts';
 
-const COLLAPSED_W = 256;
-const COLLAPSED_H = 84;
-const COLLAPSED_FLAGS_H = 104;
-const STAGE_COLLAPSED_W = 264;
-const STAGE_COLLAPSED_H = 86;
-const STAGE_COLLAPSED_TALL_H = 110;
-const STAGE_COLLAPSED_XTALL_H = 128;
-const TASK_W = 216;
-const TASK_H = 68;
-const STEP_W = 196;
-const STEP_H = 68;
-const UNIT_PADDING = { top: 48, right: 20, bottom: 20, left: 20 } as const;
-const UNIT_MIN_W = 256;
-const UNIT_FLAGS_MIN_W = 340;
-const FIN_HEADER_MIN_W = 380;
-const UNIT_MIN_H = 136;
-
-const OUTER_LAYOUT = { layerGap: 96, nodeGap: 48, edgeNodeGap: 24, edgeLayerGap: 28, edgeEdgeGap: 16 };
-const INNER_LAYOUT = { layerGap: 60, nodeGap: 32, edgeNodeGap: 20, edgeLayerGap: 24, edgeEdgeGap: 12 };
-
-export type GraphSelection =
-  | { readonly kind: 'setup' }
-  | { readonly kind: 'finalization' }
-  | { readonly kind: 'stage-step'; readonly stage: 'setup' | 'finalization'; readonly id: string }
-  | { readonly kind: 'unit'; readonly id: string }
-  | { readonly kind: 'task'; readonly id: string };
+export type { GraphSelection };
 
 export interface FlowGraphProps {
   readonly snapshot: DashboardSnapshot;
@@ -79,14 +47,6 @@ const edgeStyles = {
   cross: { color: '#d29922', marker: '#d29922', strokeWidth: 1.4, zIndex: 10, dash: '4 3' },
 } satisfies Record<string, EdgeStyleConfig>;
 
-interface NodeEntityData extends Record<string, unknown> {
-  readonly selection: GraphSelection;
-}
-
-function isEntityData(data: Record<string, unknown>): data is NodeEntityData {
-  return typeof data.selection === 'object' && data.selection !== null && 'kind' in data.selection;
-}
-
 const stepKindTags: Record<DashboardStageStep['kind'], string> = {
   checkpoint: 'stage',
   plan: 'planner',
@@ -97,111 +57,68 @@ const stepKindTags: Record<DashboardStageStep['kind'], string> = {
   review: 'reviewer',
 };
 
-function finalizationCollapsedHeight(fin: DashboardFinalization): number {
-  let flags = 0;
-  if (fin.oracleConfigured && fin.oracleStatus) flags++;
-  if (fin.repairCount > 0) flags++;
-  if (fin.reviewCount > 0) flags++;
-  if (flags >= 3) return STAGE_COLLAPSED_XTALL_H;
-  if (flags > 0) return STAGE_COLLAPSED_TALL_H;
-  return STAGE_COLLAPSED_H;
+interface FlagTag {
+  readonly text: string;
+  readonly tone: 'warn' | 'review';
 }
 
-function toContainerLayoutInput(
-  id: string,
-  childIds: readonly string[],
-  childWidth: number,
-  childHeight: number,
-  edges: readonly LayoutEdgeInput[],
-  minWidth: number,
-): GraphNodeInput {
-  return {
-    id,
-    children: childIds.map(childId => ({ id: childId, width: childWidth, height: childHeight })),
-    edges,
-    padding: UNIT_PADDING,
-    minWidth,
-    minHeight: UNIT_MIN_H,
-    layoutOptions: INNER_LAYOUT,
-  };
+interface OracleTag {
+  readonly status: StageStepStatus;
+  readonly label: string;
 }
 
-function toLayoutInputs(
-  model: GraphModel,
-  setup: DashboardSetup,
-  finalization: DashboardFinalization,
-): GraphNodeInput[] {
-  const inputs: GraphNodeInput[] = [];
-
-  if (model.setupEntry) {
-    if (!model.setupEntry.expanded || !model.setupEntry.steps.length) {
-      inputs.push({
-        id: SETUP_NODE_ID,
-        width: STAGE_COLLAPSED_W,
-        height: setup.repairCount > 0 ? STAGE_COLLAPSED_TALL_H : STAGE_COLLAPSED_H,
-      });
-    } else {
-      inputs.push(
-        toContainerLayoutInput(
-          SETUP_NODE_ID,
-          model.setupEntry.steps.map(step => stageStepNodeId(step.id)),
-          STEP_W,
-          STEP_H,
-          model.setupEntry.intraStepEdges,
-          setup.repairCount > 0 ? UNIT_FLAGS_MIN_W : UNIT_MIN_W,
-        ),
-      );
-    }
-  }
-
-  for (const { unit, tasks, expanded, intraTaskEdges } of model.entries) {
-    const id = unitNodeId(unit.id);
-    const hasFlags = unit.repairAttempts > 0 || unit.reviewRounds > 0 || unit.needsReverify;
-    if (!expanded || !tasks.length) {
-      inputs.push({ id, width: COLLAPSED_W, height: hasFlags ? COLLAPSED_FLAGS_H : COLLAPSED_H });
-    } else {
-      inputs.push(
-        toContainerLayoutInput(
-          id,
-          tasks.map(task => taskNodeId(task.id)),
-          TASK_W,
-          TASK_H,
-          intraTaskEdges,
-          hasFlags ? UNIT_FLAGS_MIN_W : UNIT_MIN_W,
-        ),
-      );
-    }
-  }
-
-  if (model.finalizationEntry) {
-    if (!model.finalizationEntry.expanded || !model.finalizationEntry.steps.length) {
-      inputs.push({
-        id: FINALIZATION_NODE_ID,
-        width: STAGE_COLLAPSED_W,
-        height: finalizationCollapsedHeight(finalization),
-      });
-    } else {
-      const hasRichHeader = finalization.oracleConfigured
-        || finalization.repairCount > 0
-        || finalization.reviewCount > 0
-        || finalization.checkpointCommit !== null;
-      inputs.push(
-        toContainerLayoutInput(
-          FINALIZATION_NODE_ID,
-          model.finalizationEntry.steps.map(step => stageStepNodeId(step.id)),
-          STEP_W,
-          STEP_H,
-          model.finalizationEntry.intraStepEdges,
-          hasRichHeader ? FIN_HEADER_MIN_W : UNIT_MIN_W,
-        ),
-      );
-    }
-  }
-
-  return inputs;
+interface ContainerNodeData extends Record<string, unknown> {
+  readonly selection: GraphSelection;
+  readonly containerId: string;
+  readonly title: string;
+  readonly subtitle: string;
+  readonly status: string;
+  readonly metaRight: string;
+  readonly metaRightMono?: boolean;
+  readonly flags: readonly FlagTag[];
+  readonly oracle?: OracleTag | null;
+  readonly toggleable: boolean;
+  readonly expanded: boolean;
+  readonly dashed: boolean;
+  readonly isSelected: boolean;
 }
 
-function makeToggleButton(expanded: boolean, label: string, onToggle: () => void): ReactNode {
+interface StepNodeData extends Record<string, unknown> {
+  readonly selection: GraphSelection;
+  readonly label: string;
+  readonly meta: string;
+  readonly status: StageStepStatus;
+  readonly kindTag: string;
+  readonly isOracle: boolean;
+  readonly isSelected: boolean;
+}
+
+interface TaskNodeData extends Record<string, unknown> {
+  readonly selection: GraphSelection;
+  readonly taskId: string;
+  readonly status: string;
+  readonly primaryPath: string;
+  readonly commitLabel: string;
+  readonly isSelected: boolean;
+}
+
+type ToggleHandler = (containerId: string) => void;
+const ToggleContainerContext = createContext<ToggleHandler>(() => undefined);
+
+function isEntityData(data: Record<string, unknown>): data is { readonly selection: GraphSelection } {
+  return typeof data.selection === 'object' && data.selection !== null && 'kind' in data.selection;
+}
+
+function ToggleButton({
+  containerId,
+  expanded,
+  label,
+}: {
+  readonly containerId: string;
+  readonly expanded: boolean;
+  readonly label: string;
+}) {
+  const onToggle = useContext(ToggleContainerContext);
   return (
     <button
       type="button"
@@ -210,7 +127,7 @@ function makeToggleButton(expanded: boolean, label: string, onToggle: () => void
       title={expanded ? `Collapse ${label}` : `Expand ${label}`}
       onClick={event => {
         event.stopPropagation();
-        onToggle();
+        onToggle(containerId);
       }}
     >
       {expanded ? '▾' : '▸'}
@@ -218,186 +135,220 @@ function makeToggleButton(expanded: boolean, label: string, onToggle: () => void
   );
 }
 
-function oracleBadge(status: DashboardFinalization['oracleStatus']): ReactNode {
-  if (!status) return null;
-  const palette = paletteFor(status);
+function StatusBadge({ status, label }: { readonly status: string; readonly label?: string }) {
   return (
-    <span className="badge" style={{ color: palette.text, borderColor: palette.border }}>
-      ◆ oracle: {formatOracleStatus(status)}
+    <span className="badge" data-status={status}>
+      {isActiveNodeStatus(status) ? <span className="status-dot" aria-hidden="true" /> : null}
+      {label ?? status}
     </span>
   );
 }
 
-interface CollapsedContainerSpec {
-  readonly box: NodeLayout;
-  readonly selection: GraphSelection;
-  readonly status: string;
-  readonly title: string;
-  readonly toggleButton: ReactNode;
-  readonly metaLeft: string;
-  readonly metaRight: string;
-  readonly flags?: ReactNode;
-  readonly dashed?: boolean;
-  readonly isSelected: boolean;
-}
-
-function buildCollapsedContainerNode(spec: CollapsedContainerSpec): Node {
-  const palette = paletteFor(spec.status);
-  return {
-    id: spec.box.id,
-    position: { x: spec.box.x, y: spec.box.y },
-    width: spec.box.width,
-    height: spec.box.height,
-    sourcePosition: Position.Right,
-    targetPosition: Position.Left,
-    data: {
-      selection: spec.selection,
-      label: (
-        <div className="rf-node-body">
-          <div className="rf-node-head">
-            <div className="rf-unit-group-title">
-              {spec.toggleButton}
-              <strong>{spec.title}</strong>
-            </div>
-            <span className="badge" style={{ color: palette.text, borderColor: palette.border }}>
-              {spec.status}
-            </span>
-          </div>
-          <div className="rf-node-meta">
-            <span>{spec.metaLeft}</span>
-            <span>{spec.metaRight}</span>
-          </div>
-          {spec.flags ? <div className="rf-node-flags">{spec.flags}</div> : null}
-        </div>
-      ),
-    },
-    style: {
-      ...cardStyle(spec.box.width, spec.box.height, palette.bg, palette.border, spec.isSelected),
-      ...(spec.dashed ? { borderStyle: 'dashed' as const } : {}),
-    },
-  };
-}
-
-interface ExpandedContainerSpec {
-  readonly box: NodeLayout;
-  readonly selection: GraphSelection;
-  readonly status: string;
-  readonly title: string;
-  readonly subtitle: string;
-  readonly toggleButton: ReactNode;
-  readonly titleExtra?: ReactNode;
-  readonly meta: ReactNode;
-  readonly dashed?: boolean;
-  readonly isSelected: boolean;
-}
-
-function buildExpandedContainerNode(spec: ExpandedContainerSpec): Node {
-  const palette = paletteFor(spec.status);
-  return {
-    id: spec.box.id,
-    position: { x: spec.box.x, y: spec.box.y },
-    width: spec.box.width,
-    height: spec.box.height,
-    sourcePosition: Position.Right,
-    targetPosition: Position.Left,
-    className: 'rf-unit-group',
-    data: {
-      selection: spec.selection,
-      label: (
-        <div className="rf-unit-group-head">
+const ContainerCardNode = memo(function ContainerCardNode({ data }: NodeProps<Node<ContainerNodeData>>) {
+  const hasFlags = Boolean(data.oracle) || data.flags.length > 0;
+  return (
+    <div
+      className={`rf-card${data.dashed ? ' rf-stage-dashed' : ''}${data.isSelected ? ' rf-selected' : ''}`}
+      data-status={data.status}
+    >
+      <Handle type="target" position={Position.Left} />
+      <div className="rf-node-body">
+        <div className="rf-node-head">
           <div className="rf-unit-group-title">
-            {spec.toggleButton}
-            <strong>{spec.title}</strong>
-            <span className="rf-unit-group-root">{spec.subtitle}</span>
-            {spec.titleExtra}
+            {data.toggleable ? (
+              <ToggleButton containerId={data.containerId} expanded={false} label={data.title} />
+            ) : null}
+            <strong>{data.title}</strong>
           </div>
-          <div className="rf-unit-group-meta">
-            {spec.meta}
-            <span className="badge" style={{ color: palette.text, borderColor: palette.border }}>
-              {spec.status}
-            </span>
-          </div>
+          <StatusBadge status={data.status} />
         </div>
-      ),
-    },
-    style: {
-      ...cardStyle(spec.box.width, spec.box.height, 'rgba(22, 27, 34, 0.72)', palette.border, spec.isSelected, {
-        borderWidth: 1.5,
-        borderRadius: 10,
-        padding: 0,
-      }),
-      ...(spec.dashed ? { borderStyle: 'dashed' as const } : {}),
-    },
+        <div className="rf-node-meta">
+          <span className="rf-step-meta">{data.subtitle}</span>
+          <span className={data.metaRightMono ? 'mono' : undefined}>{data.metaRight}</span>
+        </div>
+        {hasFlags ? (
+          <div className="rf-node-flags">
+            {data.oracle ? (
+              <StatusBadge status={data.oracle.status} label={`◆ oracle: ${data.oracle.label}`} />
+            ) : null}
+            {data.flags.map(flag => (
+              <span key={flag.text} className={flag.tone === 'review' ? 'rf-flag-review' : 'rf-flag-warn'}>
+                {flag.text}
+              </span>
+            ))}
+          </div>
+        ) : null}
+      </div>
+      <Handle type="source" position={Position.Right} />
+    </div>
+  );
+});
+
+const ContainerGroupNode = memo(function ContainerGroupNode({ data }: NodeProps<Node<ContainerNodeData>>) {
+  return (
+    <div
+      className={`rf-group${data.dashed ? ' rf-stage-dashed' : ''}${data.isSelected ? ' rf-selected' : ''}`}
+      data-status={data.status}
+    >
+      <Handle type="target" position={Position.Left} />
+      <div className="rf-unit-group-head">
+        <div className="rf-unit-group-title">
+          {data.toggleable ? (
+            <ToggleButton containerId={data.containerId} expanded={true} label={data.title} />
+          ) : null}
+          <strong>{data.title}</strong>
+          <span className="rf-unit-group-root">{data.subtitle}</span>
+          {data.oracle ? (
+            <StatusBadge status={data.oracle.status} label={`◆ oracle: ${data.oracle.label}`} />
+          ) : null}
+        </div>
+        <div className="rf-unit-group-meta">
+          {data.flags.map(flag => (
+            <span key={flag.text} className={flag.tone === 'review' ? 'rf-flag-review' : 'rf-flag-warn'}>
+              {flag.text}
+            </span>
+          ))}
+          {data.metaRight ? (
+            data.metaRightMono ? <code>{data.metaRight}</code> : <span>{data.metaRight}</span>
+          ) : null}
+          <StatusBadge status={data.status} />
+        </div>
+      </div>
+      <Handle type="source" position={Position.Right} />
+    </div>
+  );
+});
+
+const StepCardNode = memo(function StepCardNode({ data }: NodeProps<Node<StepNodeData>>) {
+  return (
+    <div
+      className={`rf-card${data.isOracle ? ' rf-oracle-card' : ''}${data.isSelected ? ' rf-selected' : ''}`}
+      data-status={data.status}
+    >
+      <Handle type="target" position={Position.Left} />
+      <div className="rf-node-body">
+        <div className="rf-node-head">
+          <strong className="rf-step-title">
+            {data.isOracle ? '◆ ' : ''}{data.label}
+          </strong>
+          <StatusBadge status={data.status} label={formatStepStatus(data.status)} />
+        </div>
+        <div className="rf-node-meta">
+          <span className="rf-step-meta">{data.meta}</span>
+          <span>{data.kindTag}</span>
+        </div>
+      </div>
+      <Handle type="source" position={Position.Right} />
+    </div>
+  );
+});
+
+const TaskCardNode = memo(function TaskCardNode({ data }: NodeProps<Node<TaskNodeData>>) {
+  return (
+    <div
+      className={`rf-card${data.isSelected ? ' rf-selected' : ''}`}
+      data-status={data.status}
+    >
+      <Handle type="target" position={Position.Left} />
+      <div className="rf-node-body">
+        <div className="rf-node-head">
+          <strong className="rf-step-title">{data.taskId}</strong>
+          <StatusBadge status={data.status} />
+        </div>
+        <div className="rf-node-meta">
+          <span className="rf-step-meta">{data.primaryPath}</span>
+          <span className="mono">{data.commitLabel}</span>
+        </div>
+      </div>
+      <Handle type="source" position={Position.Right} />
+    </div>
+  );
+});
+
+const flowNodeTypes: NodeTypes = {
+  containerCard: ContainerCardNode,
+  containerGroup: ContainerGroupNode,
+  stepCard: StepCardNode,
+  taskCard: TaskCardNode,
+};
+
+function buildContainerNode(box: NodeLayout, data: ContainerNodeData): Node<ContainerNodeData> {
+  return {
+    id: box.id,
+    type: data.expanded ? 'containerGroup' : 'containerCard',
+    position: { x: box.x, y: box.y },
+    width: box.width,
+    height: box.height,
+    style: { width: box.width, height: box.height },
+    sourcePosition: Position.Right,
+    targetPosition: Position.Left,
+    data,
   };
 }
 
-function buildStageStepNode(
+function buildStepNode(
   step: DashboardStageStep,
   parentId: string,
   position: Point,
   isSelected: boolean,
-): Node {
-  const palette = paletteFor(step.status);
+): Node<StepNodeData> {
   return {
     id: stageStepNodeId(step.id),
+    type: 'stepCard',
     parentId,
     extent: 'parent',
     position,
-    width: STEP_W,
-    height: STEP_H,
+    width: GRAPH_GEOMETRY.stepWidth,
+    height: GRAPH_GEOMETRY.stepHeight,
+    style: { width: GRAPH_GEOMETRY.stepWidth, height: GRAPH_GEOMETRY.stepHeight },
     sourcePosition: Position.Right,
     targetPosition: Position.Left,
     data: {
-      selection: { kind: 'stage-step', stage: step.stage, id: step.id } satisfies GraphSelection,
-      label: (
-        <div className="rf-node-body">
-          <div className="rf-node-head">
-            <strong className="rf-step-title">
-              {step.kind === 'oracle' ? '◆ ' : ''}{step.label}
-            </strong>
-            <span className="badge" style={{ color: palette.text, borderColor: palette.border }}>
-              {formatStepStatus(step.status)}
-            </span>
-          </div>
-          <div className="rf-node-meta">
-            <span className="rf-step-meta">{step.meta}</span>
-            <span>{stepKindTags[step.kind]}</span>
-          </div>
-        </div>
-      ),
+      selection: { kind: 'stage-step', stage: step.stage, id: step.id },
+      label: step.label,
+      meta: step.meta,
+      status: step.status,
+      kindTag: stepKindTags[step.kind],
+      isOracle: step.kind === 'oracle',
+      isSelected,
     },
-    style: cardStyle(STEP_W, STEP_H, palette.bg, palette.border, isSelected),
   };
 }
 
-function buildTaskNode(task: DashboardTask, parentId: string, position: Point, isSelected: boolean): Node {
-  const palette = paletteFor(task.status);
+function buildTaskNode(
+  task: DashboardTask,
+  parentId: string,
+  position: Point,
+  isSelected: boolean,
+): Node<TaskNodeData> {
   return {
     id: taskNodeId(task.id),
+    type: 'taskCard',
     parentId,
     extent: 'parent',
     position,
-    width: TASK_W,
-    height: TASK_H,
+    width: GRAPH_GEOMETRY.taskWidth,
+    height: GRAPH_GEOMETRY.taskHeight,
+    style: { width: GRAPH_GEOMETRY.taskWidth, height: GRAPH_GEOMETRY.taskHeight },
     sourcePosition: Position.Right,
     targetPosition: Position.Left,
     data: {
-      selection: { kind: 'task', id: task.id } satisfies GraphSelection,
-      label: (
-        <div className="rf-node-body">
-          <div className="rf-node-head">
-            <strong>{task.id}</strong>
-            <span className="badge" style={{ color: palette.text, borderColor: palette.border }}>{task.status}</span>
-          </div>
-          <div className="rf-node-meta">
-            <span>{task.paths[0] ?? 'no files'}</span>
-            <span>{shortCommit(task.commitSha, 7)}</span>
-          </div>
-        </div>
-      ),
+      selection: { kind: 'task', id: task.id },
+      taskId: task.id,
+      status: task.status,
+      primaryPath: task.paths[0] ?? 'no files',
+      commitLabel: shortCommit(task.commitSha, 7),
+      isSelected,
     },
-    style: cardStyle(TASK_W, TASK_H, palette.bg, palette.border, isSelected),
   };
+}
+
+function stageFlags(repairCount: number, reviewCount = 0, needsReverify = false): readonly FlagTag[] {
+  const flags: FlagTag[] = [];
+  if (repairCount > 0) flags.push({ text: `repairs: ${repairCount}`, tone: 'warn' });
+  if (reviewCount > 0) flags.push({ text: `reviews: ${reviewCount}`, tone: 'review' });
+  if (needsReverify) flags.push({ text: 'reverify', tone: 'warn' });
+  return flags;
 }
 
 export function FlowGraph({
@@ -433,9 +384,9 @@ export function FlowGraph({
 
   const committed = useAsyncLayout(model.topologyKey, model, current =>
     layoutGraph(
-      toLayoutInputs(current, snapshot.setup, snapshot.finalization),
+      current.layoutInputs,
       [...current.stageEdges, ...current.unitEdges, ...current.crossTaskEdges],
-      OUTER_LAYOUT,
+      GRAPH_GEOMETRY.outerLayout,
     ),
   );
 
@@ -444,54 +395,34 @@ export function FlowGraph({
     if (!activeModel) return { nodes: [], edges: [] };
 
     const computedNodes: Node[] = [];
+    const fallbackPos: Point = { x: GRAPH_GEOMETRY.unitPadding.left, y: GRAPH_GEOMETRY.unitPadding.top };
 
     if (activeModel.setupEntry) {
       const box = committed.layout.nodes.get(SETUP_NODE_ID);
       if (box) {
         const setup = snapshot.setup;
-        const isSelected = selected?.kind === 'setup';
-        const toggleButton = activeModel.setupEntry.toggleable
-          ? makeToggleButton(activeModel.setupEntry.expanded, 'Setup', () => onToggleContainer(SETUP_NODE_ID))
-          : null;
-        if (!activeModel.setupEntry.expanded) {
-          computedNodes.push(
-            buildCollapsedContainerNode({
-              box,
-              selection: { kind: 'setup' },
-              status: setup.status,
-              title: 'Setup',
-              toggleButton,
-              metaLeft: 'Stages 0–2',
-              metaRight: `${setup.doneCount}/${setup.totalCount} steps`,
-              flags: setup.repairCount > 0 ? <span>repairs: {setup.repairCount}</span> : null,
-              dashed: true,
-              isSelected,
-            }),
-          );
-        } else {
-          computedNodes.push(
-            buildExpandedContainerNode({
-              box,
-              selection: { kind: 'setup' },
-              status: setup.status,
-              title: 'Setup',
-              subtitle: 'Stages 0–2',
-              toggleButton,
-              meta: (
-                <>
-                  {setup.repairCount > 0 ? <span className="rf-flag-warn">repairs: {setup.repairCount}</span> : null}
-                  <span>{setup.doneCount}/{setup.totalCount}</span>
-                </>
-              ),
-              dashed: true,
-              isSelected,
-            }),
-          );
+        const expanded = activeModel.setupEntry.expanded;
+        computedNodes.push(
+          buildContainerNode(box, {
+            selection: { kind: 'setup' },
+            containerId: SETUP_NODE_ID,
+            title: 'Setup',
+            subtitle: 'Stages 0–2',
+            status: setup.status,
+            metaRight: expanded ? `${setup.doneCount}/${setup.totalCount}` : `${setup.doneCount}/${setup.totalCount} steps`,
+            flags: stageFlags(setup.repairCount),
+            toggleable: activeModel.setupEntry.toggleable,
+            expanded,
+            dashed: true,
+            isSelected: selected?.kind === 'setup',
+          }),
+        );
+        if (expanded) {
           for (const entryStep of activeModel.setupEntry.steps) {
-            const freshStep = setupStepById.get(entryStep.id) ?? entryStep;
-            const pos = box.children.get(stageStepNodeId(freshStep.id)) ?? { x: UNIT_PADDING.left, y: UNIT_PADDING.top };
-            const isStepSelected = selected?.kind === 'stage-step' && selected.stage === 'setup' && selected.id === freshStep.id;
-            computedNodes.push(buildStageStepNode(freshStep, box.id, pos, isStepSelected));
+            const step = setupStepById.get(entryStep.id) ?? entryStep;
+            const pos = box.children.get(stageStepNodeId(step.id)) ?? fallbackPos;
+            const isSelected = selected?.kind === 'stage-step' && selected.stage === 'setup' && selected.id === step.id;
+            computedNodes.push(buildStepNode(step, box.id, pos, isSelected));
           }
         }
       }
@@ -502,58 +433,28 @@ export function FlowGraph({
       if (!unit) continue;
       const box = committed.layout.nodes.get(unitNodeId(unit.id));
       if (!box) continue;
-      const isSelectedUnit = selected?.kind === 'unit' && selected.id === unit.id;
-      const toggleButton = entry.toggleable
-        ? makeToggleButton(entry.expanded, `unit ${unit.id}`, () => onToggleContainer(unit.id))
-        : null;
-      const hasUnitFlags = unit.repairAttempts > 0 || unit.reviewRounds > 0 || unit.needsReverify;
-
-      if (!entry.expanded) {
-        computedNodes.push(
-          buildCollapsedContainerNode({
-            box,
-            selection: { kind: 'unit', id: unit.id },
-            status: unit.status,
-            title: unit.id,
-            toggleButton,
-            metaLeft: unit.root,
-            metaRight: `${unit.taskDone}/${unit.taskTotal} tasks`,
-            flags: hasUnitFlags ? (
-              <>
-                {unit.repairAttempts > 0 ? <span>repairs: {unit.repairAttempts}</span> : null}
-                {unit.reviewRounds > 0 ? <span className="rf-flag-review">reviews: {unit.reviewRounds}</span> : null}
-                {unit.needsReverify ? <span>reverify</span> : null}
-              </>
-            ) : null,
-            isSelected: isSelectedUnit,
-          }),
-        );
-      } else {
-        computedNodes.push(
-          buildExpandedContainerNode({
-            box,
-            selection: { kind: 'unit', id: unit.id },
-            status: unit.status,
-            title: unit.id,
-            subtitle: unit.root,
-            toggleButton,
-            meta: (
-              <>
-                {unit.repairAttempts > 0 ? <span className="rf-flag-warn">repairs: {unit.repairAttempts}</span> : null}
-                {unit.reviewRounds > 0 ? <span className="rf-flag-review">reviews: {unit.reviewRounds}</span> : null}
-                {unit.needsReverify ? <span className="rf-flag-warn">reverify</span> : null}
-                <span>{unit.taskDone}/{unit.taskTotal}</span>
-              </>
-            ),
-            isSelected: isSelectedUnit,
-          }),
-        );
+      computedNodes.push(
+        buildContainerNode(box, {
+          selection: { kind: 'unit', id: unit.id },
+          containerId: unit.id,
+          title: unit.id,
+          subtitle: unit.root,
+          status: unit.status,
+          metaRight: entry.expanded ? `${unit.taskDone}/${unit.taskTotal}` : `${unit.taskDone}/${unit.taskTotal} tasks`,
+          flags: stageFlags(unit.repairAttempts, unit.reviewRounds, unit.needsReverify),
+          toggleable: entry.toggleable,
+          expanded: entry.expanded,
+          dashed: false,
+          isSelected: selected?.kind === 'unit' && selected.id === unit.id,
+        }),
+      );
+      if (entry.expanded) {
         for (const entryTask of entry.tasks) {
-          const freshTask = taskById.get(entryTask.id);
-          if (!freshTask) continue;
-          const pos = box.children.get(taskNodeId(freshTask.id)) ?? { x: UNIT_PADDING.left, y: UNIT_PADDING.top };
-          const isSelectedTask = selected?.kind === 'task' && selected.id === freshTask.id;
-          computedNodes.push(buildTaskNode(freshTask, box.id, pos, isSelectedTask));
+          const task = taskById.get(entryTask.id);
+          if (!task) continue;
+          const pos = box.children.get(taskNodeId(task.id)) ?? fallbackPos;
+          const isSelected = selected?.kind === 'task' && selected.id === task.id;
+          computedNodes.push(buildTaskNode(task, box.id, pos, isSelected));
         }
       }
     }
@@ -562,59 +463,37 @@ export function FlowGraph({
       const box = committed.layout.nodes.get(FINALIZATION_NODE_ID);
       if (box) {
         const fin = snapshot.finalization;
-        const isSelected = selected?.kind === 'finalization';
-        const toggleButton = activeModel.finalizationEntry.toggleable
-          ? makeToggleButton(activeModel.finalizationEntry.expanded, 'Finalization', () => onToggleContainer(FINALIZATION_NODE_ID))
+        const expanded = activeModel.finalizationEntry.expanded;
+        const oracle: OracleTag | null = fin.oracleConfigured && fin.oracleStatus
+          ? { status: fin.oracleStatus, label: formatOracleStatus(fin.oracleStatus) }
           : null;
-        const oraclePill = fin.oracleConfigured ? oracleBadge(fin.oracleStatus) : null;
-        const hasFinFlags = Boolean(oraclePill) || fin.repairCount > 0 || fin.reviewCount > 0;
-        if (!activeModel.finalizationEntry.expanded) {
-          computedNodes.push(
-            buildCollapsedContainerNode({
-              box,
-              selection: { kind: 'finalization' },
-              status: fin.status,
-              title: 'Finalization',
-              toggleButton,
-              metaLeft: 'Stage 4',
-              metaRight: fin.checkpointCommit ? shortCommit(fin.checkpointCommit, 7) : `${fin.steps.length} steps`,
-              flags: hasFinFlags ? (
-                <>
-                  {oraclePill}
-                  {fin.repairCount > 0 ? <span>repairs: {fin.repairCount}</span> : null}
-                  {fin.reviewCount > 0 ? <span className="rf-flag-review">reviews: {fin.reviewCount}</span> : null}
-                </>
-              ) : null,
-              dashed: true,
-              isSelected,
-            }),
-          );
-        } else {
-          computedNodes.push(
-            buildExpandedContainerNode({
-              box,
-              selection: { kind: 'finalization' },
-              status: fin.status,
-              title: 'Finalization',
-              subtitle: 'Stage 4',
-              toggleButton,
-              titleExtra: oraclePill,
-              meta: (
-                <>
-                  {fin.repairCount > 0 ? <span className="rf-flag-warn">repairs: {fin.repairCount}</span> : null}
-                  {fin.reviewCount > 0 ? <span className="rf-flag-review">reviews: {fin.reviewCount}</span> : null}
-                  {fin.checkpointCommit ? <code>{shortCommit(fin.checkpointCommit, 7)}</code> : null}
-                </>
-              ),
-              dashed: true,
-              isSelected,
-            }),
-          );
+        computedNodes.push(
+          buildContainerNode(box, {
+            selection: { kind: 'finalization' },
+            containerId: FINALIZATION_NODE_ID,
+            title: 'Finalization',
+            subtitle: 'Stage 4',
+            status: fin.status,
+            metaRight: fin.checkpointCommit
+              ? shortCommit(fin.checkpointCommit, 7)
+              : expanded
+                ? ''
+                : `${fin.steps.length} steps`,
+            metaRightMono: Boolean(fin.checkpointCommit),
+            flags: stageFlags(fin.repairCount, fin.reviewCount),
+            oracle,
+            toggleable: activeModel.finalizationEntry.toggleable,
+            expanded,
+            dashed: true,
+            isSelected: selected?.kind === 'finalization',
+          }),
+        );
+        if (expanded) {
           for (const entryStep of activeModel.finalizationEntry.steps) {
-            const freshStep = finStepById.get(entryStep.id) ?? entryStep;
-            const pos = box.children.get(stageStepNodeId(freshStep.id)) ?? { x: UNIT_PADDING.left, y: UNIT_PADDING.top };
-            const isStepSelected = selected?.kind === 'stage-step' && selected.stage === 'finalization' && selected.id === freshStep.id;
-            computedNodes.push(buildStageStepNode(freshStep, box.id, pos, isStepSelected));
+            const step = finStepById.get(entryStep.id) ?? entryStep;
+            const pos = box.children.get(stageStepNodeId(step.id)) ?? fallbackPos;
+            const isSelected = selected?.kind === 'stage-step' && selected.stage === 'finalization' && selected.id === step.id;
+            computedNodes.push(buildStepNode(step, box.id, pos, isSelected));
           }
         }
       }
@@ -633,23 +512,26 @@ export function FlowGraph({
       ...buildOrthogonalEdges(activeModel.crossTaskEdges, committed.layout.routes, edgeStyles.cross),
     ];
     return { nodes: computedNodes, edges: computedEdges };
-  }, [committed, snapshot.setup, snapshot.finalization, setupStepById, finStepById, unitById, taskById, selected, onToggleContainer]);
+  }, [committed, snapshot.setup, snapshot.finalization, setupStepById, finStepById, unitById, taskById, selected]);
 
   if (!model.setupEntry && !model.entries.length && !model.finalizationEntry) {
     return <div className="empty-pane">No stages, units, or tasks match the current view.</div>;
   }
 
   return (
-    <GraphCanvas
-      nodes={nodes}
-      edges={edges}
-      layoutKey={committed.key}
-      fitKey={committed.model?.fitKey ?? ''}
-      bounds={committed.layout.bounds}
-      layoutError={committed.error}
-      onNodeClick={node => {
-        if (isEntityData(node.data)) onSelect(node.data.selection);
-      }}
-    />
+    <ToggleContainerContext.Provider value={onToggleContainer}>
+      <GraphCanvas
+        nodes={nodes}
+        edges={edges}
+        nodeTypes={flowNodeTypes}
+        layoutKey={committed.key}
+        fitKey={committed.model?.fitKey ?? ''}
+        bounds={committed.layout.bounds}
+        layoutError={committed.error}
+        onNodeClick={node => {
+          if (isEntityData(node.data)) onSelect(node.data.selection);
+        }}
+      />
+    </ToggleContainerContext.Provider>
   );
 }

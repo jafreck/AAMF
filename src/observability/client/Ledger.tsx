@@ -7,6 +7,7 @@ import {
   formatDuration,
   shortCommit,
 } from './format.ts';
+import { normalizeSearchQuery } from './graph-model.ts';
 
 export interface LedgerProps {
   readonly snapshot: DashboardSnapshot;
@@ -19,7 +20,7 @@ type LedgerTab = 'attempts' | 'events' | 'guidance';
 
 export function Ledger({ snapshot, search, selectedAttemptId, onSelectAttempt }: LedgerProps) {
   const [tab, setTab] = useState<LedgerTab>('attempts');
-  const query = search.trim().toLowerCase();
+  const query = normalizeSearchQuery(search);
 
   const attempts = snapshot.attempts.filter(a => {
     if (!query) return true;
@@ -33,7 +34,10 @@ export function Ledger({ snapshot, search, selectedAttemptId, onSelectAttempt }:
   });
 
   const events = snapshot.events.filter(e =>
-    !query || e.kind.includes(query) || (e.target ?? '').toLowerCase().includes(query),
+    !query
+    || e.kind.toLowerCase().includes(query)
+    || (e.target ?? '').toLowerCase().includes(query)
+    || (e.archiveRef ?? '').toLowerCase().includes(query),
   );
 
   const guidance = snapshot.guidance.filter(g =>
@@ -55,7 +59,7 @@ export function Ledger({ snapshot, search, selectedAttemptId, onSelectAttempt }:
       </div>
 
       {tab === 'attempts' ? (
-        <table className="ledger-table">
+        <table className="ledger-table tabular-nums">
           <thead>
             <tr>
               <th>#</th>
@@ -64,6 +68,7 @@ export function Ledger({ snapshot, search, selectedAttemptId, onSelectAttempt }:
               <th>Status</th>
               <th>Model</th>
               <th>Duration</th>
+              <th>Cost</th>
               <th>Commit</th>
               <th>Summary</th>
             </tr>
@@ -80,17 +85,29 @@ export function Ledger({ snapshot, search, selectedAttemptId, onSelectAttempt }:
                   <td>{a.id}</td>
                   <td>{formatAttemptKind(a.kind)}</td>
                   <td>{formatAttemptTarget(a)}</td>
-                  <td><span className={`pill pill-${a.status}`}>{a.status}</span></td>
+                  <td>
+                    <span className="pill" data-status={a.status === 'passed' ? 'done' : a.status}>
+                      {a.status}
+                    </span>
+                  </td>
                   <td>{a.model ?? '-'}</td>
                   <td>{formatDuration(a.durationMs)}</td>
+                  <td>{a.cost !== null ? `$${a.cost.toFixed(4)}` : '-'}</td>
                   <td><code>{shortCommit(a.resultCommit)}</code></td>
                   <td className="truncate">
-                    {highlights.map((tag, idx) => (
-                      <span key={`${tag.label}-${idx}`} className={`pill pill-${tag.status}`}>
-                        {tag.label}
+                    {highlights.length ? (
+                      <span className="pill-row">
+                        {highlights.map((tag, idx) => (
+                          <span
+                            key={`${tag.label}-${idx}`}
+                            className="pill"
+                            data-status={tag.status === 'passed' ? 'done' : tag.status}
+                          >
+                            {tag.label}
+                          </span>
+                        ))}
                       </span>
-                    ))}
-                    {highlights.length ? ' ' : ''}
+                    ) : null}
                     {a.summary ?? a.diagnostics ?? ''}
                   </td>
                 </tr>
@@ -101,7 +118,7 @@ export function Ledger({ snapshot, search, selectedAttemptId, onSelectAttempt }:
       ) : null}
 
       {tab === 'events' ? (
-        <table className="ledger-table">
+        <table className="ledger-table tabular-nums">
           <thead>
             <tr>
               <th>#</th>
@@ -146,7 +163,11 @@ export function Ledger({ snapshot, search, selectedAttemptId, onSelectAttempt }:
                 <td>{g.scope}</td>
                 <td>{g.targetId ?? 'global'}</td>
                 <td>{g.origin}</td>
-                <td><span className={`pill ${g.active ? 'pill-passed' : 'pill-paused'}`}>{g.active ? 'active' : 'disabled'}</span></td>
+                <td>
+                  <span className="pill" data-status={g.active ? 'done' : 'paused'}>
+                    {g.active ? 'active' : 'disabled'}
+                  </span>
+                </td>
                 <td>{g.body}</td>
               </tr>
             ))}
