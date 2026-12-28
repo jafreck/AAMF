@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { parseConfig } from '../../../../src/config.ts';
 import { runInSandbox } from '../../../../src/verification/sandbox.ts';
-import { signAwsV4Headers, verifyAwsV4Request } from '../harness/aws-sigv4.ts';
+import { signAwsV4Headers, signOssV1Headers, verifyAwsV4Request, verifyOssV1Request } from '../harness/aws-sigv4.ts';
 import {
   ARM64_HDFS_IMAGE,
   DEFAULT_HDFS_IMAGE,
@@ -203,7 +203,23 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     expect((await fetch(`${base}/bucket/prefix/chunked`, { headers: { range: 'bytes=4-2' } })).status).toBe(416);
     expect((await fetch(`${base}/bucket/prefix/chunked`, { headers: { authorization: 'Bearer invalid-scheme' } })).status).toBe(403);
     expect((await fetch(`${base}/bucket/prefix/chunked`, { headers: { authorization: 'AWS4-HMAC-SHA256 Credential=bad' } })).status).toBe(403);
-    expect((await fetch(`${base}/bucket/prefix/chunked`, { headers: { authorization: 'OSS key:sig' } })).status).toBe(200);
+    expect((await fetch(`${base}/bucket/prefix/chunked`, { headers: { authorization: 'OSS key:sig' } })).status).toBe(403);
+    const ossUrl = new URL(`${base}/bucket/prefix/chunked`);
+    const validOssHeaders = signOssV1Headers({
+      method: 'GET',
+      url: ossUrl,
+      accessKey: 'oracle-oss-key',
+      secretKey: 'oracle-oss-secret',
+    });
+    expect((await fetch(ossUrl, { headers: validOssHeaders })).status).toBe(200);
+    expect(
+      verifyOssV1Request({
+        method: 'GET',
+        rawUrl: '/bucket/prefix/chunked',
+        headers: validOssHeaders,
+        credentials: { 'oracle-oss-key': 'wrong-secret' },
+      }).ok,
+    ).toBe(false);
   });
 
   it('runs oracle harness inside RAA confined offline sandbox with isolated loopback mode', async () => {

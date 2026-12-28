@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { SetupError } from '../client/session.ts';
+import { delay } from './assert.ts';
 
 export interface ContainerRuntimeSpec {
   readonly id: string;
@@ -146,4 +147,58 @@ export function runRuntimeBuffer(runtime: ContainerRuntimeSpec, args: readonly s
     encoding: 'buffer',
     maxBuffer: options.maxBuffer ?? 64 * 1024 * 1024,
   });
+}
+
+export function removeContainer(runtime: ContainerRuntimeSpec, containerName: string): void {
+  try {
+    runRuntime(runtime, ['rm', '-f', containerName], { timeout: 15000 });
+  } catch {
+    void 0;
+  }
+}
+
+export function readContainerLogs(runtime: ContainerRuntimeSpec, containerName: string): string {
+  const logs = runRuntime(runtime, ['logs', containerName], { timeout: 10000 });
+  return `${logs.stdout}\n${logs.stderr}`.trim();
+}
+
+export function startDetachedContainer(
+  runtime: ContainerRuntimeSpec,
+  spec: { command: string; runArgs: readonly string[]; image: string },
+  label: string,
+  timeoutMs = 120000,
+): void {
+  const started = spawnSync(spec.command, spec.runArgs, { encoding: 'utf8', timeout: timeoutMs });
+  if (started.error || started.status !== 0) {
+    const detail = started.error ? started.error.message : (started.stderr || started.stdout).trim();
+    throw new SetupError(`Failed to start ${label} container (${runtime.id}, image=${spec.image}): ${detail}`);
+  }
+}
+
+export async function waitForContainerCondition<T>(options: {
+  runtime: ContainerRuntimeSpec;
+  containerName: string;
+  label: string;
+  timeoutMs: number;
+  intervalMs: number;
+  description: string;
+  probe: () => Promise<T | null> | T | null;
+}): Promise<T> {
+  const deadline = Date.now() + options.timeoutMs;
+  while (Date.now() < deadline) {
+    const inspect = runRuntime(options.runtime, ['inspect', '-f', '{{.State.Running}}', options.containerName], {
+      timeout: 10000,
+    });
+    if (inspect.status !== 0 || inspect.stdout.trim() !== 'true') {
+      throw new SetupError(
+        `${options.label} container ${options.containerName} exited during startup:\n${readContainerLogs(options.runtime, options.containerName)}`,
+      );
+    }
+    const result = await options.probe();
+    if (result !== null) return result;
+    await delay(options.intervalMs);
+  }
+  throw new SetupError(
+    `${options.label} container ${options.containerName} did not satisfy ${options.description} within ${options.timeoutMs}ms:\n${readContainerLogs(options.runtime, options.containerName)}`,
+  );
 }
