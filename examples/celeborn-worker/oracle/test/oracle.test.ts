@@ -16,8 +16,23 @@ import {
   runtimeSpecForId,
 } from '../hdfs-container.mjs';
 import { HDFS_SCENARIO_IDS } from '../hdfs-scenarios.mjs';
+import { LIVE_SCENARIO_IDS } from '../live-scenarios.mjs';
 import { startMockS3 } from '../mock-s3.mjs';
-import { decodeRoaringBitmap, encodeRoaringBitmap, lz4DecompressRawBlock } from '../protocol.mjs';
+import {
+  decodePbApplicationLostResponse,
+  decodePbAuthenticationInitiationResponse,
+  decodePbRegisterApplicationResponse,
+  decodePbRequestSlotsResponse,
+  decodePbUnregisterShuffleResponse,
+  decodeRoaringBitmap,
+  encodePbApplicationLost,
+  encodePbAuthenticationInitiationRequest,
+  encodePbRegisterApplicationRequest,
+  encodePbRequestSlots,
+  encodePbUnregisterShuffle,
+  encodeRoaringBitmap,
+  lz4DecompressRawBlock,
+} from '../protocol.mjs';
 
 const celebornRoot = resolve('examples/celeborn-worker');
 const oracleScript = join(celebornRoot, 'oracle', 'oracle.mjs');
@@ -413,5 +428,37 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
       '/celeborn/celeborn-worker/shuffle_data/a/1/0-0-0',
     );
     expect(normalizeHdfsPath('celeborn/file')).toBe('/celeborn/file');
+  });
+
+  it('lists live Master-Worker scenarios and validates qualify-live CLI arguments', () => {
+    const listed = spawnSync(process.execPath, [oracleScript, 'list', '--live'], { encoding: 'utf8' });
+    expect(listed.status).toBe(0);
+    expect(listed.stdout.trim().split('\n')).toEqual(LIVE_SCENARIO_IDS);
+    expect(LIVE_SCENARIO_IDS).toEqual([
+      'live-register-heartbeat-and-request-slots',
+      'live-shuffle-expiry-and-application-lost',
+      'live-worker-events-decommission-recommission-and-exit',
+      'live-graceful-drain-and-unavailable-report',
+      'live-crash-recovery-and-master-reregister',
+      'live-sasl-auth-and-internal-endpoint',
+      'live-bidirectional-mixed-replication',
+    ]);
+
+    const missingMode = spawnSync(process.execPath, [oracleScript, 'qualify-live', '--source', celebornRoot], {
+      encoding: 'utf8',
+    });
+    expect(missingMode.status).toBe(2);
+    expect(missingMode.stderr).toContain('--certify-jvm');
+
+    expect(encodePbRequestSlots({ applicationId: 'app', shuffleId: 1, partitionIdList: [0, 1] }).length).toBeGreaterThan(0);
+    expect(encodePbApplicationLost({ appId: 'app' }).length).toBeGreaterThan(0);
+    expect(encodePbUnregisterShuffle({ appId: 'app', shuffleId: 1 }).length).toBeGreaterThan(0);
+    expect(encodePbAuthenticationInitiationRequest().length).toBeGreaterThan(0);
+    expect(encodePbRegisterApplicationRequest({ id: 'app', secret: 'sec' }).length).toBeGreaterThan(0);
+    expect(decodePbRequestSlotsResponse(Buffer.from([0x08, 0x06])).status).toBe(6);
+    expect(decodePbApplicationLostResponse(Buffer.from([0x08, 0x00])).status).toBe(0);
+    expect(decodePbUnregisterShuffleResponse(Buffer.from([0x08, 0x00])).status).toBe(0);
+    expect(decodePbAuthenticationInitiationResponse(Buffer.from([0x10, 0x01])).authEnabled).toBe(true);
+    expect(decodePbRegisterApplicationResponse(Buffer.from([0x08, 0x01])).status).toBe(true);
   });
 });

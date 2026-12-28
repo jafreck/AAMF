@@ -11,12 +11,17 @@ import {
   decodeChunkFetchFailureFrame,
   decodeChunkFetchSuccessFrame,
   decodeFrame,
+  decodePbApplicationLostResponse,
+  decodePbAuthenticationInitiationResponse,
   decodePbCommitFilesResponse,
   decodePbDestroyWorkerSlotsResponse,
   decodePbOpenStreamListResponse,
   decodePbPushMergedDataSplitPartitionInfo,
+  decodePbRegisterApplicationResponse,
+  decodePbRequestSlotsResponse,
   decodePbReserveSlotsResponse,
   decodePbStreamHandler,
+  decodePbUnregisterShuffleResponse,
   decodeRpcContent,
   decodeRpcFailureFrame,
   decodeRpcResponseFrame,
@@ -25,6 +30,8 @@ import {
   encodeJavaTransportMessage,
   encodeNettyRpcRequest,
   encodeOneWayFrame,
+  encodePbApplicationLost,
+  encodePbAuthenticationInitiationRequest,
   encodePbBufferStreamEnd,
   encodePbChunkFetchRequest,
   encodePbCommitFiles,
@@ -36,9 +43,12 @@ import {
   encodePbReadAddCredit,
   encodePbRegionFinish,
   encodePbRegionStart,
+  encodePbRegisterApplicationRequest,
+  encodePbRequestSlots,
   encodePbReserveSlots,
   encodePbSaslRequest,
   encodePbSegmentStart,
+  encodePbUnregisterShuffle,
   encodePushDataFrame,
   encodePushMergedDataFrame,
   encodeRpcRequestFrame,
@@ -271,45 +281,134 @@ export async function performSaslDigestMd5(client, appId, secret, timeoutMs) {
   }
 }
 
-export async function sendWorkerEndpointRpc(port, messageType, payload, options = {}) {
+async function sendEndpointRpcOnClient(client, port, messageType, payload, options = {}) {
   const timeoutMs = options.timeoutMs ?? 15000;
   const endpoint = options.endpoint ?? RPC_ENDPOINT.WORKER;
+  const reqId = nextRequestId();
+  const content =
+    options.serdeVersion === 'V2'
+      ? encodeV2TransportMessage(messageType, payload)
+      : encodeJavaTransportMessage(messageType, payload);
+  const body = encodeNettyRpcRequest({
+    senderHost: '127.0.0.1',
+    senderPort: options.senderPort ?? 0,
+    receiverHost: '127.0.0.1',
+    receiverPort: port,
+    endpoint,
+    content,
+  });
+  client.write(encodeRpcRequestFrame(reqId, body));
+  const frame = await client.readFrame(timeoutMs);
+  const decoded = decodeFrame(frame);
+  if (decoded.frameType === FRAME_TYPE.RPC_FAILURE) {
+    const failure = decodeRpcFailureFrame(frame);
+    throw new MismatchError(`Worker RPC ${endpoint} failed: ${failure.errorString}`);
+  }
+  if (decoded.frameType !== FRAME_TYPE.RPC_RESPONSE) {
+    throw new MismatchError(`Worker RPC ${endpoint} expected RPC_RESPONSE, got ${summarizeFrame(frame)}`);
+  }
+  const resp = decodeRpcResponseFrame(frame);
+  const inner = decodeRpcContent(resp.body);
+  if (inner.kind === 'rpc-failure') {
+    throw new MismatchError(`Worker RPC ${endpoint} returned Java RpcFailure`);
+  }
+  if (inner.kind !== 'transport') {
+    throw new MismatchError(`Worker RPC ${endpoint} expected TransportMessage response, got ${inner.kind}`);
+  }
+  return inner;
+}
+
+export async function sendWorkerEndpointRpc(port, messageType, payload, options = {}) {
+  if (options.client) {
+    return sendEndpointRpcOnClient(options.client, port, messageType, payload, options);
+  }
   const client = await openConnection(port, options);
   try {
-    const reqId = nextRequestId();
-    const content =
-      options.serdeVersion === 'V2'
-        ? encodeV2TransportMessage(messageType, payload)
-        : encodeJavaTransportMessage(messageType, payload);
-    const body = encodeNettyRpcRequest({
-      senderHost: '127.0.0.1',
-      senderPort: options.senderPort ?? 0,
-      receiverHost: '127.0.0.1',
-      receiverPort: port,
-      endpoint,
-      content,
-    });
-    client.write(encodeRpcRequestFrame(reqId, body));
-    const frame = await client.readFrame(timeoutMs);
-    const decoded = decodeFrame(frame);
-    if (decoded.frameType === FRAME_TYPE.RPC_FAILURE) {
-      const failure = decodeRpcFailureFrame(frame);
-      throw new MismatchError(`Worker RPC ${endpoint} failed: ${failure.errorString}`);
-    }
-    if (decoded.frameType !== FRAME_TYPE.RPC_RESPONSE) {
-      throw new MismatchError(`Worker RPC ${endpoint} expected RPC_RESPONSE, got ${summarizeFrame(frame)}`);
-    }
-    const resp = decodeRpcResponseFrame(frame);
-    const inner = decodeRpcContent(resp.body);
-    if (inner.kind === 'rpc-failure') {
-      throw new MismatchError(`Worker RPC ${endpoint} returned Java RpcFailure`);
-    }
-    if (inner.kind !== 'transport') {
-      throw new MismatchError(`Worker RPC ${endpoint} expected TransportMessage response, got ${inner.kind}`);
-    }
-    return inner;
+    return await sendEndpointRpcOnClient(client, port, messageType, payload, options);
   } finally {
     client.close();
+  }
+}
+
+export async function requestSlots(port, params, options = {}) {
+  const reply = await sendWorkerEndpointRpc(port, MESSAGE_TYPE.REQUEST_SLOTS, encodePbRequestSlots(params), {
+    ...options,
+    endpoint: RPC_ENDPOINT.MASTER,
+  });
+  if (reply.messageType !== MESSAGE_TYPE.REQUEST_SLOTS_RESPONSE) {
+    throw new MismatchError(`Expected REQUEST_SLOTS_RESPONSE, got ${reply.messageTypeName}`);
+  }
+  return decodePbRequestSlotsResponse(reply.payload);
+}
+
+export async function unregisterShuffle(port, params, options = {}) {
+  const reply = await sendWorkerEndpointRpc(port, MESSAGE_TYPE.UNREGISTER_SHUFFLE, encodePbUnregisterShuffle(params), {
+    ...options,
+    endpoint: RPC_ENDPOINT.MASTER,
+  });
+  if (reply.messageType !== MESSAGE_TYPE.UNREGISTER_SHUFFLE_RESPONSE) {
+    throw new MismatchError(`Expected UNREGISTER_SHUFFLE_RESPONSE, got ${reply.messageTypeName}`);
+  }
+  return decodePbUnregisterShuffleResponse(reply.payload);
+}
+
+export async function applicationLost(port, params, options = {}) {
+  const reply = await sendWorkerEndpointRpc(port, MESSAGE_TYPE.APPLICATION_LOST, encodePbApplicationLost(params), {
+    ...options,
+    endpoint: RPC_ENDPOINT.MASTER,
+  });
+  if (reply.messageType !== MESSAGE_TYPE.APPLICATION_LOST_RESPONSE) {
+    throw new MismatchError(`Expected APPLICATION_LOST_RESPONSE, got ${reply.messageTypeName}`);
+  }
+  return decodePbApplicationLostResponse(reply.payload);
+}
+
+export async function registerApplication(port, { appId, secret }, timeoutMs = 15000) {
+  const client = await openConnection(port, { timeoutMs });
+  try {
+    const initRes = await sendDirectTransportRpc(
+      client,
+      MESSAGE_TYPE.AUTHENTICATION_INITIATION_REQUEST,
+      encodePbAuthenticationInitiationRequest(),
+      timeoutMs,
+    );
+    if (!initRes.ok) throw new MismatchError(`AuthenticationInitiation failed: ${initRes.error}`);
+    const initMsg = decodeRpcContent(initRes.body);
+    if (initMsg.kind !== 'transport' || initMsg.messageType !== MESSAGE_TYPE.AUTHENTICATION_INITIATION_RESPONSE) {
+      throw new MismatchError(`Expected AUTHENTICATION_INITIATION_RESPONSE, got ${initMsg.kind}`);
+    }
+    const initResp = decodePbAuthenticationInitiationResponse(initMsg.payload);
+    if (!initResp.authEnabled) {
+      throw new MismatchError('Master reported authEnabled=false during application registration');
+    }
+
+    const anonRes = await sendDirectTransportRpc(
+      client,
+      MESSAGE_TYPE.SASL_REQUEST,
+      encodePbSaslRequest({ method: 'ANONYMOUS', authType: 1, payload: Buffer.from('celeborn', 'utf8') }),
+      timeoutMs,
+    );
+    if (!anonRes.ok) throw new MismatchError(`ANONYMOUS client SASL failed: ${anonRes.error}`);
+
+    const regRes = await sendDirectTransportRpc(
+      client,
+      MESSAGE_TYPE.REGISTER_APPLICATION_REQUEST,
+      encodePbRegisterApplicationRequest({ id: appId, secret }),
+      timeoutMs,
+    );
+    if (!regRes.ok) throw new MismatchError(`RegisterApplication failed: ${regRes.error}`);
+    const regMsg = decodeRpcContent(regRes.body);
+    if (regMsg.kind !== 'transport' || regMsg.messageType !== MESSAGE_TYPE.REGISTER_APPLICATION_RESPONSE) {
+      throw new MismatchError(`Expected REGISTER_APPLICATION_RESPONSE, got ${regMsg.kind}`);
+    }
+    const regResp = decodePbRegisterApplicationResponse(regMsg.payload);
+    if (!regResp.status) {
+      throw new MismatchError(`RegisterApplication returned status=false for ${appId}`);
+    }
+    return client;
+  } catch (error) {
+    client.close();
+    throw error;
   }
 }
 

@@ -38,6 +38,12 @@ export const MESSAGE_TYPE = Object.freeze({
   REGISTER_WORKER: 1,
   HEARTBEAT_FROM_WORKER: 2,
   HEARTBEAT_FROM_WORKER_RESPONSE: 3,
+  REQUEST_SLOTS: 6,
+  REQUEST_SLOTS_RESPONSE: 9,
+  UNREGISTER_SHUFFLE: 16,
+  UNREGISTER_SHUFFLE_RESPONSE: 17,
+  APPLICATION_LOST: 18,
+  APPLICATION_LOST_RESPONSE: 19,
   REPORT_WORKER_FAILURE: 25,
   REGISTER_WORKER_RESPONSE: 26,
   RESERVE_SLOTS: 28,
@@ -64,6 +70,8 @@ export const MESSAGE_TYPE = Object.freeze({
   SASL_REQUEST: 71,
   AUTHENTICATION_INITIATION_REQUEST: 72,
   AUTHENTICATION_INITIATION_RESPONSE: 73,
+  REGISTER_APPLICATION_REQUEST: 74,
+  REGISTER_APPLICATION_RESPONSE: 75,
   WORKER_EVENT_REQUEST: 76,
   WORKER_EVENT_RESPONSE: 77,
   APPLICATION_META: 78,
@@ -1988,6 +1996,167 @@ export function decodePbApplicationMetaRequest(bytes) {
 
 export function encodePbApplicationMeta(appId, secret) {
   return Buffer.concat([pbString(1, appId), pbString(2, secret)]);
+}
+
+export function encodePbRequestSlots({
+  applicationId,
+  shuffleId,
+  partitionIdList = [0],
+  hostname = '127.0.0.1',
+  shouldReplicate = false,
+  requestId = `req-${Date.now()}`,
+  storageType = STORAGE_TYPE.HDD,
+  shouldRackAware = false,
+  maxWorkers = 0,
+  availableStorageTypes = STORAGE_MASK.LOCAL_DISK,
+  packed = false,
+  tagsExpr = '',
+}) {
+  const parts = [
+    pbString(1, applicationId),
+    pbVarint(2, shuffleId),
+    ...partitionIdList.map(id => pbVarint(3, id)),
+    pbString(4, hostname),
+    ...(shouldReplicate ? [pbBool(5, true)] : []),
+    pbString(6, requestId),
+    ...(storageType ? [pbVarint(7, storageType)] : []),
+    pbBytes(8, encodePbUserIdentifier()),
+    ...(shouldRackAware ? [pbBool(9, true)] : []),
+    ...(maxWorkers ? [pbVarint(10, maxWorkers)] : []),
+    pbVarint(11, availableStorageTypes),
+    ...(packed ? [pbBool(13, true)] : []),
+    ...(tagsExpr ? [pbString(14, tagsExpr)] : []),
+  ];
+  return Buffer.concat(parts);
+}
+
+export function decodePbWorkerResource(bytes) {
+  const result = { primaryPartitions: [], replicaPartitions: [], networkLocation: '' };
+  for (const item of decodeProto(bytes)) {
+    if (item.field === 1 && item.wire === 2) result.primaryPartitions.push(decodePbPartitionLocation(item.bytes));
+    else if (item.field === 2 && item.wire === 2) result.replicaPartitions.push(decodePbPartitionLocation(item.bytes));
+    else if (item.field === 3 && item.wire === 2) result.networkLocation = item.bytes.toString('utf8');
+  }
+  return result;
+}
+
+export function decodePbRequestSlotsResponse(bytes) {
+  const result = { status: 0, workerResource: {} };
+  for (const item of decodeProto(bytes)) {
+    if (item.field === 1 && item.wire === 0) result.status = pbInt32(item.value);
+    else if (item.field === 2 && item.wire === 2) {
+      let key = '';
+      let resource = null;
+      for (const entry of decodeProto(item.bytes)) {
+        if (entry.field === 1 && entry.wire === 2) key = entry.bytes.toString('utf8');
+        else if (entry.field === 2 && entry.wire === 2) resource = decodePbWorkerResource(entry.bytes);
+      }
+      if (key && resource) result.workerResource[key] = resource;
+    } else if (item.field === 3 && item.wire === 2) {
+      let key = '';
+      let packed = null;
+      let networkLocation = '';
+      for (const entry of decodeProto(item.bytes)) {
+        if (entry.field === 1 && entry.wire === 2) key = entry.bytes.toString('utf8');
+        else if (entry.field === 2 && entry.wire === 2) {
+          for (const inner of decodeProto(entry.bytes)) {
+            if (inner.field === 1 && inner.wire === 2) packed = decodePbPackedPartitionLocationsPair(inner.bytes);
+            else if (inner.field === 2 && inner.wire === 2) networkLocation = inner.bytes.toString('utf8');
+          }
+        }
+      }
+      if (key && packed) {
+        result.workerResource[key] = {
+          primaryPartitions: packed.primaryLocations,
+          replicaPartitions: packed.replicaLocations,
+          networkLocation,
+        };
+      }
+    }
+  }
+  return result;
+}
+
+export function encodePbUnregisterShuffle({ appId, shuffleId, requestId = `unreg-${Date.now()}` }) {
+  return Buffer.concat([pbString(1, appId), pbVarint(2, shuffleId), pbString(3, requestId)]);
+}
+
+export function decodePbUnregisterShuffleResponse(bytes) {
+  let status = 0;
+  for (const item of decodeProto(bytes)) {
+    if (item.field === 1 && item.wire === 0) status = pbInt32(item.value);
+  }
+  return { status };
+}
+
+export function encodePbApplicationLost({ appId, requestId = `lost-${Date.now()}` }) {
+  return Buffer.concat([pbString(1, appId), pbString(2, requestId)]);
+}
+
+export function decodePbApplicationLostResponse(bytes) {
+  let status = 0;
+  for (const item of decodeProto(bytes)) {
+    if (item.field === 1 && item.wire === 0) status = pbInt32(item.value);
+  }
+  return { status };
+}
+
+export function encodePbAuthenticationInitiationRequest({
+  version = '1.0',
+  authEnabled = true,
+  saslMechanisms = [
+    { mechanism: 'ANONYMOUS', authTypes: [1] },
+    { mechanism: 'DIGEST-MD5', authTypes: [2] },
+  ],
+} = {}) {
+  const parts = [pbString(1, version)];
+  if (authEnabled) parts.push(pbBool(2, true));
+  for (const item of saslMechanisms) {
+    parts.push(
+      pbBytes(
+        3,
+        Buffer.concat([pbString(1, item.mechanism), ...item.authTypes.map(authType => pbVarint(2, authType))]),
+      ),
+    );
+  }
+  return Buffer.concat(parts);
+}
+
+export function decodePbAuthenticationInitiationResponse(bytes) {
+  const result = { version: '', authEnabled: false, saslMechanisms: [] };
+  for (const item of decodeProto(bytes)) {
+    if (item.field === 1 && item.wire === 2) result.version = item.bytes.toString('utf8');
+    else if (item.field === 2 && item.wire === 0) result.authEnabled = item.value !== 0n;
+    else if (item.field === 3 && item.wire === 2) {
+      const mech = { mechanism: '', authTypes: [] };
+      for (const inner of decodeProto(item.bytes)) {
+        if (inner.field === 1 && inner.wire === 2) mech.mechanism = inner.bytes.toString('utf8');
+        else if (inner.field === 2 && inner.wire === 0) mech.authTypes.push(pbInt32(inner.value));
+        else if (inner.field === 2 && inner.wire === 2) {
+          let off = 0;
+          while (off < inner.bytes.length) {
+            const next = readVarint(inner.bytes, off);
+            mech.authTypes.push(pbInt32(next.value));
+            off = next.next;
+          }
+        }
+      }
+      result.saslMechanisms.push(mech);
+    }
+  }
+  return result;
+}
+
+export function encodePbRegisterApplicationRequest({ id, secret }) {
+  return Buffer.concat([pbString(1, id), pbString(2, secret)]);
+}
+
+export function decodePbRegisterApplicationResponse(bytes) {
+  let status = false;
+  for (const item of decodeProto(bytes)) {
+    if (item.field === 1 && item.wire === 0) status = item.value !== 0n;
+  }
+  return { status };
 }
 
 const HOST_IS_BE = endianness() === 'BE';
