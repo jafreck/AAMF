@@ -8,10 +8,10 @@ from mathutils import Vector, Euler, Matrix
 
 FPS = 30
 FRAME_START = 1
-FRAME_END = 900
+FRAME_END = 1110
 RES_X = 1920
 RES_Y = 1080
-SAMPLES = 24
+SAMPLES = 8
 
 FONT_BOLD_PATH = "/System/Library/Fonts/Avenir Next.ttc"
 FONT_REG_PATH = "/System/Library/Fonts/SFNS.ttf"
@@ -112,11 +112,11 @@ def parse_cli_args():
     return parser.parse_args(argv)
 
 STAGES = [
-    ("01", "INDEX", "Index Source Code", "Extract symbols & call dependencies", 45, 195, "source"),
-    ("02", "PROJECT", "Project Target Design", "Map source graph to target architecture", 195, 355, "accent"),
-    ("03", "UNIT DAG", "Construct Unit DAG", "Order target units by dependency layers", 355, 485, "accent"),
-    ("04", "REWRITE", "Iterative DAG Rewrite", "Parallel agents port units across layers", 485, 690, "running"),
-    ("05", "ORACLE", "Oracle & Repair Loop", "Test & repair target codebase until parity passes", 690, 865, "running"),
+    ("1", "INDEX", "Index Source Code", "Extract symbols & call dependencies", 45, 195, "source"),
+    ("2", "PROJECT", "Project Target Design", "Map source graph to target architecture", 195, 355, "accent"),
+    ("3", "DAG", "Construct Unit DAG", "Order target units by dependency layers", 355, 485, "accent"),
+    ("4", "REWRITE", "Iterative DAG Rewrite", "Port units in parallel with build & test gates", 485, 895, "running"),
+    ("5", "ORACLE", "Oracle & Repair Loop", "Test & repair target codebase until parity passes", 895, 1070, "running"),
 ]
 
 MARKERS = [
@@ -125,9 +125,12 @@ MARKERS = [
     (195, "02_Project"),
     (355, "03_UnitDAG"),
     (485, "04_Rewrite"),
-    (690, "05_OraclePass1"),
-    (758, "05b_RepairLoop"),
-    (835, "05c_Verified"),
+    (620, "04b_SubtaskZoomIn"),
+    (716, "04c_SubtaskRepairLoop"),
+    (808, "04d_ZoomOut"),
+    (895, "05_OraclePass1"),
+    (963, "05b_RepairLoop"),
+    (1040, "05c_Verified"),
 ]
 
 
@@ -615,11 +618,14 @@ def build_scene(theme_name="dark", out_blend=None):
     scene.render.fps = FPS
     scene.render.engine = "BLENDER_EEVEE"
     scene.eevee.taa_render_samples = SAMPLES
+    if hasattr(scene.eevee, "use_shadows"):
+        scene.eevee.use_shadows = False
     scene.render.resolution_x = RES_X
     scene.render.resolution_y = RES_Y
     scene.render.resolution_percentage = 100
     scene.render.image_settings.file_format = "PNG"
     scene.render.image_settings.color_mode = "RGB"
+    scene.render.image_settings.compression = 0
     scene.view_settings.view_transform = "Standard"
     scene.view_settings.look = "None"
     scene.view_settings.exposure = 0.0
@@ -710,61 +716,68 @@ def build_scene(theme_name="dark", out_blend=None):
     link_obj(cam_obj, col_cam)
     scene.camera = cam_obj
 
-    # Camera choreography along X + subtle zoom Z
+    # Camera choreography: (frame, target_xy, zoom_factor along view ray)
+    # zoom_factor < 1 zooms smoothly straight onto target_xy without vertical drift
     cam_keyframes = [
-        (1,   (-1.9, -0.1, 0.2)),
-        (45,  (-1.5, -0.1, 0.0)),
-        (95,  (0.3,  -0.1, -0.1)),
-        (185, (1.0,  -0.1, 0.2)),
-        (240, (6.35, -0.1, 2.9)),
-        (345, (6.50, -0.1, 2.8)),
-        (410, (14.55, -0.1, 0.2)),
-        (485, (14.55, -0.1, -0.4)),
-        (560, (14.45, -0.1, -0.6)),
-        (640, (15.05, -0.1, -0.6)),
-        (690, (15.40, -0.1, 0.2)),
-        (732, (23.35, -0.05, 0.9)),
-        (775, (23.45, -0.10, 0.9)),
-        (830, (23.45, -0.05, 0.9)),
-        (868, (23.15, -0.05, 1.5)),
-        (900, (23.00, -0.05, 1.7)),
+        (1,    (-1.9,  -0.08), 1.02),
+        (45,   (-1.5,  -0.08), 1.00),
+        (95,   (0.3,   -0.08), 1.00),
+        (185,  (1.0,   -0.08), 1.02),
+        (240,  (6.35,  -0.08), 1.13),
+        (345,  (6.50,  -0.08), 1.12),
+        (410,  (14.55, -0.08), 1.03),
+        (485,  (14.55, -0.08), 1.01),
+        (560,  (14.55, -0.08), 1.01),
+        (618,  (14.95, -0.06), 1.01),
+        (648,  (15.70, -0.02), 0.415),
+        (806,  (15.70, -0.02), 0.415),
+        (838,  (15.10, -0.08), 1.01),
+        (890,  (15.55, -0.08), 1.03),
+        (937,  (23.35, -0.05), 1.06),
+        (980,  (23.45, -0.08), 1.06),
+        (1035, (23.45, -0.05), 1.06),
+        (1073, (23.15, -0.05), 1.09),
+        (1110, (23.00, -0.05), 1.10),
     ]
-    for f, loc in cam_keyframes:
-        cam_rig.location = loc
+    for f, (tx, ty), zf in cam_keyframes:
+        cam_rig.location = (tx, ty, 0.0)
         cam_rig.keyframe_insert("location", frame=f)
+        cam_obj.location = cam_offset * zf
+        cam_obj.keyframe_insert("location", frame=f)
 
-    # HUD Parented to Camera (exact frustum plane at local z = -10.0)
-    # At z = -10, lens=80, sensor_w=36 -> visible W = 4.50, H = 2.53125
+    # HUD Parented to Camera at local z = -2.0 (scale 0.2) so it always stays in front
+    # of 3D geometry even during deep 3x zoom-ins, while keeping logical frustum 4.50 x 2.53125
     hud_root = bpy.data.objects.new("HUD_Root", None)
     hud_root.parent = cam_obj
-    hud_root.location = (0.0, 0.0, -10.0)
+    hud_root.location = (0.0, 0.0, -2.0)
+    hud_root.scale = (0.2, 0.2, 0.2)
     link_obj(hud_root, col_cam)
 
     hud_w = 4.50
     hud_h = 2.53125
 
-    # Brand mark (top-left)
+    # Brand mark (top-left, larger & glanceable)
     brand_mat_icon = make_emissive_mat("BrandIconMat", PALETTE["accent"], strength=1.5)
     brand_mat_txt = make_emissive_mat("BrandTxtMat", PALETTE["fg"], strength=1.2)
-    brand_mark = create_ring("HUD_BrandRing", 0.045, 0.008, col_cam, brand_mat_icon, (-hud_w * 0.445, hud_h * 0.425, 0.0))
+    rail_y = hud_h * 0.415
+    brand_mark = create_ring("HUD_BrandRing", 0.062, 0.011, col_cam, brand_mat_icon, (-hud_w * 0.448, rail_y, 0.0))
     brand_mark.parent = hud_root
-    brand_core = create_diamond("HUD_BrandCore", 0.022, col_cam, brand_mat_icon, (-hud_w * 0.445, hud_h * 0.425, 0.005))
+    brand_core = create_diamond("HUD_BrandCore", 0.030, col_cam, brand_mat_icon, (-hud_w * 0.448, rail_y, 0.005))
     brand_core.parent = hud_root
-    brand_txt = create_text("HUD_BrandText", "AAMF", 0.095, font_bold, col_cam, brand_mat_txt, (-hud_w * 0.422, hud_h * 0.425, 0.0), align_x="LEFT", align_y="CENTER")
+    brand_txt = create_text("HUD_BrandText", "AAMF", 0.135, font_bold, col_cam, brand_mat_txt, (-hud_w * 0.418, rail_y, 0.0), align_x="LEFT", align_y="CENTER")
     brand_txt.parent = hud_root
 
-    # Top Stage Progress Rail (5 clean minimalist pills)
-    rail_y = hud_h * 0.425
-    rail_x0 = -0.92
-    rail_dx = 0.66
+    # Top Stage Progress Rail (5 large, clean, glanceable pills)
+    rail_x0 = -1.04
+    rail_dx = 0.69
     rail_line_mat = make_emissive_mat("HUD_RailLine", PALETTE["card_border"], strength=0.9)
     rail_line = create_bezier_edge(
         "HUD_RailLine",
-        Vector((rail_x0, rail_y, -0.01)),
-        Vector((rail_x0 + 0.5, rail_y, -0.01)),
-        Vector((rail_x0 + rail_dx * 4 - 0.5, rail_y, -0.01)),
-        Vector((rail_x0 + rail_dx * 4, rail_y, -0.01)),
-        0.004,
+        Vector((rail_x0, rail_y, -0.026)),
+        Vector((rail_x0 + 0.5, rail_y, -0.026)),
+        Vector((rail_x0 + rail_dx * 4 - 0.5, rail_y, -0.026)),
+        Vector((rail_x0 + rail_dx * 4, rail_y, -0.026)),
+        0.006,
         col_cam,
         rail_line_mat,
     )
@@ -773,11 +786,11 @@ def build_scene(theme_name="dark", out_blend=None):
     rail_prog_mat = make_emissive_mat("HUD_RailProg", PALETTE["done"], strength=1.4)
     rail_prog = create_bezier_edge(
         "HUD_RailProg",
-        Vector((rail_x0, rail_y, -0.005)),
-        Vector((rail_x0 + 0.5, rail_y, -0.005)),
-        Vector((rail_x0 + rail_dx * 4 - 0.5, rail_y, -0.005)),
-        Vector((rail_x0 + rail_dx * 4, rail_y, -0.005)),
-        0.0055,
+        Vector((rail_x0, rail_y, -0.018)),
+        Vector((rail_x0 + 0.5, rail_y, -0.018)),
+        Vector((rail_x0 + rail_dx * 4 - 0.5, rail_y, -0.018)),
+        Vector((rail_x0 + rail_dx * 4, rail_y, -0.018)),
+        0.0075,
         col_cam,
         rail_prog_mat,
     )
@@ -789,7 +802,9 @@ def build_scene(theme_name="dark", out_blend=None):
         rail_prog.data.bevel_factor_end = frac
         rail_prog.data.keyframe_insert("bevel_factor_end", frame=f0)
     rail_prog.data.bevel_factor_end = 1.0
-    rail_prog.data.keyframe_insert("bevel_factor_end", frame=855)
+    rail_prog.data.keyframe_insert("bevel_factor_end", frame=1060)
+
+    cap_y = -hud_h * 0.392
 
     for idx, (num, short_label, title, subtitle, f0, f1, color_key) in enumerate(STAGES):
         px = rail_x0 + idx * rail_dx
@@ -798,13 +813,13 @@ def build_scene(theme_name="dark", out_blend=None):
         pill_txt_mat = make_emissive_mat(f"HUD_PillTxt_{idx}", PALETTE["muted"], strength=1.0)
         pill_dot_mat = make_emissive_mat(f"HUD_PillDot_{idx}", PALETTE["card_border"], strength=1.0)
 
-        pill_bg = create_rounded_slab(f"HUD_PillBg_{idx}", 0.54, 0.115, 0.055, 0.004, col_cam, pill_bg_mat, (px, rail_y, 0.0), bevel_w=0.0)
+        pill_bg = create_rounded_slab(f"HUD_PillBg_{idx}", 0.63, 0.175, 0.085, 0.004, col_cam, pill_bg_mat, (px, rail_y, 0.0), bevel_w=0.0)
         pill_bg.parent = hud_root
-        pill_rim = create_rounded_frame(f"HUD_PillRim_{idx}", 0.54, 0.115, 0.055, 0.0045, col_cam, pill_rim_mat, (px, rail_y, 0.004))
+        pill_rim = create_rounded_frame(f"HUD_PillRim_{idx}", 0.63, 0.175, 0.085, 0.0065, col_cam, pill_rim_mat, (px, rail_y, 0.004))
         pill_rim.parent = hud_root
-        pill_dot = create_disc(f"HUD_PillDot_{idx}", 0.017, 0.005, col_cam, pill_dot_mat, (px - 0.21, rail_y, 0.005), segs=20)
+        pill_dot = create_disc(f"HUD_PillDot_{idx}", 0.025, 0.005, col_cam, pill_dot_mat, (px - 0.245, rail_y, 0.005), segs=20)
         pill_dot.parent = hud_root
-        pill_txt = create_text(f"HUD_PillTxt_{idx}", f"{num} {short_label}", 0.048, font_bold, col_cam, pill_txt_mat, (px - 0.17, rail_y, 0.006), align_x="LEFT", align_y="CENTER")
+        pill_txt = create_text(f"HUD_PillTxt_{idx}", f"{num} {short_label}", 0.072, font_bold, col_cam, pill_txt_mat, (px - 0.195, rail_y, 0.006), align_x="LEFT", align_y="CENTER")
         pill_txt.parent = hud_root
 
         # Idle -> Active -> Done transitions
@@ -818,13 +833,13 @@ def build_scene(theme_name="dark", out_blend=None):
 
         if idx == 4:
             for m in (pill_rim_mat, pill_dot_mat):
-                key_emit_color(m, 738, PALETTE["running"], 1.8)
-                key_emit_color(m, 744, PALETTE["failed"], 2.3)
-                key_emit_color(m, 758, PALETTE["failed"], 2.2)
-                key_emit_color(m, 766, PALETTE["repair"], 2.2)
-                key_emit_color(m, 838, PALETTE["repair"], 2.0)
-                key_emit_color(m, 848, PALETTE["done"], 1.8)
-            key_emit_color(pill_txt_mat, 848, PALETTE["fg"], 1.15)
+                key_emit_color(m, 943, PALETTE["running"], 1.8)
+                key_emit_color(m, 949, PALETTE["failed"], 2.3)
+                key_emit_color(m, 963, PALETTE["failed"], 2.2)
+                key_emit_color(m, 971, PALETTE["repair"], 2.2)
+                key_emit_color(m, 1043, PALETTE["repair"], 2.0)
+                key_emit_color(m, 1053, PALETTE["done"], 1.8)
+            key_emit_color(pill_txt_mat, 1053, PALETTE["fg"], 1.15)
         else:
             done_f = f1
             key_emit_color(pill_rim_mat, done_f - 4, PALETTE[color_key], 1.7)
@@ -834,43 +849,77 @@ def build_scene(theme_name="dark", out_blend=None):
             key_emit_color(pill_dot_mat, done_f + 8, PALETTE["done"], 1.6)
             key_emit_color(pill_txt_mat, done_f + 8, PALETTE["fg"], 1.05)
 
-        # Bottom Stage Caption (Title + Subtitle)
+        # Bottom Stage Caption (Large, unmistakable Title + Subtitle)
         cap_title_mat = make_emissive_mat(f"HUD_TitleMat_{idx}", PALETTE["fg"], strength=1.25, alpha=0.0)
         cap_sub_mat = make_emissive_mat(f"HUD_SubMat_{idx}", PALETTE["muted"], strength=1.05, alpha=0.0)
         cap_bar_mat = make_emissive_mat(f"HUD_BarMat_{idx}", PALETTE[color_key], strength=1.6, alpha=0.0)
         if idx == 4:
-            key_emit_color(cap_bar_mat, 738, PALETTE["running"], 1.8)
-            key_emit_color(cap_bar_mat, 744, PALETTE["failed"], 2.2)
-            key_emit_color(cap_bar_mat, 764, PALETTE["repair"], 2.2)
-            key_emit_color(cap_bar_mat, 846, PALETTE["done"], 2.0)
+            key_emit_color(cap_bar_mat, 943, PALETTE["running"], 1.8)
+            key_emit_color(cap_bar_mat, 949, PALETTE["failed"], 2.2)
+            key_emit_color(cap_bar_mat, 969, PALETTE["repair"], 2.2)
+            key_emit_color(cap_bar_mat, 1051, PALETTE["done"], 2.0)
 
-        cap_y = -hud_h * 0.405
-        cap_bar = create_rounded_slab(f"HUD_CapBar_{idx}", 0.022, 0.14, 0.01, 0.004, col_cam, cap_bar_mat, (-hud_w * 0.445, cap_y - 0.01, 0.0), bevel_w=0.0)
+        cap_bar = create_rounded_slab(f"HUD_CapBar_{idx}", 0.032, 0.235, 0.015, 0.004, col_cam, cap_bar_mat, (-hud_w * 0.450, cap_y - 0.005, 0.0), bevel_w=0.0)
         cap_bar.parent = hud_root
-        cap_title = create_text(f"HUD_Title_{idx}", title, 0.088, font_bold, col_cam, cap_title_mat, (-hud_w * 0.422, cap_y + 0.028, 0.0), align_x="LEFT", align_y="CENTER")
+        cap_title = create_text(f"HUD_Title_{idx}", title, 0.142, font_bold, col_cam, cap_title_mat, (-hud_w * 0.422, cap_y + 0.056, 0.0), align_x="LEFT", align_y="CENTER")
         cap_title.parent = hud_root
-        cap_sub = create_text(f"HUD_Sub_{idx}", subtitle, 0.056, font_reg, col_cam, cap_sub_mat, (-hud_w * 0.422, cap_y - 0.052, 0.0), align_x="LEFT", align_y="CENTER")
+        cap_sub = create_text(f"HUD_Sub_{idx}", subtitle, 0.090, font_reg, col_cam, cap_sub_mat, (-hud_w * 0.422, cap_y - 0.068, 0.0), align_x="LEFT", align_y="CENTER")
         cap_sub.parent = hud_root
 
-        c_out = f1 if idx < 4 else 858
-        for m in (cap_title_mat, cap_sub_mat, cap_bar_mat):
-            key_mat_alpha(m, max(1, f0 - 2), 0.0)
-            key_mat_alpha(m, f0 + 10, 1.0)
-            key_mat_alpha(m, c_out - 8, 1.0)
-            key_mat_alpha(m, c_out + 2, 0.0)
-        for o in (cap_bar, cap_title, cap_sub):
-            key_visibility(o, max(1, f0 - 2), c_out + 3)
+        c_out = f1 if idx < 4 else 1063
+        if idx == 3:
+            # Stage 4 caption splits around the Stage 4b subtask zoom-in (624..830)
+            for m in (cap_title_mat, cap_sub_mat, cap_bar_mat):
+                key_mat_alpha(m, f0 - 2, 0.0)
+                key_mat_alpha(m, f0 + 10, 1.0)
+                key_mat_alpha(m, 616, 1.0)
+                key_mat_alpha(m, 626, 0.0)
+                key_mat_alpha(m, 826, 0.0)
+                key_mat_alpha(m, 836, 1.0)
+                key_mat_alpha(m, c_out - 8, 1.0)
+                key_mat_alpha(m, c_out + 2, 0.0)
+            for o in (cap_bar, cap_title, cap_sub):
+                key_visibility(o, f0 - 2, c_out + 3)
+        else:
+            for m in (cap_title_mat, cap_sub_mat, cap_bar_mat):
+                key_mat_alpha(m, max(1, f0 - 2), 0.0)
+                key_mat_alpha(m, f0 + 10, 1.0)
+                key_mat_alpha(m, c_out - 8, 1.0)
+                key_mat_alpha(m, c_out + 2, 0.0)
+            for o in (cap_bar, cap_title, cap_sub):
+                key_visibility(o, max(1, f0 - 2), c_out + 3)
+
+    # Dedicated Stage 4b Caption for Unit Subtask Zoom-In (f=626..830)
+    zoom_t_mat = make_emissive_mat("HUD_ZoomTitle", PALETTE["fg"], strength=1.25, alpha=0.0)
+    zoom_s_mat = make_emissive_mat("HUD_ZoomSub", PALETTE["muted"], strength=1.05, alpha=0.0)
+    zoom_b_mat = make_emissive_mat("HUD_ZoomBar", PALETTE["running"], strength=1.7, alpha=0.0)
+    key_emit_color(zoom_b_mat, 698, PALETTE["running"], 1.7)
+    key_emit_color(zoom_b_mat, 706, PALETTE["failed"], 2.1)
+    key_emit_color(zoom_b_mat, 720, PALETTE["repair"], 2.1)
+    key_emit_color(zoom_b_mat, 776, PALETTE["done"], 1.9)
+    z_bar = create_rounded_slab("HUD_ZoomBar", 0.032, 0.235, 0.015, 0.004, col_cam, zoom_b_mat, (-hud_w * 0.450, cap_y - 0.005, 0.0), bevel_w=0.0)
+    z_bar.parent = hud_root
+    z_title = create_text("HUD_ZoomTitle", "Unit Subtasks & Review Loop", 0.142, font_bold, col_cam, zoom_t_mat, (-hud_w * 0.422, cap_y + 0.056, 0.0), align_x="LEFT", align_y="CENTER")
+    z_title.parent = hud_root
+    z_sub = create_text("HUD_ZoomSub", "Translate C -> Rust tasks, review & repair, then build & test", 0.090, font_reg, col_cam, zoom_s_mat, (-hud_w * 0.422, cap_y - 0.068, 0.0), align_x="LEFT", align_y="CENTER")
+    z_sub.parent = hud_root
+    for m in (zoom_t_mat, zoom_s_mat, zoom_b_mat):
+        key_mat_alpha(m, 624, 0.0)
+        key_mat_alpha(m, 636, 1.0)
+        key_mat_alpha(m, 818, 1.0)
+        key_mat_alpha(m, 828, 0.0)
+    for o in (z_bar, z_title, z_sub):
+        key_visibility(o, 624, 830)
 
     # Intro & Outro Captions
     intro_t_mat = make_emissive_mat("HUD_IntroTitle", PALETTE["fg"], strength=1.25, alpha=0.0)
     intro_s_mat = make_emissive_mat("HUD_IntroSub", PALETTE["muted"], strength=1.05, alpha=0.0)
     intro_b_mat = make_emissive_mat("HUD_IntroBar", PALETTE["accent"], strength=1.6, alpha=0.0)
-    cap_y = -hud_h * 0.405
-    i_bar = create_rounded_slab("HUD_IntroBar", 0.022, 0.14, 0.01, 0.004, col_cam, intro_b_mat, (-hud_w * 0.445, cap_y - 0.01, 0.0), bevel_w=0.0)
+    i_bar = create_rounded_slab("HUD_IntroBar", 0.032, 0.235, 0.015, 0.004, col_cam, intro_b_mat, (-hud_w * 0.450, cap_y - 0.005, 0.0), bevel_w=0.0)
     i_bar.parent = hud_root
-    i_title = create_text("HUD_IntroTitle", "Autonomous Agent Migration Framework", 0.082, font_bold, col_cam, intro_t_mat, (-hud_w * 0.422, cap_y + 0.028, 0.0), align_x="LEFT", align_y="CENTER")
+    i_title = create_text("HUD_IntroTitle", "Autonomous Agent Migration Framework", 0.132, font_bold, col_cam, intro_t_mat, (-hud_w * 0.422, cap_y + 0.056, 0.0), align_x="LEFT", align_y="CENTER")
     i_title.parent = hud_root
-    i_sub = create_text("HUD_IntroSub", "Graph-driven language migration at scale", 0.056, font_reg, col_cam, intro_s_mat, (-hud_w * 0.422, cap_y - 0.052, 0.0), align_x="LEFT", align_y="CENTER")
+    i_sub = create_text("HUD_IntroSub", "Graph-driven language migration at scale", 0.090, font_reg, col_cam, intro_s_mat, (-hud_w * 0.422, cap_y - 0.068, 0.0), align_x="LEFT", align_y="CENTER")
     i_sub.parent = hud_root
     for m in (intro_t_mat, intro_s_mat, intro_b_mat):
         key_mat_alpha(m, 1, 0.0)
@@ -883,17 +932,17 @@ def build_scene(theme_name="dark", out_blend=None):
     outro_t_mat = make_emissive_mat("HUD_OutroTitle", PALETTE["done"], strength=1.35, alpha=0.0)
     outro_s_mat = make_emissive_mat("HUD_OutroSub", PALETTE["fg"], strength=1.05, alpha=0.0)
     outro_b_mat = make_emissive_mat("HUD_OutroBar", PALETTE["done"], strength=1.8, alpha=0.0)
-    o_bar = create_rounded_slab("HUD_OutroBar", 0.022, 0.14, 0.01, 0.004, col_cam, outro_b_mat, (-hud_w * 0.445, cap_y - 0.01, 0.0), bevel_w=0.0)
+    o_bar = create_rounded_slab("HUD_OutroBar", 0.032, 0.235, 0.015, 0.004, col_cam, outro_b_mat, (-hud_w * 0.450, cap_y - 0.005, 0.0), bevel_w=0.0)
     o_bar.parent = hud_root
-    o_title = create_text("HUD_OutroTitle", "Migration Verified", 0.088, font_bold, col_cam, outro_t_mat, (-hud_w * 0.422, cap_y + 0.028, 0.0), align_x="LEFT", align_y="CENTER")
+    o_title = create_text("HUD_OutroTitle", "Migration Verified", 0.142, font_bold, col_cam, outro_t_mat, (-hud_w * 0.422, cap_y + 0.056, 0.0), align_x="LEFT", align_y="CENTER")
     o_title.parent = hud_root
-    o_sub = create_text("HUD_OutroSub", "Target codebase built & parity-checked by AAMF", 0.056, font_reg, col_cam, outro_s_mat, (-hud_w * 0.422, cap_y - 0.052, 0.0), align_x="LEFT", align_y="CENTER")
+    o_sub = create_text("HUD_OutroSub", "Target codebase built & parity-checked by AAMF", 0.090, font_reg, col_cam, outro_s_mat, (-hud_w * 0.422, cap_y - 0.068, 0.0), align_x="LEFT", align_y="CENTER")
     o_sub.parent = hud_root
     for m in (outro_t_mat, outro_s_mat, outro_b_mat):
-        key_mat_alpha(m, 854, 0.0)
-        key_mat_alpha(m, 866, 1.0)
+        key_mat_alpha(m, 1059, 0.0)
+        key_mat_alpha(m, 1071, 1.0)
     for o in (o_bar, o_title, o_sub):
-        key_visibility(o, 854, None)
+        key_visibility(o, 1059, None)
 
     # =========================================================================
     # STAGE 1: SOURCE CODE FILES & STRUCTURAL INDEX GRAPH
@@ -908,7 +957,7 @@ def build_scene(theme_name="dark", out_blend=None):
     ]
 
     src_header_mat = make_emissive_mat("SrcHeaderMat", PALETTE["source"], strength=1.2)
-    create_text("Stage1_SrcHeader", "SOURCE CODEBASE", 0.21, font_bold, col_s1, src_header_mat, (-2.70, 1.92, 0.02))
+    create_text("Stage1_SrcHeader", "SOURCE CODEBASE", 0.26, font_bold, col_s1, src_header_mat, (-2.70, 1.94, 0.02))
 
     src_card_body_mat = make_card_mat("SrcCardBody", PALETTE["card_bg"], roughness=0.45)
     src_line_mat = make_emissive_mat("SrcCodeLine", PALETTE["card_border"], strength=1.0)
@@ -934,7 +983,7 @@ def build_scene(theme_name="dark", out_blend=None):
             bar = create_rounded_slab(f"SrcLine_{idx}_{li}", lw, 0.055, 0.025, 0.015, col_s1, lmat, (-0.36 + lw * 0.5, ly, 0.048), bevel_w=0.0)
             bar.parent = f_root
 
-        lbl = create_text(f"SrcLbl_{idx}", fname, 0.14, font_mono, col_s1, src_label_mat, (-0.36, 0.27, 0.052), align_x="LEFT", align_y="CENTER")
+        lbl = create_text(f"SrcLbl_{idx}", fname, 0.16, font_mono, col_s1, src_label_mat, (-0.38, 0.27, 0.052), align_x="LEFT", align_y="CENTER")
         lbl.parent = f_root
 
         # Pop-in at intro
@@ -975,7 +1024,7 @@ def build_scene(theme_name="dark", out_blend=None):
 
     # Indexed Symbol Graph (x = +0.5 .. +3.9)
     idx_header_mat = make_emissive_mat("IdxHeaderMat", PALETTE["accent"], strength=1.2, alpha=0.0)
-    idx_header = create_text("Stage1_IdxHeader", "INDEXED SYMBOL GRAPH", 0.21, font_bold, col_s1, idx_header_mat, (2.25, 1.92, 0.02))
+    idx_header = create_text("Stage1_IdxHeader", "INDEXED SYMBOL GRAPH", 0.26, font_bold, col_s1, idx_header_mat, (2.25, 1.94, 0.02))
     key_mat_alpha(idx_header_mat, 76, 0.0)
     key_mat_alpha(idx_header_mat, 94, 1.0)
     key_visibility(idx_header, 76, None)
@@ -1017,7 +1066,7 @@ def build_scene(theme_name="dark", out_blend=None):
             glyph = create_diamond(f"SymGlyph_{sname}", 0.068, col_s1, sym_icon_ty_mat, (0.0, 0.11, 0.05))
         glyph.parent = n_root
 
-        lbl = create_text(f"SymLbl_{sname}", sname, 0.13, font_mono, col_s1, sym_txt_mat, (0.0, -0.09, 0.052))
+        lbl = create_text(f"SymLbl_{sname}", sname, 0.15, font_mono, col_s1, sym_txt_mat, (0.0, -0.09, 0.052))
         lbl.parent = n_root
 
         # Animate flying smoothly out of its source file into graph position
@@ -1073,7 +1122,7 @@ def build_scene(theme_name="dark", out_blend=None):
     # STAGE 2: TARGET ARCHITECTURE PROJECTION
     # =========================================================================
     proj_header_mat = make_emissive_mat("ProjHeaderMat", PALETTE["accent"], strength=1.25, alpha=0.0)
-    proj_header = create_text("Stage2_ProjHeader", "TARGET ARCHITECTURE", 0.21, font_bold, col_s2, proj_header_mat, (9.45, 2.02, 0.02))
+    proj_header = create_text("Stage2_ProjHeader", "TARGET ARCHITECTURE", 0.26, font_bold, col_s2, proj_header_mat, (9.45, 2.02, 0.02))
     key_mat_alpha(proj_header_mat, 200, 0.0)
     key_mat_alpha(proj_header_mat, 218, 1.0)
     key_mat_alpha(proj_header_mat, 350, 1.0)
@@ -1093,7 +1142,7 @@ def build_scene(theme_name="dark", out_blend=None):
 
         z_bg = create_rounded_slab(f"ZoneBg_{zname}", zw, zh, 0.16, 0.02, col_s2, z_bg_mat, (zx, zy, -0.05), bevel_w=0.0)
         z_rim = create_rounded_frame(f"ZoneRim_{zname}", zw, zh, 0.16, 0.015, col_s2, z_rim_mat, (zx, zy, -0.02))
-        z_lbl = create_text(f"ZoneLbl_{zname}", zname.upper(), 0.145, font_bold, col_s2, z_lbl_mat, (zx, zy + zh * 0.5 - 0.20, 0.06))
+        z_lbl = create_text(f"ZoneLbl_{zname}", zname.upper(), 0.18, font_bold, col_s2, z_lbl_mat, (zx, zy + zh * 0.5 - 0.22, 0.06))
 
         key_mat_alpha(z_bg_mat, f_in, 0.0)
         key_mat_alpha(z_bg_mat, f_in + 16, ACTIVE_THEME["zone_bg_alpha"])
@@ -1116,14 +1165,14 @@ def build_scene(theme_name="dark", out_blend=None):
     # =========================================================================
     # TARGET UNITS (Born in Stage 2 Blueprint -> Glide into Stage 3/4 DAG!)
     # =========================================================================
-    # Each unit has: id, label, stage2_pos, dag_pos, layer, rewrite_start, rewrite_end
+    # Each unit has: id, label, stage2_pos, dag_pos, layer, rewrite_start, rewrite_end, build_end, test_end
     units_spec = [
-        ("types",  "types",  (7.50,  0.75), (11.1,  1.05), 0, 492, 540),
-        ("io",     "io",     (7.50, -0.75), (11.1, -1.05), 0, 496, 544),
-        ("parser", "parser", (9.65,  0.88), (13.4,  1.05), 1, 554, 600),
-        ("store",  "store",  (9.65, -0.02), (13.4, -1.05), 1, 558, 604),
-        ("engine", "engine", (9.65, -0.92), (15.7,  0.00), 2, 612, 648),
-        ("cli",    "cli",    (11.75, 0.00), (18.0,  0.00), 3, 654, 684),
+        ("types",  "types",  (7.50,  0.75), (11.1,  1.05), 0, 492, 534, 541, 548),
+        ("io",     "io",     (7.50, -0.75), (11.1, -1.05), 0, 496, 538, 545, 552),
+        ("parser", "parser", (9.65,  0.88), (13.4,  1.05), 1, 558, 598, 605, 612),
+        ("store",  "store",  (9.65, -0.02), (13.4, -1.05), 1, 562, 602, 609, 616),
+        ("engine", "engine", (9.65, -0.92), (15.7,  0.00), 2, 620, 780, 792, 804),
+        ("cli",    "cli",    (11.75, 0.00), (18.0,  0.00), 3, 844, 874, 881, 888),
     ]
 
     # Projection arcs from Source Symbols -> Target Units in Stage 2
@@ -1167,7 +1216,7 @@ def build_scene(theme_name="dark", out_blend=None):
     # Layer Column Guides for Stage 3/4 DAG
     dag_layers_x = [11.1, 13.4, 15.7, 18.0]
     dag_header_mat = make_emissive_mat("DagHeaderMat", PALETTE["fg"], strength=1.15, alpha=0.0)
-    dag_header = create_text("Stage3_DagHeader", "UNIT DEPENDENCY DAG", 0.21, font_bold, col_dag, dag_header_mat, (14.55, 2.02, 0.02))
+    dag_header = create_text("Stage3_DagHeader", "UNIT DEPENDENCY DAG", 0.26, font_bold, col_dag, dag_header_mat, (14.55, 2.04, 0.02))
     key_mat_alpha(dag_header_mat, 380, 0.0)
     key_mat_alpha(dag_header_mat, 400, 1.0)
     key_visibility(dag_header, 380, None)
@@ -1175,30 +1224,30 @@ def build_scene(theme_name="dark", out_blend=None):
     for li, lx in enumerate(dag_layers_x):
         l_bg_mat = make_emissive_mat(f"LayerBand_{li}", PALETTE["band_tint"], strength=0.5, alpha=0.0)
         l_lbl_mat = make_emissive_mat(f"LayerLbl_{li}", PALETTE["muted"], strength=1.0, alpha=0.0)
-        band = create_rounded_slab(f"LayerBand_{li}", 1.88, 3.25, 0.14, 0.015, col_dag, l_bg_mat, (lx, 0.0, -0.06), bevel_w=0.0)
-        llbl = create_text(f"LayerLbl_{li}", f"L{li + 1}", 0.14, font_mono, col_dag, l_lbl_mat, (lx, -1.78, 0.02))
+        band = create_rounded_slab(f"LayerBand_{li}", 1.96, 3.35, 0.14, 0.015, col_dag, l_bg_mat, (lx, 0.0, -0.06), bevel_w=0.0)
+        llbl = create_text(f"LayerLbl_{li}", f"L{li + 1}", 0.18, font_mono, col_dag, l_lbl_mat, (lx, -1.84, 0.02))
         f_in = 382 + li * 6
         key_mat_alpha(l_bg_mat, f_in, 0.0)
         key_mat_alpha(l_bg_mat, f_in + 16, ACTIVE_THEME["band_alpha"])
         key_mat_alpha(l_lbl_mat, f_in, 0.0)
-        key_mat_alpha(l_lbl_mat, f_in + 16, 0.85)
+        key_mat_alpha(l_lbl_mat, f_in + 16, 0.88)
         key_visibility(band, f_in, None)
         key_visibility(llbl, f_in, None)
 
-    # Build the 6 Target Unit Cards (they live across Stage 2 -> 3 -> 4 -> 5!)
+    # Build the 6 Target Unit Cards (with minimalist BUILD & TEST verification pills!)
     unit_objs = {}
     unit_rim_mats = {}
     unit_prog_objs = {}
     unit_prog_mats = {}
     unit_check_objs = {}
-    unit_warn_objs = {}
     unit_body_mat = make_card_mat("UnitCardBody", PALETTE["card_bg"], roughness=0.40, metallic=0.08)
     unit_txt_mat = make_emissive_mat("UnitTxtMat", PALETTE["fg"], strength=1.2)
     unit_track_mat = make_emissive_mat("UnitTrackMat", PALETTE["card_dark"], strength=0.9)
     unit_check_mat = make_emissive_mat("UnitCheckMat", PALETTE["done"], strength=2.2)
     unit_warn_mat = make_emissive_mat("UnitWarnMat", PALETTE["failed"], strength=2.5)
+    unit_pill_bg_mat = make_emissive_mat("UnitVerifyPillBg", PALETTE["card_dark"], strength=0.95)
 
-    for idx, (uid, ulabel, s2_xy, dag_xy, layer, f_rw0, f_rw1) in enumerate(units_spec):
+    for idx, (uid, ulabel, s2_xy, dag_xy, layer, f_rw0, f_rw1, f_bld1, f_tst1) in enumerate(units_spec):
         u_root = bpy.data.objects.new(f"Unit_{uid}", None)
         link_obj(u_root, col_dag)
         unit_objs[uid] = u_root
@@ -1208,35 +1257,62 @@ def build_scene(theme_name="dark", out_blend=None):
         prog_mat = make_emissive_mat(f"UnitProg_{uid}", PALETTE["running"], strength=2.0)
         unit_prog_mats[uid] = prog_mat
 
-        card_w, card_h = 1.56, 0.82
+        card_w, card_h = 1.66, 0.96
         slab = create_rounded_slab(f"UnitSlab_{uid}", card_w, card_h, 0.12, 0.10, col_dag, unit_body_mat, (0, 0, 0))
         slab.parent = u_root
-        rim = create_rounded_frame(f"UnitRim_{uid}", card_w, card_h, 0.12, 0.018, col_dag, rim_mat, (0, 0, 0.055))
+        rim = create_rounded_frame(f"UnitRim_{uid}", card_w, card_h, 0.12, 0.019, col_dag, rim_mat, (0, 0, 0.055))
         rim.parent = u_root
 
-        # Minimalist module icon dot on left
-        icon_ring = create_ring(f"UnitIcon_{uid}", 0.11, 0.016, col_dag, rim_mat, (-0.50, 0.08, 0.06))
+        # Minimalist module icon dot + crisp larger name on top row
+        icon_ring = create_ring(f"UnitIcon_{uid}", 0.11, 0.017, col_dag, rim_mat, (-0.56, 0.21, 0.06))
         icon_ring.parent = u_root
 
-        lbl = create_text(f"UnitLbl_{uid}", ulabel, 0.19, font_mono, col_dag, unit_txt_mat, (-0.30, 0.08, 0.062), align_x="LEFT", align_y="CENTER")
+        lbl = create_text(f"UnitLbl_{uid}", ulabel, 0.21, font_mono, col_dag, unit_txt_mat, (-0.36, 0.21, 0.062), align_x="LEFT", align_y="CENTER")
         lbl.parent = u_root
 
-        # Progress bar track + animated fill
-        bar_w = 1.24
-        track = create_rounded_slab(f"UnitTrack_{uid}", bar_w, 0.08, 0.035, 0.016, col_dag, unit_track_mat, (0.0, -0.22, 0.054), bevel_w=0.0)
+        # Progress bar track + animated fill (middle row)
+        bar_w = 1.34
+        track = create_rounded_slab(f"UnitTrack_{uid}", bar_w, 0.072, 0.032, 0.016, col_dag, unit_track_mat, (0.0, -0.04, 0.054), bevel_w=0.0)
         track.parent = u_root
 
-        # Pivot fill bar from left edge using a parent empty
         prog_pivot = bpy.data.objects.new(f"UnitProgPivot_{uid}", None)
         prog_pivot.parent = u_root
-        prog_pivot.location = (-bar_w * 0.5, -0.22, 0.064)
+        prog_pivot.location = (-bar_w * 0.5, -0.04, 0.064)
         link_obj(prog_pivot, col_dag)
-        prog_bar = create_rounded_slab(f"UnitProg_{uid}", bar_w, 0.072, 0.032, 0.016, col_dag, prog_mat, (bar_w * 0.5, 0.0, 0.0), bevel_w=0.0)
+        prog_bar = create_rounded_slab(f"UnitProg_{uid}", bar_w, 0.066, 0.030, 0.016, col_dag, prog_mat, (bar_w * 0.5, 0.0, 0.0), bevel_w=0.0)
         prog_bar.parent = prog_pivot
         unit_prog_objs[uid] = prog_pivot
 
-        # Checkmark badge (top-right)
-        chk = create_checkmark(f"UnitCheck_{uid}", 0.95, col_dag, unit_check_mat, (0.55, 0.12, 0.072))
+        # Minimalist unit verification micro-pills: [● BUILD]  [● TEST]
+        for v_idx, (v_label, vx, vf0, vf1) in enumerate([
+            ("BUILD", -0.365, f_rw1, f_bld1),
+            ("TEST",   0.365, f_bld1, f_tst1),
+        ]):
+            v_rim_mat = make_emissive_mat(f"UnitVerRim_{uid}_{v_label}", PALETTE["card_border"], strength=1.0)
+            v_dot_mat = make_emissive_mat(f"UnitVerDot_{uid}_{v_label}", PALETTE["card_border"], strength=1.0)
+            v_txt_mat = make_emissive_mat(f"UnitVerTxt_{uid}_{v_label}", PALETTE["muted"], strength=1.0)
+
+            v_bg = create_rounded_slab(f"UnitVerBg_{uid}_{v_label}", 0.67, 0.23, 0.105, 0.012, col_dag, unit_pill_bg_mat, (vx, -0.28, 0.055), bevel_w=0.0)
+            v_bg.parent = u_root
+            v_rim = create_rounded_frame(f"UnitVerRim_{uid}_{v_label}", 0.67, 0.23, 0.105, 0.012, col_dag, v_rim_mat, (vx, -0.28, 0.062))
+            v_rim.parent = u_root
+            v_dot = create_disc(f"UnitVerDot_{uid}_{v_label}", 0.038, 0.012, col_dag, v_dot_mat, (vx - 0.235, -0.28, 0.064), segs=16)
+            v_dot.parent = u_root
+            v_txt = create_text(f"UnitVerTxt_{uid}_{v_label}", v_label, 0.115, font_bold, col_dag, v_txt_mat, (vx - 0.155, -0.28, 0.068), align_x="LEFT", align_y="CENTER")
+            v_txt.parent = u_root
+
+            # Idle -> Running blue pulse -> Verified emerald
+            for m in (v_rim_mat, v_dot_mat):
+                key_emit_color(m, max(1, vf0 - 2), PALETTE["card_border"], 1.0)
+                key_emit_color(m, vf0 + 2, PALETTE["running"], 2.0)
+                key_emit_color(m, vf1 - 1, PALETTE["running"], 2.0)
+                key_emit_color(m, vf1 + 3, PALETTE["done"], 1.85)
+            key_emit_color(v_txt_mat, max(1, vf0 - 2), PALETTE["muted"], 1.0)
+            key_emit_color(v_txt_mat, vf0 + 2, PALETTE["fg"], 1.15)
+            key_emit_color(v_txt_mat, vf1 + 3, PALETTE["done"], 1.45)
+
+        # Checkmark badge (top-right, pops once BUILD & TEST pass!)
+        chk = create_checkmark(f"UnitCheck_{uid}", 0.92, col_dag, unit_check_mat, (0.60, 0.22, 0.072))
         chk.parent = u_root
         unit_check_objs[uid] = chk
 
@@ -1245,8 +1321,7 @@ def build_scene(theme_name="dark", out_blend=None):
         u_root.location = (s2_xy[0], s2_xy[1], 0.05)
         u_root.keyframe_insert("location", frame=f_birth)
         u_root.keyframe_insert("location", frame=360 + idx * 4)
-        # Compact scale in Stage 2 blueprint so 3 fit nicely in engine box
-        s2_scale = (0.84, 0.84, 0.84)
+        s2_scale = (0.78, 0.78, 0.78)
         key_pop_scale(u_root, f_birth, f_birth + 16, target=s2_scale, overshoot=1.08)
         u_root.scale = s2_scale
         u_root.keyframe_insert("scale", frame=360 + idx * 4)
@@ -1259,15 +1334,15 @@ def build_scene(theme_name="dark", out_blend=None):
         u_root.keyframe_insert("scale", frame=f_snap)
         key_visibility(u_root, f_birth, None)
 
-        # Rim color: Violet in Stage 2 -> Slate-Violet ready in Stage 3 -> Sky Blue rewriting -> Emerald Done
+        # Rim color: Violet -> Slate ready -> Sky Blue rewriting/verifying -> Emerald Done
         key_emit_color(rim_mat, f_birth, PALETTE["accent"], 1.65)
         key_emit_color(rim_mat, f_snap, PALETTE["accent"], 1.35)
         key_emit_color(rim_mat, f_rw0 - 4, PALETTE["card_border"], 1.1)
         key_emit_color(rim_mat, f_rw0 + 4, PALETTE["running"], 2.4)
-        key_emit_color(rim_mat, f_rw1 - 4, PALETTE["running"], 2.4)
-        key_emit_color(rim_mat, f_rw1 + 6, PALETTE["done"], 1.9)
+        key_emit_color(rim_mat, f_tst1 - 2, PALETTE["running"], 2.3)
+        key_emit_color(rim_mat, f_tst1 + 5, PALETTE["done"], 1.95)
 
-        # Progress bar fill during Stage 4 rewrite
+        # Progress bar fill during rewrite
         prog_pivot.scale = (0.001, 1.0, 1.0)
         prog_pivot.keyframe_insert("scale", frame=1)
         prog_pivot.keyframe_insert("scale", frame=f_rw0)
@@ -1278,26 +1353,27 @@ def build_scene(theme_name="dark", out_blend=None):
         key_emit_color(prog_mat, f_rw1 - 2, PALETTE["running"], 2.1)
         key_emit_color(prog_mat, f_rw1 + 6, PALETTE["done"], 1.75)
 
-        # Checkmark pop on completion
-        key_pop_scale(chk, f_rw1, f_rw1 + 12, overshoot=1.22)
-        key_visibility(chk, f_rw1, None)
+        # Checkmark pop once BUILD & TEST pass
+        key_pop_scale(chk, f_tst1, f_tst1 + 10, overshoot=1.22)
+        key_visibility(chk, f_tst1, None)
 
-        # Subtle completion lift bounce
+        # Subtle completion lift bounce (skip while zoomed inside engine)
+        bounce_f = f_tst1 if uid != "engine" else 832
         u_root.location = (dag_xy[0], dag_xy[1], 0.05)
-        u_root.keyframe_insert("location", frame=f_rw1 - 2)
+        u_root.keyframe_insert("location", frame=bounce_f - 2)
         u_root.location = (dag_xy[0], dag_xy[1], 0.22)
-        u_root.keyframe_insert("location", frame=f_rw1 + 5)
+        u_root.keyframe_insert("location", frame=bounce_f + 5)
         u_root.location = (dag_xy[0], dag_xy[1], 0.05)
-        u_root.keyframe_insert("location", frame=f_rw1 + 14)
+        u_root.keyframe_insert("location", frame=bounce_f + 13)
 
-    # DAG Directed Edges (Stage 3 draw -> Stage 4 emerald pulses)
+    # DAG Directed Edges (Stage 3 draw -> Stage 4 emerald pulses after BUILD & TEST pass!)
     dag_edges_spec = [
-        ("types",  "parser", 418, 540,  0.12,  0.00),
-        ("types",  "store",  424, 542, -0.14,  0.14),
-        ("io",     "store",  430, 544,  0.00, -0.14),
-        ("parser", "engine", 440, 600,  0.00,  0.16),
-        ("store",  "engine", 446, 604,  0.00, -0.16),
-        ("engine", "cli",    458, 648,  0.00,  0.00),
+        ("types",  "parser", 418, 548,  0.14,  0.00),
+        ("types",  "store",  424, 550, -0.14,  0.14),
+        ("io",     "store",  430, 552,  0.00, -0.14),
+        ("parser", "engine", 440, 612,  0.00,  0.16),
+        ("store",  "engine", 446, 616,  0.00, -0.16),
+        ("engine", "cli",    458, 834,  0.00,  0.00),
     ]
 
     dag_edge_curves = {}
@@ -1305,8 +1381,8 @@ def build_scene(theme_name="dark", out_blend=None):
     for idx, (u_a, u_b, f_draw, f_pulse, dy_a, dy_b) in enumerate(dag_edges_spec):
         pa = unit_dag_pos[u_a]
         pb = unit_dag_pos[u_b]
-        p0 = Vector((pa.x + 0.80, pa.y + dy_a, 0.05))
-        p3 = Vector((pb.x - 0.84, pb.y + dy_b, 0.05))
+        p0 = Vector((pa.x + 0.85, pa.y + dy_a, 0.05))
+        p3 = Vector((pb.x - 0.89, pb.y + dy_b, 0.05))
         dx = p3.x - p0.x
         p1 = Vector((p0.x + dx * 0.45, p0.y, 0.05))
         p2 = Vector((p3.x - dx * 0.45, p3.y, 0.05))
@@ -1326,7 +1402,6 @@ def build_scene(theme_name="dark", out_blend=None):
         key_pop_scale(arrow, f_draw + 12, f_draw + 19, overshoot=1.18)
         key_visibility(arrow, f_draw + 12, None)
 
-        # Stage 4 edge lights up emerald as pulse carries rewritten interface forward
         key_emit_color(emat, f_pulse - 2, PALETTE["accent"], 1.25)
         key_emit_color(emat, f_pulse + 12, PALETTE["done"], 1.85)
         animate_pulse_along_cubic(
@@ -1336,104 +1411,436 @@ def build_scene(theme_name="dark", out_blend=None):
     # =========================================================================
     # STAGE 4: AUTONOMOUS AGENT ORBS (Parallel DAG Rewrite!)
     # =========================================================================
-    def make_agent_orb(name, hex_code):
+    def make_agent_orb(name, hex_code, scale_s=1.0, col_target=None):
+        target_col = col_target or col_agents
         root = bpy.data.objects.new(name, None)
-        link_obj(root, col_agents)
+        link_obj(root, target_col)
         core_mat = make_emissive_mat(name + "_CoreMat", hex_code, strength=3.2)
         ring_mat = make_emissive_mat(name + "_RingMat", hex_code, strength=2.2)
-        core = create_diamond(name + "_Core", 0.13, col_agents, core_mat, (0, 0, 0))
+        core = create_diamond(name + "_Core", 0.13 * scale_s, target_col, core_mat, (0, 0, 0))
         core.parent = root
-        r1 = create_ring(name + "_Ring1", 0.24, 0.017, col_agents, ring_mat, (0, 0, 0))
+        r1 = create_ring(name + "_Ring1", 0.24 * scale_s, 0.017 * scale_s, target_col, ring_mat, (0, 0, 0))
         r1.parent = root
         r1.rotation_euler = Euler((math.radians(52), 0, 0), "XYZ")
-        r2 = create_ring(name + "_Ring2", 0.21, 0.013, col_agents, ring_mat, (0, 0, 0))
+        r2 = create_ring(name + "_Ring2", 0.21 * scale_s, 0.013 * scale_s, target_col, ring_mat, (0, 0, 0))
         r2.parent = root
         r2.rotation_euler = Euler((math.radians(-52), math.radians(30), 0), "XYZ")
 
-        # Continuous smooth spin
-        for ring_obj, speed in [(r1, 14), (r2, -11)]:
+        for ring_obj, speed in [(r1, 18), (r2, -14)]:
             ring_obj.rotation_euler.z = 0.0
             ring_obj.keyframe_insert("rotation_euler", index=2, frame=480)
             ring_obj.rotation_euler.z = math.pi * 2.0 * speed
-            ring_obj.keyframe_insert("rotation_euler", index=2, frame=860)
+            ring_obj.keyframe_insert("rotation_euler", index=2, frame=1080)
             set_linear_fcurves(ring_obj)
         return root, core_mat, ring_mat
 
-    agent1, a1_cmat, a1_rmat = make_agent_orb("AgentOrb_1", PALETTE["running"])
-    agent2, a2_cmat, a2_rmat = make_agent_orb("AgentOrb_2", PALETTE["running"])
+    agent1, _, _ = make_agent_orb("AgentOrb_1", PALETTE["running"])
+    agent2, _, _ = make_agent_orb("AgentOrb_2", PALETTE["running"])
 
-    # Agent 1 path: types -> parser -> engine -> cli
+    # Agent 1 path: types -> parser -> enters engine -> emerges for cli
     a1_path = [
-        (482, (9.6,  1.65, 0.55)),
-        (492, (11.1, 1.56, 0.45)),  # types
-        (538, (11.1, 1.56, 0.45)),
-        (554, (13.4, 1.56, 0.45)),  # parser
-        (598, (13.4, 1.56, 0.45)),
-        (612, (15.7, 0.55, 0.45)),  # engine
-        (646, (15.7, 0.55, 0.45)),
-        (654, (18.0, 0.55, 0.45)),  # cli
-        (684, (18.0, 0.55, 0.45)),
-        (696, (18.6, 1.15, 0.65)),
+        (482, (9.6,  1.72, 0.55)),
+        (492, (11.1, 1.66, 0.45)),  # types
+        (542, (11.1, 1.66, 0.45)),
+        (558, (13.4, 1.66, 0.45)),  # parser
+        (606, (13.4, 1.66, 0.45)),
+        (622, (15.7, 0.62, 0.45)),  # enters engine before zoom-in
+        (836, (15.7, 0.62, 0.45)),  # emerges after zoom-out
+        (844, (18.0, 0.62, 0.45)),  # cli
+        (882, (18.0, 0.62, 0.45)),
+        (896, (18.6, 1.25, 0.65)),
     ]
     for f, loc in a1_path:
         agent1.location = loc
         agent1.keyframe_insert("location", frame=f)
     key_pop_scale(agent1, 482, 492, overshoot=1.15)
     agent1.scale = (1.0, 1.0, 1.0)
-    agent1.keyframe_insert("scale", frame=686)
+    agent1.keyframe_insert("scale", frame=624)
     agent1.scale = (0.001, 0.001, 0.001)
-    agent1.keyframe_insert("scale", frame=696)
-    key_visibility(agent1, 482, 698)
+    agent1.keyframe_insert("scale", frame=632)
+    agent1.scale = (0.001, 0.001, 0.001)
+    agent1.keyframe_insert("scale", frame=828)
+    agent1.scale = (1.0, 1.0, 1.0)
+    agent1.keyframe_insert("scale", frame=838)
+    agent1.scale = (1.0, 1.0, 1.0)
+    agent1.keyframe_insert("scale", frame=886)
+    agent1.scale = (0.001, 0.001, 0.001)
+    agent1.keyframe_insert("scale", frame=896)
+    key_visibility(agent1, 482, 898)
 
     # Agent 2 path: io -> store (parallel!)
     a2_path = [
-        (486, (9.6,  -1.65, 0.55)),
-        (496, (11.1, -1.56, 0.45)),  # io
-        (542, (11.1, -1.56, 0.45)),
-        (558, (13.4, -1.56, 0.45)),  # store
-        (602, (13.4, -1.56, 0.45)),
-        (616, (14.4, -1.85, 0.65)),
+        (486, (9.6,  -1.72, 0.55)),
+        (496, (11.1, -1.66, 0.45)),  # io
+        (546, (11.1, -1.66, 0.45)),
+        (562, (13.4, -1.66, 0.45)),  # store
+        (610, (13.4, -1.66, 0.45)),
+        (624, (14.4, -1.92, 0.65)),
     ]
     for f, loc in a2_path:
         agent2.location = loc
         agent2.keyframe_insert("location", frame=f)
     key_pop_scale(agent2, 486, 496, overshoot=1.15)
     agent2.scale = (1.0, 1.0, 1.0)
-    agent2.keyframe_insert("scale", frame=606)
+    agent2.keyframe_insert("scale", frame=614)
     agent2.scale = (0.001, 0.001, 0.001)
-    agent2.keyframe_insert("scale", frame=616)
-    key_visibility(agent2, 486, 618)
+    agent2.keyframe_insert("scale", frame=624)
+    key_visibility(agent2, 486, 626)
+
+    # =========================================================================
+    # STAGE 4b: ZOOM-IN UNIT SUBTASKS (`engine`: C -> Rust + Review Repair Loop)
+    # =========================================================================
+    col_sub = get_or_create_collection("05b_Stage4_SubtaskZoom")
+
+    # Frosted Focus Scrim softly dims surrounding DAG so zoomed panel & captions stay spotless
+    scrim_mat = make_emissive_mat("SubFocusScrimMat", PALETTE["bg"], strength=1.0, alpha=0.0, blended=True)
+    scrim = create_rounded_slab("SubFocusScrim", 9.0, 5.5, 0.01, 0.008, col_sub, scrim_mat, (15.70, 0.0, 0.148), bevel_w=0.0)
+    key_mat_alpha(scrim_mat, 624, 0.0)
+    key_mat_alpha(scrim_mat, 646, 0.86)
+    key_mat_alpha(scrim_mat, 808, 0.86)
+    key_mat_alpha(scrim_mat, 830, 0.0)
+    key_visibility(scrim, 624, 832)
+
+    sub_root = bpy.data.objects.new("EngineSubtaskInterior", None)
+    sub_root.location = (15.70, 0.04, 0.185)
+    link_obj(sub_root, col_sub)
+
+    sub_w, sub_h = 3.52, 1.66
+    sub_body_mat = make_card_mat("SubInteriorBody", PALETTE["card_bg"], roughness=0.68)
+    sub_rim_mat = make_emissive_mat("SubInteriorRim", PALETTE["running"], strength=1.8)
+    sub_slab = create_rounded_slab("SubInteriorSlab", sub_w, sub_h, 0.12, 0.06, col_sub, sub_body_mat, (0, 0, 0), bevel_w=0.01)
+    sub_slab.parent = sub_root
+    sub_rim = create_rounded_frame("SubInteriorRim", sub_w, sub_h, 0.12, 0.015, col_sub, sub_rim_mat, (0, 0, 0.036))
+    sub_rim.parent = sub_root
+
+    # Smooth expand from engine card size -> full zoomed-in interior -> collapse back!
+    sub_root.scale = (0.46, 0.46, 0.46)
+    sub_root.keyframe_insert("scale", frame=626)
+    sub_root.scale = (1.0, 1.0, 1.0)
+    sub_root.keyframe_insert("scale", frame=648)
+    sub_root.scale = (1.0, 1.0, 1.0)
+    sub_root.keyframe_insert("scale", frame=810)
+    sub_root.scale = (0.46, 0.46, 0.46)
+    sub_root.keyframe_insert("scale", frame=832)
+    key_visibility(sub_root, 626, 834)
+    for child_vis in (sub_slab, sub_rim):
+        key_visibility(child_vis, 626, 834)
+
+    key_emit_color(sub_rim_mat, 646, PALETTE["running"], 1.8)
+    key_emit_color(sub_rim_mat, 700, PALETTE["running"], 1.8)
+    key_emit_color(sub_rim_mat, 706, PALETTE["failed"], 2.3)
+    key_emit_color(sub_rim_mat, 720, PALETTE["repair"], 2.1)
+    key_emit_color(sub_rim_mat, 772, PALETTE["repair"], 2.0)
+    key_emit_color(sub_rim_mat, 780, PALETTE["done"], 2.0)
+
+    # Interior Header: "UNIT: engine" (left) + "C -> RUST" badge (right)
+    sub_hdr_mat = make_emissive_mat("SubHdrMat", PALETTE["fg"], strength=1.2)
+    sub_hdr = create_text("SubHdrTitle", "UNIT: engine", 0.125, font_bold, col_sub, sub_hdr_mat, (-1.56, 0.66, 0.042), align_x="LEFT", align_y="CENTER")
+    sub_hdr.parent = sub_root
+    key_visibility(sub_hdr, 626, 834)
+
+    badge_bg_mat = make_emissive_mat("SubLangBadgeBg", PALETTE["card_dark"], strength=0.95)
+    badge_rim_mat = make_emissive_mat("SubLangBadgeRim", PALETTE["accent"], strength=1.5)
+    badge_c_mat = make_emissive_mat("SubLangC", PALETTE["source"], strength=1.5)
+    badge_rs_mat = make_emissive_mat("SubLangRS", PALETTE["done"], strength=1.6)
+    badge_arr_mat = make_emissive_mat("SubLangArr", PALETTE["muted"], strength=1.2)
+
+    lbadge_bg = create_rounded_slab("SubLangBg", 0.90, 0.18, 0.085, 0.01, col_sub, badge_bg_mat, (1.13, 0.66, 0.038), bevel_w=0.0)
+    lbadge_bg.parent = sub_root
+    lbadge_rim = create_rounded_frame("SubLangRim", 0.90, 0.18, 0.085, 0.0085, col_sub, badge_rim_mat, (1.13, 0.66, 0.044))
+    lbadge_rim.parent = sub_root
+    lbadge_c = create_text("SubLangTxtC", "C", 0.095, font_mono, col_sub, badge_c_mat, (0.86, 0.66, 0.048))
+    lbadge_c.parent = sub_root
+    lbadge_arr = create_text("SubLangTxtArr", "->", 0.085, font_mono, col_sub, badge_arr_mat, (1.04, 0.66, 0.048))
+    lbadge_arr.parent = sub_root
+    lbadge_rs = create_text("SubLangTxtRS", "RUST", 0.095, font_mono, col_sub, badge_rs_mat, (1.33, 0.66, 0.048))
+    lbadge_rs.parent = sub_root
+    for o in (lbadge_bg, lbadge_rim, lbadge_c, lbadge_arr, lbadge_rs):
+        key_visibility(o, 626, 834)
+
+    # 3 Subtask Translation Rows (shifted up slightly so Repair Loop sits cleanly above footer!)
+    subtask_specs = [
+        ("T1", "eval.c", "eval.rs",  0.39, 650, 680, 688, False),
+        ("T2", "exec.c", "exec.rs",  0.11, 656, 686, 694, False),
+        ("T3", "plan.c", "plan.rs", -0.17, 664, 694, 704, True),
+    ]
+    sub_row_body_mat = make_emissive_mat("SubRowBodyMat", PALETTE["card_dark"], strength=0.95)
+    sub_pill_c_mat = make_emissive_mat("SubPillCMat", PALETTE["source"], strength=1.55)
+    sub_txt_dark_mat = make_emissive_mat("SubTxtMat", PALETTE["fg"], strength=1.15)
+    sub_track_mat = make_emissive_mat("SubTrackMat", PALETTE["card_border"], strength=0.9)
+
+    for s_id, src_f, tgt_f, sy, f_t0, f_t1, f_rev, fails_rev in subtask_specs:
+        r_rim_mat = make_emissive_mat(f"SubRim_{s_id}", PALETTE["card_border"], strength=1.1)
+        r_rs_mat = make_emissive_mat(f"SubRs_{s_id}", PALETTE["muted"], strength=1.1)
+        r_prog_mat = make_emissive_mat(f"SubProg_{s_id}", PALETTE["running"], strength=1.9)
+
+        row_bg = create_rounded_slab(f"SubBg_{s_id}", 2.02, 0.225, 0.06, 0.012, col_sub, sub_row_body_mat, (-0.54, sy, 0.038), bevel_w=0.0)
+        row_bg.parent = sub_root
+        row_rim = create_rounded_frame(f"SubRim_{s_id}", 2.02, 0.225, 0.06, 0.009, col_sub, r_rim_mat, (-0.54, sy, 0.044))
+        row_rim.parent = sub_root
+
+        t_src = create_text(f"SubSrc_{s_id}", src_f, 0.095, font_mono, col_sub, sub_pill_c_mat, (-1.46, sy, 0.048), align_x="LEFT", align_y="CENTER")
+        t_src.parent = sub_root
+        t_arr = create_text(f"SubArr_{s_id}", "->", 0.082, font_mono, col_sub, badge_arr_mat, (-0.98, sy, 0.048), align_x="CENTER", align_y="CENTER")
+        t_arr.parent = sub_root
+        t_tgt = create_text(f"SubTgt_{s_id}", tgt_f, 0.095, font_mono, col_sub, r_rs_mat, (-0.84, sy, 0.048), align_x="LEFT", align_y="CENTER")
+        t_tgt.parent = sub_root
+
+        mbar_w = 0.44
+        mtrack = create_rounded_slab(f"SubTrack_{s_id}", mbar_w, 0.048, 0.022, 0.01, col_sub, sub_track_mat, (0.06, sy, 0.044), bevel_w=0.0)
+        mtrack.parent = sub_root
+        mpivot = bpy.data.objects.new(f"SubProgPivot_{s_id}", None)
+        mpivot.parent = sub_root
+        mpivot.location = (0.06 - mbar_w * 0.5, sy, 0.050)
+        link_obj(mpivot, col_sub)
+        mprog = create_rounded_slab(f"SubProg_{s_id}", mbar_w, 0.044, 0.020, 0.01, col_sub, r_prog_mat, (mbar_w * 0.5, 0.0, 0.0), bevel_w=0.0)
+        mprog.parent = mpivot
+
+        schk = create_checkmark(f"SubChk_{s_id}", 0.44, col_sub, unit_check_mat, (0.37, sy, 0.054))
+        schk.parent = sub_root
+
+        for o in (row_bg, row_rim, t_src, t_arr, t_tgt, mtrack, mprog):
+            key_visibility(o, 626, 834)
+
+        mpivot.scale = (0.001, 1.0, 1.0)
+        mpivot.keyframe_insert("scale", frame=626)
+        mpivot.keyframe_insert("scale", frame=f_t0)
+        mpivot.scale = (1.0, 1.0, 1.0)
+        mpivot.keyframe_insert("scale", frame=f_t1)
+
+        key_emit_color(r_rim_mat, f_t0 - 2, PALETTE["card_border"], 1.1)
+        key_emit_color(r_rim_mat, f_t0 + 4, PALETTE["running"], 2.0)
+        key_emit_color(r_rs_mat, f_t0 - 2, PALETTE["muted"], 1.0)
+        key_emit_color(r_rs_mat, f_t0 + 4, PALETTE["running"], 1.65)
+        key_emit_color(r_prog_mat, f_t0, PALETTE["running"], 1.9)
+
+        if not fails_rev:
+            key_emit_color(r_rim_mat, f_rev - 2, PALETTE["running"], 2.0)
+            key_emit_color(r_rim_mat, f_rev + 4, PALETTE["done"], 1.85)
+            key_emit_color(r_rs_mat, f_rev + 4, PALETTE["done"], 1.7)
+            key_emit_color(r_prog_mat, f_rev + 4, PALETTE["done"], 1.75)
+            key_pop_scale(schk, f_rev, f_rev + 8, overshoot=1.2)
+            key_visibility(schk, f_rev, 834)
+        else:
+            key_emit_color(r_rim_mat, f_rev - 2, PALETTE["running"], 2.0)
+            key_emit_color(r_rim_mat, f_rev + 4, PALETTE["failed"], 2.5)
+            key_emit_color(r_rim_mat, 728, PALETTE["failed"], 2.4)
+            key_emit_color(r_rim_mat, 736, PALETTE["repair"], 2.5)
+            key_emit_color(r_rim_mat, 758, PALETTE["repair"], 2.4)
+            key_emit_color(r_rim_mat, 774, PALETTE["done"], 2.0)
+
+            key_emit_color(r_rs_mat, f_rev + 4, PALETTE["failed"], 1.9)
+            key_emit_color(r_rs_mat, 736, PALETTE["repair"], 1.9)
+            key_emit_color(r_rs_mat, 774, PALETTE["done"], 1.8)
+
+            key_emit_color(r_prog_mat, f_rev + 4, PALETTE["failed"], 2.2)
+            key_emit_color(r_prog_mat, 736, PALETTE["repair"], 2.2)
+            key_emit_color(r_prog_mat, 762, PALETTE["done"], 1.85)
+
+            mpivot.scale = (1.0, 1.0, 1.0)
+            mpivot.keyframe_insert("scale", frame=732)
+            mpivot.scale = (0.28, 1.0, 1.0)
+            mpivot.keyframe_insert("scale", frame=738)
+            mpivot.scale = (1.0, 1.0, 1.0)
+            mpivot.keyframe_insert("scale", frame=762)
+
+            swarn = create_cross_mark("SubWarn_T3", 0.46, col_sub, unit_warn_mat, (0.37, sy, 0.056))
+            swarn.parent = sub_root
+            key_pop_scale(swarn, f_rev + 2, f_rev + 9, overshoot=1.22)
+            swarn.scale = (1.0, 1.0, 1.0)
+            swarn.keyframe_insert("scale", frame=756)
+            swarn.scale = (0.001, 0.001, 0.001)
+            swarn.keyframe_insert("scale", frame=763)
+            key_visibility(swarn, f_rev + 2, 765)
+
+            key_pop_scale(schk, 772, 780, overshoot=1.25)
+            key_visibility(schk, 772, 834)
+
+        # Forward arrow from subtask row -> REVIEW gate (centered around y = +0.11)
+        fp0 = Vector((0.48, sy, 0.044))
+        fp3 = Vector((0.75, 0.11 + (sy - 0.11) * 0.72, 0.044))
+        fp1 = Vector((0.58, sy, 0.044))
+        fp2 = Vector((0.66, fp3.y, 0.044))
+        fmat = make_emissive_mat(f"SubEdge_{s_id}", PALETTE["card_border"], strength=1.2)
+        fedge = create_bezier_edge(f"SubEdge_{s_id}", fp0, fp1, fp2, fp3, 0.009, col_sub, fmat)
+        fedge.parent = sub_root
+        farr = create_arrowhead(f"SubArrHead_{s_id}", fp3 + Vector((0.02, 0, 0)), eval_cubic_tangent(fp0, fp1, fp2, fp3, 1.0), 0.048, col_sub, fmat)
+        farr.parent = sub_root
+        key_visibility(fedge, 626, 834)
+        key_visibility(farr, 626, 834)
+        key_emit_color(fmat, f_t1 - 2, PALETTE["card_border"], 1.1)
+        key_emit_color(fmat, f_t1 + 4, PALETTE["running"], 1.8)
+        if not fails_rev:
+            key_emit_color(fmat, f_rev + 4, PALETTE["done"], 1.7)
+        else:
+            key_emit_color(fmat, f_rev + 4, PALETTE["failed"], 2.2)
+            key_emit_color(fmat, 764, PALETTE["done"], 1.9)
+
+        wp0 = sub_root.location + fp0
+        wp1 = sub_root.location + fp1
+        wp2 = sub_root.location + fp2
+        wp3 = sub_root.location + fp3
+        animate_pulse_along_cubic(f"SubSubmit_{s_id}", wp0, wp1, wp2, wp3, f_t1, f_t1 + 8, 0.032, PALETTE["running"], col_sub, strength=3.4)
+        if fails_rev:
+            animate_pulse_along_cubic("SubResubmit_T3", wp0, wp1, wp2, wp3, 762, 772, 0.035, PALETTE["done"], col_sub, strength=3.6)
+
+    # REVIEW Gate Card on right side (centered at y = +0.11 alongside the 3 subtasks)
+    rev_rim_mat = make_emissive_mat("SubReviewRim", PALETTE["accent"], strength=1.7)
+    rev_icon_mat = make_emissive_mat("SubReviewIcon", PALETTE["accent"], strength=1.9)
+    rev_bg = create_rounded_slab("SubReviewBg", 0.78, 0.78, 0.08, 0.016, col_sub, sub_row_body_mat, (1.18, 0.11, 0.038), bevel_w=0.0)
+    rev_bg.parent = sub_root
+    rev_rim = create_rounded_frame("SubReviewRim", 0.78, 0.78, 0.08, 0.011, col_sub, rev_rim_mat, (1.18, 0.11, 0.046))
+    rev_rim.parent = sub_root
+    rev_icon = create_ring("SubReviewRing", 0.135, 0.014, col_sub, rev_icon_mat, (1.18, 0.24, 0.052))
+    rev_icon.parent = sub_root
+    rev_core = create_diamond("SubReviewCore", 0.055, col_sub, rev_icon_mat, (1.18, 0.24, 0.054))
+    rev_core.parent = sub_root
+    rev_lbl = create_text("SubReviewLbl", "REVIEW", 0.105, font_bold, col_sub, sub_txt_dark_mat, (1.18, -0.05, 0.052))
+    rev_lbl.parent = sub_root
+    for o in (rev_bg, rev_rim, rev_icon, rev_core, rev_lbl):
+        key_visibility(o, 626, 834)
+
+    # Hide inner diamond cleanly when checkmark pops in on review pass!
+    rev_core.scale = (1.0, 1.0, 1.0)
+    rev_core.keyframe_insert("scale", frame=768)
+    rev_core.scale = (0.001, 0.001, 0.001)
+    rev_core.keyframe_insert("scale", frame=774)
+
+    for m in (rev_rim_mat, rev_icon_mat):
+        key_emit_color(m, 650, PALETTE["accent"], 1.7)
+        key_emit_color(m, 684, PALETTE["running"], 1.9)
+        key_emit_color(m, 700, PALETTE["running"], 1.9)
+        key_emit_color(m, 706, PALETTE["failed"], 2.6)
+        key_emit_color(m, 722, PALETTE["repair"], 2.1)
+        key_emit_color(m, 768, PALETTE["repair"], 2.0)
+        key_emit_color(m, 776, PALETTE["done"], 2.2)
+
+    rev_chk = create_checkmark("SubReviewPassChk", 0.66, col_sub, unit_check_mat, (1.18, 0.24, 0.062))
+    rev_chk.parent = sub_root
+    key_pop_scale(rev_chk, 774, 782, overshoot=1.22)
+    key_visibility(rev_chk, 774, 834)
+
+    # Curved Amber REPAIR Loop Arc cleanly between REVIEW bottom and T3 (`plan.rs`), ABOVE the footer!
+    srep_p0 = Vector((1.18, -0.30, 0.048))
+    srep_p3 = Vector((-0.54, -0.30, 0.048))
+    srep_p1 = Vector((0.92, -0.52, 0.055))
+    srep_p2 = Vector((-0.28, -0.52, 0.055))
+    srep_mat = make_emissive_mat("SubRepairArcMat", PALETTE["repair"], strength=2.2)
+    srep_arc = create_bezier_edge("SubRepairArc", srep_p0, srep_p1, srep_p2, srep_p3, 0.013, col_sub, srep_mat, res=28)
+    srep_arc.parent = sub_root
+    srep_arc.data.bevel_factor_end = 0.0
+    srep_arc.data.keyframe_insert("bevel_factor_end", frame=714)
+    srep_arc.data.bevel_factor_end = 1.0
+    srep_arc.data.keyframe_insert("bevel_factor_end", frame=728)
+    key_visibility(srep_arc, 714, 834)
+    key_emit_color(srep_mat, 714, PALETTE["repair"], 2.2)
+    key_emit_color(srep_mat, 772, PALETTE["repair"], 1.9)
+    key_emit_color(srep_mat, 782, PALETTE["done"], 1.3)
+
+    srep_tang = eval_cubic_tangent(srep_p0, srep_p1, srep_p2, srep_p3, 1.0)
+    srep_arr = create_arrowhead("SubRepairArrow", srep_p3 + srep_tang * 0.02, srep_tang, 0.056, col_sub, srep_mat)
+    srep_arr.parent = sub_root
+    key_pop_scale(srep_arr, 724, 730, overshoot=1.2)
+    key_visibility(srep_arr, 724, 834)
+
+    srep_lbl_mat = make_emissive_mat("SubRepairLblMat", PALETTE["repair"], strength=1.7)
+    srep_lbl = create_text("SubRepairLbl", "REPAIR LOOP", 0.088, font_bold, col_sub, srep_lbl_mat, (0.34, -0.38, 0.054))
+    srep_lbl.parent = sub_root
+    key_pop_scale(srep_lbl, 718, 726, overshoot=1.08)
+    key_emit_color(srep_lbl_mat, 772, PALETTE["repair"], 1.6)
+    key_emit_color(srep_lbl_mat, 782, PALETTE["done"], 1.3)
+    key_visibility(srep_lbl, 718, 834)
+
+    # Red diagnostic pulse + mini Repair Agent Orb zipping along the subtask repair arc!
+    ws0 = sub_root.location + srep_p0
+    ws1 = sub_root.location + srep_p1
+    ws2 = sub_root.location + srep_p2
+    ws3 = sub_root.location + srep_p3
+    animate_pulse_along_cubic("SubDiagPulse", ws0, ws1, ws2, ws3, 704, 714, 0.036, PALETTE["failed"], col_sub, strength=3.8)
+
+    sub_rep_orb, _, _ = make_agent_orb("SubRepairOrb", PALETTE["repair"], scale_s=0.42, col_target=col_sub)
+    for i in range(13):
+        t = i / 12.0
+        eased = t * t * (3.0 - 2.0 * t)
+        frame = int(round(718 + 18 * t))
+        pt = eval_cubic(ws0, ws1, ws2, ws3, eased)
+        sub_rep_orb.location = (pt.x, pt.y, pt.z + 0.14)
+        sub_rep_orb.keyframe_insert("location", frame=frame)
+    sub_rep_orb.location = (sub_root.location.x - 0.54, sub_root.location.y - 0.34, sub_root.location.z + 0.16)
+    sub_rep_orb.keyframe_insert("location", frame=740)
+    sub_rep_orb.keyframe_insert("location", frame=760)
+    key_pop_scale(sub_rep_orb, 716, 722, overshoot=1.18)
+    sub_rep_orb.scale = (1.0, 1.0, 1.0)
+    sub_rep_orb.keyframe_insert("scale", frame=760)
+    sub_rep_orb.scale = (0.001, 0.001, 0.001)
+    sub_rep_orb.keyframe_insert("scale", frame=768)
+    key_visibility(sub_rep_orb, 716, 770)
+
+    # Subtle divider + Unit-Level BUILD & TEST verification pills cleanly in footer (y = -0.66)
+    div_mat = make_emissive_mat("SubFootDivMat", PALETTE["card_border"], strength=0.85, alpha=0.6)
+    div_bar = create_rounded_slab("SubFootDiv", 3.16, 0.008, 0.004, 0.005, col_sub, div_mat, (0.0, -0.535, 0.042), bevel_w=0.0)
+    div_bar.parent = sub_root
+    key_visibility(div_bar, 626, 834)
+
+    for fv_label, fvx, fv0, fv1 in [
+        ("UNIT BUILD", -0.50, 780, 792),
+        ("UNIT TESTS",  0.50, 792, 804),
+    ]:
+        fv_rim_mat = make_emissive_mat(f"SubFootRim_{fv_label}", PALETTE["card_border"], strength=1.1)
+        fv_dot_mat = make_emissive_mat(f"SubFootDot_{fv_label}", PALETTE["card_border"], strength=1.1)
+        fv_txt_mat = make_emissive_mat(f"SubFootTxt_{fv_label}", PALETTE["muted"], strength=1.1)
+
+        fv_bg = create_rounded_slab(f"SubFootBg_{fv_label}", 0.86, 0.17, 0.08, 0.01, col_sub, sub_row_body_mat, (fvx, -0.675, 0.038), bevel_w=0.0)
+        fv_bg.parent = sub_root
+        fv_rim = create_rounded_frame(f"SubFootRim_{fv_label}", 0.86, 0.17, 0.08, 0.009, col_sub, fv_rim_mat, (fvx, -0.675, 0.044))
+        fv_rim.parent = sub_root
+        fv_dot = create_disc(f"SubFootDot_{fv_label}", 0.032, 0.01, col_sub, fv_dot_mat, (fvx - 0.32, -0.675, 0.048), segs=16)
+        fv_dot.parent = sub_root
+        fv_txt = create_text(f"SubFootTxt_{fv_label}", fv_label, 0.086, font_bold, col_sub, fv_txt_mat, (fvx - 0.24, -0.675, 0.050), align_x="LEFT", align_y="CENTER")
+        fv_txt.parent = sub_root
+        for o in (fv_bg, fv_rim, fv_dot, fv_txt):
+            key_visibility(o, 626, 834)
+
+        for m in (fv_rim_mat, fv_dot_mat):
+            key_emit_color(m, fv0 - 2, PALETTE["card_border"], 1.0)
+            key_emit_color(m, fv0 + 2, PALETTE["running"], 2.0)
+            key_emit_color(m, fv1 - 1, PALETTE["running"], 2.0)
+            key_emit_color(m, fv1 + 3, PALETTE["done"], 1.9)
+        key_emit_color(fv_txt_mat, fv0 - 2, PALETTE["muted"], 1.0)
+        key_emit_color(fv_txt_mat, fv0 + 2, PALETTE["fg"], 1.15)
+        key_emit_color(fv_txt_mat, fv1 + 3, PALETTE["done"], 1.55)
 
     # =========================================================================
     # STAGE 5: REWRITTEN TARGET CODEBASE <-> ORACLE TEST & REPAIR LOOP
     # =========================================================================
+    S5 = 205
     tgt_x, tgt_y = 21.35, 0.0
     oracle_x, oracle_y = 26.45, 0.0
 
     # Conduit from completed DAG (`cli`) -> Rewritten Target Codebase
-    dag_out_p0 = Vector((18.80, 0.0, 0.05))
+    dag_out_p0 = Vector((18.85, 0.0, 0.05))
     dag_out_p3 = Vector((19.78, 0.0, 0.05))
-    dag_out_p1 = Vector((19.12, 0.0, 0.05))
-    dag_out_p2 = Vector((19.46, 0.0, 0.05))
+    dag_out_p1 = Vector((19.15, 0.0, 0.05))
+    dag_out_p2 = Vector((19.48, 0.0, 0.05))
     dag_out_mat = make_emissive_mat("DagToTargetMat", PALETTE["done"], strength=1.9)
     dag_out_edge = create_bezier_edge("DagToTargetEdge", dag_out_p0, dag_out_p1, dag_out_p2, dag_out_p3, 0.024, col_oracle, dag_out_mat)
     dag_out_edge.data.bevel_factor_end = 0.0
-    dag_out_edge.data.keyframe_insert("bevel_factor_end", frame=686)
+    dag_out_edge.data.keyframe_insert("bevel_factor_end", frame=686 + S5)
     dag_out_edge.data.bevel_factor_end = 1.0
-    dag_out_edge.data.keyframe_insert("bevel_factor_end", frame=698)
-    key_visibility(dag_out_edge, 686, None)
+    dag_out_edge.data.keyframe_insert("bevel_factor_end", frame=698 + S5)
+    key_visibility(dag_out_edge, 686 + S5, None)
 
     dag_out_arrow = create_arrowhead("DagToTargetArrow", dag_out_p3 + Vector((0.04, 0, 0)), Vector((1, 0, 0)), 0.13, col_oracle, dag_out_mat)
-    key_pop_scale(dag_out_arrow, 694, 701, overshoot=1.18)
-    key_visibility(dag_out_arrow, 694, None)
-    animate_pulse_along_cubic("DagToTargetPulse", dag_out_p0, dag_out_p1, dag_out_p2, dag_out_p3, 692, 704, 0.075, PALETTE["done"], col_oracle, strength=3.8)
+    key_pop_scale(dag_out_arrow, 694 + S5, 701 + S5, overshoot=1.18)
+    key_visibility(dag_out_arrow, 694 + S5, None)
+    animate_pulse_along_cubic("DagToTargetPulse", dag_out_p0, dag_out_p1, dag_out_p2, dag_out_p3, 692 + S5, 704 + S5, 0.075, PALETTE["done"], col_oracle, strength=3.8)
 
     # Rewritten Target Codebase Container (mirrors Stage 1 Source Codebase!)
     tgt_header_mat = make_emissive_mat("TgtHeaderMat", PALETTE["done"], strength=1.25, alpha=0.0)
-    tgt_header = create_text("Stage5_TgtHeader", "TARGET CODEBASE", 0.21, font_bold, col_oracle, tgt_header_mat, (tgt_x, 1.98, 0.02))
-    key_mat_alpha(tgt_header_mat, 692, 0.0)
-    key_mat_alpha(tgt_header_mat, 708, 1.0)
-    key_visibility(tgt_header, 692, None)
+    tgt_header = create_text("Stage5_TgtHeader", "TARGET CODEBASE", 0.26, font_bold, col_oracle, tgt_header_mat, (tgt_x, 2.00, 0.02))
+    key_mat_alpha(tgt_header_mat, 692 + S5, 0.0)
+    key_mat_alpha(tgt_header_mat, 708 + S5, 1.0)
+    key_visibility(tgt_header, 692 + S5, None)
 
     tgt_root = bpy.data.objects.new("TargetCodebase", None)
     tgt_root.location = (tgt_x, tgt_y, 0.04)
@@ -1445,15 +1852,15 @@ def build_scene(theme_name="dark", out_blend=None):
     tgt_box_bg.parent = tgt_root
     tgt_box_rim = create_rounded_frame("TgtBoxRim", 3.00, 3.22, 0.18, 0.022, col_oracle, tgt_rim_mat, (0, 0, 0.0))
     tgt_box_rim.parent = tgt_root
-    key_pop_scale(tgt_root, 692, 710, overshoot=1.04)
-    key_visibility(tgt_root, 692, None)
+    key_pop_scale(tgt_root, 692 + S5, 710 + S5, overshoot=1.04)
+    key_visibility(tgt_root, 692 + S5, None)
 
     # Outer container rim reacts during failure -> repair -> verified
-    key_emit_color(tgt_rim_mat, 742, PALETTE["done"], 1.55)
-    key_emit_color(tgt_rim_mat, 752, PALETTE["failed"], 2.3)
-    key_emit_color(tgt_rim_mat, 772, PALETTE["repair"], 2.2)
-    key_emit_color(tgt_rim_mat, 808, PALETTE["repair"], 2.0)
-    key_emit_color(tgt_rim_mat, 818, PALETTE["done"], 2.1)
+    key_emit_color(tgt_rim_mat, 742 + S5, PALETTE["done"], 1.55)
+    key_emit_color(tgt_rim_mat, 752 + S5, PALETTE["failed"], 2.3)
+    key_emit_color(tgt_rim_mat, 772 + S5, PALETTE["repair"], 2.2)
+    key_emit_color(tgt_rim_mat, 808 + S5, PALETTE["repair"], 2.0)
+    key_emit_color(tgt_rim_mat, 818 + S5, PALETTE["done"], 2.1)
 
     # 6 Rewritten Target Files inside Target Codebase
     tgt_files = [
@@ -1482,7 +1889,7 @@ def build_scene(theme_name="dark", out_blend=None):
         rim = create_rounded_frame(f"TgtRim_{idx}", 1.18, 0.78, 0.10, 0.016, col_oracle, f_rim_mat, (0, 0, 0.04))
         rim.parent = f_root
 
-        lbl = create_text(f"TgtLbl_{idx}", fname, 0.135, font_mono, col_oracle, tgt_lbl_mat, (-0.45, 0.22, 0.046), align_x="LEFT", align_y="CENTER")
+        lbl = create_text(f"TgtLbl_{idx}", fname, 0.155, font_mono, col_oracle, tgt_lbl_mat, (-0.47, 0.22, 0.046), align_x="LEFT", align_y="CENTER")
         lbl.parent = f_root
 
         for li, lw in enumerate([0.74, 0.52, 0.64]):
@@ -1491,43 +1898,42 @@ def build_scene(theme_name="dark", out_blend=None):
             bar = create_rounded_slab(f"TgtLine_{idx}_{li}", lw, 0.05, 0.022, 0.014, col_oracle, lmat, (-0.45 + lw * 0.5, ly, 0.044), bevel_w=0.0)
             bar.parent = f_root
 
-        chk = create_checkmark(f"TgtChk_{idx}", 0.62, col_oracle, unit_check_mat, (0.43, 0.22, 0.052))
+        chk = create_checkmark(f"TgtChk_{idx}", 0.62, col_oracle, unit_check_mat, (0.44, 0.22, 0.052))
         chk.parent = f_root
 
-        f_in = 696 + idx * 3
+        f_in = 696 + S5 + idx * 3
         key_pop_scale(f_root, f_in, f_in + 12, overshoot=1.06)
 
         if is_store:
-            # Parity defect flags store.rs -> repair agent patches -> back to emerald!
-            warn_x = create_cross_mark("TgtWarn_store", 0.72, col_oracle, unit_warn_mat, (0.43, 0.22, 0.058))
+            warn_x = create_cross_mark("TgtWarn_store", 0.72, col_oracle, unit_warn_mat, (0.44, 0.22, 0.058))
             warn_x.parent = f_root
-            key_pop_scale(warn_x, 748, 756, overshoot=1.22)
+            key_pop_scale(warn_x, 748 + S5, 756 + S5, overshoot=1.22)
             warn_x.scale = (1.0, 1.0, 1.0)
-            warn_x.keyframe_insert("scale", frame=802)
+            warn_x.keyframe_insert("scale", frame=802 + S5)
             warn_x.scale = (0.001, 0.001, 0.001)
-            warn_x.keyframe_insert("scale", frame=810)
-            key_visibility(warn_x, 748, 812)
+            warn_x.keyframe_insert("scale", frame=810 + S5)
+            key_visibility(warn_x, 748 + S5, 812 + S5)
 
             chk.scale = (1.0, 1.0, 1.0)
-            chk.keyframe_insert("scale", frame=744)
+            chk.keyframe_insert("scale", frame=744 + S5)
             chk.scale = (0.001, 0.001, 0.001)
-            chk.keyframe_insert("scale", frame=750)
-            key_pop_scale(chk, 808, 818, overshoot=1.25)
+            chk.keyframe_insert("scale", frame=750 + S5)
+            key_pop_scale(chk, 808 + S5, 818 + S5, overshoot=1.25)
 
             for m in (f_rim_mat, f_hi_mat):
-                key_emit_color(m, 744, PALETTE["done"], 1.55)
-                key_emit_color(m, 752, PALETTE["failed"], 2.7)
-                key_emit_color(m, 774, PALETTE["failed"], 2.5)
-                key_emit_color(m, 782, PALETTE["repair"], 2.7)
-                key_emit_color(m, 804, PALETTE["repair"], 2.6)
-                key_emit_color(m, 814, PALETTE["done"], 2.1)
+                key_emit_color(m, 744 + S5, PALETTE["done"], 1.55)
+                key_emit_color(m, 752 + S5, PALETTE["failed"], 2.7)
+                key_emit_color(m, 774 + S5, PALETTE["failed"], 2.5)
+                key_emit_color(m, 782 + S5, PALETTE["repair"], 2.7)
+                key_emit_color(m, 804 + S5, PALETTE["repair"], 2.6)
+                key_emit_color(m, 814 + S5, PALETTE["done"], 2.1)
 
             f_root.location = (fx, fy, 0.04)
-            f_root.keyframe_insert("location", frame=806)
+            f_root.keyframe_insert("location", frame=806 + S5)
             f_root.location = (fx, fy, 0.20)
-            f_root.keyframe_insert("location", frame=813)
+            f_root.keyframe_insert("location", frame=813 + S5)
             f_root.location = (fx, fy, 0.04)
-            f_root.keyframe_insert("location", frame=822)
+            f_root.keyframe_insert("location", frame=822 + S5)
 
     # Oracle Gate Panel
     oracle_root = bpy.data.objects.new("OracleGate", None)
@@ -1546,32 +1952,32 @@ def build_scene(theme_name="dark", out_blend=None):
 
     o_shield = create_shield("OracleShieldIcon", 1.18, col_oracle, oracle_shield_mat, (0.0, 0.98, 0.072))
     o_shield.parent = oracle_root
-    o_title = create_text("OracleTitle", "ORACLE", 0.21, font_bold, col_oracle, oracle_title_mat, (0.0, 0.36, 0.072))
+    o_title = create_text("OracleTitle", "ORACLE", 0.25, font_bold, col_oracle, oracle_title_mat, (0.0, 0.36, 0.072))
     o_title.parent = oracle_root
 
     o_big_chk_mat = make_emissive_mat("OracleBigCheckMat", PALETTE["done"], strength=2.6)
     o_big_chk = create_checkmark("OracleBigCheck", 1.55, col_oracle, o_big_chk_mat, (0.0, 0.98, 0.08))
     o_big_chk.parent = oracle_root
-    key_pop_scale(o_big_chk, 844, 858, overshoot=1.22)
-    key_visibility(o_big_chk, 844, None)
+    key_pop_scale(o_big_chk, 844 + S5, 858 + S5, overshoot=1.22)
+    key_visibility(o_big_chk, 844 + S5, None)
 
-    key_pop_scale(oracle_root, 696, 712, overshoot=1.05)
-    key_visibility(oracle_root, 696, None)
+    key_pop_scale(oracle_root, 696 + S5, 712 + S5, overshoot=1.05)
+    key_visibility(oracle_root, 696 + S5, None)
 
     for m in (oracle_rim_mat, oracle_shield_mat):
-        key_emit_color(m, 698, PALETTE["accent"], 1.55)
-        key_emit_color(m, 718, PALETTE["running"], 2.0)
-        key_emit_color(m, 738, PALETTE["running"], 2.0)
-        key_emit_color(m, 744, PALETTE["failed"], 2.6)
-        key_emit_color(m, 766, PALETTE["repair"], 2.0)
-        key_emit_color(m, 834, PALETTE["repair"], 1.9)
-        key_emit_color(m, 846, PALETTE["done"], 2.4)
+        key_emit_color(m, 698 + S5, PALETTE["accent"], 1.55)
+        key_emit_color(m, 718 + S5, PALETTE["running"], 2.0)
+        key_emit_color(m, 738 + S5, PALETTE["running"], 2.0)
+        key_emit_color(m, 744 + S5, PALETTE["failed"], 2.6)
+        key_emit_color(m, 766 + S5, PALETTE["repair"], 2.0)
+        key_emit_color(m, 834 + S5, PALETTE["repair"], 1.9)
+        key_emit_color(m, 846 + S5, PALETTE["done"], 2.4)
 
     oracle_checks = [
-        ("BUILD",  -0.02, 722, False),
-        ("LINT",   -0.44, 728, False),
-        ("TESTS",  -0.86, 734, False),
-        ("PARITY", -1.28, 742, True),
+        ("BUILD",  -0.02, 722 + S5, False),
+        ("LINT",   -0.44, 728 + S5, False),
+        ("TESTS",  -0.86, 734 + S5, False),
+        ("PARITY", -1.28, 742 + S5, True),
     ]
     chk_row_bg_mat = make_emissive_mat("OracleRowBg", PALETTE["card_dark"], strength=0.9)
     chk_lbl_mat = make_emissive_mat("OracleRowLbl", PALETTE["fg"], strength=1.1)
@@ -1579,12 +1985,12 @@ def build_scene(theme_name="dark", out_blend=None):
     for cname, ry, f_eval, fails_first in oracle_checks:
         r_bg = create_rounded_slab(f"OracleRow_{cname}", 1.94, 0.31, 0.06, 0.018, col_oracle, chk_row_bg_mat, (0.0, ry, 0.068), bevel_w=0.0)
         r_bg.parent = oracle_root
-        r_lbl = create_text(f"OracleLbl_{cname}", cname, 0.14, font_mono, col_oracle, chk_lbl_mat, (-0.80, ry, 0.082), align_x="LEFT", align_y="CENTER")
+        r_lbl = create_text(f"OracleLbl_{cname}", cname, 0.165, font_mono, col_oracle, chk_lbl_mat, (-0.82, ry, 0.082), align_x="LEFT", align_y="CENTER")
         r_lbl.parent = oracle_root
 
         bar_mat = make_emissive_mat(f"OracleBar_{cname}", PALETTE["card_border"], strength=1.2)
         dot_mat = make_emissive_mat(f"OracleDot_{cname}", PALETTE["card_border"], strength=1.2)
-        bar = create_rounded_slab(f"OracleBar_{cname}", 0.58, 0.085, 0.04, 0.018, col_oracle, bar_mat, (0.35, ry, 0.08), bevel_w=0.0)
+        bar = create_rounded_slab(f"OracleBar_{cname}", 0.56, 0.085, 0.04, 0.018, col_oracle, bar_mat, (0.37, ry, 0.08), bevel_w=0.0)
         bar.parent = oracle_root
         dot = create_disc(f"OracleDot_{cname}", 0.066, 0.018, col_oracle, dot_mat, (0.78, ry, 0.08), segs=20)
         dot.parent = oracle_root
@@ -1595,9 +2001,9 @@ def build_scene(theme_name="dark", out_blend=None):
                 key_emit_color(m, f_eval + 5, PALETTE["done"], 2.0)
             else:
                 key_emit_color(m, f_eval + 4, PALETTE["failed"], 2.7)
-                key_emit_color(m, 826, PALETTE["failed"], 2.5)
-                key_emit_color(m, 834, PALETTE["repair"], 2.3)
-                key_emit_color(m, 844, PALETTE["done"], 2.3)
+                key_emit_color(m, 826 + S5, PALETTE["failed"], 2.5)
+                key_emit_color(m, 834 + S5, PALETTE["repair"], 2.3)
+                key_emit_color(m, 844 + S5, PALETTE["done"], 2.3)
 
     # Top Forward Arc: TARGET CODEBASE -> ORACLE (VERIFY)
     ver_p0 = Vector((tgt_x + 1.54,  0.56, 0.06))
@@ -1607,29 +2013,28 @@ def build_scene(theme_name="dark", out_blend=None):
     ver_mat = make_emissive_mat("VerifyArcMat", PALETTE["running"], strength=1.9)
     ver_arc = create_bezier_edge("VerifyArc", ver_p0, ver_p1, ver_p2, ver_p3, 0.026, col_oracle, ver_mat, res=32)
     ver_arc.data.bevel_factor_end = 0.0
-    ver_arc.data.keyframe_insert("bevel_factor_end", frame=706)
+    ver_arc.data.keyframe_insert("bevel_factor_end", frame=706 + S5)
     ver_arc.data.bevel_factor_end = 1.0
-    ver_arc.data.keyframe_insert("bevel_factor_end", frame=718)
-    key_visibility(ver_arc, 706, None)
-    key_emit_color(ver_mat, 718, PALETTE["running"], 1.9)
-    key_emit_color(ver_mat, 814, PALETTE["running"], 1.8)
-    key_emit_color(ver_mat, 830, PALETTE["done"], 2.1)
+    ver_arc.data.keyframe_insert("bevel_factor_end", frame=718 + S5)
+    key_visibility(ver_arc, 706 + S5, None)
+    key_emit_color(ver_mat, 718 + S5, PALETTE["running"], 1.9)
+    key_emit_color(ver_mat, 814 + S5, PALETTE["running"], 1.8)
+    key_emit_color(ver_mat, 830 + S5, PALETTE["done"], 2.1)
 
     ver_tang = eval_cubic_tangent(ver_p0, ver_p1, ver_p2, ver_p3, 1.0)
     ver_arrow = create_arrowhead("VerifyArcArrow", ver_p3 + ver_tang * 0.05, ver_tang, 0.145, col_oracle, ver_mat)
-    key_pop_scale(ver_arrow, 714, 721, overshoot=1.18)
-    key_visibility(ver_arrow, 714, None)
+    key_pop_scale(ver_arrow, 714 + S5, 721 + S5, overshoot=1.18)
+    key_visibility(ver_arrow, 714 + S5, None)
 
     ver_lbl_mat = make_emissive_mat("VerifyLblMat", PALETTE["running"], strength=1.45, alpha=0.0)
-    ver_lbl = create_text("VerifyArcLabel", "TEST & VERIFY", 0.155, font_bold, col_oracle, ver_lbl_mat, ((tgt_x + oracle_x) * 0.5 + 0.12, 1.32, 0.08))
-    key_mat_alpha(ver_lbl_mat, 708, 0.0)
-    key_mat_alpha(ver_lbl_mat, 720, 1.0)
-    key_emit_color(ver_lbl_mat, 822, PALETTE["running"], 1.45)
-    key_emit_color(ver_lbl_mat, 838, PALETTE["done"], 1.55)
-    key_visibility(ver_lbl, 708, None)
+    ver_lbl = create_text("VerifyArcLabel", "TEST & VERIFY", 0.195, font_bold, col_oracle, ver_lbl_mat, ((tgt_x + oracle_x) * 0.5 + 0.12, 1.36, 0.08))
+    key_mat_alpha(ver_lbl_mat, 708 + S5, 0.0)
+    key_mat_alpha(ver_lbl_mat, 720 + S5, 1.0)
+    key_emit_color(ver_lbl_mat, 822 + S5, PALETTE["running"], 1.45)
+    key_emit_color(ver_lbl_mat, 838 + S5, PALETTE["done"], 1.55)
+    key_visibility(ver_lbl, 708 + S5, None)
 
-    # Pass 1 verification pulse along top arc into Oracle
-    animate_pulse_along_cubic("OraclePass1Pulse", ver_p0, ver_p1, ver_p2, ver_p3, 714, 726, 0.08, PALETTE["running"], col_oracle, strength=3.8)
+    animate_pulse_along_cubic("OraclePass1Pulse", ver_p0, ver_p1, ver_p2, ver_p3, 714 + S5, 726 + S5, 0.08, PALETTE["running"], col_oracle, strength=3.8)
 
     # Bottom Feedback Arc: ORACLE -> TARGET CODEBASE (REPAIR LOOP)
     rep_p0 = Vector((oracle_x - 1.28, -0.56, 0.06))
@@ -1637,58 +2042,55 @@ def build_scene(theme_name="dark", out_blend=None):
     rep_p1 = Vector((oracle_x - 1.99, -1.24, 0.08))
     rep_p2 = Vector((tgt_x + 2.25,    -1.24, 0.08))
 
-    # Red Diagnostic Pulse: Oracle -> Target Codebase (f=744..756)
-    animate_pulse_along_cubic("DiagFailPulse", rep_p0, rep_p1, rep_p2, rep_p3, 744, 756, 0.088, PALETTE["failed"], col_oracle, strength=4.2)
+    animate_pulse_along_cubic("DiagFailPulse", rep_p0, rep_p1, rep_p2, rep_p3, 744 + S5, 756 + S5, 0.088, PALETTE["failed"], col_oracle, strength=4.2)
 
     rep_mat = make_emissive_mat("RepairLoopMat", PALETTE["repair"], strength=2.2, alpha=1.0)
     rep_arc = create_bezier_edge("RepairLoopArc", rep_p0, rep_p1, rep_p2, rep_p3, 0.028, col_oracle, rep_mat, res=32)
     rep_arc.data.bevel_factor_end = 0.0
-    rep_arc.data.keyframe_insert("bevel_factor_end", frame=754)
+    rep_arc.data.keyframe_insert("bevel_factor_end", frame=754 + S5)
     rep_arc.data.bevel_factor_end = 1.0
-    rep_arc.data.keyframe_insert("bevel_factor_end", frame=770)
-    key_visibility(rep_arc, 754, None)
-    key_emit_color(rep_mat, 754, PALETTE["repair"], 2.2)
-    key_emit_color(rep_mat, 838, PALETTE["repair"], 1.9)
-    key_emit_color(rep_mat, 852, PALETTE["done"], 1.15)
+    rep_arc.data.keyframe_insert("bevel_factor_end", frame=770 + S5)
+    key_visibility(rep_arc, 754 + S5, None)
+    key_emit_color(rep_mat, 754 + S5, PALETTE["repair"], 2.2)
+    key_emit_color(rep_mat, 838 + S5, PALETTE["repair"], 1.9)
+    key_emit_color(rep_mat, 852 + S5, PALETTE["done"], 1.15)
 
     rep_tang = eval_cubic_tangent(rep_p0, rep_p1, rep_p2, rep_p3, 1.0)
     rep_arrow = create_arrowhead("RepairLoopArrow", rep_p3 + rep_tang * 0.05, rep_tang, 0.145, col_oracle, rep_mat)
-    key_pop_scale(rep_arrow, 766, 773, overshoot=1.2)
-    key_visibility(rep_arrow, 766, None)
+    key_pop_scale(rep_arrow, 766 + S5, 773 + S5, overshoot=1.2)
+    key_visibility(rep_arrow, 766 + S5, None)
 
     rep_lbl_mat = make_emissive_mat("RepairLoopLblMat", PALETTE["repair"], strength=1.55, alpha=0.0)
-    rep_lbl = create_text("RepairLoopLabel", "REPAIR LOOP", 0.155, font_bold, col_oracle, rep_lbl_mat, ((tgt_x + oracle_x) * 0.5 + 0.12, -1.36, 0.08))
-    key_mat_alpha(rep_lbl_mat, 758, 0.0)
-    key_mat_alpha(rep_lbl_mat, 770, 1.0)
-    key_emit_color(rep_lbl_mat, 838, PALETTE["repair"], 1.55)
-    key_emit_color(rep_lbl_mat, 852, PALETTE["done"], 1.2)
-    key_visibility(rep_lbl, 758, None)
+    rep_lbl = create_text("RepairLoopLabel", "REPAIR LOOP", 0.195, font_bold, col_oracle, rep_lbl_mat, ((tgt_x + oracle_x) * 0.5 + 0.12, -1.40, 0.08))
+    key_mat_alpha(rep_lbl_mat, 758 + S5, 0.0)
+    key_mat_alpha(rep_lbl_mat, 770 + S5, 1.0)
+    key_emit_color(rep_lbl_mat, 838 + S5, PALETTE["repair"], 1.55)
+    key_emit_color(rep_lbl_mat, 852 + S5, PALETTE["done"], 1.2)
+    key_visibility(rep_lbl, 758 + S5, None)
 
-    # Repair Agent Orb zipping along Repair Loop Arc into Target Codebase (`store.rs`)!
     rep_agent, _, _ = make_agent_orb("RepairAgentOrb", PALETTE["repair"])
     steps = 14
     for i in range(steps + 1):
         t = i / steps
         eased = t * t * (3.0 - 2.0 * t)
-        frame = int(round(760 + 18 * t))
+        frame = int(round(760 + S5 + 18 * t))
         pt = eval_cubic(rep_p0, rep_p1, rep_p2, rep_p3, eased)
         rep_agent.location = (pt.x, pt.y, pt.z + 0.34)
         rep_agent.keyframe_insert("location", frame=frame)
     rep_agent.location = (tgt_store_world_pos.x + 0.38, tgt_store_world_pos.y - 0.52, 0.42)
-    rep_agent.keyframe_insert("location", frame=784)
-    rep_agent.keyframe_insert("location", frame=806)
+    rep_agent.keyframe_insert("location", frame=784 + S5)
+    rep_agent.keyframe_insert("location", frame=806 + S5)
     rep_agent.location = (tgt_store_world_pos.x + 0.55, tgt_store_world_pos.y - 0.72, 0.75)
-    rep_agent.keyframe_insert("location", frame=816)
+    rep_agent.keyframe_insert("location", frame=816 + S5)
 
-    key_pop_scale(rep_agent, 758, 766, overshoot=1.18)
+    key_pop_scale(rep_agent, 758 + S5, 766 + S5, overshoot=1.18)
     rep_agent.scale = (1.0, 1.0, 1.0)
-    rep_agent.keyframe_insert("scale", frame=808)
+    rep_agent.keyframe_insert("scale", frame=808 + S5)
     rep_agent.scale = (0.001, 0.001, 0.001)
-    rep_agent.keyframe_insert("scale", frame=816)
-    key_visibility(rep_agent, 758, 818)
+    rep_agent.keyframe_insert("scale", frame=816 + S5)
+    key_visibility(rep_agent, 758 + S5, 818 + S5)
 
-    # Pass 2 Re-verification pulse along top arc: TARGET CODEBASE -> ORACLE!
-    animate_pulse_along_cubic("ReverifyPass2Pulse", ver_p0, ver_p1, ver_p2, ver_p3, 818, 834, 0.084, PALETTE["done"], col_oracle, strength=4.2)
+    animate_pulse_along_cubic("ReverifyPass2Pulse", ver_p0, ver_p1, ver_p2, ver_p3, 818 + S5, 834 + S5, 0.084, PALETTE["done"], col_oracle, strength=4.2)
 
     # Smooth all Bezier animations cleanly
     smooth_all_keyframes("BEZIER")

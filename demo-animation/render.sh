@@ -56,7 +56,6 @@ render_theme() {
   fi
 
   local blend_file="$DIR/aamf_demo${suffix}.blend"
-  local frames_dir="${FRAMES_DIR:-$DIR/.frames${suffix}}"
   local stills_dir="${STILLS_DIR:-$DIR/.stills${suffix}}"
   local out_mp4="${OUT_MP4:-$DIR/aamf_demo${suffix}.mp4}"
   local out_gif="${OUT_GIF:-$DIR/aamf_demo${suffix}.gif}"
@@ -69,33 +68,50 @@ render_theme() {
     if [[ ${#EXTRA_FRAMES[@]} -gt 0 ]]; then
       frames=("${EXTRA_FRAMES[@]}")
     else
-      frames=(28 90 175 280 455 520 752 790 875)
+      frames=(28 175 280 542 676 735 798 995 1080)
     fi
-    for f in "${frames[@]}"; do
-      "$BLENDER" --background "$blend_file" --render-output "$stills_dir/frame_" --render-frame "$f"
-    done
+    local frame_csv
+    frame_csv="$(IFS=,; echo "${frames[*]}")"
+    "$BLENDER" --background "$blend_file" --python-expr "
+import bpy
+scene = bpy.context.scene
+for f in [${frame_csv}]:
+    scene.frame_set(f)
+    scene.render.filepath = '${stills_dir}/frame_' + f'{f:04d}.png'
+    bpy.ops.render.render(write_still=True)
+"
     echo "Rendered $theme stills to $stills_dir"
     return
   fi
 
-  rm -rf "$frames_dir"
-  mkdir -p "$frames_dir"
-  "$BLENDER" --background "$blend_file" --render-output "$frames_dir/frame_" --render-anim
+  local raw_mp4="${out_mp4%.mp4}.raw.mp4"
+  rm -f "$raw_mp4" "$out_mp4"
+  "$BLENDER" --background "$blend_file" --python-expr "
+import bpy
+s = bpy.context.scene
+if hasattr(s.render.image_settings, 'media_type'):
+    s.render.image_settings.media_type = 'VIDEO'
+else:
+    s.render.image_settings.file_format = 'FFMPEG'
+s.render.ffmpeg.format = 'MPEG4'
+s.render.ffmpeg.codec = 'H264'
+s.render.ffmpeg.constant_rate_factor = 'HIGH'
+s.render.ffmpeg.ffmpeg_preset = 'GOOD'
+s.render.filepath = '${raw_mp4}'
+bpy.ops.render.render(animation=True)
+"
 
-  ffmpeg -y -v error -framerate 30 -i "$frames_dir/frame_%04d.png" \
-    -c:v libx264 -pix_fmt yuv420p -crf 17 -preset medium -movflags +faststart \
-    "$out_mp4"
+  ffmpeg -y -v error -i "$raw_mp4" -c copy -movflags +faststart "$out_mp4"
+  rm -f "$raw_mp4"
 
   encode_gif "$out_mp4" "$out_gif"
 
-  rm -rf "$frames_dir"
   echo "Rendered $theme video: $out_mp4"
   echo "Rendered $theme GIF:   $out_gif"
 }
 
 if [[ "$THEME" == "both" ]]; then
   for t in dark light; do
-    FRAMES_DIR="${FRAMES_DIR_BASE:-$DIR/.frames}_$t" \
     STILLS_DIR="${STILLS_DIR_BASE:-$DIR/.stills}_$t" \
     OUT_MP4="" \
     OUT_GIF="" \
