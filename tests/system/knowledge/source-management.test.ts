@@ -156,7 +156,7 @@ describe('knowledge source management', () => {
     }
   });
 
-  it('preserves configured source assets in Source.overview on reuseSource', async () => {
+  it('reuses Source.overview and bound assets on reuseSource without duplicating assets in overview', async () => {
     const root = await mkdtemp(join(tmpdir(), 'aamf-sys-reuse-assets-'));
     try {
       const { spec, binding } = await seedReusableSource(root);
@@ -165,8 +165,8 @@ describe('knowledge source management', () => {
       const source = await reuseSource(spec, binding, signal);
       expect(source).not.toBeNull();
 
-      const parsedOverview = JSON.parse(source!.overview);
-      expect(parsedOverview.assets).toEqual(spec.source.assets);
+      const parsedOverview = JSON.parse(source!.overview) as Record<string, unknown>;
+      expect('assets' in parsedOverview).toBe(false);
       expect(parsedOverview.files).toEqual({ 'index.ts': 1 });
       expect(parsedOverview.entryPoints).toEqual(['index.ts']);
 

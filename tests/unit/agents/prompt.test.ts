@@ -127,6 +127,9 @@ describe('3-role agents and prompt builder', () => {
     expect(emptyMatch).not.toBeNull();
     const emptyProject = JSON.parse(emptyMatch![1]) as Record<string, unknown>;
     expect('assets' in emptyProject).toBe(false);
+    expect(built.system).not.toBe(withoutAssets.system);
+    expect(built.system).toContain('targetPath');
+    expect(withoutAssets.system).not.toContain('targetPath');
   });
 
   it('parses bare JSON, fenced JSON, prose with unmatched braces, and backticks inside JSON strings', () => {

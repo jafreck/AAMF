@@ -608,7 +608,6 @@ export async function scaffold(s: Services, signal: AbortSignal): Promise<void> 
             dependsOn: u.dependsOn,
             paths: u.tasks.flatMap(t => t.paths),
           })),
-          deliverables: assets.map(a => a.target),
         },
       },
     });
