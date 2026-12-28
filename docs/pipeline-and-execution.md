@@ -116,7 +116,7 @@ sequenceDiagram
   Runner->>Runner: Restart unit DAG loop on updated plan
 ```
 
-Completed (`done`) units can never be modified or removed by a replan—undo them first if they must change.
+Completed (`done`) units can never be modified or removed by a replan; undo them first if they must change.
 
 ## 3-Role Agent Architecture & Prompt Assembly
 

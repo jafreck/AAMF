@@ -1,4 +1,4 @@
-# RAA — Rewrite Almost Anything
+# RAA: Rewrite Almost Anything
 
 RAA migrates codebases between programming languages with deterministic orchestration, Git-native state management, and autonomous coding agents.
 
@@ -17,7 +17,7 @@ RAA migrates codebases between programming languages with deterministic orchestr
 - **Git-native state & surgical undo:** Every task, repair, conflict resolution, and unit merge is a native Git commit with structured trailers (`RAA-*`) under `refs/raa/<runId>/`. Undoing a task or unit replays unrelated sibling commits via `git merge-tree --write-tree`.
 - **Relational SQLite ledger:** A 9-table `STRICT` SQLite database (`run.db`) stores the migration plan, DAG edges, persistent scoped guidance, attempt telemetry, checkpoints, and recovery events.
 - **3-role agents:** Only `planner`, `worker`, and `reviewer` roles exist, driven by one prompt builder (`buildPrompt`) and backed by [Lore](https://github.com/jafreck/lore) SCIP source indexing and MCP symbol retrieval.
-- **Opt-in language adapters & invariant checks:** 21 built-in `LanguageAdapter` packs (plus custom config packs) run standard toolchains inside an OS-confined sandbox and verify exit codes directly—no brittle test-output parsers.
+- **Opt-in language adapters & invariant checks:** 21 built-in `LanguageAdapter` packs (plus custom config packs) run standard toolchains inside an OS-confined sandbox and verify exit codes directly, with no brittle test-output parsers.
 - **Live React Flow dashboard:** Local HTTP + SSE dashboard (`raa visualize`) powered by React 19, `@xyflow/react`, ELK, and an HTML/CSS attempt timeline.
 
 ## Requirements
@@ -112,12 +112,12 @@ All commands accept `-c, --config <path>` (default `migration.config.json`) and 
 | `raa run` | Start a fresh migration (runs preflight unless `--dry-run`) | `--until <boundary>`, `--dry-run` |
 | `raa resume` | Continue a paused, failed, or interrupted migration | `--until <boundary>`, `--dry-run` |
 | `raa undo <target>` | Selectively undo a task or unit and its dependents while preserving siblings | `<unit\|task\|unit:id\|task:id>` |
-| `raa rewind <checkpoint>` | Reset migration head to `init`, `plan`, `skeleton`, or `unit:<id>` | — |
+| `raa rewind <checkpoint>` | Reset migration head to `init`, `plan`, `skeleton`, or `unit:<id>` | - |
 | `raa retry <target>` | Undo target if committed, persist optional guidance, and re-run | `--until`, `--model`, `--guidance` (repeatable), `--dry-run` |
 | `raa replan <unitId>` | Ask `planner` to patch an unfinished unit in SQLite | `--reason`, `--guidance` (repeatable) |
 | `raa guidance add <text>` | Add persistent active guidance to `run.db` | `--unit <id>` or `--task <id>` (omit for global) |
 | `raa guidance list` | List stored guidance entries | `--active` |
-| `raa guidance enable\|disable <id>` | Toggle a guidance entry without deleting it | — |
+| `raa guidance enable\|disable <id>` | Toggle a guidance entry without deleting it | - |
 | `raa export [source]` | Compare-and-swap export `head`, `safe:<name>`, or `<checkpoint>` to a Git ref | `--ref <refs/heads/...\|refs/tags/...>`, `--expect <oid>` |
 | `raa inspect [view] [id]` (`status`) | Print dashboard snapshot, named view, or single `attempt <id>` | `--view overview\|units\|tasks\|guidance\|checkpoints\|cost\|failures\|events\|attempts` |
 | `raa report` | Render run summary as Markdown or JSON | `--json` |
@@ -127,13 +127,13 @@ All commands accept `-c, --config <path>` (default `migration.config.json`) and 
 
 ## Configuration Overview
 
-Only `name`, `source.path`, `target.path`, and `stateDir` are bound to run identity—**guidance, commands, checks, budgets, and agent models can be freely edited between resumes** without rewinding to `init`.
+Only `name`, `source.path`, `target.path`, and `stateDir` are bound to run identity; **guidance, commands, checks, budgets, and agent models can be freely edited between resumes** without rewinding to `init`.
 
 | Section | Key Fields & Defaults |
 |---|---|
 | Top-level | `name` (required ID), `stateDir` (`".raa"`), `guidance` (`string \| string[]`) |
 | `source` | `path`, `languages` (`string \| string[]`), `branch` (`"main"`), `include` (`["**/*"]`), `exclude` (`[".git"]`), `entryPoints`, `assets` (`role: "deliverable" \| "reference"`), `indexers` (per-language SCIP overrides) |
-| `target` | `path`, `language`, `commands` (`build`, `test`, `lint`, `format` — string, `{ workspace, unit? }`, or `false` to disable), `oracle` (`command`, `timeoutMs`, `assetsPath`, `network: "none" \| "unix-socket"`, `loopbackListeners`), `git` (`authorName`, `authorEmail`, `autoInit: true`) |
+| `target` | `path`, `language`, `commands` (`build`, `test`, `lint`, `format`: string, `{ workspace, unit? }`, or `false` to disable), `oracle` (`command`, `timeoutMs`, `assetsPath`, `network: "none" \| "unix-socket"`, `loopbackListeners`), `git` (`authorName`, `authorEmail`, `autoInit: true`) |
 | `policy` | `allowExternalDependencies` (`true`), `allowedDependencies`, `prohibitedDependencies` |
 | `checks` | `lint` (`"advisory"` \| `"hard"` \| `"off"`), `autoFormat` (`true`), `review` (`"unit"` \| `"task"` \| `"none"`), `offline` (`false`), `timeoutMs` (`300000`) |
 | `budgets` | `maxRepairAttempts` (`3`), `maxReviewRounds` (`2`), `maxReplans` (`5`), `onExhausted` (`"pause"` \| `"continue"`), `tokenBudget` (optional) |
@@ -181,10 +181,10 @@ flowchart LR
   Git --> Export["raa export\nCAS update to refs/heads/* or refs/tags/*"]
 ```
 
-- [Pipeline, DAG Execution & Agents](docs/pipeline-and-execution.md) — End-to-end 4-phase pipeline, Lore SCIP indexing & plan validation, Cadre critical-path scheduling, concurrency locking, dynamic replanning, and the 3-role agent contract.
-- [Git-Native State, SQLite Ledger & Recovery](docs/git-state-and-recovery.md) — Git refs and commit trailers, the 9-table SQLite schema, persistent scoped guidance, selective sibling-preserving `undo` replay, `rewind`, `retry`, and compare-and-swap `export`.
-- [Language Adapters, Sandboxing & Verification](docs/languages-and-verification.md) — Opt-in `LanguageAdapter` contract, all 21 built-in adapters, confined CoW sandboxes, oracle networking, and cohesive check/repair/review loops.
-- [Observability, React Flow Dashboard & Reporting](docs/observability.md) — Read-model architecture, HTTP/SSE endpoints, React Flow / Lore / Timeline / Ledger views, CLI inspection views, and per-session reports.
+- [Pipeline, DAG Execution & Agents](docs/pipeline-and-execution.md): End-to-end 4-phase pipeline, Lore SCIP indexing & plan validation, Cadre critical-path scheduling, concurrency locking, dynamic replanning, and the 3-role agent contract.
+- [Git-Native State, SQLite Ledger & Recovery](docs/git-state-and-recovery.md): Git refs and commit trailers, the 9-table SQLite schema, persistent scoped guidance, selective sibling-preserving `undo` replay, `rewind`, `retry`, and compare-and-swap `export`.
+- [Language Adapters, Sandboxing & Verification](docs/languages-and-verification.md): Opt-in `LanguageAdapter` contract, all 21 built-in adapters, confined CoW sandboxes, oracle networking, and cohesive check/repair/review loops.
+- [Observability, React Flow Dashboard & Reporting](docs/observability.md): Read-model architecture, HTTP/SSE endpoints, React Flow / Lore / Timeline / Ledger views, CLI inspection views, and per-session reports.
 
 ## Development & Testing
 

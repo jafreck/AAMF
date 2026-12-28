@@ -137,13 +137,13 @@ erDiagram
 
 ### Persistent Scoped Guidance
 Guidance lives in the `guidance` table with three scopes (`global`, `unit`, `task`) and three origins (`config`, `operator`, `replan`):
-- Config `guidance` strings are synced into `global` (`origin = 'config'`) on every session start—editing `migration.config.json` automatically activates new entries and disables removed ones.
+- Config `guidance` strings are synced into `global` (`origin = 'config'`) on every session start; editing `migration.config.json` automatically activates new entries and disables removed ones.
 - Operator guidance added via `raa guidance add`, `raa retry --guidance`, or `raa replan --guidance` persists across resumes and can be toggled with `raa guidance enable|disable <id>`.
 - When dispatching an agent for `(unitId, taskId)`, `activeGuidanceFor()` injects all active `global` guidance plus matching `unit` and `task` entries.
 
 ## Selective Subtask & Unit Undo (`raa undo`)
 
-Unlike a linear rollback, `raa undo <target>` surgically removes a single task or unit—and only its transitive DAG dependents—while preserving independent sibling commits on both `head` and the affected unit branch.
+Unlike a linear rollback, `raa undo <target>` surgically removes a single task or unit (and only its transitive DAG dependents) while preserving independent sibling commits on both `head` and the affected unit branch.
 
 ```mermaid
 flowchart TD
