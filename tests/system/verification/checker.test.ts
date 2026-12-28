@@ -611,7 +611,7 @@ describe('sandboxed invariant checks', () => {
         scope: 'workspace' as const,
         includeOracle: true,
       };
-      if (process.platform === 'win32' || process.platform === 'linux') {
+      if (process.platform === 'win32') {
         await expect(checker(req)).rejects.toThrow(SandboxUnavailableError);
         expect(await readFile(hostMarker, 'utf8')).toBe('closed');
       } else {

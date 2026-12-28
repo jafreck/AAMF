@@ -16,7 +16,6 @@ import {
 import { basename, delimiter, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import {
   Sandbox,
-  SandboxUnavailableError,
   type LoopbackListener,
   type NetworkPolicy,
   type SandboxExecResult,
@@ -279,12 +278,9 @@ function resolveSandboxNetwork(
     if (loopbackListeners?.length) {
       throw new Error('loopback network mode cannot be combined with explicit loopbackListeners');
     }
-    if (forwardHostPorts?.length && process.platform === 'linux') {
-      throw new SandboxUnavailableError(
-        'Host-managed oracle services require @cadre-dev/framework with loopback forwardHostPorts support on Linux',
-      );
-    }
-    return { mode: 'loopback' };
+    return forwardHostPorts?.length
+      ? { mode: 'loopback', forwardHostPorts }
+      : { mode: 'loopback' };
   }
   return { mode: 'none', listeners: loopbackListeners };
 }
