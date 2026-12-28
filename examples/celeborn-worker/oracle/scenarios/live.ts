@@ -518,7 +518,7 @@ export const LIVE_SCENARIOS: readonly Scenario[] = [
       const appId = 'live-crash-app';
       const committed = await allocateAndPush({ master, worker: w1, appId, shuffleId: 10, payloadTag: 'live-durable', payloadBytes: 6144, commit: true, timeoutMs: ctx.timeoutMs });
       const uncommitted = await allocateAndPush({ master, worker: w1, appId, shuffleId: 11, payloadTag: 'live-ephemeral', payloadBytes: 2048, timeoutMs: ctx.timeoutMs });
-      if (ctx.subjectKind === 'jvm') await delay(250);
+      await delay(250);
 
       sendSignal(w1, 'SIGKILL');
       assert((await waitForExitOrTimeout(w1.child, 5000)) && w1.exit?.signal === 'SIGKILL', 'Expected SIGKILL termination');

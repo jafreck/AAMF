@@ -19,6 +19,7 @@ import { type MockS3Handle, startMockS3 } from './harness/mock-s3.ts';
 import { type S3Backend, startGarageBackend } from './harness/s3-container.ts';
 import {
   CORE_SCENARIO_IDS,
+  HARDENING_SCENARIO_IDS,
   HDFS_SCENARIO_IDS,
   LIVE_SCENARIO_IDS,
   S3_SCENARIO_IDS,
@@ -51,6 +52,7 @@ const FLAGS = {
   hdfs: { type: 'boolean', default: false },
   live: { type: 'boolean', default: false },
   s3: { type: 'boolean', default: false },
+  hardening: { type: 'boolean', default: false },
   help: { type: 'boolean', default: false },
 } as const;
 
@@ -103,7 +105,7 @@ function usage(): string {
     '  qualify-live --source <celeborn-0.7.0-dir> [--certify-jvm] [--target <rust-dir>] [--binary <path>] [--profile <debug|release>] [--case <id>] [--tag <tag>] [--log-dir <dir>] [--skip-build] [--timeout <ms>]',
     '  qualify-hdfs [--certify-jvm --source <celeborn-0.7.0-dir>] [--target <rust-dir>] [--binary <path>] [--profile <debug|release>] [--case <id>] [--tag <tag>] [--log-dir <dir>] [--container-runtime <docker|podman|nerdctl|colima>] [--hdfs-image <image>] [--hdfs-uri <uri>] [--webhdfs-uri <uri>] [--skip-build] [--timeout <ms>]',
     '  qualify-s3 [--certify-jvm --source <celeborn-0.7.0-dir>] [--target <rust-dir>] [--binary <path>] [--profile <debug|release>] [--case <id>] [--tag <tag>] [--log-dir <dir>] [--container-runtime <docker|podman|nerdctl|colima>] [--garage-image <image>] [--s3-endpoint <url>] [--s3-bucket <name>] [--s3-region <region>] [--s3-access-key <key>] [--s3-secret-key <secret>] [--skip-build] [--timeout <ms>]',
-    '  list [--hdfs | --live | --s3]',
+    '  list [--hardening | --hdfs | --live | --s3]',
   ].join('\n');
 }
 
@@ -266,7 +268,7 @@ async function runVerify(options: CliOptions): Promise<void> {
   const concurrency = parseConcurrency(options.concurrency, 4);
   const logDir = resolveLogDir(options['log-dir']);
   const binary = await resolveCandidateBinary(target, options.binary, profile);
-  const selected = selectScenarios('core', { caseId: options.case, tag: options.tag });
+  const selected = selectScenarios('core', { caseId: options.case, tag: options.tag, includeHardening: true });
 
   await runSuite(
     selected,
@@ -282,7 +284,7 @@ async function runCertifyJvm(options: CliOptions): Promise<void> {
   const logDir = resolveLogDir(options['log-dir']);
   verifyPinnedCelebornSource(source);
   const classpath = buildCelebornJvmClasspath(source, options['skip-build']);
-  const selected = selectScenarios('core', { caseId: options.case, tag: options.tag, includeRustOnly: false });
+  const selected = selectScenarios('core', { caseId: options.case, tag: options.tag, includeHardening: false });
 
   await runSuite(
     selected,
@@ -501,7 +503,9 @@ async function main(): Promise<void> {
         ? LIVE_SCENARIO_IDS
         : values.s3
           ? S3_SCENARIO_IDS
-          : CORE_SCENARIO_IDS;
+          : values.hardening
+            ? HARDENING_SCENARIO_IDS
+            : [...CORE_SCENARIO_IDS, ...HARDENING_SCENARIO_IDS];
     console.log(ids.join('\n'));
     return;
   }
