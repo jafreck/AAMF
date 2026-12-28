@@ -264,7 +264,6 @@ interface SandboxContext {
   readonly cwd: string;
   readonly scratch: string;
   readonly adapter: LanguageAdapter;
-  readonly offline: boolean;
   exec(
     command: string,
     options?: {
@@ -304,10 +303,9 @@ async function withSandbox<T>(
       [join(resolve(sourceCwd), '.git'), state],
       signal,
     );
-    const offline = spec.checks.offline;
     const sharedCacheSource = join(state, 'sandbox', 'shared-cache');
     const sharedCacheStat = options.sharedCache
-      && !offline
+      && !spec.checks.offline
       && Object.keys(adapter.env.sharedCache).length > 0
       ? await statIfPresent(sharedCacheSource)
       : undefined;
@@ -338,7 +336,6 @@ async function withSandbox<T>(
       cwd,
       scratch,
       adapter,
-      offline,
       async exec(command, execOptions = {}) {
         signal.throwIfAborted();
         const direct = directCommand(command);
@@ -366,7 +363,7 @@ async function withSandbox<T>(
               dirname(process.execPath),
               process.env.PATH ?? '',
             ].join(delimiter),
-            ...(offline && adapter.env.offline),
+            ...adapter.env.offline,
             ...execOptions.vars,
           },
         });
@@ -464,7 +461,6 @@ export async function reconcileInSandbox(
     cwd: string,
     files: readonly string[],
     run: SandboxCommandRunner,
-    offline: boolean,
   ) => Promise<readonly string[]>,
 ): Promise<readonly string[]> {
   return withSandbox(spec, 'rec-', cwd, signal, { sharedCache: true }, async ctx => {
@@ -480,7 +476,7 @@ export async function reconcileInSandbox(
       }
       return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode } satisfies CommandOutput;
     };
-    const candidates = await fn(ctx.cwd, files, runner, ctx.offline);
+    const candidates = await fn(ctx.cwd, files, runner);
     signal.throwIfAborted();
     const updated: string[] = [];
     for (const raw of new Set(candidates)) {

@@ -61,10 +61,9 @@ export const rustAdapter = defineAdapter({
   },
   lockfile: {
     files: ['Cargo.lock'],
-    async reconcile(cwd, files, run, offline) {
+    async reconcile(cwd, files, run) {
       const lockfiles = files.filter(file => basename(file) === 'Cargo.lock');
       if (!lockfiles.length) return [];
-      const flag = offline ? ' --offline' : '';
       const updated: string[] = [];
       for (const lockfile of lockfiles) {
         const dir = dirname(lockfile);
@@ -83,7 +82,7 @@ export const rustAdapter = defineAdapter({
           await rm(lockAbs, { force: true });
         }
         const manifestFlag = dir === '.' ? '' : ` --manifest-path "${manifestPath}"`;
-        const result = await run(`cargo metadata --format-version 1${manifestFlag}${flag}`);
+        const result = await run(`cargo metadata --format-version 1${manifestFlag} --offline`);
         if (result.exitCode !== 0) {
           throw new Error(`Failed to reconcile ${lockfile} (exit ${result.exitCode}): ${result.stderr || result.stdout}`);
         }
