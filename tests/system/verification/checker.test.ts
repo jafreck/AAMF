@@ -527,4 +527,104 @@ describe('sandboxed invariant checks', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it('starts host-managed oracle.services, injects env into confined loopback oracle, and tears down on exit', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-oracle-services-'));
+    try {
+      const sourceDir = join(root, 'source');
+      const targetDir = join(root, 'target');
+      const assetsDir = join(root, 'assets');
+      const hostMarker = join(root, 'service-closed.txt');
+      const outsidePath = join(root, 'oracle-escape.txt');
+      await mkdir(join(targetDir, 'src'), { recursive: true });
+      await mkdir(sourceDir, { recursive: true });
+      await mkdir(assetsDir, { recursive: true });
+      await writeFile(join(targetDir, 'package.json'), '{"name":"demo","type":"module"}\n', 'utf8');
+      await writeFile(join(targetDir, 'src/index.js'), 'export const ok = true;\n', 'utf8');
+      await writeFile(
+        join(assetsDir, 'service.mjs'),
+        [
+          "import fs from 'node:fs';",
+          "import http from 'node:http';",
+          `const marker = ${JSON.stringify(hostMarker)};`,
+          "const server = http.createServer((_req, res) => res.end('HOST_SERVICE_PONG'));",
+          "await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });",
+          "const { port } = server.address();",
+          "console.log('booting host service...');",
+          "console.log(JSON.stringify({ ready: true, env: { TEST_SERVICE_URL: `http://127.0.0.1:${port}` }, ports: [port] }));",
+          "const shutdown = () => { fs.writeFileSync(marker, 'closed', 'utf8'); server.close(() => process.exit(0)); };",
+          "process.on('SIGTERM', shutdown);",
+          "process.on('SIGINT', shutdown);",
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      await writeFile(
+        join(assetsDir, 'oracle.mjs'),
+        [
+          "import assert from 'node:assert/strict';",
+          "import fs from 'node:fs';",
+          `let escaped = false;`,
+          `try { fs.writeFileSync(${JSON.stringify(outsidePath)}, 'bad'); escaped = true; } catch {}`,
+          'assert.equal(escaped, false);',
+          "const endpoint = process.env.TEST_SERVICE_URL;",
+          "assert.ok(endpoint, 'missing TEST_SERVICE_URL');",
+          "if (process.platform === 'darwin') {",
+          "  const response = await fetch(endpoint);",
+          "  assert.equal(await response.text(), 'HOST_SERVICE_PONG');",
+          '}',
+          "console.log('service-oracle-ok');",
+        ].join('\n') + '\n',
+        'utf8',
+      );
+
+      const spec = parseConfig({
+        name: 'oracle-services-sys',
+        stateDir: join(root, 'state'),
+        source: { path: sourceDir, languages: ['typescript'] },
+        target: {
+          path: targetDir,
+          language: 'javascript',
+          commands: { build: 'node --check src/index.js', test: 'node --check src/index.js' },
+          oracle: {
+            command: process.platform === 'win32'
+              ? 'node "%RAA_ORACLE_ASSETS%\\oracle.mjs"'
+              : 'node "$RAA_ORACLE_ASSETS/oracle.mjs"',
+            assetsPath: assetsDir,
+            network: 'loopback',
+            services: [
+              {
+                name: 'echo',
+                command: process.platform === 'win32'
+                  ? 'node "%RAA_ORACLE_ASSETS%\\service.mjs"'
+                  : 'node "$RAA_ORACLE_ASSETS/service.mjs"',
+                readyTimeoutMs: 10_000,
+              },
+            ],
+          },
+        },
+        checks: { lint: 'off', autoFormat: false },
+      }, root);
+
+      const checker = createChecker(spec);
+      const req = {
+        cwd: targetDir,
+        sourceRoot: sourceDir,
+        signal: new AbortController().signal,
+        scope: 'workspace' as const,
+        includeOracle: true,
+      };
+      if (process.platform === 'win32') {
+        await expect(checker(req)).rejects.toThrow(SandboxUnavailableError);
+      } else {
+        const results = await checker(req);
+        const oracle = results.find(r => r.name === 'oracle');
+        expect(oracle?.passed, oracle?.output).toBe(true);
+        expect(oracle?.output).toContain('service-oracle-ok');
+        expect(await readFile(hostMarker, 'utf8')).toBe('closed');
+        await expect(readFile(outsidePath, 'utf8')).rejects.toThrow();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

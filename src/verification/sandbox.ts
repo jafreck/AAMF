@@ -28,6 +28,7 @@ import {
   type SandboxCommandRunner,
 } from '../languages/index.ts';
 import { containsPath, errorCode, makeWritableRecursive, preservesPosixMode, verifyConfinement } from '../platform.ts';
+import { startOracleServices, type OracleServiceCluster } from './services.ts';
 
 const SHELL_BUILTINS = new Set([
   'assoc', 'break', 'call', 'cd', 'chdir', 'cls', 'color', 'copy', 'date', 'del', 'dir',
@@ -450,38 +451,62 @@ export async function runInSandbox<T>(
       adapter: ctx.adapter,
       async exec(command, vars, options = {}) {
         let oracleLogDir: string | undefined;
-        if (options.oracle) {
-          await mkdir(oracleLogsBase, { recursive: true, mode: 0o700 });
-          oracleLogDir = await mkdtemp(join(oracleLogsBase, 'run-'));
+        let services: OracleServiceCluster | undefined;
+        let result: SandboxExecResult;
+        try {
+          if (options.oracle) {
+            await mkdir(oracleLogsBase, { recursive: true, mode: 0o700 });
+            oracleLogDir = await mkdtemp(join(oracleLogsBase, 'run-'));
+            if (spec.target.oracle?.services?.length) {
+              services = await startOracleServices(spec.target.oracle.services, {
+                cwd: env.cwd,
+                env: {
+                  ...process.env,
+                  RAA_SOURCE_PATH: env.sourceRoot,
+                  RAA_TARGET_PATH: ctx.cwd,
+                  RAA_ORACLE_ASSETS: oracleAssets,
+                  RAA_ORACLE_LOG_DIR: oracleLogDir,
+                },
+                signal: env.signal,
+                directCommand,
+              });
+            }
+          }
+          result = await ctx.exec(command, {
+            writableRoots: [
+              ctx.cwd,
+              ...(options.oracle && oracleNetworkDir ? [oracleNetworkDir] : []),
+              ...(oracleLogDir ? [oracleLogDir] : []),
+            ],
+            readableRoots: [
+              env.sourceRoot,
+              ...(oracleAssets ? [oracleAssets] : []),
+              ...(options.oracle ? javaHomeRoots : []),
+              ...(oracleLogDir ? [oracleLogDir] : []),
+              ...(options.readableRoots ?? []),
+            ],
+            timeoutMs: options.oracle ? spec.target.oracle?.timeoutMs : undefined,
+            network: options.oracle ? spec.target.oracle?.network : undefined,
+            confinement: options.oracle ? spec.target.oracle?.confinement : undefined,
+            unixSocketDir: options.oracle ? oracleSocketDir : undefined,
+            loopbackListeners: options.oracle ? spec.target.oracle?.loopbackListeners : undefined,
+            vars: {
+              RAA_SOURCE_PATH: env.sourceRoot,
+              RAA_TARGET_PATH: ctx.cwd,
+              RAA_ORACLE_ASSETS: oracleAssets,
+              RAA_ORACLE_SOCKET_DIR: options.oracle ? oracleSocketDir : undefined,
+              RAA_ORACLE_LOG_DIR: oracleLogDir,
+              ...(options.oracle && javaHomeRoots.length > 0 ? { JAVA_HOME: process.env.JAVA_HOME } : undefined),
+              ...services?.env,
+              ...vars,
+            },
+          });
+        } catch (error) {
+          if (oracleLogDir) await removeTree(oracleLogDir);
+          throw error;
+        } finally {
+          await services?.close();
         }
-        const result = await ctx.exec(command, {
-          writableRoots: [
-            ctx.cwd,
-            ...(options.oracle && oracleNetworkDir ? [oracleNetworkDir] : []),
-            ...(oracleLogDir ? [oracleLogDir] : []),
-          ],
-          readableRoots: [
-            env.sourceRoot,
-            ...(oracleAssets ? [oracleAssets] : []),
-            ...(options.oracle ? javaHomeRoots : []),
-            ...(oracleLogDir ? [oracleLogDir] : []),
-            ...(options.readableRoots ?? []),
-          ],
-          timeoutMs: options.oracle ? spec.target.oracle?.timeoutMs : undefined,
-          network: options.oracle ? spec.target.oracle?.network : undefined,
-          confinement: options.oracle ? spec.target.oracle?.confinement : undefined,
-          unixSocketDir: options.oracle ? oracleSocketDir : undefined,
-          loopbackListeners: options.oracle ? spec.target.oracle?.loopbackListeners : undefined,
-          vars: {
-            RAA_SOURCE_PATH: env.sourceRoot,
-            RAA_TARGET_PATH: ctx.cwd,
-            RAA_ORACLE_ASSETS: oracleAssets,
-            RAA_ORACLE_SOCKET_DIR: options.oracle ? oracleSocketDir : undefined,
-            RAA_ORACLE_LOG_DIR: oracleLogDir,
-            ...(options.oracle && javaHomeRoots.length > 0 ? { JAVA_HOME: process.env.JAVA_HOME } : undefined),
-            ...vars,
-          },
-        });
         if (oracleLogDir) {
           if (
             !result.timedOut
