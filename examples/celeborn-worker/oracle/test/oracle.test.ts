@@ -26,7 +26,13 @@ import {
   parseGarageKeyOutput,
   parseGarageNodeId,
 } from '../harness/s3-container.ts';
-import { CORE_SCENARIO_IDS, HDFS_SCENARIO_IDS, LIVE_SCENARIO_IDS, S3_SCENARIO_IDS } from '../scenarios/index.ts';
+import {
+  ALL_SCENARIO_IDS,
+  CORE_SCENARIO_IDS,
+  HDFS_SCENARIO_IDS,
+  LIVE_SCENARIO_IDS,
+  S3_SCENARIO_IDS,
+} from '../scenarios/index.ts';
 import {
   decodeCelebornLz4Block,
   decodeCelebornZstdBlock,
@@ -84,19 +90,25 @@ async function createStubTarget(profile: 'debug' | 'release' = 'debug') {
 }
 
 describe('protocol-native Celeborn 0.7.0 oracle', () => {
-  it('parses examples/celeborn-worker/migration.config.json cleanly with loopback oracle mode', async () => {
+  it('parses examples/celeborn-worker/migration.config.json cleanly with unified verify and loopback oracle mode', async () => {
     const raw = JSON.parse(await readFile(join(celebornRoot, 'migration.config.json'), 'utf8')) as unknown;
     const spec = parseConfig(raw, celebornRoot);
     expect(spec.name).toBe('celeborn-worker-rs');
     expect(spec.target.oracle?.network).toBe('loopback');
     expect(spec.target.oracle?.loopbackListeners).toBeUndefined();
+    expect(spec.target.oracle?.command).toContain('verify');
+    expect(spec.target.oracle?.command).toContain('$RAA_SOURCE_PATH');
+    expect(spec.budgets.maxRepairAttempts).toBe(15);
   });
 
-  it('lists all JVM-certified core parity scenarios via CLI', () => {
+  it('lists all unified JVM-certified scenarios and per-suite slices via CLI', () => {
     const all = runOracle(['list']);
     expect(all.status, `${all.stdout}\n${all.stderr}`).toBe(0);
-    expect(all.stdout.trim().split('\n')).toEqual(CORE_SCENARIO_IDS);
+    expect(all.stdout.trim().split('\n')).toEqual(ALL_SCENARIO_IDS);
     expect(CORE_SCENARIO_IDS).toHaveLength(36);
+    expect(LIVE_SCENARIO_IDS).toHaveLength(8);
+    expect(HDFS_SCENARIO_IDS).toHaveLength(5);
+    expect(S3_SCENARIO_IDS).toHaveLength(2);
   });
 
   it('allocates collision-free ports under concurrent calls and releases them cleanly', async () => {
@@ -148,6 +160,14 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     const unknown = runOracle(['verify', '--target', target, '--profile', 'release', '--case', 'does-not-exist']);
     expect(unknown.status).toBe(2);
     expect(unknown.stderr).toContain('Unknown oracle case');
+
+    const badSuite = runOracle(['verify', '--target', target, '--profile', 'release', '--suite', 'bogus']);
+    expect(badSuite.status).toBe(2);
+    expect(badSuite.stderr).toContain('Invalid --suite');
+
+    const removedSubcommand = runOracle(['qualify-hdfs']);
+    expect(removedSubcommand.status).toBe(2);
+    expect(removedSubcommand.stderr).toContain('Unknown oracle command');
   });
 
   it('validates CompleteMultipartUpload XML via saxes and supports ListObjectsV2 and batch DeleteObjects in mock-s3', async () => {
@@ -293,8 +313,8 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     });
   });
 
-  it('lists HDFS scenarios and validates qualify-hdfs CLI arguments without requiring a container runtime', () => {
-    const listed = spawnSync(process.execPath, [oracleScript, 'list', '--hdfs'], { encoding: 'utf8' });
+  it('lists HDFS scenarios under unified --suite hdfs and validates certify-jvm CLI arguments without requiring a container runtime', () => {
+    const listed = spawnSync(process.execPath, [oracleScript, 'list', '--suite', 'hdfs'], { encoding: 'utf8' });
     expect(listed.status).toBe(0);
     expect(listed.stdout.trim().split('\n')).toEqual(HDFS_SCENARIO_IDS);
     expect(HDFS_SCENARIO_IDS).toEqual([
@@ -305,17 +325,17 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
       'hdfs-range-bitmap-and-replication',
     ]);
 
-    const missingTarget = spawnSync(process.execPath, [oracleScript, 'qualify-hdfs'], { encoding: 'utf8' });
-    expect(missingTarget.status).toBe(2);
-    expect(missingTarget.stderr).toContain('--certify-jvm');
+    const missingSource = spawnSync(process.execPath, [oracleScript, 'certify-jvm', '--suite', 'hdfs'], { encoding: 'utf8' });
+    expect(missingSource.status).toBe(2);
+    expect(missingSource.stderr).toContain('--source');
 
     const badCase = spawnSync(
       process.execPath,
-      [oracleScript, 'qualify-hdfs', '--certify-jvm', '--source', celebornRoot, '--case', 'no-such-hdfs-case'],
+      [oracleScript, 'certify-jvm', '--suite', 'hdfs', '--source', celebornRoot, '--case', 'no-such-hdfs-case'],
       { encoding: 'utf8' },
     );
     expect(badCase.status).toBe(2);
-    expect(badCase.stderr).toContain('Unknown HDFS oracle case');
+    expect(badCase.stderr).toContain('Unknown hdfs oracle case');
   });
 
   it('builds runtime-agnostic HDFS container specs and discovers Colima profiles cleanly', () => {
@@ -374,8 +394,8 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     expect(normalizeHdfsPath('celeborn/file')).toBe('/celeborn/file');
   });
 
-  it('lists live Master-Worker scenarios and validates qualify-live CLI arguments and proto packing', () => {
-    const listed = spawnSync(process.execPath, [oracleScript, 'list', '--live'], { encoding: 'utf8' });
+  it('lists live Master-Worker scenarios under unified --suite live and validates proto packing', () => {
+    const listed = spawnSync(process.execPath, [oracleScript, 'list', '--suite', 'live'], { encoding: 'utf8' });
     expect(listed.status).toBe(0);
     expect(listed.stdout.trim().split('\n')).toEqual(LIVE_SCENARIO_IDS);
     expect(LIVE_SCENARIO_IDS).toEqual([
@@ -389,9 +409,13 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
       'live-bidirectional-mixed-replication',
     ]);
 
-    const missingMode = spawnSync(process.execPath, [oracleScript, 'qualify-live', '--source', celebornRoot], { encoding: 'utf8' });
-    expect(missingMode.status).toBe(2);
-    expect(missingMode.stderr).toContain('--certify-jvm');
+    const mixedRequiresRust = spawnSync(
+      process.execPath,
+      [oracleScript, 'certify-jvm', '--suite', 'live', '--source', celebornRoot, '--case', 'live-bidirectional-mixed-replication'],
+      { encoding: 'utf8' },
+    );
+    expect(mixedRequiresRust.status).toBe(2);
+    expect(mixedRequiresRust.stderr).toContain('--target');
 
     const replica = {
       id: 0,
@@ -495,8 +519,8 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     expect(decodeProto(PbRegisterApplicationResponseSchema, encodeProto(PbRegisterApplicationResponseSchema, { status: true })).status).toBe(true);
   });
 
-  it('lists Garage S3 scenarios, validates qualify-s3 CLI, and builds Garage config, container specs, and SigV4 headers', () => {
-    const listed = spawnSync(process.execPath, [oracleScript, 'list', '--s3'], { encoding: 'utf8' });
+  it('lists Garage S3 scenarios under unified --suite s3, validates CLI, and builds Garage config, container specs, and SigV4 headers', () => {
+    const listed = spawnSync(process.execPath, [oracleScript, 'list', '--suite', 's3'], { encoding: 'utf8' });
     expect(listed.status).toBe(0);
     expect(listed.stdout.trim().split('\n')).toEqual(S3_SCENARIO_IDS);
     expect(S3_SCENARIO_IDS).toEqual([
@@ -504,17 +528,17 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
       's3-garage-memory-eviction-to-s3',
     ]);
 
-    const missingTarget = spawnSync(process.execPath, [oracleScript, 'qualify-s3'], { encoding: 'utf8' });
-    expect(missingTarget.status).toBe(2);
-    expect(missingTarget.stderr).toContain('--certify-jvm');
+    const missingSource = spawnSync(process.execPath, [oracleScript, 'certify-jvm', '--suite', 's3'], { encoding: 'utf8' });
+    expect(missingSource.status).toBe(2);
+    expect(missingSource.stderr).toContain('--source');
 
     const badCase = spawnSync(
       process.execPath,
-      [oracleScript, 'qualify-s3', '--certify-jvm', '--source', celebornRoot, '--case', 'no-such-s3-case'],
+      [oracleScript, 'certify-jvm', '--suite', 's3', '--source', celebornRoot, '--case', 'no-such-s3-case'],
       { encoding: 'utf8' },
     );
     expect(badCase.status).toBe(2);
-    expect(badCase.stderr).toContain('Unknown S3 oracle case');
+    expect(badCase.stderr).toContain('Unknown s3 oracle case');
 
     const toml = buildGarageConfigToml({
       s3Port: 3900,
