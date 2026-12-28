@@ -1,0 +1,19 @@
+FROM eclipse-temurin:8-jre
+
+ARG TARGETARCH
+ARG HADOOP_VERSION=3.3.6
+
+RUN set -eux; \
+    if [ "${TARGETARCH}" = "arm64" ]; then \
+      TARBALL="hadoop-${HADOOP_VERSION}-aarch64.tar.gz"; \
+    else \
+      TARBALL="hadoop-${HADOOP_VERSION}.tar.gz"; \
+    fi; \
+    (curl -fsSL "https://dlcdn.apache.org/hadoop/common/hadoop-${HADOOP_VERSION}/${TARBALL}" \
+      || curl -fsSL "https://archive.apache.org/dist/hadoop/common/hadoop-${HADOOP_VERSION}/${TARBALL}") \
+      | tar -xz -C /opt; \
+    mv "/opt/hadoop-${HADOOP_VERSION}" /opt/hadoop; \
+    rm -rf /opt/hadoop/share/doc
+
+ENV HADOOP_HOME=/opt/hadoop
+ENV PATH=/opt/hadoop/bin:/opt/hadoop/sbin:${PATH}

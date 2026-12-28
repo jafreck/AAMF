@@ -5,6 +5,17 @@ import { join, resolve } from 'node:path';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { parseConfig } from '../../../../src/config.ts';
 import { runInSandbox } from '../../../../src/verification/sandbox.ts';
+import {
+  ARM64_HDFS_IMAGE,
+  DEFAULT_HDFS_IMAGE,
+  buildHdfsContainerSpec,
+  detectContainerRuntime,
+  discoverColimaRuntime,
+  ensureHdfsImage,
+  normalizeHdfsPath,
+  runtimeSpecForId,
+} from '../hdfs-container.mjs';
+import { HDFS_SCENARIO_IDS } from '../hdfs-scenarios.mjs';
 import { startMockS3 } from '../mock-s3.mjs';
 import { decodeRoaringBitmap, encodeRoaringBitmap, lz4DecompressRawBlock } from '../protocol.mjs';
 
@@ -315,5 +326,92 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
       expect(result.exitCode, `${result.stdout}\n${result.stderr}`).toBe(0);
       expect(result.stdout).toContain('PASS [remote-storage-s3-multipart]');
     });
+  });
+
+  it('lists HDFS scenarios and validates qualify-hdfs CLI arguments without requiring a container runtime', () => {
+    const listed = spawnSync(process.execPath, [oracleScript, 'list', '--hdfs'], { encoding: 'utf8' });
+    expect(listed.status).toBe(0);
+    expect(listed.stdout.trim().split('\n')).toEqual(HDFS_SCENARIO_IDS);
+    expect(HDFS_SCENARIO_IDS).toEqual([
+      'hdfs-reduce-push-commit-read',
+      'hdfs-map-partition-credit-read',
+      'hdfs-memory-eviction-to-hdfs',
+      'hdfs-destroy-and-expiry-cleanup',
+    ]);
+
+    const missingTarget = spawnSync(process.execPath, [oracleScript, 'qualify-hdfs'], { encoding: 'utf8' });
+    expect(missingTarget.status).toBe(2);
+    expect(missingTarget.stderr).toContain('--certify-jvm');
+
+    const badCase = spawnSync(
+      process.execPath,
+      [oracleScript, 'qualify-hdfs', '--certify-jvm', '--source', celebornRoot, '--case', 'no-such-hdfs-case'],
+      { encoding: 'utf8' },
+    );
+    expect(badCase.status).toBe(2);
+    expect(badCase.stderr).toContain('Unknown HDFS oracle case');
+  });
+
+  it('builds runtime-agnostic HDFS container specs and discovers Colima profiles cleanly', () => {
+    const colimaSpec = discoverColimaRuntime((cmd, args) => {
+      expect(cmd).toBe('colima');
+      expect(args).toEqual(['list', '--json']);
+      return {
+        status: 0,
+        stdout: [
+          JSON.stringify({ name: 'default', status: 'Stopped', runtime: 'docker' }),
+          JSON.stringify({ name: 'hdfs', status: 'Running', runtime: 'containerd' }),
+        ].join('\n'),
+        stderr: '',
+      };
+    });
+    expect(colimaSpec.command).toBe('colima');
+    expect(colimaSpec.prefixArgs).toEqual(['--profile', 'hdfs', 'nerdctl', '--']);
+
+    const detected = detectContainerRuntime(undefined, (cmd, args) => {
+      if (cmd === 'colima' && args[0] === 'list') {
+        return { status: 0, stdout: JSON.stringify({ name: 'hdfs', status: 'Running', runtime: 'containerd' }), stderr: '' };
+      }
+      if (cmd === 'colima' && args.includes('info')) return { status: 0, stdout: 'ok', stderr: '' };
+      return { status: 1, stdout: '', stderr: 'not installed' };
+    });
+    expect(detected.id).toBe('colima');
+
+    expect(() =>
+      detectContainerRuntime(undefined, () => ({ status: 1, stdout: '', stderr: 'unavailable' })),
+    ).toThrow(/colima start --runtime containerd/);
+
+    expect(() => runtimeSpecForId('invalid-runtime')).toThrow(/Unsupported container runtime/);
+
+    expect(ensureHdfsImage(detected, undefined, 'x64')).toBe(DEFAULT_HDFS_IMAGE);
+    expect(ensureHdfsImage(detected, 'custom/hadoop:3.3.6', 'arm64')).toBe('custom/hadoop:3.3.6');
+    expect(
+      ensureHdfsImage(detected, undefined, 'arm64', (_cmd, args) => {
+        expect(args).toContain('inspect');
+        return { status: 0, stdout: '[]', stderr: '' };
+      }),
+    ).toBe(ARM64_HDFS_IMAGE);
+
+    const spec = buildHdfsContainerSpec({
+      runtime: detected,
+      image: ARM64_HDFS_IMAGE,
+      containerName: 'celeborn-hdfs-test',
+      nnPort: 19000,
+      nnHttpPort: 19870,
+      dnPort: 19866,
+      dnIpcPort: 19867,
+      dnHttpPort: 19864,
+    });
+    expect(spec.hdfsUri).toBe('hdfs://127.0.0.1:19000');
+    expect(spec.webHdfsUri).toBe('http://127.0.0.1:19870');
+    expect(spec.runArgs).toContain('127.0.0.1:19000:19000');
+    expect(spec.runArgs).toContain('127.0.0.1:19866:19866');
+    expect(spec.runArgs.at(-1)).toContain('dfs.datanode.hostname');
+    expect(spec.runArgs.at(-1)).toContain('dfs.namenode.safemode.extension');
+
+    expect(normalizeHdfsPath('hdfs://127.0.0.1:19000/celeborn/celeborn-worker/shuffle_data/a/1/0-0-0')).toBe(
+      '/celeborn/celeborn-worker/shuffle_data/a/1/0-0-0',
+    );
+    expect(normalizeHdfsPath('celeborn/file')).toBe('/celeborn/file');
   });
 });

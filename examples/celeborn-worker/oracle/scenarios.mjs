@@ -67,11 +67,11 @@ import { generateTlsFixtures } from './tls-fixtures.mjs';
 
 const WORKER_ROLES = ['rpc', 'push', 'fetch', 'replicate', 'http'];
 
-function assert(condition, message) {
+export function assert(condition, message) {
   if (!condition) throw new MismatchError(message);
 }
 
-function assertStatus(actual, expected, context) {
+export function assertStatus(actual, expected, context) {
   if (actual !== expected) {
     throw new MismatchError(
       `${context}: expected status ${STATUS_CODE_NAME[expected] ?? expected} (${expected}), got ${STATUS_CODE_NAME[actual] ?? actual} (${actual})`,
@@ -79,7 +79,7 @@ function assertStatus(actual, expected, context) {
   }
 }
 
-function assertBytesEqual(expected, actual, label) {
+export function assertBytesEqual(expected, actual, label) {
   if (!Buffer.from(expected).equals(Buffer.from(actual))) {
     throw new MismatchError(formatByteDiff(expected, actual, label));
   }
@@ -178,7 +178,7 @@ function listenerRolesFor(prefix, includeInternal = false) {
   return map;
 }
 
-function createWorkerHarness(ctx) {
+export function createWorkerHarness(ctx) {
   const workers = [];
   let workDir = null;
 
@@ -381,7 +381,7 @@ function probeRawFrameRejection(port, payload, timeoutMs) {
   });
 }
 
-async function readAllChunks(fetchClient, handler, timeoutMs) {
+export async function readAllChunks(fetchClient, handler, timeoutMs) {
   const chunks = [];
   for (let i = 0; i < handler.numChunks; i += 1) {
     const res = await fetchChunk(fetchClient, { streamId: handler.streamId, chunkIndex: i }, timeoutMs);
@@ -392,7 +392,7 @@ async function readAllChunks(fetchClient, handler, timeoutMs) {
   return Buffer.concat(chunks);
 }
 
-function makePartitionLocation(worker, { id = 0, epoch = 0, mode = 0, peer = null, storageInfo } = {}) {
+export function makePartitionLocation(worker, { id = 0, epoch = 0, mode = 0, peer = null, storageInfo } = {}) {
   const effectiveStorageInfo =
     storageInfo !== undefined
       ? storageInfo
@@ -413,7 +413,7 @@ function makePartitionLocation(worker, { id = 0, epoch = 0, mode = 0, peer = nul
   };
 }
 
-function assertNoMasterValidationErrors(ctx) {
+export function assertNoMasterValidationErrors(ctx) {
   const errors = ctx.masters.validationErrors();
   if (errors.length > 0) {
     throw new MismatchError(`Mock master protocol validation errors:\n  - ${errors.join('\n  - ')}`);

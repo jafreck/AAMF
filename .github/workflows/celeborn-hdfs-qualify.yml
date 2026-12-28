@@ -1,0 +1,81 @@
+name: Celeborn HDFS Qualification
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'examples/celeborn-worker/**'
+      - '.github/workflows/celeborn-hdfs-qualify.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'examples/celeborn-worker/**'
+      - '.github/workflows/celeborn-hdfs-qualify.yml'
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      case:
+        description: Optional HDFS oracle scenario id to run
+        required: false
+        default: ''
+
+concurrency:
+  group: celeborn-hdfs-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  qualify-hdfs-jvm:
+    name: qualify-hdfs (Celeborn 0.7.0 JVM + Hadoop 3.3.6)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26.13.0'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/cache@v6
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-maven-celeborn-0.7.0-90d79ff96ed26d3ce9ccac0b0d4f653601d73c23
+          restore-keys: |
+            ${{ runner.os }}-maven-celeborn-0.7.0-
+      - name: Pull pinned Hadoop 3.3.6 image
+        run: docker pull apache/hadoop:3.3.6
+      - name: Checkout pinned Apache Celeborn 0.7.0
+        shell: bash
+        run: |
+          CELEBORN_DIR="${RUNNER_TEMP}/celeborn-0.7.0"
+          rm -rf "${CELEBORN_DIR}"
+          git init "${CELEBORN_DIR}"
+          git -C "${CELEBORN_DIR}" remote add origin https://github.com/apache/celeborn.git
+          git -C "${CELEBORN_DIR}" fetch --depth 1 origin 90d79ff96ed26d3ce9ccac0b0d4f653601d73c23
+          git -C "${CELEBORN_DIR}" checkout --detach FETCH_HEAD
+      - name: Build Celeborn 0.7.0 JVM Worker
+        working-directory: ${{ runner.temp }}/celeborn-0.7.0
+        run: mvn -q -DskipTests -pl worker,master -am package
+      - name: Certify HDFS oracle scenarios against Celeborn 0.7.0 JVM Worker
+        shell: bash
+        run: |
+          CASE_ARGS=()
+          if [[ -n "${{ inputs.case }}" ]]; then
+            CASE_ARGS=(--case "${{ inputs.case }}")
+          fi
+          node examples/celeborn-worker/oracle/oracle.mjs qualify-hdfs \
+            --certify-jvm \
+            --source "${RUNNER_TEMP}/celeborn-0.7.0" \
+            --skip-build \
+            --container-runtime docker \
+            --timeout 60000 \
+            "${CASE_ARGS[@]}"
