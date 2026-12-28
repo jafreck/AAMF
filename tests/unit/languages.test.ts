@@ -243,18 +243,29 @@ describe('unified LanguageAdapter registry', () => {
           await writeFile(join(root, 'sub/Cargo.lock'), 'version = 4\n');
           return { stdout: '{}', stderr: '', exitCode: 0 };
         },
-        true,
       );
       expect(lockExistedDuringRun).toBe(false);
       expect(commands).toEqual(['cargo metadata --format-version 1 --manifest-path "sub/Cargo.toml" --offline']);
       expect(updated).toEqual(['sub/Cargo.lock']);
+
+      let invokedForMissingLock = false;
+      expect(
+        await rust.lockfile!.reconcile!(
+          root,
+          ['sub/Cargo.toml'],
+          async () => {
+            invokedForMissingLock = true;
+            return { stdout: '{}', stderr: '', exitCode: 0 };
+          },
+        ),
+      ).toEqual([]);
+      expect(invokedForMissingLock).toBe(false);
 
       await expect(
         rust.lockfile!.reconcile!(
           root,
           ['sub/$(whoami)/Cargo.toml', 'sub/$(whoami)/Cargo.lock'],
           async () => ({ stdout: '{}', stderr: '', exitCode: 0 }),
-          true,
         ),
       ).rejects.toThrow(/Unsafe Cargo manifest path/);
     } finally {

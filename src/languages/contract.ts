@@ -44,7 +44,6 @@ export interface LockfileCapability {
     cwd: string,
     files: readonly string[],
     run: SandboxCommandRunner,
-    offline: boolean,
   ) => Promise<readonly string[]>;
 }
 
