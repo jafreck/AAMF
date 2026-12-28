@@ -566,6 +566,67 @@ export async function planMigration(s: Services, signal: AbortSignal): Promise<v
   });
 }
 
+async function dispatchScaffoldWithRetries(
+  s: Services,
+  plan: Plan,
+  base: Revision,
+  deliverableTargets: readonly string[],
+  guidance: readonly string[],
+  signal: AbortSignal,
+): Promise<Revision> {
+  const maxAttempts = 1 + s.spec.budgets.maxRepairAttempts;
+  let previousError: string | undefined;
+  for (let attempt = 1; ; attempt++) {
+    signal.throwIfAborted();
+    const outcome = await s.git.checkout(base, async cwd => {
+      const { attemptId, output } = await dispatchAttempt(s, {
+        kind: 'scaffold',
+        base,
+        cwd,
+        signal,
+        assignment: {
+          role: 'worker',
+          job: 'scaffold',
+          workId: 'skeleton',
+          attempt,
+          architecture: plan.architecture,
+          scope: ['.'],
+          guidance,
+          previousError,
+          details: {
+            units: plan.units.map(u => ({
+              id: u.id,
+              root: u.root,
+              packageName: u.packageName,
+              contract: u.contract,
+              dependsOn: u.dependsOn,
+              paths: u.tasks.flatMap(t => t.paths),
+            })),
+            deliverables: deliverableTargets,
+          },
+        },
+      });
+      if (output.status !== 'pass') {
+        return {
+          passed: false as const,
+          error: output.summary || 'Scaffold returned failed status',
+        };
+      }
+      const { revision } = await s.git.commitWorktree(cwd, base, 'scaffold:skeleton', { attemptId, kind: 'scaffold' });
+      if (revision.commit !== base.commit) setAttemptCommit(s.writer, attemptId, revision.commit);
+      return { passed: true as const, revision };
+    });
+    if (outcome.passed) return outcome.revision;
+    previousError = outcome.error;
+    if (attempt >= maxAttempts) {
+      if (s.spec.budgets.onExhausted === 'pause') {
+        throw new MigrationPausedError('scaffold', null, attempt, previousError.slice(0, 500));
+      }
+      throw new Error(`Scaffold failed after ${attempt} attempt(s): ${previousError}`);
+    }
+  }
+}
+
 export async function scaffold(s: Services, signal: AbortSignal): Promise<void> {
   if (getCheckpoint(s.writer.db, 'skeleton')) return;
   s.onPhase?.('scaffolding', 'Creating compiling target skeleton');
@@ -585,40 +646,14 @@ export async function scaffold(s: Services, signal: AbortSignal): Promise<void> 
   }
 
   const guidance = activeGuidanceFor(s.writer.db);
-  const scaffolded = await s.git.checkout(base, async cwd => {
-    const { attemptId, output } = await dispatchAttempt(s, {
-      kind: 'scaffold',
-      base,
-      cwd,
-      signal,
-      assignment: {
-        role: 'worker',
-        job: 'scaffold',
-        workId: 'skeleton',
-        attempt: 1,
-        architecture: plan.architecture,
-        scope: ['.'],
-        guidance,
-        details: {
-          units: plan.units.map(u => ({
-            id: u.id,
-            root: u.root,
-            packageName: u.packageName,
-            contract: u.contract,
-            dependsOn: u.dependsOn,
-            paths: u.tasks.flatMap(t => t.paths),
-          })),
-          deliverables: assets.map(a => a.target),
-        },
-      },
-    });
-    if (output.status !== 'pass') {
-      throw new Error(`Scaffold failed: ${output.summary}`);
-    }
-    const { revision } = await s.git.commitWorktree(cwd, base, 'scaffold:skeleton', { attemptId, kind: 'scaffold' });
-    if (revision.commit !== base.commit) setAttemptCommit(s.writer, attemptId, revision.commit);
-    return revision;
-  });
+  const scaffolded = await dispatchScaffoldWithRetries(
+    s,
+    plan,
+    base,
+    assets.map(a => a.target),
+    guidance,
+    signal,
+  );
 
   const verified = await runCheckAndRepair(
     s,
