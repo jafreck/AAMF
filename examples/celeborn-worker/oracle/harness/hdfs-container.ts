@@ -3,14 +3,16 @@ import { spawnSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SetupError } from '../client/session.ts';
-import { delay } from './assert.ts';
 import {
   type ContainerRuntimeSpec,
   type RunRuntimeOptions,
   type SpawnRunner,
   detectContainerRuntime,
+  removeContainer,
   runRuntime,
   runRuntimeBuffer,
+  startDetachedContainer,
+  waitForContainerCondition,
 } from './container-runtime.ts';
 import { allocateFreePort } from './listeners.ts';
 
@@ -295,37 +297,29 @@ export async function startHdfsBackend({
     dnHttpPort,
   });
 
-  const started = spawnSync(spec.command, spec.runArgs, { encoding: 'utf8', timeout: 300000 });
-  if (started.error || started.status !== 0) {
-    const detail = started.error ? started.error.message : (started.stderr || started.stdout).trim();
-    throw new SetupError(`Failed to start HDFS container (${runtime.id}, image=${resolvedImage}): ${detail}`);
-  }
+  startDetachedContainer(runtime, spec, 'HDFS', 300000);
 
   const execInContainer = (cmdArgs: readonly string[], options: RunRuntimeOptions = {}) =>
     runRuntime(runtime, ['exec', containerName, ...cmdArgs], options);
 
   const cleanup = async (): Promise<void> => {
-    try {
-      runRuntime(runtime, ['rm', '-f', containerName], { timeout: 15000 });
-    } catch {
-      void 0;
-    }
+    removeContainer(runtime, containerName);
   };
 
   try {
-    const deadline = Date.now() + timeoutMs;
-    let ready = false;
-    while (Date.now() < deadline) {
-      const inspect = runRuntime(runtime, ['inspect', '-f', '{{.State.Running}}', containerName], { timeout: 10000 });
-      if (inspect.status !== 0 || inspect.stdout.trim() !== 'true') {
-        const logs = runRuntime(runtime, ['logs', containerName], { timeout: 10000 });
-        throw new SetupError(`HDFS container ${containerName} exited during startup:\n${logs.stdout}\n${logs.stderr}`);
-      }
-      try {
-        const jmxRes = await fetch(`${spec.webHdfsUri}/jmx?qry=Hadoop:service=NameNode,name=NameNodeInfo`, {
-          signal: AbortSignal.timeout(3000),
-        });
-        if (jmxRes.ok) {
+    await waitForContainerCondition({
+      runtime,
+      containerName,
+      label: 'HDFS',
+      timeoutMs,
+      intervalMs: 1000,
+      description: 'NameNode leaving safemode with 1 live DataNode',
+      probe: async () => {
+        try {
+          const jmxRes = await fetch(`${spec.webHdfsUri}/jmx?qry=Hadoop:service=NameNode,name=NameNodeInfo`, {
+            signal: AbortSignal.timeout(3000),
+          });
+          if (!jmxRes.ok) return null;
           const jmx: unknown = await jmxRes.json();
           const beans = typeof jmx === 'object' && jmx !== null && 'beans' in jmx && Array.isArray(jmx.beans) ? jmx.beans : [];
           const bean: unknown = beans[0];
@@ -340,22 +334,15 @@ export async function startHdfsBackend({
           ) {
             const liveNodes: unknown = JSON.parse(bean.LiveNodes);
             if (typeof liveNodes === 'object' && liveNodes !== null && Object.keys(liveNodes).length >= 1) {
-              ready = true;
-              break;
+              return true;
             }
           }
+        } catch {
+          void 0;
         }
-      } catch {
-        void 0;
-      }
-      await delay(1000);
-    }
-    if (!ready) {
-      const logs = runRuntime(runtime, ['logs', containerName], { timeout: 10000 });
-      throw new SetupError(
-        `HDFS container ${containerName} did not leave safemode with 1 live DataNode within ${timeoutMs}ms:\n${logs.stdout}\n${logs.stderr}`,
-      );
-    }
+        return null;
+      },
+    });
 
     const basePath = '/celeborn';
     const mk = execInContainer(['hdfs', '--config', '/tmp/hdfs-conf', 'dfs', '-mkdir', '-p', basePath], { timeout: 15000 });

@@ -1,14 +1,20 @@
 import { randomBytes } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { SaxesParser } from '../generated/vendor.mjs';
 import { SetupError } from '../client/session.ts';
 import { delay } from './assert.ts';
 import { signAwsV4Headers } from './aws-sigv4.ts';
-import { type ContainerRuntimeSpec, detectContainerRuntime, runRuntime } from './container-runtime.ts';
+import {
+  type ContainerRuntimeSpec,
+  detectContainerRuntime,
+  removeContainer,
+  runRuntime,
+  startDetachedContainer,
+  waitForContainerCondition,
+} from './container-runtime.ts';
 import { allocateFreePort } from './listeners.ts';
+import { parseXmlTagValues } from './xml.ts';
 
 export const DEFAULT_GARAGE_IMAGE = 'dxflrs/garage:v1.1.0';
 export const DEFAULT_GARAGE_REGION = 'us-east-1';
@@ -159,35 +165,6 @@ export function normalizeS3Key(keyOrUri: string, bucket: string): string {
   return withoutLeading.startsWith(`${bucket}/`) ? withoutLeading.slice(bucket.length + 1) : withoutLeading;
 }
 
-function parseXmlTagValues(xmlText: string, parentTag: string, childTag: string): string[] {
-  const parser = new SaxesParser({ xmlns: false });
-  const values: string[] = [];
-  const stack: string[] = [];
-  let collecting = false;
-  let current = '';
-  parser.on('opentag', tag => {
-    const name = tag.name.toLowerCase();
-    stack.push(name);
-    if (name === childTag && stack.length >= 2 && stack[stack.length - 2] === parentTag) {
-      collecting = true;
-      current = '';
-    }
-  });
-  parser.on('text', text => {
-    if (collecting) current += text;
-  });
-  parser.on('closetag', tag => {
-    if (collecting && tag.name.toLowerCase() === childTag) {
-      values.push(current);
-      collecting = false;
-      current = '';
-    }
-    stack.pop();
-  });
-  parser.write(xmlText).close();
-  return values;
-}
-
 function createS3ClientBackend(params: {
   mode: 'external' | 'container';
   runtime?: string;
@@ -304,43 +281,32 @@ export async function startGarageBackend({
   const spec = buildGarageContainerSpec({ runtime, image, containerName, configPath, s3Port, rpcPort, adminPort });
 
   const cleanup = async (): Promise<void> => {
-    try {
-      runRuntime(runtime, ['rm', '-f', containerName], { timeout: 15000 });
-    } catch {
-      void 0;
-    }
+    removeContainer(runtime, containerName);
     await rm(configDir, { recursive: true, force: true });
   };
 
-  const started = spawnSync(spec.command, spec.runArgs, { encoding: 'utf8', timeout: 120000 });
-  if (started.error || started.status !== 0) {
+  try {
+    startDetachedContainer(runtime, spec, 'Garage', 120000);
+  } catch (error) {
     await cleanup();
-    const detail = started.error ? started.error.message : (started.stderr || started.stdout).trim();
-    throw new SetupError(`Failed to start Garage container (${runtime.id}, image=${image}): ${detail}`);
+    throw error;
   }
 
   const garageExec = (args: readonly string[]) => runRuntime(runtime, ['exec', containerName, '/garage', ...args], { timeout: 20000 });
 
   try {
-    const deadline = Date.now() + timeoutMs;
-    let nodeId: string | null = null;
-    while (Date.now() < deadline) {
-      const inspect = runRuntime(runtime, ['inspect', '-f', '{{.State.Running}}', containerName], { timeout: 10000 });
-      if (inspect.status !== 0 || inspect.stdout.trim() !== 'true') {
-        const logs = runRuntime(runtime, ['logs', containerName], { timeout: 10000 });
-        throw new SetupError(`Garage container ${containerName} exited during startup:\n${logs.stdout}\n${logs.stderr}`);
-      }
-      const status = garageExec(['status']);
-      if (status.status === 0) {
-        nodeId = parseGarageNodeId(status.stdout);
-        if (nodeId) break;
-      }
-      await delay(300);
-    }
-    if (!nodeId) {
-      const logs = runRuntime(runtime, ['logs', containerName], { timeout: 10000 });
-      throw new SetupError(`Garage container ${containerName} did not report a node ID within ${timeoutMs}ms:\n${logs.stdout}\n${logs.stderr}`);
-    }
+    const nodeId = await waitForContainerCondition({
+      runtime,
+      containerName,
+      label: 'Garage',
+      timeoutMs,
+      intervalMs: 300,
+      description: 'a reported node ID',
+      probe: () => {
+        const status = garageExec(['status']);
+        return status.status === 0 ? parseGarageNodeId(status.stdout) : null;
+      },
+    });
 
     for (const cmd of [
       ['layout', 'assign', '-z', 'dc1', '-c', '1G', nodeId],
