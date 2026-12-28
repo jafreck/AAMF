@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { basename, dirname, join as posixJoin, matchesGlob, normalize } from 'node:path/posix';
 import type { Spec } from '../config.ts';
 import { path } from '../contracts.ts';
-import { cacheEnvironment, sharedCacheEnvironment } from './cache.ts';
+import { cacheEnvironment, publishBuildCache, seedBuildCache, sharedCacheEnvironment } from './cache.ts';
 import type {
   DependencyEntry,
   FormatCapability,
@@ -15,7 +15,7 @@ import type {
 import { builtins } from './packs/index.ts';
 import { defaultEnv } from './packs/shared.ts';
 
-export { builtins, cacheEnvironment, sharedCacheEnvironment };
+export { builtins, cacheEnvironment, publishBuildCache, seedBuildCache, sharedCacheEnvironment };
 export type {
   CommandOutput,
   DependencyCapability,

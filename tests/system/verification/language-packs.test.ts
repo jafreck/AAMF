@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { parseConfig } from '../../../src/config.ts';
 import { preservesPosixMode } from '../../../src/platform.ts';
 import { createChecker, createFormatter, createReconciler } from '../../../src/verification/index.ts';
+import { reconcileInSandbox } from '../../../src/verification/sandbox.ts';
 
 const pythonBin = preservesPosixMode() ? 'python3' : 'python';
 
@@ -116,6 +117,39 @@ describe('non-JS language packs under OS confinement', () => {
       const recoveredLock = await readFile(join(targetDir, 'Cargo.lock'), 'utf8');
       expect(recoveredLock).not.toContain('<<<<<<<');
       expect(recoveredLock).toContain('name = "app"');
+
+      const onlineConfigSpec = parseConfig({
+        name: 'rust-pack-online-reconcile',
+        stateDir: join(root, 'state'),
+        source: { path: sourceDir, languages: ['typescript'] },
+        target: { path: targetDir, language: 'rust' },
+        checks: { lint: 'hard', autoFormat: true, offline: false },
+      }, root);
+      const onlineReconciler = createReconciler(onlineConfigSpec);
+      await writeFile(
+        join(targetDir, 'Cargo.lock'),
+        '<<<<<<< HEAD\nversion = 3\n=======\nversion = 4\n>>>>>>> branch\n',
+        'utf8',
+      );
+      expect(await onlineReconciler!(targetDir, new AbortController().signal)).toEqual(['Cargo.lock']);
+      expect(await readFile(join(targetDir, 'Cargo.lock'), 'utf8')).toContain('name = "app"');
+
+      let observedOffline = false;
+      let observedCargoOffline = '';
+      await reconcileInSandbox(
+        onlineConfigSpec,
+        targetDir,
+        new AbortController().signal,
+        async (_cwd, _files, run, offline) => {
+          observedOffline = offline;
+          const res = await run(`"${process.execPath}" -e "process.stdout.write(process.env.CARGO_NET_OFFLINE ?? '')"`);
+          expect(res.exitCode).toBe(0);
+          observedCargoOffline = res.stdout;
+          return [];
+        },
+      );
+      expect(observedOffline).toBe(true);
+      expect(observedCargoOffline).toBe('true');
 
       const checker = createChecker(spec);
       const workspaceResults = await checker({

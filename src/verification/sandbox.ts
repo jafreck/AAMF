@@ -22,6 +22,8 @@ import {
   cacheEnvironment,
   isIgnoredPath,
   language,
+  publishBuildCache,
+  seedBuildCache,
   sharedCacheEnvironment,
   type CommandOutput,
   type LanguageAdapter,
@@ -249,6 +251,7 @@ export interface SandboxJob {
   readonly cwd: string;
   readonly files: readonly string[];
   readonly adapter: LanguageAdapter;
+  publishBuildCache(): void;
   exec(
     command: string,
     vars?: Record<string, string | undefined>,
@@ -264,7 +267,6 @@ interface SandboxContext {
   readonly cwd: string;
   readonly scratch: string;
   readonly adapter: LanguageAdapter;
-  readonly offline: boolean;
   exec(
     command: string,
     options?: {
@@ -283,7 +285,11 @@ async function withSandbox<T>(
   prefix: string,
   sourceCwd: string,
   signal: AbortSignal,
-  options: { readonly sharedCache?: boolean; readonly beforeClone?: (root: string) => Promise<void> },
+  options: {
+    readonly sharedCache?: boolean;
+    readonly seedCache?: boolean;
+    readonly beforeClone?: (root: string) => Promise<void>;
+  },
   fn: (ctx: SandboxContext) => Promise<T>,
 ): Promise<T> {
   signal.throwIfAborted();
@@ -298,16 +304,24 @@ async function withSandbox<T>(
     await mkdir(scratch);
     await options.beforeClone?.(root);
     const adapter = language(spec, spec.target.language);
+    if (options.seedCache) {
+      try {
+        await seedBuildCache(state, adapter, scratch);
+      } catch (error) {
+        process.emitWarning(
+          `Failed to seed sandbox build cache: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
     await cloneDirectory(
       resolve(sourceCwd),
       cwd,
       [join(resolve(sourceCwd), '.git'), state],
       signal,
     );
-    const offline = spec.checks.offline;
     const sharedCacheSource = join(state, 'sandbox', 'shared-cache');
     const sharedCacheStat = options.sharedCache
-      && !offline
+      && !spec.checks.offline
       && Object.keys(adapter.env.sharedCache).length > 0
       ? await statIfPresent(sharedCacheSource)
       : undefined;
@@ -338,7 +352,6 @@ async function withSandbox<T>(
       cwd,
       scratch,
       adapter,
-      offline,
       async exec(command, execOptions = {}) {
         signal.throwIfAborted();
         const direct = directCommand(command);
@@ -366,7 +379,7 @@ async function withSandbox<T>(
               dirname(process.execPath),
               process.env.PATH ?? '',
             ].join(delimiter),
-            ...(offline && adapter.env.offline),
+            ...adapter.env.offline,
             ...execOptions.vars,
           },
         });
@@ -388,6 +401,7 @@ export async function runInSandbox<T>(
   let oracleNetworkDir: string | undefined;
   return withSandbox(spec, 'check-', env.cwd, env.signal, {
     sharedCache: true,
+    seedCache: true,
     beforeClone: async root => {
       oracleNetworkDir = oracleNetwork ? join(root, 'oracle-network') : undefined;
       oracleSocketDir = oracleNetworkDir && join(oracleNetworkDir, 'sockets');
@@ -395,10 +409,14 @@ export async function runInSandbox<T>(
     },
   }, async ctx => {
     const files = await listFiles(ctx.cwd, ctx.adapter);
-    return fn({
+    let shouldPublishCache = false;
+    const result = await fn({
       cwd: ctx.cwd,
       files,
       adapter: ctx.adapter,
+      publishBuildCache: () => {
+        shouldPublishCache = true;
+      },
       exec(command, vars, options = {}) {
         return ctx.exec(command, {
           writableRoots: [
@@ -423,6 +441,16 @@ export async function runInSandbox<T>(
         });
       },
     });
+    if (shouldPublishCache && !env.signal.aborted) {
+      try {
+        await publishBuildCache(spec.stateDir, ctx.adapter, ctx.scratch);
+      } catch (error) {
+        process.emitWarning(
+          `Failed to publish sandbox build cache: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+    return result;
   });
 }
 
@@ -480,7 +508,7 @@ export async function reconcileInSandbox(
       }
       return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode } satisfies CommandOutput;
     };
-    const candidates = await fn(ctx.cwd, files, runner, ctx.offline);
+    const candidates = await fn(ctx.cwd, files, runner, true);
     signal.throwIfAborted();
     const updated: string[] = [];
     for (const raw of new Set(candidates)) {
