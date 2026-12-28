@@ -60,6 +60,7 @@ export interface HdfsBackend {
   image?: string;
   hdfsUri: string;
   webHdfsUri?: string;
+  ports?: readonly number[];
   baseDir: string;
   basePath: string;
   readFile(pathOrUri: string): Promise<Buffer>;
@@ -352,6 +353,7 @@ export async function startHdfsBackend({
       image: resolvedImage,
       hdfsUri: spec.hdfsUri,
       webHdfsUri: spec.webHdfsUri,
+      ports: [nnPort, nnHttpPort, dnPort, dnIpcPort, dnHttpPort],
       basePath,
       baseDir: `${spec.hdfsUri}${basePath}`,
       async readFile(pathOrUri: string): Promise<Buffer> {

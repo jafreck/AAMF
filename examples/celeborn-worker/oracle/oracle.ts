@@ -180,7 +180,7 @@ async function runSingleScenario(
   logDir: string | undefined,
 ): Promise<ScenarioOutcome> {
   const needsMockMasters = scenario.suite !== 'live';
-  const needsMockS3 = scenario.suite === 'core';
+  const needsMockS3 = scenario.needsMockS3 === true;
   let masters: MockMastersHandle | undefined;
   let mockS3: MockS3Handle | null | undefined;
   const capturedLogs: ProcessLogSnapshot[] = [];
@@ -318,8 +318,8 @@ async function executeOracle(subjectKind: SubjectKind, options: CliOptions): Pro
       hdfs = await startHdfsBackend({
         preferredRuntime: options['container-runtime'],
         image: options['hdfs-image'],
-        hdfsUri: options['hdfs-uri'],
-        webHdfsUri: options['webhdfs-uri'],
+        hdfsUri: options['hdfs-uri'] ?? process.env.RAA_HDFS_URI,
+        webHdfsUri: options['webhdfs-uri'] ?? process.env.RAA_WEBHDFS_URI,
         timeoutMs: Math.max(timeoutMs, 90000),
       });
     }
@@ -327,11 +327,11 @@ async function executeOracle(subjectKind: SubjectKind, options: CliOptions): Pro
       s3 = await startGarageBackend({
         preferredRuntime: options['container-runtime'],
         image: options['garage-image'],
-        s3Endpoint: options['s3-endpoint'],
-        bucket: options['s3-bucket'],
-        region: options['s3-region'],
-        accessKey: options['s3-access-key'],
-        secretKey: options['s3-secret-key'],
+        s3Endpoint: options['s3-endpoint'] ?? process.env.RAA_S3_ENDPOINT,
+        bucket: options['s3-bucket'] ?? process.env.RAA_S3_BUCKET,
+        region: options['s3-region'] ?? process.env.RAA_S3_REGION,
+        accessKey: options['s3-access-key'] ?? process.env.RAA_S3_ACCESS_KEY,
+        secretKey: options['s3-secret-key'] ?? process.env.RAA_S3_SECRET_KEY,
         timeoutMs: Math.max(timeoutMs, 60000),
       });
     }

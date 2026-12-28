@@ -8,5 +8,6 @@ export interface Scenario {
   readonly tags: readonly string[];
   readonly gate?: boolean;
   readonly mixedOnly?: boolean;
+  readonly needsMockS3?: boolean;
   run(ctx: OracleContext): Promise<string>;
 }

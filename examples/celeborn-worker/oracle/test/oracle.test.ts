@@ -90,14 +90,16 @@ async function createStubTarget(profile: 'debug' | 'release' = 'debug') {
 }
 
 describe('protocol-native Celeborn 0.7.0 oracle', () => {
-  it('parses examples/celeborn-worker/migration.config.json cleanly with unified verify and loopback oracle mode', async () => {
+  it('parses examples/celeborn-worker/migration.config.json cleanly with unified verify, loopback confinement, and host services', async () => {
     const raw = JSON.parse(await readFile(join(celebornRoot, 'migration.config.json'), 'utf8')) as unknown;
     const spec = parseConfig(raw, celebornRoot);
     expect(spec.name).toBe('celeborn-worker-rs');
+    expect(spec.target.oracle?.confinement).toBe('confined');
     expect(spec.target.oracle?.network).toBe('loopback');
     expect(spec.target.oracle?.loopbackListeners).toBeUndefined();
     expect(spec.target.oracle?.command).toContain('verify');
     expect(spec.target.oracle?.command).toContain('$RAA_SOURCE_PATH');
+    expect(spec.target.oracle?.services?.map(service => service.name)).toEqual(['hdfs', 's3']);
     expect(spec.budgets.maxRepairAttempts).toBe(15);
   });
 
@@ -105,7 +107,7 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     const all = runOracle(['list']);
     expect(all.status, `${all.stdout}\n${all.stderr}`).toBe(0);
     expect(all.stdout.trim().split('\n')).toEqual(ALL_SCENARIO_IDS);
-    expect(CORE_SCENARIO_IDS).toHaveLength(36);
+    expect(CORE_SCENARIO_IDS).toHaveLength(34);
     expect(LIVE_SCENARIO_IDS).toHaveLength(8);
     expect(HDFS_SCENARIO_IDS).toHaveLength(5);
     expect(S3_SCENARIO_IDS).toHaveLength(2);
@@ -168,6 +170,15 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     const removedSubcommand = runOracle(['qualify-hdfs']);
     expect(removedSubcommand.status).toBe(2);
     expect(removedSubcommand.stderr).toContain('Unknown oracle command');
+
+    const servicesScript = join(celebornRoot, 'oracle', 'services.ts');
+    const servicesHelp = spawnSync(process.execPath, [servicesScript, '--help'], { encoding: 'utf8' });
+    expect(servicesHelp.status).toBe(0);
+    expect(servicesHelp.stdout).toContain('services.ts <hdfs|s3>');
+
+    const unknownService = spawnSync(process.execPath, [servicesScript, 'bogus'], { encoding: 'utf8' });
+    expect(unknownService.status).toBe(1);
+    expect(unknownService.stderr).toContain('Unknown service');
   });
 
   it('validates CompleteMultipartUpload XML via saxes and supports ListObjectsV2 and batch DeleteObjects in mock-s3', async () => {

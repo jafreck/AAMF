@@ -29,7 +29,7 @@ permissions:
 
 jobs:
   certify-core-and-live:
-    name: certify-jvm & qualify-live (Celeborn 0.7.0 JVM)
+    name: certify-jvm (core & live, Celeborn 0.7.0 JVM)
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -88,8 +88,8 @@ jobs:
             --skip-build \
             --timeout 60000
 
-  qualify-hdfs-and-s3-jvm:
-    name: qualify-hdfs & qualify-s3 (Celeborn 0.7.0 JVM + Hadoop 3.3.6 + Garage 1.1.0)
+  certify-hdfs-and-s3:
+    name: certify-jvm (hdfs & s3, Celeborn 0.7.0 JVM + Hadoop 3.3.6 + Garage 1.1.0)
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
