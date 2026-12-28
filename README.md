@@ -20,33 +20,6 @@ AAMF migrates codebases between programming languages with deterministic orchest
 - **Opt-in language adapters & invariant checks:** 21 built-in `LanguageAdapter` packs (plus custom config packs) run standard toolchains inside an OS-confined sandbox and verify exit codes directly—no brittle test-output parsers.
 - **Live React Flow dashboard:** Local HTTP + SSE dashboard (`aamf visualize`) powered by React 19, `@xyflow/react`, ELK, and an HTML/CSS attempt timeline.
 
-## End-to-End Architecture
-
-```mermaid
-flowchart LR
-  Source["Source Repo"] --> Lore["Lore SCIP Indexer\n(lore.db + MCP)"]
-  Config["migration.config.json"] --> Runner["AAMF Runner\n(Cadre DAG + Pool)"]
-  Lore --> Runner
-
-  subgraph Pipeline["4-Phase Pipeline"]
-    direction LR
-    P0["init\nCapture base tree"] --> P1["plan\nplanner -> SQLite DAG"]
-    P1 --> P2["scaffold\nworker -> compiling skeleton"]
-    P2 --> P3["units\nConcurrent tasks, checks, review & merge"]
-    P3 --> P4["finalize\nWorkspace checks, oracle & review"]
-  end
-
-  Runner --> Pipeline
-  Pipeline --> Agents["Agent Runtimes\ncopilot | claude-code | deepseek | antigravity | replay"]
-  Pipeline --> Sandbox["Confined Sandbox\nbuild / test / lint / format / oracle / deps"]
-  Pipeline <--> Git["Target Git Repo\nrefs/aamf/{runId}/*"]
-  Pipeline <--> DB["SQLite Ledger\nrun.db (9 STRICT tables)"]
-
-  DB --> UI["Observability\nReact Flow UI · CLI inspect · report"]
-  Lore --> UI
-  Git --> Export["aamf export\nCAS update to refs/heads/* or refs/tags/*"]
-```
-
 ## Requirements
 
 - **Node.js** `>= 26`
@@ -65,7 +38,7 @@ npm install
 npm run build
 ```
 
-Create a `migration.config.json` (see [examples/weekday/migration.config.json](examples/weekday/migration.config.json) for a minimal TypeScript-to-JavaScript example and [examples/celeborn-worker/migration.config.json](examples/celeborn-worker/migration.config.json) for a multi-language Scala/Java-to-Rust example):
+Create a `migration.config.json` (simplified from [examples/weekday/migration.config.json](examples/weekday/migration.config.json), a full TypeScript-to-Rust example):
 
 ```json
 {
@@ -74,31 +47,38 @@ Create a `migration.config.json` (see [examples/weekday/migration.config.json](e
   "source": {
     "path": "./source",
     "languages": ["typescript"],
-    "entryPoints": ["weekday.ts"]
+    "entryPoints": ["weekday.ts"],
+    "assets": [
+      { "path": "oracle.mjs", "role": "reference" }
+    ]
   },
   "target": {
     "path": "./target",
-    "language": "javascript",
-    "commands": {
-      "build": "node --check src/index.js",
-      "test": "node --test"
-    },
+    "language": "rust",
     "oracle": {
       "command": "node \"$AAMF_SOURCE_PATH/oracle.mjs\" verify"
     }
   },
   "guidance": [
-    "Export weekday as a named ESM function using node:test and no external packages."
+    "Structure the target as a 3-crate Cargo workspace with zero external crates.",
+    "Preserve exact CLI subcommands, flags, camelCase JSON output, validation, and exit codes."
   ],
   "policy": {
     "allowExternalDependencies": false
   },
   "checks": {
+    "lint": "hard",
     "offline": true
   },
   "agents": {
-    "runtime": "copilot",
-    "concurrency": 2
+    "runtime": "antigravity",
+    "concurrency": 3,
+    "models": {
+      "default": {
+        "model": "gemini-helium-medium",
+        "effort": "medium"
+      }
+    }
   }
 }
 ```
@@ -175,6 +155,31 @@ const report = backend.inspect(database(spec)).report('json');
 ```
 
 ## Architecture & Flow Documentation
+
+```mermaid
+flowchart LR
+  Source["Source Repo"] --> Lore["Lore SCIP Indexer\n(lore.db + MCP)"]
+  Config["migration.config.json"] --> Runner["AAMF Runner\n(Cadre DAG + Pool)"]
+  Lore --> Runner
+
+  subgraph Pipeline["4-Phase Pipeline"]
+    direction LR
+    P0["init\nCapture base tree"] --> P1["plan\nplanner -> SQLite DAG"]
+    P1 --> P2["scaffold\nworker -> compiling skeleton"]
+    P2 --> P3["units\nConcurrent tasks, checks, review & merge"]
+    P3 --> P4["finalize\nWorkspace checks, oracle & review"]
+  end
+
+  Runner --> Pipeline
+  Pipeline --> Agents["Agent Runtimes\ncopilot | claude-code | deepseek | antigravity | replay"]
+  Pipeline --> Sandbox["Confined Sandbox\nbuild / test / lint / format / oracle / deps"]
+  Pipeline <--> Git["Target Git Repo\nrefs/aamf/{runId}/*"]
+  Pipeline <--> DB["SQLite Ledger\nrun.db (9 STRICT tables)"]
+
+  DB --> UI["Observability\nReact Flow UI · CLI inspect · report"]
+  Lore --> UI
+  Git --> Export["aamf export\nCAS update to refs/heads/* or refs/tags/*"]
+```
 
 - [Pipeline, DAG Execution & Agents](docs/pipeline-and-execution.md) — End-to-end 4-phase pipeline, Lore SCIP indexing & plan validation, Cadre critical-path scheduling, concurrency locking, dynamic replanning, and the 3-role agent contract.
 - [Git-Native State, SQLite Ledger & Recovery](docs/git-state-and-recovery.md) — Git refs and commit trailers, the 9-table SQLite schema, persistent scoped guidance, selective sibling-preserving `undo` replay, `rewind`, `retry`, and compare-and-swap `export`.
