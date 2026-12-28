@@ -1,14 +1,12 @@
 import { spawn } from 'node:child_process';
-import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:net';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, relative, sep } from 'node:path';
+import { join } from 'node:path';
 import {
   MismatchError,
   SetupError,
   applicationLost,
   commitFiles,
-  fetchChunk,
   httpRequest,
   openConnection,
   openStream,
@@ -18,74 +16,27 @@ import {
   registerApplication,
   requestSlots,
   reserveSlots,
-  sendBufferStreamEnd,
   unregisterShuffle,
 } from './client.mjs';
 import {
   STATUS_CODE,
-  STATUS_CODE_NAME,
   STORAGE_MASK,
-  STREAM_TYPE,
   buildBatch,
   decodeRoaringBitmap,
   deterministicPayload,
-  formatByteDiff,
   parseBatches,
 } from './protocol.mjs';
+import {
+  allocateFreePort,
+  assert,
+  assertBytesEqual,
+  assertStatus,
+  delay,
+  listFilesRecursive,
+  readAllChunks,
+} from './scenarios.mjs';
 
 const MAX_CAPTURED_LOG_BYTES = 16384;
-
-function assert(condition, message) {
-  if (!condition) throw new MismatchError(message);
-}
-
-function assertStatus(actual, expected, context) {
-  if (actual !== expected) {
-    throw new MismatchError(
-      `${context}: expected status ${STATUS_CODE_NAME[expected] ?? expected} (${expected}), got ${STATUS_CODE_NAME[actual] ?? actual} (${actual})`,
-    );
-  }
-}
-
-function assertBytesEqual(expected, actual, label) {
-  if (!Buffer.from(expected).equals(Buffer.from(actual))) {
-    throw new MismatchError(formatByteDiff(expected, actual, label));
-  }
-}
-
-function delay(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
-
-async function allocateFreePort() {
-  const srv = createServer();
-  await new Promise((resolveListen, rejectListen) => {
-    srv.once('error', rejectListen);
-    srv.listen(0, '127.0.0.1', resolveListen);
-  });
-  const port = srv.address().port;
-  await new Promise(resolveClose => srv.close(resolveClose));
-  return port;
-}
-
-async function listFilesRecursive(root) {
-  const result = [];
-  async function walk(dir) {
-    let entries;
-    try {
-      entries = await readdir(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-      const full = join(dir, entry.name);
-      if (entry.isDirectory()) await walk(full);
-      else if (entry.isFile()) result.push(relative(root, full).split(sep).join('/'));
-    }
-  }
-  await walk(root);
-  return result;
-}
 
 function spawnTrackedProcess(label, command, args, options) {
   const child = spawn(command, args, options);
@@ -389,15 +340,41 @@ function findMasterAllocatedLocations(requestResp, worker) {
   return { primaries, replicas };
 }
 
-async function readChunkBytes(fetchClient, handler, timeoutMs) {
-  const chunks = [];
-  for (let i = 0; i < handler.numChunks; i += 1) {
-    const res = await fetchChunk(fetchClient, { streamId: handler.streamId, chunkIndex: i }, timeoutMs);
-    assert(res.ok, `ChunkFetch(${i}) failed: ${res.error}`);
-    chunks.push(res.chunk.body);
+async function allocateAndPush({ master, worker, appId, shuffleId, payloadTag, payloadBytes = 4096, commit = false, timeoutMs }) {
+  const shuffleKey = `${appId}-${shuffleId}`;
+  const slotResp = await requestSlots(
+    master.ports.rpc,
+    { applicationId: appId, shuffleId, partitionIdList: [0], availableStorageTypes: STORAGE_MASK.LOCAL_DISK },
+    { timeoutMs },
+  );
+  assertStatus(slotResp.status, STATUS_CODE.SUCCESS, `Master RequestSlots(${appId})`);
+  const { primaries } = findMasterAllocatedLocations(slotResp, worker);
+  assert(primaries.length === 1, `Expected 1 allocated slot for ${shuffleKey}, got ${primaries.length}`);
+  const pId = `${primaries[0].id}-${primaries[0].epoch}`;
+  assertStatus(
+    (await reserveSlots(worker.ports.rpc, { applicationId: appId, shuffleId, primaryLocations: primaries })).status,
+    STATUS_CODE.SUCCESS,
+    `ReserveSlots(${appId})`,
+  );
+  const batch = buildBatch(0, 0, 0, deterministicPayload(payloadTag, payloadBytes));
+  const pc = await openConnection(worker.ports.push, { timeoutMs });
+  try {
+    assertStatus(
+      (await pushData(pc, { shuffleKey, partitionUniqueId: pId, body: batch }, timeoutMs)).status,
+      STATUS_CODE.SUCCESS,
+      `PushData(${appId})`,
+    );
+  } finally {
+    pc.close();
   }
-  await sendBufferStreamEnd(fetchClient, { streamType: STREAM_TYPE.CHUNK_STREAM, streamId: handler.streamId });
-  return Buffer.concat(chunks);
+  if (commit) {
+    assertStatus(
+      (await commitFiles(worker.ports.rpc, { applicationId: appId, shuffleId, primaryIds: [pId], mapAttempts: [0], epoch: 1 })).status,
+      STATUS_CODE.SUCCESS,
+      `CommitFiles(${appId})`,
+    );
+  }
+  return { shuffleKey, primaries, pId, batch };
 }
 
 async function runReplicationPair(label, primary, replica, shuffleId, timeoutMs) {
@@ -510,15 +487,15 @@ async function runReplicationPair(label, primary, replica, shuffleId, timeoutMs)
     try {
       const opened0 = await openStream(fc, { shuffleKey, fileName: `0-0-${mode}` }, timeoutMs);
       assert(opened0.ok, `${label}: ${side} OpenStream(0-0-${mode}) failed: ${opened0.error}`);
-      assertBytesEqual(expected0, await readChunkBytes(fc, opened0.handler, timeoutMs), `${label}: ${side} 0-0-${mode}`);
+      assertBytesEqual(expected0, await readAllChunks(fc, opened0.handler, timeoutMs), `${label}: ${side} 0-0-${mode}`);
 
       const opened1 = await openStream(fc, { shuffleKey, fileName: `1-0-${mode}` }, timeoutMs);
       assert(opened1.ok, `${label}: ${side} OpenStream(1-0-${mode}) failed: ${opened1.error}`);
-      assertBytesEqual(batchP1, await readChunkBytes(fc, opened1.handler, timeoutMs), `${label}: ${side} 1-0-${mode}`);
+      assertBytesEqual(batchP1, await readAllChunks(fc, opened1.handler, timeoutMs), `${label}: ${side} 1-0-${mode}`);
 
       const subOpen = await openStream(fc, { shuffleKey, fileName: `0-0-${mode}`, startIndex: 1, endIndex: 2 }, timeoutMs);
       assert(subOpen.ok, `${label}: ${side} sub-range OpenStream failed: ${subOpen.error}`);
-      const subBatches = parseBatches(await readChunkBytes(fc, subOpen.handler, timeoutMs));
+      const subBatches = parseBatches(await readAllChunks(fc, subOpen.handler, timeoutMs));
       assert(
         subBatches.length === 1 && subBatches[0].mapId === 1 && subBatches[0].payload.equals(p0m1Payload),
         `${label}: ${side} sub-range [1,2) sort/payload verification failed`,
@@ -630,10 +607,10 @@ export const LIVE_SCENARIOS = [
         try {
           const opened = await openStream(fc, { shuffleKey, fileName: `${p0Id}-0` }, ctx.timeoutMs);
           assert(opened.ok, `OpenStream failed: ${opened.error}`);
-          assertBytesEqual(Buffer.concat([bA, bB, bC]), await readChunkBytes(fc, opened.handler, ctx.timeoutMs), 'Master-allocated partition');
+          assertBytesEqual(Buffer.concat([bA, bB, bC]), await readAllChunks(fc, opened.handler, ctx.timeoutMs), 'Master-allocated partition');
           const subOpen = await openStream(fc, { shuffleKey, fileName: `${p0Id}-0`, startIndex: 1, endIndex: 2 }, ctx.timeoutMs);
           assert(subOpen.ok, `Sub-range OpenStream failed: ${subOpen.error}`);
-          const subBatches = parseBatches(await readChunkBytes(fc, subOpen.handler, ctx.timeoutMs));
+          const subBatches = parseBatches(await readAllChunks(fc, subOpen.handler, ctx.timeoutMs));
           assert(subBatches.length === 1 && subBatches[0].mapId === 1 && subBatches[0].payload.equals(m1), 'Sub-range [1,2) mismatch');
         } finally {
           fc.close();
@@ -662,38 +639,15 @@ export const LIVE_SCENARIOS = [
         const worker = await harness.startWorker({ kind: ctx.subjectKind, label: `${ctx.subjectKind}-worker`, master });
 
         const appId = 'live-expiry-app';
-        const shuffleId = 2;
-        const shuffleKey = `${appId}-${shuffleId}`;
-        const slotResp = await requestSlots(
-          master.ports.rpc,
-          { applicationId: appId, shuffleId, partitionIdList: [0], availableStorageTypes: STORAGE_MASK.LOCAL_DISK },
-          { timeoutMs: ctx.timeoutMs },
-        );
-        assertStatus(slotResp.status, STATUS_CODE.SUCCESS, 'Master RequestSlots(expiry)');
-        const { primaries } = findMasterAllocatedLocations(slotResp, worker);
-        assert(primaries.length === 1, 'Expected 1 allocated slot');
-        const pId = `${primaries[0].id}-${primaries[0].epoch}`;
-
-        assertStatus(
-          (await reserveSlots(worker.ports.rpc, { applicationId: appId, shuffleId, primaryLocations: primaries })).status,
-          STATUS_CODE.SUCCESS,
-          'ReserveSlots(expiry)',
-        );
-        const pc = await openConnection(worker.ports.push, { timeoutMs: ctx.timeoutMs });
-        try {
-          assertStatus(
-            (await pushData(pc, { shuffleKey, partitionUniqueId: pId, body: buildBatch(0, 0, 0, deterministicPayload('expire', 4096)) }, ctx.timeoutMs)).status,
-            STATUS_CODE.SUCCESS,
-            'PushData(expiry)',
-          );
-        } finally {
-          pc.close();
-        }
-        assertStatus(
-          (await commitFiles(worker.ports.rpc, { applicationId: appId, shuffleId, primaryIds: [pId], mapAttempts: [0], epoch: 1 })).status,
-          STATUS_CODE.SUCCESS,
-          'CommitFiles(expiry)',
-        );
+        const { shuffleKey, pId } = await allocateAndPush({
+          master,
+          worker,
+          appId,
+          shuffleId: 2,
+          payloadTag: 'expire',
+          commit: true,
+          timeoutMs: ctx.timeoutMs,
+        });
         assert((await master.getShuffles()).includes(shuffleKey), `Master missing active shuffle ${shuffleKey}`);
 
         assertStatus(
@@ -746,36 +700,16 @@ export const LIVE_SCENARIOS = [
         const worker = await harness.startWorker({ kind: ctx.subjectKind, label: `${ctx.subjectKind}-worker`, master });
 
         const appId = 'live-events-app';
-        const shuffleId = 3;
-        const shuffleKey = `${appId}-${shuffleId}`;
-        const slotResp = await requestSlots(
-          master.ports.rpc,
-          { applicationId: appId, shuffleId, partitionIdList: [0], availableStorageTypes: STORAGE_MASK.LOCAL_DISK },
-          { timeoutMs: ctx.timeoutMs },
-        );
-        assertStatus(slotResp.status, STATUS_CODE.SUCCESS, 'Master RequestSlots(events)');
-        const { primaries } = findMasterAllocatedLocations(slotResp, worker);
-        const pId = `${primaries[0].id}-${primaries[0].epoch}`;
-        assertStatus(
-          (await reserveSlots(worker.ports.rpc, { applicationId: appId, shuffleId, primaryLocations: primaries })).status,
-          STATUS_CODE.SUCCESS,
-          'ReserveSlots(events)',
-        );
-        const pc = await openConnection(worker.ports.push, { timeoutMs: ctx.timeoutMs });
-        try {
-          assertStatus(
-            (await pushData(pc, { shuffleKey, partitionUniqueId: pId, body: buildBatch(0, 0, 0, deterministicPayload('events', 1024)) }, ctx.timeoutMs)).status,
-            STATUS_CODE.SUCCESS,
-            'PushData(events)',
-          );
-        } finally {
-          pc.close();
-        }
-        assertStatus(
-          (await commitFiles(worker.ports.rpc, { applicationId: appId, shuffleId, primaryIds: [pId], mapAttempts: [0], epoch: 1 })).status,
-          STATUS_CODE.SUCCESS,
-          'CommitFiles(events)',
-        );
+        await allocateAndPush({
+          master,
+          worker,
+          appId,
+          shuffleId: 3,
+          payloadTag: 'events',
+          payloadBytes: 1024,
+          commit: true,
+          timeoutMs: ctx.timeoutMs,
+        });
 
         await master.sendWorkerEvent('DECOMMISSIONTHENIDLE', [worker]);
         await waitForCondition(
@@ -889,31 +823,15 @@ export const LIVE_SCENARIOS = [
 
         const appId = 'live-graceful-app';
         const shuffleId = 5;
-        const shuffleKey = `${appId}-${shuffleId}`;
-        const slotResp = await requestSlots(
-          master.ports.rpc,
-          { applicationId: appId, shuffleId, partitionIdList: [0], availableStorageTypes: STORAGE_MASK.LOCAL_DISK },
-          { timeoutMs: ctx.timeoutMs },
-        );
-        assertStatus(slotResp.status, STATUS_CODE.SUCCESS, 'Master RequestSlots(graceful)');
-        const { primaries } = findMasterAllocatedLocations(slotResp, worker);
-        const pId = `${primaries[0].id}-${primaries[0].epoch}`;
-
-        assertStatus(
-          (await reserveSlots(worker.ports.rpc, { applicationId: appId, shuffleId, primaryLocations: primaries })).status,
-          STATUS_CODE.SUCCESS,
-          'ReserveSlots(graceful)',
-        );
-        const pc = await openConnection(worker.ports.push, { timeoutMs: ctx.timeoutMs });
-        try {
-          assertStatus(
-            (await pushData(pc, { shuffleKey, partitionUniqueId: pId, body: buildBatch(0, 0, 0, deterministicPayload('graceful', 2048)) }, ctx.timeoutMs)).status,
-            STATUS_CODE.SUCCESS,
-            'PushData(pre-drain)',
-          );
-        } finally {
-          pc.close();
-        }
+        const { shuffleKey, primaries, pId } = await allocateAndPush({
+          master,
+          worker,
+          appId,
+          shuffleId,
+          payloadTag: 'graceful',
+          payloadBytes: 2048,
+          timeoutMs: ctx.timeoutMs,
+        });
 
         const exitResp = await httpRequest(
           worker.ports.http,
@@ -1003,41 +921,25 @@ export const LIVE_SCENARIOS = [
         });
 
         const appId = 'live-crash-app';
-        const committedKey = `${appId}-10`;
-        const uncommittedKey = `${appId}-11`;
-        const sCommitted = await requestSlots(
-          master.ports.rpc,
-          { applicationId: appId, shuffleId: 10, partitionIdList: [0], availableStorageTypes: STORAGE_MASK.LOCAL_DISK },
-          { timeoutMs: ctx.timeoutMs },
-        );
-        const sUncommitted = await requestSlots(
-          master.ports.rpc,
-          { applicationId: appId, shuffleId: 11, partitionIdList: [0], availableStorageTypes: STORAGE_MASK.LOCAL_DISK },
-          { timeoutMs: ctx.timeoutMs },
-        );
-        assertStatus(sCommitted.status, STATUS_CODE.SUCCESS, 'Master RequestSlots(committed)');
-        assertStatus(sUncommitted.status, STATUS_CODE.SUCCESS, 'Master RequestSlots(uncommitted)');
-        const cLocs = findMasterAllocatedLocations(sCommitted, w1).primaries;
-        const uLocs = findMasterAllocatedLocations(sUncommitted, w1).primaries;
-        const cId = `${cLocs[0].id}-${cLocs[0].epoch}`;
-        const uId = `${uLocs[0].id}-${uLocs[0].epoch}`;
-
-        assertStatus((await reserveSlots(w1.ports.rpc, { applicationId: appId, shuffleId: 10, primaryLocations: cLocs })).status, STATUS_CODE.SUCCESS, 'ReserveSlots(committed)');
-        assertStatus((await reserveSlots(w1.ports.rpc, { applicationId: appId, shuffleId: 11, primaryLocations: uLocs })).status, STATUS_CODE.SUCCESS, 'ReserveSlots(uncommitted)');
-
-        const committedBatch = buildBatch(0, 0, 0, deterministicPayload('live-durable', 6144));
-        const pc = await openConnection(w1.ports.push, { timeoutMs: ctx.timeoutMs });
-        try {
-          assertStatus((await pushData(pc, { shuffleKey: committedKey, partitionUniqueId: cId, body: committedBatch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(committed)');
-          assertStatus(
-            (await pushData(pc, { shuffleKey: uncommittedKey, partitionUniqueId: uId, body: buildBatch(0, 0, 0, deterministicPayload('live-ephemeral', 2048)) }, ctx.timeoutMs)).status,
-            STATUS_CODE.SUCCESS,
-            'PushData(uncommitted)',
-          );
-        } finally {
-          pc.close();
-        }
-        assertStatus((await commitFiles(w1.ports.rpc, { applicationId: appId, shuffleId: 10, primaryIds: [cId], mapAttempts: [0], epoch: 1 })).status, STATUS_CODE.SUCCESS, 'CommitFiles(before SIGKILL)');
+        const committed = await allocateAndPush({
+          master,
+          worker: w1,
+          appId,
+          shuffleId: 10,
+          payloadTag: 'live-durable',
+          payloadBytes: 6144,
+          commit: true,
+          timeoutMs: ctx.timeoutMs,
+        });
+        const uncommitted = await allocateAndPush({
+          master,
+          worker: w1,
+          appId,
+          shuffleId: 11,
+          payloadTag: 'live-ephemeral',
+          payloadBytes: 2048,
+          timeoutMs: ctx.timeoutMs,
+        });
         if (ctx.subjectKind === 'jvm') await delay(250);
 
         await stopTrackedProcess(w1.proc, 'SIGKILL');
@@ -1054,10 +956,10 @@ export const LIVE_SCENARIOS = [
         });
         const fc = await openConnection(w2.ports.fetch, { timeoutMs: ctx.timeoutMs });
         try {
-          const okOpen = await openStream(fc, { shuffleKey: committedKey, fileName: `${cId}-0` }, ctx.timeoutMs);
+          const okOpen = await openStream(fc, { shuffleKey: committed.shuffleKey, fileName: `${committed.pId}-0` }, ctx.timeoutMs);
           assert(okOpen.ok, `Committed partition lost after SIGKILL + restart: ${okOpen.error}`);
-          assertBytesEqual(committedBatch, await readChunkBytes(fc, okOpen.handler, ctx.timeoutMs), 'recovered committed partition');
-          const badOpen = await openStream(fc, { shuffleKey: uncommittedKey, fileName: `${uId}-0` }, ctx.timeoutMs);
+          assertBytesEqual(committed.batch, await readAllChunks(fc, okOpen.handler, ctx.timeoutMs), 'recovered committed partition');
+          const badOpen = await openStream(fc, { shuffleKey: uncommitted.shuffleKey, fileName: `${uncommitted.pId}-0` }, ctx.timeoutMs);
           assert(!badOpen.ok, 'Uncommitted partition must be rejected after crash recovery');
         } finally {
           fc.close();
@@ -1144,7 +1046,7 @@ export const LIVE_SCENARIOS = [
         try {
           const opened = await openStream(fc, { shuffleKey, fileName: `${pId}-0` }, ctx.timeoutMs);
           assert(opened.ok, `OpenStream(SASL) failed: ${opened.error}`);
-          assertBytesEqual(batch, await readChunkBytes(fc, opened.handler, ctx.timeoutMs), 'SASL fetched bytes');
+          assertBytesEqual(batch, await readAllChunks(fc, opened.handler, ctx.timeoutMs), 'SASL fetched bytes');
         } finally {
           fc.close();
         }

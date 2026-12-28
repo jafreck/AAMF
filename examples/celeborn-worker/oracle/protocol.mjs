@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { endianness } from 'node:os';
 import { crc32, zstdCompressSync, zstdDecompressSync } from 'node:zlib';
-import { decodeProtoMessage, encodeProto } from './generated/transport-messages.mjs';
+import { decodeProtoMessage, encodeProto, enumValues } from './generated/transport-messages.mjs';
 
 export const FRAME_TYPE = Object.freeze({
   CHUNK_FETCH_REQUEST: 0,
@@ -34,56 +34,21 @@ export const FRAME_TYPE_NAME = Object.freeze(
   Object.fromEntries(Object.entries(FRAME_TYPE).map(([name, value]) => [value, name])),
 );
 
-export const MESSAGE_TYPE = Object.freeze({
-  UNKNOWN_MESSAGE: 0,
-  REGISTER_WORKER: 1,
-  HEARTBEAT_FROM_WORKER: 2,
-  HEARTBEAT_FROM_WORKER_RESPONSE: 3,
-  REQUEST_SLOTS: 6,
-  REQUEST_SLOTS_RESPONSE: 9,
-  UNREGISTER_SHUFFLE: 16,
-  UNREGISTER_SHUFFLE_RESPONSE: 17,
-  APPLICATION_LOST: 18,
-  APPLICATION_LOST_RESPONSE: 19,
-  REPORT_WORKER_FAILURE: 25,
-  REGISTER_WORKER_RESPONSE: 26,
-  RESERVE_SLOTS: 28,
-  RESERVE_SLOTS_RESPONSE: 29,
-  COMMIT_FILES: 30,
-  COMMIT_FILES_RESPONSE: 31,
-  DESTROY: 32,
-  DESTROY_RESPONSE: 33,
-  REMOVE_EXPIRED_SHUFFLE: 39,
-  ONE_WAY_MESSAGE_RESPONSE: 40,
-  WORKER_LOST: 43,
-  WORKER_LOST_RESPONSE: 44,
-  OPEN_STREAM: 51,
-  STREAM_HANDLER: 52,
-  PUSH_DATA_HAND_SHAKE: 56,
-  REGION_START: 57,
-  REGION_FINISH: 58,
-  BACKLOG_ANNOUNCEMENT: 59,
-  BUFFER_STREAM_END: 60,
-  READ_ADD_CREDIT: 61,
-  STREAM_CHUNK_SLICE: 62,
-  CHUNK_FETCH_REQUEST: 63,
-  TRANSPORTABLE_ERROR: 64,
-  SASL_REQUEST: 71,
-  AUTHENTICATION_INITIATION_REQUEST: 72,
-  AUTHENTICATION_INITIATION_RESPONSE: 73,
-  REGISTER_APPLICATION_REQUEST: 74,
-  REGISTER_APPLICATION_RESPONSE: 75,
-  WORKER_EVENT_REQUEST: 76,
-  WORKER_EVENT_RESPONSE: 77,
-  APPLICATION_META: 78,
-  APPLICATION_META_REQUEST: 79,
-  BATCH_OPEN_STREAM: 80,
-  BATCH_OPEN_STREAM_RESPONSE: 81,
-  REPORT_WORKER_DECOMMISSION: 82,
-  SEGMENT_START: 85,
-  NOTIFY_REQUIRED_SEGMENT: 86,
-  PUSH_MERGED_DATA_SPLIT_PARTITION_INFO: 91,
-});
+function upperSnakeEnum(name) {
+  return Object.freeze(
+    Object.fromEntries(
+      Object.entries(enumValues(name)).map(([key, value]) => [
+        key
+          .replaceAll('GraceFul', 'Graceful')
+          .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+          .toUpperCase(),
+        value,
+      ]),
+    ),
+  );
+}
+
+export const MESSAGE_TYPE = enumValues('MessageType');
 
 export const MESSAGE_TYPE_NAME = Object.freeze(
   Object.fromEntries(Object.entries(MESSAGE_TYPE).map(([name, value]) => [value, name])),
@@ -152,29 +117,11 @@ export const SPLIT_MODE = Object.freeze({
   HARD: 1,
 });
 
-export const STREAM_TYPE = Object.freeze({
-  CHUNK_STREAM: 0,
-  CREDIT_STREAM: 1,
-});
+export const STREAM_TYPE = upperSnakeEnum('StreamType');
 
-export const WORKER_EVENT_TYPE = Object.freeze({
-  NONE: 0,
-  IMMEDIATELY: 1,
-  DECOMMISSION: 2,
-  DECOMMISSION_THEN_IDLE: 3,
-  GRACEFUL: 4,
-  RECOMMISSION: 5,
-});
+export const WORKER_EVENT_TYPE = upperSnakeEnum('WorkerEventType');
 
-export const WORKER_STATE = Object.freeze({
-  NORMAL: 0,
-  IDLE: 1,
-  EXIT: 2,
-  IN_DECOMMISSION_THEN_IDLE: 3,
-  IN_DECOMMISSION: 4,
-  IN_GRACEFUL: 5,
-  IN_EXIT: 6,
-});
+export const WORKER_STATE = upperSnakeEnum('PbWorkerStatus.State');
 
 export const RPC_ENDPOINT = Object.freeze({
   VERIFIER: 'endpoint-verifier',
@@ -188,71 +135,11 @@ export function sha256(value) {
   return createHash('sha256').update(value).digest('hex');
 }
 
-function toBigInt64(value) {
-  if (typeof value === 'bigint') return BigInt.asIntN(64, value);
-  if (value === undefined || value === null || value === '') return 0n;
-  return BigInt.asIntN(64, BigInt(value));
-}
-
-function normalizeStorageInfoOut(info) {
+function withNullableLoc(loc) {
   return {
-    type: info?.type ?? 0,
-    mountPoint: info?.mountPoint ?? '',
-    finalResult: Boolean(info?.finalResult),
-    filePath: info?.filePath ?? '',
-    availableStorageTypes: info?.availableStorageTypes ?? 0,
-    fileSize: toBigInt64(info?.fileSize),
-    chunkOffsets: (info?.chunkOffsets ?? []).map(toBigInt64),
-  };
-}
-
-function normalizePartitionLocationOut(loc) {
-  return {
-    mode: loc?.mode ?? 0,
-    id: loc?.id ?? 0,
-    epoch: loc?.epoch ?? 0,
-    host: loc?.host ?? '',
-    rpcPort: loc?.rpcPort ?? 0,
-    pushPort: loc?.pushPort ?? 0,
-    fetchPort: loc?.fetchPort ?? 0,
-    replicatePort: loc?.replicatePort ?? 0,
-    peer: loc?.peer ? normalizePartitionLocationOut(loc.peer) : null,
-    storageInfo: loc?.storageInfo ? normalizeStorageInfoOut(loc.storageInfo) : null,
-  };
-}
-
-function normalizeDiskInfoOut(disk) {
-  return {
-    mountPoint: disk?.mountPoint ?? '',
-    usableSpace: toBigInt64(disk?.usableSpace),
-    avgFlushTime: toBigInt64(disk?.avgFlushTime),
-    usedSlots: toBigInt64(disk?.usedSlots),
-    status: disk?.status ?? 0,
-    avgFetchTime: toBigInt64(disk?.avgFetchTime),
-    storageType: disk?.storageType ?? 0,
-    totalSpace: toBigInt64(disk?.totalSpace),
-  };
-}
-
-function normalizeWorkerInfoOut(info) {
-  return {
-    host: info?.host ?? '',
-    rpcPort: info?.rpcPort ?? 0,
-    pushPort: info?.pushPort ?? 0,
-    fetchPort: info?.fetchPort ?? 0,
-    replicatePort: info?.replicatePort ?? 0,
-    disks: (info?.disks ?? []).map(normalizeDiskInfoOut),
-    internalPort: info?.internalPort ?? 0,
-    networkLocation: info?.networkLocation ?? '',
-  };
-}
-
-function normalizeStreamHandlerOut(handler) {
-  return {
-    streamId: toBigInt64(handler?.streamId),
-    numChunks: handler?.numChunks ?? 0,
-    chunkOffsets: (handler?.chunkOffsets ?? []).map(toBigInt64),
-    fullPath: handler?.fullPath ?? '',
+    ...loc,
+    peer: loc.peer ? withNullableLoc(loc.peer) : null,
+    storageInfo: loc.storageInfo ?? null,
   };
 }
 
@@ -1035,63 +922,45 @@ export function encodePbStorageInfo(info = {}) {
   return encodeProto('PbStorageInfo', encodeStorageInfoObj(info));
 }
 
-export function decodePbStorageInfo(bytes) {
-  return normalizeStorageInfoOut(decodeProtoMessage('PbStorageInfo', bytes));
-}
+export const decodePbStorageInfo = bytes => decodeProtoMessage('PbStorageInfo', bytes);
 
 export function encodePbPartitionLocation(loc) {
   return encodeProto('PbPartitionLocation', encodePartitionLocationObj(loc));
 }
 
-export function decodePbPartitionLocation(bytes) {
-  return normalizePartitionLocationOut(decodeProtoMessage('PbPartitionLocation', bytes));
+export const decodePbPartitionLocation = bytes => withNullableLoc(decodeProtoMessage('PbPartitionLocation', bytes));
+
+export const encodePbUserIdentifier = (tenantId = 'default', name = 'oracle') =>
+  encodeProto('PbUserIdentifier', { tenantId, name });
+
+export const decodePbDiskInfo = bytes => decodeProtoMessage('PbDiskInfo', bytes);
+
+function normalizeDiskInput(d) {
+  return {
+    mountPoint: d.mountPoint ?? d.path ?? '',
+    usableSpace: d.usableSpace ?? 1024 * 1024 * 1024,
+    storageType: d.storageType ?? (d.diskType === 'SSD' ? 2 : 1),
+  };
 }
 
-export function encodePbUserIdentifier(tenantId = 'default', name = 'oracle') {
-  return encodeProto('PbUserIdentifier', { tenantId, name });
-}
-
-export function decodePbDiskInfo(bytes) {
-  return normalizeDiskInfoOut(decodeProtoMessage('PbDiskInfo', bytes));
-}
-
-export function encodePbRegisterWorker({ host, rpcPort, pushPort, fetchPort, replicatePort, internalPort = 0, disks = [], requestId = '' }) {
-  return encodeProto('PbRegisterWorker', {
+export const encodePbRegisterWorker = ({ host, rpcPort, pushPort, fetchPort, replicatePort, internalPort = 0, disks = [], requestId = '' }) =>
+  encodeProto('PbRegisterWorker', {
     host,
     rpcPort,
     pushPort,
     fetchPort,
     replicatePort,
-    disks: disks.map(d => ({
-      mountPoint: d.mountPoint ?? d.path ?? '',
-      usableSpace: d.usableSpace ?? 1024 * 1024 * 1024,
-      storageType: d.storageType ?? (d.diskType === 'SSD' ? 2 : 1),
-    })),
+    disks: disks.map(normalizeDiskInput),
     requestId: requestId || `reg-${Date.now()}`,
     ...(internalPort ? { internalPort } : {}),
   });
-}
 
-export function decodePbRegisterWorker(bytes) {
-  const msg = decodeProtoMessage('PbRegisterWorker', bytes);
-  return {
-    host: msg.host ?? '',
-    rpcPort: msg.rpcPort ?? 0,
-    pushPort: msg.pushPort ?? 0,
-    fetchPort: msg.fetchPort ?? 0,
-    replicatePort: msg.replicatePort ?? 0,
-    disks: (msg.disks ?? []).map(normalizeDiskInfoOut),
-    requestId: msg.requestId ?? '',
-    internalPort: msg.internalPort ?? 0,
-    networkLocation: msg.networkLocation ?? '',
-  };
-}
+export const decodePbRegisterWorker = bytes => decodeProtoMessage('PbRegisterWorker', bytes);
 
-export function encodePbRegisterWorkerResponse(success, message = '') {
-  return encodeProto('PbRegisterWorkerResponse', { success: Boolean(success), message });
-}
+export const encodePbRegisterWorkerResponse = (success, message = '') =>
+  encodeProto('PbRegisterWorkerResponse', { success: Boolean(success), message });
 
-export function encodePbHeartbeatFromWorker({
+export const encodePbHeartbeatFromWorker = ({
   host,
   rpcPort,
   pushPort,
@@ -1102,134 +971,49 @@ export function encodePbHeartbeatFromWorker({
   requestId = '',
   highWorkload = false,
   workerStateCode = WORKER_STATE.NORMAL,
-}) {
-  return encodeProto('PbHeartbeatFromWorker', {
+}) =>
+  encodeProto('PbHeartbeatFromWorker', {
     host,
     rpcPort,
     pushPort,
     fetchPort,
     replicatePort,
-    disks: disks.map(d => ({
-      mountPoint: d.mountPoint ?? d.path ?? '',
-      usableSpace: d.usableSpace ?? 1024 * 1024 * 1024,
-      storageType: d.storageType ?? (d.diskType === 'SSD' ? 2 : 1),
-    })),
+    disks: disks.map(normalizeDiskInput),
     activeShuffleKeys,
     requestId: requestId || `hb-${Date.now()}`,
     highWorkload: Boolean(highWorkload),
     workerStatus: { state: workerStateCode, stateStartTime: Date.now() },
   });
-}
 
 export function decodePbHeartbeatFromWorker(bytes) {
   const msg = decodeProtoMessage('PbHeartbeatFromWorker', bytes);
-  return {
-    host: msg.host ?? '',
-    rpcPort: msg.rpcPort ?? 0,
-    pushPort: msg.pushPort ?? 0,
-    fetchPort: msg.fetchPort ?? 0,
-    replicatePort: msg.replicatePort ?? 0,
-    disks: (msg.disks ?? []).map(normalizeDiskInfoOut),
-    activeShuffleKeys: msg.activeShuffleKeys ?? [],
-    requestId: msg.requestId ?? '',
-    highWorkload: Boolean(msg.highWorkload),
-    workerStatus: msg.workerStatus
-      ? { state: msg.workerStatus.state ?? 0, stateStartTime: toBigInt64(msg.workerStatus.stateStartTime) }
-      : null,
-  };
+  return { ...msg, workerStatus: msg.workerStatus ?? null };
 }
 
-export function encodePbHeartbeatFromWorkerResponse({ expiredShuffleKeys = [], registered = true, workerEventType = 0 }) {
-  return encodeProto('PbHeartbeatFromWorkerResponse', {
-    expiredShuffleKeys,
-    registered: Boolean(registered),
-    workerEventType,
-  });
-}
+export const encodePbHeartbeatFromWorkerResponse = ({ expiredShuffleKeys = [], registered = true, workerEventType = 0 }) =>
+  encodeProto('PbHeartbeatFromWorkerResponse', { expiredShuffleKeys, registered: Boolean(registered), workerEventType });
 
-export function decodePbHeartbeatFromWorkerResponse(bytes) {
-  const msg = decodeProtoMessage('PbHeartbeatFromWorkerResponse', bytes);
-  return {
-    expiredShuffleKeys: msg.expiredShuffleKeys ?? [],
-    registered: Boolean(msg.registered),
-    workerEventType: msg.workerEventType ?? 0,
-  };
-}
+export const decodePbHeartbeatFromWorkerResponse = bytes => decodeProtoMessage('PbHeartbeatFromWorkerResponse', bytes);
 
-export function decodePbWorkerInfo(bytes) {
-  return normalizeWorkerInfoOut(decodeProtoMessage('PbWorkerInfo', bytes));
-}
+export const decodePbWorkerInfo = bytes => decodeProtoMessage('PbWorkerInfo', bytes);
 
-export function encodePbReportWorkerDecommission({ workers = [], requestId = '' }) {
-  return encodeProto('PbReportWorkerDecommission', {
-    workers: workers.map(w => ({
-      host: w.host,
-      rpcPort: w.rpcPort,
-      pushPort: w.pushPort,
-      fetchPort: w.fetchPort,
-      replicatePort: w.replicatePort,
-      internalPort: w.internalPort ?? 0,
-    })),
-    requestId: requestId || `decomm-${Date.now()}`,
-  });
-}
+export const encodePbReportWorkerDecommission = ({ workers = [], requestId = '' }) =>
+  encodeProto('PbReportWorkerDecommission', { workers, requestId: requestId || `decomm-${Date.now()}` });
 
-export function decodePbReportWorkerDecommission(bytes) {
-  const msg = decodeProtoMessage('PbReportWorkerDecommission', bytes);
-  return {
-    workers: (msg.workers ?? []).map(normalizeWorkerInfoOut),
-    requestId: msg.requestId ?? '',
-  };
-}
+export const decodePbReportWorkerDecommission = bytes => decodeProtoMessage('PbReportWorkerDecommission', bytes);
 
-export function encodePbReportWorkerUnavailable({ unavailable = [], requestId = '' }) {
-  return encodeProto('PbReportWorkerUnavailable', {
-    unavailable: unavailable.map(w => ({
-      host: w.host,
-      rpcPort: w.rpcPort,
-      pushPort: w.pushPort,
-      fetchPort: w.fetchPort,
-      replicatePort: w.replicatePort,
-      internalPort: w.internalPort ?? 0,
-    })),
-    requestId: requestId || `unavail-${Date.now()}`,
-  });
-}
+export const encodePbReportWorkerUnavailable = ({ unavailable = [], requestId = '' }) =>
+  encodeProto('PbReportWorkerUnavailable', { unavailable, requestId: requestId || `unavail-${Date.now()}` });
 
-export function decodePbReportWorkerUnavailable(bytes) {
-  const msg = decodeProtoMessage('PbReportWorkerUnavailable', bytes);
-  return {
-    unavailable: (msg.unavailable ?? []).map(normalizeWorkerInfoOut),
-    requestId: msg.requestId ?? '',
-  };
-}
+export const decodePbReportWorkerUnavailable = bytes => decodeProtoMessage('PbReportWorkerUnavailable', bytes);
 
-export function encodePbWorkerLost({ host, rpcPort, pushPort, fetchPort, replicatePort, requestId = '' }) {
-  return encodeProto('PbWorkerLost', {
-    host,
-    rpcPort,
-    pushPort,
-    fetchPort,
-    replicatePort,
-    requestId: requestId || `lost-${Date.now()}`,
-  });
-}
+export const encodePbWorkerLost = ({ host, rpcPort, pushPort, fetchPort, replicatePort, requestId = '' }) =>
+  encodeProto('PbWorkerLost', { host, rpcPort, pushPort, fetchPort, replicatePort, requestId: requestId || `lost-${Date.now()}` });
 
-export function decodePbWorkerLost(bytes) {
-  const msg = decodeProtoMessage('PbWorkerLost', bytes);
-  return {
-    host: msg.host ?? '',
-    rpcPort: msg.rpcPort ?? 0,
-    pushPort: msg.pushPort ?? 0,
-    fetchPort: msg.fetchPort ?? 0,
-    replicatePort: msg.replicatePort ?? 0,
-    requestId: msg.requestId ?? '',
-  };
-}
+export const decodePbWorkerLost = bytes => decodeProtoMessage('PbWorkerLost', bytes);
 
-export function encodePbWorkerLostResponse(success = true) {
-  return encodeProto('PbWorkerLostResponse', { success: Boolean(success) });
-}
+export const encodePbWorkerLostResponse = (success = true) =>
+  encodeProto('PbWorkerLostResponse', { success: Boolean(success) });
 
 function buildPackedPartitionLocationsPairObj(inputLocations) {
   const peers = inputLocations.map(loc => loc.peer).filter(Boolean);
@@ -1289,15 +1073,13 @@ function buildPackedPartitionLocationsPairObj(inputLocations) {
   return { locations, peerIndexes, inputLocationSize: inputLocations.length };
 }
 
-export function encodePbPackedPartitionLocationsPair(inputLocations) {
-  return encodeProto('PbPackedPartitionLocationsPair', buildPackedPartitionLocationsPairObj(inputLocations));
-}
+export const encodePbPackedPartitionLocationsPair = inputLocations =>
+  encodeProto('PbPackedPartitionLocationsPair', buildPackedPartitionLocationsPairObj(inputLocations));
 
-export function decodePbPackedPartitionLocationsPair(bytes) {
-  return unpackPartitionLocationsPair(decodeProtoMessage('PbPackedPartitionLocationsPair', bytes));
-}
+export const decodePbPackedPartitionLocationsPair = bytes =>
+  unpackPartitionLocationsPair(decodeProtoMessage('PbPackedPartitionLocationsPair', bytes));
 
-export function encodePbReserveSlots({
+export const encodePbReserveSlots = ({
   applicationId,
   shuffleId,
   primaryLocations = [],
@@ -1311,8 +1093,8 @@ export function encodePbReserveSlots({
   partitionSplitEnabled = true,
   availableStorageTypes = STORAGE_MASK.LOCAL_DISK,
   isSegmentGranularityVisible = false,
-}) {
-  return encodeProto('PbReserveSlots', {
+}) =>
+  encodeProto('PbReserveSlots', {
     applicationId,
     shuffleId,
     primaryLocations: primaryLocations.map(encodePartitionLocationObj),
@@ -1328,65 +1110,30 @@ export function encodePbReserveSlots({
     ...(packedLocations ? { partitionLocationsPair: buildPackedPartitionLocationsPairObj(packedLocations) } : {}),
     isSegmentGranularityVisible: Boolean(isSegmentGranularityVisible),
   });
-}
 
 export function decodePbReserveSlots(bytes) {
   const msg = decodeProtoMessage('PbReserveSlots', bytes);
-  let primaryLocations = (msg.primaryLocations ?? []).map(normalizePartitionLocationOut);
-  let replicaLocations = (msg.replicaLocations ?? []).map(normalizePartitionLocationOut);
+  let primaryLocations = msg.primaryLocations.map(withNullableLoc);
+  let replicaLocations = msg.replicaLocations.map(withNullableLoc);
   if (msg.partitionLocationsPair && primaryLocations.length === 0 && replicaLocations.length === 0) {
     const unpacked = unpackPartitionLocationsPair(msg.partitionLocationsPair);
     primaryLocations = unpacked.primaryLocations;
     replicaLocations = unpacked.replicaLocations;
   }
-  return {
-    applicationId: msg.applicationId ?? '',
-    shuffleId: msg.shuffleId ?? 0,
-    primaryLocations,
-    replicaLocations,
-    splitThreshold: toBigInt64(msg.splitThreshold),
-    splitMode: msg.splitMode ?? 0,
-    partitionType: msg.partitionType ?? 0,
-    rangeReadFilter: Boolean(msg.rangeReadFilter),
-    partitionSplitEnabled: Boolean(msg.partitionSplitEnabled),
-    availableStorageTypes: msg.availableStorageTypes ?? 0,
-    isSegmentGranularityVisible: Boolean(msg.isSegmentGranularityVisible),
-  };
+  return { ...msg, primaryLocations, replicaLocations };
 }
 
-export function encodePbReserveSlotsResponse(status, reason = '') {
-  return encodeProto('PbReserveSlotsResponse', { status, reason });
-}
+export const encodePbReserveSlotsResponse = (status, reason = '') =>
+  encodeProto('PbReserveSlotsResponse', { status, reason });
 
-export function decodePbReserveSlotsResponse(bytes) {
-  const msg = decodeProtoMessage('PbReserveSlotsResponse', bytes);
-  return { status: msg.status ?? 0, reason: msg.reason ?? '' };
-}
+export const decodePbReserveSlotsResponse = bytes => decodeProtoMessage('PbReserveSlotsResponse', bytes);
 
-export function encodePbCommitFiles({ applicationId, shuffleId, primaryIds = [], replicaIds = [], mapAttempts = [], epoch = 1 }) {
-  return encodeProto('PbCommitFiles', {
-    applicationId,
-    shuffleId,
-    primaryIds,
-    replicaIds,
-    mapAttempts,
-    epoch,
-  });
-}
+export const encodePbCommitFiles = ({ applicationId, shuffleId, primaryIds = [], replicaIds = [], mapAttempts = [], epoch = 1 }) =>
+  encodeProto('PbCommitFiles', { applicationId, shuffleId, primaryIds, replicaIds, mapAttempts, epoch });
 
-export function decodePbCommitFiles(bytes) {
-  const msg = decodeProtoMessage('PbCommitFiles', bytes);
-  return {
-    applicationId: msg.applicationId ?? '',
-    shuffleId: msg.shuffleId ?? 0,
-    primaryIds: msg.primaryIds ?? [],
-    replicaIds: msg.replicaIds ?? [],
-    mapAttempts: msg.mapAttempts ?? [],
-    epoch: toBigInt64(msg.epoch),
-  };
-}
+export const decodePbCommitFiles = bytes => decodeProtoMessage('PbCommitFiles', bytes);
 
-export function encodePbCommitFilesResponse({
+export const encodePbCommitFilesResponse = ({
   status = 0,
   committedPrimaryIds = [],
   committedReplicaIds = [],
@@ -1397,8 +1144,8 @@ export function encodePbCommitFilesResponse({
   mapIdBitmap = {},
   totalWritten = 0,
   fileCount = 0,
-}) {
-  return encodeProto('PbCommitFilesResponse', {
+}) =>
+  encodeProto('PbCommitFilesResponse', {
     status,
     committedPrimaryIds,
     committedReplicaIds,
@@ -1414,83 +1161,28 @@ export function encodePbCommitFilesResponse({
     totalWritten,
     fileCount,
   });
-}
 
-export function decodePbCommitFilesResponse(bytes) {
-  const msg = decodeProtoMessage('PbCommitFilesResponse', bytes);
-  return {
-    status: msg.status ?? 0,
-    committedPrimaryIds: msg.committedPrimaryIds ?? [],
-    committedReplicaIds: msg.committedReplicaIds ?? [],
-    failedPrimaryIds: msg.failedPrimaryIds ?? [],
-    failedReplicaIds: msg.failedReplicaIds ?? [],
-    committedPrimaryStorageInfos: Object.fromEntries(
-      Object.entries(msg.committedPrimaryStorageInfos ?? {}).map(([k, v]) => [k, normalizeStorageInfoOut(v)]),
-    ),
-    committedReplicaStorageInfos: Object.fromEntries(
-      Object.entries(msg.committedReplicaStorageInfos ?? {}).map(([k, v]) => [k, normalizeStorageInfoOut(v)]),
-    ),
-    mapIdBitmap: Object.fromEntries(Object.entries(msg.mapIdBitmap ?? {}).map(([k, v]) => [k, Buffer.from(v)])),
-    totalWritten: toBigInt64(msg.totalWritten),
-    fileCount: msg.fileCount ?? 0,
-  };
-}
+export const decodePbCommitFilesResponse = bytes => decodeProtoMessage('PbCommitFilesResponse', bytes);
 
-export function encodePbDestroyWorkerSlots({ shuffleKey, primaryLocations = [], replicaLocations = [] }) {
-  return encodeProto('PbDestroyWorkerSlots', {
-    shuffleKey,
-    primaryLocations,
-    replicaLocation: replicaLocations,
-  });
-}
+export const encodePbDestroyWorkerSlots = ({ shuffleKey, primaryLocations = [], replicaLocations = [] }) =>
+  encodeProto('PbDestroyWorkerSlots', { shuffleKey, primaryLocations, replicaLocation: replicaLocations });
 
 export function decodePbDestroyWorkerSlots(bytes) {
   const msg = decodeProtoMessage('PbDestroyWorkerSlots', bytes);
-  return {
-    shuffleKey: msg.shuffleKey ?? '',
-    primaryLocations: msg.primaryLocations ?? [],
-    replicaLocations: msg.replicaLocation ?? [],
-  };
+  return { shuffleKey: msg.shuffleKey, primaryLocations: msg.primaryLocations, replicaLocations: msg.replicaLocation };
 }
 
-export function encodePbDestroyWorkerSlotsResponse({ status = 0, failedPrimaries = [], failedReplicas = [] }) {
-  return encodeProto('PbDestroyWorkerSlotsResponse', { status, failedPrimaries, failedReplicas });
-}
+export const encodePbDestroyWorkerSlotsResponse = params => encodeProto('PbDestroyWorkerSlotsResponse', params);
 
-export function decodePbDestroyWorkerSlotsResponse(bytes) {
-  const msg = decodeProtoMessage('PbDestroyWorkerSlotsResponse', bytes);
-  return {
-    status: msg.status ?? 0,
-    failedPrimaries: msg.failedPrimaries ?? [],
-    failedReplicas: msg.failedReplicas ?? [],
-  };
-}
+export const decodePbDestroyWorkerSlotsResponse = bytes => decodeProtoMessage('PbDestroyWorkerSlotsResponse', bytes);
 
-export function encodePbOpenStream({ shuffleKey, fileName, startIndex = 0, endIndex = 0x7fffffff, initialCredit = 0, readLocalShuffle = false }) {
-  return encodeProto('PbOpenStream', {
-    shuffleKey,
-    fileName,
-    startIndex,
-    endIndex,
-    initialCredit,
-    readLocalShuffle: Boolean(readLocalShuffle),
-  });
-}
+export const encodePbOpenStream = ({ shuffleKey, fileName, startIndex = 0, endIndex = 0x7fffffff, initialCredit = 0, readLocalShuffle = false }) =>
+  encodeProto('PbOpenStream', { shuffleKey, fileName, startIndex, endIndex, initialCredit, readLocalShuffle: Boolean(readLocalShuffle) });
 
-export function decodePbOpenStream(bytes) {
-  const msg = decodeProtoMessage('PbOpenStream', bytes);
-  return {
-    shuffleKey: msg.shuffleKey ?? '',
-    fileName: msg.fileName ?? '',
-    startIndex: msg.startIndex ?? 0,
-    endIndex: msg.endIndex ?? 0,
-    initialCredit: msg.initialCredit ?? 0,
-    readLocalShuffle: Boolean(msg.readLocalShuffle),
-  };
-}
+export const decodePbOpenStream = bytes => decodeProtoMessage('PbOpenStream', bytes);
 
-export function encodePbOpenStreamList({ shuffleKey, items }) {
-  return encodeProto('PbOpenStreamList', {
+export const encodePbOpenStreamList = ({ shuffleKey, items }) =>
+  encodeProto('PbOpenStreamList', {
     shuffleKey,
     fileName: items.map(entry => entry.fileName),
     startIndex: items.map(entry => entry.startIndex ?? 0),
@@ -1498,163 +1190,53 @@ export function encodePbOpenStreamList({ shuffleKey, items }) {
     initialCredit: items.map(entry => entry.initialCredit ?? 0),
     readLocalShuffle: items.map(entry => Boolean(entry.readLocalShuffle)),
   });
-}
 
-export function decodePbOpenStreamList(bytes) {
-  const msg = decodeProtoMessage('PbOpenStreamList', bytes);
-  return {
-    shuffleKey: msg.shuffleKey ?? '',
-    fileName: msg.fileName ?? [],
-    startIndex: msg.startIndex ?? [],
-    endIndex: msg.endIndex ?? [],
-    initialCredit: msg.initialCredit ?? [],
-    readLocalShuffle: (msg.readLocalShuffle ?? []).map(Boolean),
-  };
-}
+export const decodePbOpenStreamList = bytes => decodeProtoMessage('PbOpenStreamList', bytes);
 
-export function encodePbStreamHandler({ streamId, numChunks = 0, chunkOffsets = [], fullPath = '' }) {
-  return encodeProto('PbStreamHandler', { streamId, numChunks, chunkOffsets, fullPath });
-}
+export const encodePbStreamHandler = ({ streamId, numChunks = 0, chunkOffsets = [], fullPath = '' }) =>
+  encodeProto('PbStreamHandler', { streamId, numChunks, chunkOffsets, fullPath });
 
-export function decodePbStreamHandler(bytes) {
-  return normalizeStreamHandlerOut(decodeProtoMessage('PbStreamHandler', bytes));
-}
+export const decodePbStreamHandler = bytes => decodeProtoMessage('PbStreamHandler', bytes);
 
-export function encodePbOpenStreamListResponse(streamHandlerOpt) {
-  return encodeProto('PbOpenStreamListResponse', { streamHandlerOpt });
-}
+export const encodePbOpenStreamListResponse = streamHandlerOpt =>
+  encodeProto('PbOpenStreamListResponse', { streamHandlerOpt });
 
-export function decodePbOpenStreamListResponse(bytes) {
-  const msg = decodeProtoMessage('PbOpenStreamListResponse', bytes);
-  return (msg.streamHandlerOpt ?? []).map(opt => ({
-    status: opt.status ?? 0,
-    streamHandler: opt.streamHandler ? normalizeStreamHandlerOut(opt.streamHandler) : null,
-    errorMsg: opt.errorMsg ?? '',
+export const decodePbOpenStreamListResponse = bytes =>
+  decodeProtoMessage('PbOpenStreamListResponse', bytes).streamHandlerOpt.map(opt => ({
+    ...opt,
+    streamHandler: opt.streamHandler ?? null,
   }));
-}
 
-export function encodePbChunkFetchRequest({ streamId, chunkIndex, offset = 0, len = 0x7fffffff }) {
-  return encodeProto('PbChunkFetchRequest', { streamChunkSlice: { streamId, chunkIndex, offset, len } });
-}
+export const encodePbChunkFetchRequest = ({ streamId, chunkIndex, offset = 0, len = 0x7fffffff }) =>
+  encodeProto('PbChunkFetchRequest', { streamChunkSlice: { streamId, chunkIndex, offset, len } });
 
-export function decodePbChunkFetchRequest(bytes) {
-  const msg = decodeProtoMessage('PbChunkFetchRequest', bytes);
-  const slice = msg.streamChunkSlice ?? {};
-  return {
-    streamId: toBigInt64(slice.streamId),
-    chunkIndex: slice.chunkIndex ?? 0,
-    offset: slice.offset ?? 0,
-    len: slice.len ?? 0x7fffffff,
-  };
-}
+export const decodePbChunkFetchRequest = bytes => decodeProtoMessage('PbChunkFetchRequest', bytes).streamChunkSlice;
 
-export function encodePbPushDataHandShake({ mode = 0, shuffleKey, partitionUniqueId, attemptId = 0, numPartitions, bufferSize = 65536 }) {
-  return encodeProto('PbPushDataHandShake', {
-    mode,
-    shuffleKey,
-    partitionUniqueId,
-    attemptId,
-    numPartitions,
-    bufferSize,
-  });
-}
+export const encodePbPushDataHandShake = params => encodeProto('PbPushDataHandShake', { bufferSize: 65536, ...params });
 
-export function decodePbPushDataHandShake(bytes) {
-  const msg = decodeProtoMessage('PbPushDataHandShake', bytes);
-  return {
-    mode: msg.mode ?? 0,
-    shuffleKey: msg.shuffleKey ?? '',
-    partitionUniqueId: msg.partitionUniqueId ?? '',
-    attemptId: msg.attemptId ?? 0,
-    numPartitions: msg.numPartitions ?? 0,
-    bufferSize: msg.bufferSize ?? 0,
-  };
-}
+export const decodePbPushDataHandShake = bytes => decodeProtoMessage('PbPushDataHandShake', bytes);
 
-export function encodePbRegionStart({ mode = 0, shuffleKey, partitionUniqueId, attemptId = 0, currentRegionIndex = 0, isBroadcast = false }) {
-  return encodeProto('PbRegionStart', {
-    mode,
-    shuffleKey,
-    partitionUniqueId,
-    attemptId,
-    currentRegionIndex,
-    isBroadcast: Boolean(isBroadcast),
-  });
-}
+export const encodePbRegionStart = params => encodeProto('PbRegionStart', params);
 
-export function decodePbRegionStart(bytes) {
-  const msg = decodeProtoMessage('PbRegionStart', bytes);
-  return {
-    mode: msg.mode ?? 0,
-    shuffleKey: msg.shuffleKey ?? '',
-    partitionUniqueId: msg.partitionUniqueId ?? '',
-    attemptId: msg.attemptId ?? 0,
-    currentRegionIndex: msg.currentRegionIndex ?? 0,
-    isBroadcast: Boolean(msg.isBroadcast),
-  };
-}
+export const decodePbRegionStart = bytes => decodeProtoMessage('PbRegionStart', bytes);
 
-export function encodePbRegionFinish({ mode = 0, shuffleKey, partitionUniqueId, attemptId = 0 }) {
-  return encodeProto('PbRegionFinish', { mode, shuffleKey, partitionUniqueId, attemptId });
-}
+export const encodePbRegionFinish = params => encodeProto('PbRegionFinish', params);
 
-export function decodePbRegionFinish(bytes) {
-  const msg = decodeProtoMessage('PbRegionFinish', bytes);
-  return {
-    mode: msg.mode ?? 0,
-    shuffleKey: msg.shuffleKey ?? '',
-    partitionUniqueId: msg.partitionUniqueId ?? '',
-    attemptId: msg.attemptId ?? 0,
-  };
-}
+export const decodePbRegionFinish = bytes => decodeProtoMessage('PbRegionFinish', bytes);
 
-export function encodePbSegmentStart({ mode = 0, shuffleKey, partitionUniqueId, attemptId = 0, subPartitionId = 0, segmentId = 0 }) {
-  return encodeProto('PbSegmentStart', {
-    mode,
-    shuffleKey,
-    partitionUniqueId,
-    attemptId,
-    subPartitionId,
-    segmentId,
-  });
-}
+export const encodePbSegmentStart = params => encodeProto('PbSegmentStart', params);
 
-export function decodePbSegmentStart(bytes) {
-  const msg = decodeProtoMessage('PbSegmentStart', bytes);
-  return {
-    mode: msg.mode ?? 0,
-    shuffleKey: msg.shuffleKey ?? '',
-    partitionUniqueId: msg.partitionUniqueId ?? '',
-    attemptId: msg.attemptId ?? 0,
-    subPartitionId: msg.subPartitionId ?? 0,
-    segmentId: msg.segmentId ?? 0,
-  };
-}
+export const decodePbSegmentStart = bytes => decodeProtoMessage('PbSegmentStart', bytes);
 
-export function encodePbNotifyRequiredSegment({ streamId, requiredSegmentId = 0, subPartitionId = 0 }) {
-  return encodeProto('PbNotifyRequiredSegment', { streamId, requiredSegmentId, subPartitionId });
-}
+export const encodePbNotifyRequiredSegment = params => encodeProto('PbNotifyRequiredSegment', params);
 
-export function decodePbNotifyRequiredSegment(bytes) {
-  const msg = decodeProtoMessage('PbNotifyRequiredSegment', bytes);
-  return {
-    streamId: toBigInt64(msg.streamId),
-    requiredSegmentId: msg.requiredSegmentId ?? 0,
-    subPartitionId: msg.subPartitionId ?? 0,
-  };
-}
+export const decodePbNotifyRequiredSegment = bytes => decodeProtoMessage('PbNotifyRequiredSegment', bytes);
 
-export function encodePbPushMergedDataSplitPartitionInfo({ splitPartitionIndexes = [], statusCodes = [] }) {
-  return encodeProto('PbPushMergedDataSplitPartitionInfo', { splitPartitionIndexes, statusCodes });
-}
+export const encodePbPushMergedDataSplitPartitionInfo = params =>
+  encodeProto('PbPushMergedDataSplitPartitionInfo', params);
 
-export function decodePbPushMergedDataSplitPartitionInfo(bytes) {
-  const msg = decodeProtoMessage('PbPushMergedDataSplitPartitionInfo', bytes);
-  return {
-    splitPartitionIndexes: msg.splitPartitionIndexes ?? [],
-    statusCodes: msg.statusCodes ?? [],
-  };
-}
+export const decodePbPushMergedDataSplitPartitionInfo = bytes =>
+  decodeProtoMessage('PbPushMergedDataSplitPartitionInfo', bytes);
 
 export function encodeRoaringBitmap(values) {
   const sorted = [...new Set(values.map(v => v >>> 0))].sort((a, b) => a - b);
@@ -1761,56 +1343,19 @@ export function decodeRoaringBitmap(bytes) {
   return out;
 }
 
-export function encodePbReadAddCredit({ streamId, credit }) {
-  return encodeProto('PbReadAddCredit', { streamId, credit });
-}
+export const encodePbReadAddCredit = params => encodeProto('PbReadAddCredit', params);
+export const decodePbReadAddCredit = bytes => decodeProtoMessage('PbReadAddCredit', bytes);
+export const encodePbBufferStreamEnd = params => encodeProto('PbBufferStreamEnd', params);
+export const decodePbBufferStreamEnd = bytes => decodeProtoMessage('PbBufferStreamEnd', bytes);
+export const encodePbSaslRequest = ({ method = '', authType = 2, payload = Buffer.alloc(0) }) =>
+  encodeProto('PbSaslRequest', { method, authType, payload: Buffer.from(payload) });
+export const decodePbSaslRequest = bytes => decodeProtoMessage('PbSaslRequest', bytes);
+export const encodePbApplicationMetaRequest = appId => encodeProto('PbApplicationMetaRequest', { appId });
+export const decodePbApplicationMetaRequest = bytes => decodeProtoMessage('PbApplicationMetaRequest', bytes);
+export const encodePbApplicationMeta = (appId, secret) => encodeProto('PbApplicationMeta', { appId, secret });
+export const decodePbApplicationMeta = bytes => decodeProtoMessage('PbApplicationMeta', bytes);
 
-export function decodePbReadAddCredit(bytes) {
-  const msg = decodeProtoMessage('PbReadAddCredit', bytes);
-  return { streamId: toBigInt64(msg.streamId), credit: msg.credit ?? 0 };
-}
-
-export function encodePbBufferStreamEnd({ streamType, streamId }) {
-  return encodeProto('PbBufferStreamEnd', { streamType, streamId });
-}
-
-export function decodePbBufferStreamEnd(bytes) {
-  const msg = decodeProtoMessage('PbBufferStreamEnd', bytes);
-  return { streamType: msg.streamType ?? 0, streamId: toBigInt64(msg.streamId) };
-}
-
-export function encodePbSaslRequest({ method = '', authType = 2, payload = Buffer.alloc(0) }) {
-  return encodeProto('PbSaslRequest', { method, authType, payload: Buffer.from(payload) });
-}
-
-export function decodePbSaslRequest(bytes) {
-  const msg = decodeProtoMessage('PbSaslRequest', bytes);
-  return {
-    method: msg.method ?? '',
-    authType: msg.authType ?? 0,
-    payload: Buffer.from(msg.payload ?? []),
-  };
-}
-
-export function encodePbApplicationMetaRequest(appId) {
-  return encodeProto('PbApplicationMetaRequest', { appId });
-}
-
-export function decodePbApplicationMetaRequest(bytes) {
-  const msg = decodeProtoMessage('PbApplicationMetaRequest', bytes);
-  return { appId: msg.appId ?? '' };
-}
-
-export function encodePbApplicationMeta(appId, secret) {
-  return encodeProto('PbApplicationMeta', { appId, secret });
-}
-
-export function decodePbApplicationMeta(bytes) {
-  const msg = decodeProtoMessage('PbApplicationMeta', bytes);
-  return { appId: msg.appId ?? '', secret: msg.secret ?? '' };
-}
-
-export function encodePbRequestSlots({
+export const encodePbRequestSlots = ({
   applicationId,
   shuffleId,
   partitionIdList = [0],
@@ -1823,8 +1368,8 @@ export function encodePbRequestSlots({
   availableStorageTypes = STORAGE_MASK.LOCAL_DISK,
   packed = false,
   tagsExpr = '',
-}) {
-  return encodeProto('PbRequestSlots', {
+}) =>
+  encodeProto('PbRequestSlots', {
     applicationId,
     shuffleId,
     partitionIdList,
@@ -1839,95 +1384,56 @@ export function encodePbRequestSlots({
     packed: Boolean(packed),
     tagsExpr,
   });
-}
 
-export function encodePbRequestSlotsResponse({ status = 0, workerResource = {}, packedWorkerResource = {} }) {
-  return encodeProto('PbRequestSlotsResponse', { status, workerResource, packedWorkerResource });
-}
-
-export function decodePbWorkerResource(bytes) {
+export const encodePbRequestSlotsResponse = params => encodeProto('PbRequestSlotsResponse', params);
+export const decodePbWorkerResource = bytes => {
   const msg = decodeProtoMessage('PbWorkerResource', bytes);
   return {
-    primaryPartitions: (msg.primaryPartitions ?? []).map(normalizePartitionLocationOut),
-    replicaPartitions: (msg.replicaPartitions ?? []).map(normalizePartitionLocationOut),
-    networkLocation: msg.networkLocation ?? '',
+    ...msg,
+    primaryPartitions: msg.primaryPartitions.map(withNullableLoc),
+    replicaPartitions: msg.replicaPartitions.map(withNullableLoc),
   };
-}
+};
 
 export function decodePbRequestSlotsResponse(bytes) {
   const msg = decodeProtoMessage('PbRequestSlotsResponse', bytes);
   const workerResource = {};
-  for (const [key, res] of Object.entries(msg.workerResource ?? {})) {
+  for (const [key, res] of Object.entries(msg.workerResource)) {
     workerResource[key] = {
-      primaryPartitions: (res.primaryPartitions ?? []).map(normalizePartitionLocationOut),
-      replicaPartitions: (res.replicaPartitions ?? []).map(normalizePartitionLocationOut),
-      networkLocation: res.networkLocation ?? '',
+      ...res,
+      primaryPartitions: res.primaryPartitions.map(withNullableLoc),
+      replicaPartitions: res.replicaPartitions.map(withNullableLoc),
     };
   }
-  for (const [key, packed] of Object.entries(msg.packedWorkerResource ?? {})) {
+  for (const [key, packed] of Object.entries(msg.packedWorkerResource)) {
     const unpacked = unpackPartitionLocationsPair(packed.locationPairs);
     workerResource[key] = {
       primaryPartitions: unpacked.primaryLocations,
       replicaPartitions: unpacked.replicaLocations,
-      networkLocation: packed.networkLocation ?? '',
+      networkLocation: packed.networkLocation,
     };
   }
-  return { status: msg.status ?? 0, workerResource };
+  return { status: msg.status, workerResource };
 }
 
-export function encodePbUnregisterShuffle({ appId, shuffleId, requestId = `unreg-${Date.now()}` }) {
-  return encodeProto('PbUnregisterShuffle', { appId, shuffleId, requestId });
-}
-
-export function decodePbUnregisterShuffleResponse(bytes) {
-  const msg = decodeProtoMessage('PbUnregisterShuffleResponse', bytes);
-  return { status: msg.status ?? 0 };
-}
-
-export function encodePbApplicationLost({ appId, requestId = `lost-${Date.now()}` }) {
-  return encodeProto('PbApplicationLost', { appId, requestId });
-}
-
-export function decodePbApplicationLostResponse(bytes) {
-  const msg = decodeProtoMessage('PbApplicationLostResponse', bytes);
-  return { status: msg.status ?? 0 };
-}
-
-export function encodePbAuthenticationInitiationRequest({
+export const encodePbUnregisterShuffle = ({ appId, shuffleId, requestId = `unreg-${Date.now()}` }) =>
+  encodeProto('PbUnregisterShuffle', { appId, shuffleId, requestId });
+export const decodePbUnregisterShuffleResponse = bytes => decodeProtoMessage('PbUnregisterShuffleResponse', bytes);
+export const encodePbApplicationLost = ({ appId, requestId = `lost-${Date.now()}` }) =>
+  encodeProto('PbApplicationLost', { appId, requestId });
+export const decodePbApplicationLostResponse = bytes => decodeProtoMessage('PbApplicationLostResponse', bytes);
+export const encodePbAuthenticationInitiationRequest = ({
   version = '1.0',
   authEnabled = true,
   saslMechanisms = [
     { mechanism: 'ANONYMOUS', authTypes: [1] },
     { mechanism: 'DIGEST-MD5', authTypes: [2] },
   ],
-} = {}) {
-  return encodeProto('PbAuthenticationInitiationRequest', {
-    version,
-    authEnabled: Boolean(authEnabled),
-    saslMechanisms,
-  });
-}
-
-export function decodePbAuthenticationInitiationResponse(bytes) {
-  const msg = decodeProtoMessage('PbAuthenticationInitiationResponse', bytes);
-  return {
-    version: msg.version ?? '',
-    authEnabled: Boolean(msg.authEnabled),
-    saslMechanisms: (msg.saslMechanisms ?? []).map(item => ({
-      mechanism: item.mechanism ?? '',
-      authTypes: item.authTypes ?? [],
-    })),
-  };
-}
-
-export function encodePbRegisterApplicationRequest({ id, secret }) {
-  return encodeProto('PbRegisterApplicationRequest', { id, secret });
-}
-
-export function decodePbRegisterApplicationResponse(bytes) {
-  const msg = decodeProtoMessage('PbRegisterApplicationResponse', bytes);
-  return { status: Boolean(msg.status) };
-}
+} = {}) => encodeProto('PbAuthenticationInitiationRequest', { version, authEnabled: Boolean(authEnabled), saslMechanisms });
+export const decodePbAuthenticationInitiationResponse = bytes =>
+  decodeProtoMessage('PbAuthenticationInitiationResponse', bytes);
+export const encodePbRegisterApplicationRequest = params => encodeProto('PbRegisterApplicationRequest', params);
+export const decodePbRegisterApplicationResponse = bytes => decodeProtoMessage('PbRegisterApplicationResponse', bytes);
 
 const HOST_IS_BE = endianness() === 'BE';
 

@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 import { constants } from 'node:fs';
 import { access } from 'node:fs/promises';
-import { createServer } from 'node:net';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
@@ -11,7 +10,7 @@ import { startMockS3 } from './mock-s3.mjs';
 import { startHdfsBackend } from './hdfs-container.mjs';
 import { HDFS_SCENARIOS, HDFS_SCENARIO_IDS } from './hdfs-scenarios.mjs';
 import { LIVE_SCENARIOS, LIVE_SCENARIO_IDS } from './live-scenarios.mjs';
-import { SCENARIOS, SCENARIO_IDS } from './scenarios.mjs';
+import { SCENARIOS, SCENARIO_IDS, allocateFreePort } from './scenarios.mjs';
 
 const PINNED_COMMIT = '90d79ff96ed26d3ce9ccac0b0d4f653601d73c23';
 
@@ -175,17 +174,6 @@ async function runVerify(options) {
     if (mockS3) await mockS3.close();
     if (masters) await masters.close();
   }
-}
-
-async function allocateFreePort() {
-  const srv = createServer();
-  await new Promise((resolveListen, rejectListen) => {
-    srv.once('error', rejectListen);
-    srv.listen(0, '127.0.0.1', resolveListen);
-  });
-  const port = srv.address().port;
-  await new Promise(resolveClose => srv.close(resolveClose));
-  return port;
 }
 
 function verifyPinnedCelebornSource(source) {

@@ -1,5 +1,5 @@
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { connect as netConnect } from 'node:net';
+import { connect as netConnect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, relative, sep } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -85,8 +85,19 @@ export function assertBytesEqual(expected, actual, label) {
   }
 }
 
-function delay(ms) {
+export function delay(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+export async function allocateFreePort() {
+  const srv = createServer();
+  await new Promise((resolveListen, rejectListen) => {
+    srv.once('error', rejectListen);
+    srv.listen(0, '127.0.0.1', resolveListen);
+  });
+  const port = srv.address().port;
+  await new Promise(resolveClose => srv.close(resolveClose));
+  return port;
 }
 
 function waitForExitOrTimeout(child, timeoutMs) {
@@ -138,7 +149,7 @@ function sendSignalToWorker(entry, signal) {
   }
 }
 
-async function listFilesRecursive(root) {
+export async function listFilesRecursive(root) {
   const result = [];
   async function walk(dir) {
     let entries;
