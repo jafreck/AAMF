@@ -3,7 +3,6 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { SaxesParser } from '../generated/vendor.mjs';
 
 export interface MockS3Spec {
-  fd?: number;
   port?: number;
 }
 
@@ -228,7 +227,7 @@ function sendXml(res: ServerResponse, status: number, xml: string): void {
   res.end(xml);
 }
 
-export async function startMockS3(spec: MockS3Spec): Promise<MockS3Handle> {
+export async function startMockS3(spec: MockS3Spec = {}): Promise<MockS3Handle> {
   let state = createEmptyState();
 
   async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -507,8 +506,7 @@ export async function startMockS3(spec: MockS3Spec): Promise<MockS3Handle> {
 
   await new Promise<void>((resolveListen, rejectListen) => {
     server.once('error', rejectListen);
-    if (spec.fd !== undefined) server.listen({ fd: spec.fd }, resolveListen);
-    else server.listen(spec.port ?? 0, '127.0.0.1', resolveListen);
+    server.listen(spec.port ?? 0, '127.0.0.1', resolveListen);
   });
   const addr = server.address();
   const port = spec.port ?? (addr && typeof addr !== 'string' ? addr.port : 0);

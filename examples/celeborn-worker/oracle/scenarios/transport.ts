@@ -24,7 +24,7 @@ import type { Scenario } from './types.ts';
 
 export const TRANSPORT_SCENARIOS: readonly Scenario[] = [
   {
-    id: 'listener-handoff-and-malformed-input',
+    id: 'startup-registration-and-malformed-input',
     suite: 'core',
     gate: true,
     tags: ['transport', 'gate'],
@@ -70,7 +70,7 @@ export const TRANSPORT_SCENARIOS: readonly Scenario[] = [
         'PbRegisterWorker must report >=1 healthy disk with mountPoint and usableSpace > 0',
       );
       assertNoMasterValidationErrors(ctx);
-      return 'inherited FDs adopted, malformed frames rejected safely, WorkerEndpoint and disk registration verified';
+      return 'loopback listeners bound, malformed frames rejected safely, WorkerEndpoint and disk registration verified';
     },
   },
   {

@@ -15,7 +15,6 @@ import {
   normalizeHdfsPath,
   runtimeSpecForId,
 } from '../harness/hdfs-container.ts';
-import { ALL_LISTENER_NAMES } from '../harness/listeners.ts';
 import { startMockS3 } from '../harness/mock-s3.ts';
 import {
   DEFAULT_GARAGE_IMAGE,
@@ -57,11 +56,10 @@ import {
 
 const celebornRoot = resolve('examples/celeborn-worker');
 const oracleScript = join(celebornRoot, 'oracle', 'oracle.ts');
-const listenerHost = join(celebornRoot, 'oracle', 'test', 'listener-host.ts');
 const referenceWorker = join(celebornRoot, 'oracle', 'test', 'reference-worker.ts');
 
 function runOracle(args: string[], env: NodeJS.ProcessEnv = {}) {
-  return spawnSync(process.execPath, [listenerHost, oracleScript, ...args], {
+  return spawnSync(process.execPath, [oracleScript, ...args], {
     encoding: 'utf8',
     env: { ...process.env, ...env },
   });
@@ -109,15 +107,16 @@ const MUTATION_CASES: ReadonlyArray<readonly [string, string, string]> = [
   ['remote-storage-oss-multipart', 'skip-oss-abort', 'Expected DestroyWorkerSlots to abort OSS multipart upload'],
   ['congestion-control-backpressure', 'skip-congestion', 'PUSH_DATA_SUCCESS_PRIMARY_CONGESTED'],
   ['ha-master-failover-and-expiry', 'skip-expired-cleanup', 'expired shuffle'],
-  ['listener-handoff-and-malformed-input', 'bad-register-port', 'PbRegisterWorker'],
+  ['startup-registration-and-malformed-input', 'bad-register-port', 'PbRegisterWorker'],
 ];
 
 describe('protocol-native Celeborn 0.7.0 oracle', () => {
-  it('parses examples/celeborn-worker/migration.config.json cleanly and matches listener registry', async () => {
+  it('parses examples/celeborn-worker/migration.config.json cleanly with loopback oracle mode', async () => {
     const raw = JSON.parse(await readFile(join(celebornRoot, 'migration.config.json'), 'utf8')) as unknown;
     const spec = parseConfig(raw, celebornRoot);
     expect(spec.name).toBe('celeborn-worker-rs');
-    expect(spec.target.oracle?.loopbackListeners?.map(l => l.name)).toEqual(ALL_LISTENER_NAMES);
+    expect(spec.target.oracle?.network).toBe('loopback');
+    expect(spec.target.oracle?.loopbackListeners).toBeUndefined();
   });
 
   it('passes all 31 behavioral parity scenarios in a single non-fail-fast verify run', async () => {
@@ -132,9 +131,9 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
 
   it('resolves release binaries when --profile release is passed', async () => {
     const { target } = await createWorkerTarget('release');
-    const res = runOracle(['verify', '--target', target, '--profile', 'release', '--case', 'listener-handoff-and-malformed-input']);
+    const res = runOracle(['verify', '--target', target, '--profile', 'release', '--case', 'startup-registration-and-malformed-input']);
     expect(res.status, `${res.stdout}\n${res.stderr}`).toBe(0);
-    expect(res.stdout).toContain('PASS [listener-handoff-and-malformed-input]');
+    expect(res.stdout).toContain('PASS [startup-registration-and-malformed-input]');
   });
 
   it('round-trips bundled RoaringBitmap, LZ4Block, ZSTDBlock, and Prometheus codecs', () => {
@@ -178,7 +177,7 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
       CELEBORN_ORACLE_MUTATION: 'corrupt-fetch',
     });
     expect(res.status).toBe(1);
-    expect(res.stdout).toContain('PASS [listener-handoff-and-malformed-input]');
+    expect(res.stdout).toContain('PASS [startup-registration-and-malformed-input]');
     expect(res.stderr).toContain('FAIL [reduce-push-commit-fetch-none]');
     expect(res.stderr).toContain('FAIL [reduce-sort-subrange-fetch]');
     expect(res.stderr).toContain('FAIL [replication-two-workers]');
@@ -265,7 +264,7 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     expect((await fetch(`${base}/bucket/prefix/chunked`, { headers: { authorization: 'OSS key:sig' } })).status).toBe(200);
   });
 
-  it('runs inside RAA confined offline sandbox with inherited loopback listeners', async () => {
+  it('runs inside RAA confined offline sandbox with isolated loopback mode', async () => {
     const root = await mkdtemp(join(tmpdir(), 'raa-celeborn-sandbox-'));
     onTestFinished(() => rm(root, { recursive: true, force: true }));
     const cwd = join(root, 'target');
@@ -286,15 +285,7 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
             command,
             timeoutMs: 15000,
             assetsPath: 'oracle',
-            loopbackListeners: [
-              { name: 'master-rpc', host: '127.0.0.1' },
-              { name: 'remote-storage', host: '127.0.0.1' },
-              { name: 'worker-rpc', host: '127.0.0.1' },
-              { name: 'worker-push', host: '127.0.0.1' },
-              { name: 'worker-fetch', host: '127.0.0.1' },
-              { name: 'worker-replicate', host: '127.0.0.1' },
-              { name: 'worker-http', host: '127.0.0.1' },
-            ],
+            network: 'loopback',
           },
         },
         checks: { offline: true },

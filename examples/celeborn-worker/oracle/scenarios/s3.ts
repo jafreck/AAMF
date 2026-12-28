@@ -9,7 +9,7 @@ import {
   reserveSlots,
   sendBufferStreamEnd,
 } from '../client/worker-client.ts';
-import { assert, assertBytesEqual, assertStatus, errorMessage, requireOpenStream, tailLog, waitFor } from '../harness/assert.ts';
+import { assert, assertBytesEqual, assertStatus, requireOpenStream, waitFor } from '../harness/assert.ts';
 import {
   type OracleContext,
   type WorkerNode,
@@ -66,7 +66,6 @@ export const S3_SCENARIOS: readonly Scenario[] = [
         extraProps: garageBaseProps(ctx),
       });
 
-      try {
       const appId = 'oracle-garage-s3';
       const shuffleId = 201;
       const shuffleKey = `${appId}-${shuffleId}`;
@@ -165,9 +164,6 @@ export const S3_SCENARIOS: readonly Scenario[] = [
       );
       assertNoMasterValidationErrors(ctx);
       return `Garage S3 SigV4 multipart upload (${expectedBytes.length}B), DestroyWorkerSlots abort (0 leaked uploads), and expiry deletion verified`;
-      } catch (error) {
-        throw new MismatchError(`${errorMessage(error)}\n--- worker output ---\n${tailLog(worker.output)}`);
-      }
     },
   },
   {
@@ -196,7 +192,6 @@ export const S3_SCENARIOS: readonly Scenario[] = [
         }),
       });
 
-      try {
       const appId = 'oracle-garage-evict';
       const shuffleId = 202;
       const shuffleKey = `${appId}-${shuffleId}`;
@@ -268,9 +263,6 @@ export const S3_SCENARIOS: readonly Scenario[] = [
       assert(evicted && typeof evicted.value === 'number' && evicted.value >= 1, 'Expected evicted file metric >= 1');
       assertNoMasterValidationErrors(ctx);
       return 'MEMORY->Garage S3 eviction (small stays in MEMORY, large evicted to Garage S3 with byte-exact persistence and metrics) verified';
-      } catch (error) {
-        throw new MismatchError(`${errorMessage(error)}\n--- worker output ---\n${tailLog(worker.output)}`);
-      }
     },
   },
 ];

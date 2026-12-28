@@ -230,6 +230,7 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
         prefix: 'worker',
         storageDir,
         recoveryDir,
+        ports: w1.ports,
         extraProps: recoveryProps,
       });
 
@@ -454,7 +455,7 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
       );
 
       ctx.masters.reset();
-      const restarted = await cluster.startWorker({ id: 'worker-after-drain', prefix: 'worker', storageDir, recoveryDir, extraProps: drainProps });
+      const restarted = await cluster.startWorker({ id: 'worker-after-drain', prefix: 'worker', storageDir, recoveryDir, ports: worker.ports, extraProps: drainProps });
       {
         using fc = await openSession(restarted.ports.fetch, { timeoutMs: ctx.timeoutMs });
         const opened = requireOpenStream(
