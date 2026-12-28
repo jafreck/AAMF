@@ -160,7 +160,7 @@ export function buildCelebornJvmClasspath(source: string, skipBuild: boolean | u
         '-pl',
         'worker,master,client,multipart-uploader/multipart-uploader-s3,multipart-uploader/multipart-uploader-oss',
         '-am',
-        'package',
+        'install',
       ],
       { cwd: source, stdio: 'inherit' },
     );
