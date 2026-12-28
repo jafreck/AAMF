@@ -141,8 +141,13 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     const zstd = encodeCelebornZstdBlock(plain);
     expect(decodeCelebornZstdBlock(zstd)).toEqual(plain);
 
-    const samples = parsePrometheusMetrics('# HELP m desc\n# TYPE m counter\nm{role="Worker"} 7\n');
-    expect(samples).toEqual([{ name: 'm', labels: { role: 'Worker' }, value: 7 }]);
+    const samples = parsePrometheusMetrics(
+      '# HELP m desc\n# TYPE m counter\nm{role="Worker"} 7\n# HELP metrics_ReplicaRegionStartTime_Count \n# TYPE metrics_ReplicaRegionStartTime_Count counter\nmetrics_ReplicaRegionStartTime_Count{role="Worker"} 0',
+    );
+    expect(samples).toEqual([
+      { name: 'm', labels: { role: 'Worker' }, value: 7 },
+      { name: 'metrics_ReplicaRegionStartTime_Count', labels: { role: 'Worker' }, value: 0 },
+    ]);
   });
 
   it.each(MUTATION_CASES)(

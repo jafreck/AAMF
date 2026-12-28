@@ -245,8 +245,20 @@ export function computeDigestMd5Response(challenge: string, appId: string, secre
 }
 
 export function parsePrometheusMetrics(text: string): PrometheusSample[] {
+  const normalized =
+    text
+      .split(/\r?\n/)
+      .map(line => {
+        const trimmed = line.trim();
+        if (trimmed.startsWith('# HELP ')) {
+          const rest = trimmed.slice(7).trim();
+          if (rest && !rest.includes(' ')) return `# HELP ${rest} -`;
+        }
+        return line;
+      })
+      .join('\n') + '\n';
   const samples: PrometheusSample[] = [];
-  for (const family of parsePrometheusTextFormat(text)) {
+  for (const family of parsePrometheusTextFormat(normalized)) {
     for (const metric of family.metrics) {
       const parsed = Number(metric.value);
       samples.push({
