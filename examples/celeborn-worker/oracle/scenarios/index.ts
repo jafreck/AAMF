@@ -14,6 +14,8 @@ import type { Scenario, ScenarioSuite } from './types.ts';
 
 export type { Scenario, ScenarioSuite };
 
+export const VALID_SUITES: readonly ScenarioSuite[] = ['core', 'live', 'hdfs', 's3'];
+
 const byId = new Map<string, Scenario>(
   [
     ...TRANSPORT_SCENARIOS,
@@ -74,41 +76,39 @@ export const CORE_SCENARIOS: readonly Scenario[] = CORE_ORDER.map(id => {
 
 export { HDFS_SCENARIOS, LIVE_SCENARIOS, S3_SCENARIOS };
 
+export const ALL_SCENARIOS: readonly Scenario[] = [
+  ...CORE_SCENARIOS,
+  ...LIVE_SCENARIOS,
+  ...HDFS_SCENARIOS,
+  ...S3_SCENARIOS,
+];
+
 export const CORE_SCENARIO_IDS: readonly string[] = CORE_SCENARIOS.map(s => s.id);
 export const HDFS_SCENARIO_IDS: readonly string[] = HDFS_SCENARIOS.map(s => s.id);
 export const LIVE_SCENARIO_IDS: readonly string[] = LIVE_SCENARIOS.map(s => s.id);
 export const S3_SCENARIO_IDS: readonly string[] = S3_SCENARIOS.map(s => s.id);
+export const ALL_SCENARIO_IDS: readonly string[] = ALL_SCENARIOS.map(s => s.id);
 
 export interface SelectScenariosOptions {
+  suite?: ScenarioSuite;
   caseId?: string;
   tag?: string;
   includeMixedOnly?: boolean;
 }
 
-export function selectScenarios(suite: ScenarioSuite, options: SelectScenariosOptions = {}): Scenario[] {
-  const pool =
-    suite === 'hdfs'
-      ? HDFS_SCENARIOS
-      : suite === 'live'
-        ? LIVE_SCENARIOS
-        : suite === 's3'
-          ? S3_SCENARIOS
-          : CORE_SCENARIOS;
-  const label =
-    suite === 'hdfs'
-      ? 'HDFS oracle'
-      : suite === 'live'
-        ? 'live oracle'
-        : suite === 's3'
-          ? 'S3 oracle'
-          : 'oracle';
+export function selectScenarios(options: SelectScenariosOptions = {}): Scenario[] {
+  const pool = options.suite
+    ? ALL_SCENARIOS.filter(item => item.suite === options.suite)
+    : ALL_SCENARIOS;
+
   if (options.caseId) {
     const found = pool.find(item => item.id === options.caseId);
     if (!found) {
-      throw new SetupError(`Unknown ${label} case: ${options.caseId}. Valid cases: ${pool.map(s => s.id).join(', ')}`);
+      const scope = options.suite ? `${options.suite} oracle` : 'oracle';
+      throw new SetupError(`Unknown ${scope} case: ${options.caseId}. Valid cases: ${pool.map(s => s.id).join(', ')}`);
     }
     if (found.mixedOnly && !options.includeMixedOnly) {
-      throw new SetupError(`Live oracle case ${options.caseId} requires --target <rust-dir>`);
+      throw new SetupError(`Oracle case ${options.caseId} requires a Rust --target <rust-dir>`);
     }
     return [found];
   }
