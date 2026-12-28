@@ -662,6 +662,35 @@ export function isBufferStreamEndFrame(frame: Buffer, expectedStreamId: bigint):
   return false;
 }
 
+export async function readSingleCreditFrame(
+  session: TransportSession,
+  streamId: bigint,
+  timeoutMs: number,
+): Promise<Buffer> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const remaining = Math.max(10, deadline - Date.now());
+    const frame = await session.readFrame(remaining);
+    const decoded = decodeFrame(frame);
+    if (decoded.frameType === FRAME_TYPE.READ_DATA) {
+      const rd = decodeReadDataFrame(frame);
+      if (rd.streamId !== streamId) {
+        throw new MismatchError(`READ_DATA streamId ${rd.streamId} != ${streamId}`);
+      }
+      return rd.body;
+    }
+    if (decoded.frameType === FRAME_TYPE.BACKLOG_ANNOUNCEMENT || decoded.frameType === FRAME_TYPE.RPC_RESPONSE) {
+      continue;
+    }
+    if (decoded.frameType === FRAME_TYPE.TRANSPORTABLE_ERROR) {
+      const err = decodeTransportableErrorFrame(frame);
+      throw new MismatchError(`Credit stream received TRANSPORTABLE_ERROR (streamId=${err.streamId}): ${err.errorMessage}`);
+    }
+    throw new MismatchError(`Unexpected credit-stream frame while awaiting single READ_DATA: ${summarizeFrame(frame)}`);
+  }
+  throw new MismatchError(`Timed out after ${timeoutMs}ms waiting for single READ_DATA frame`);
+}
+
 export async function drainCreditStream(
   session: TransportSession,
   streamId: bigint,

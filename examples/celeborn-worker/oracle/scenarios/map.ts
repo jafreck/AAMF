@@ -11,8 +11,10 @@ import {
   openStream,
   pushData,
   readSegmentBatch,
+  readSingleCreditFrame,
   reserveSlots,
   sendNotifyRequiredSegment,
+  sendReadAddCredit,
 } from '../client/worker-client.ts';
 import { assert, assertStatus, requireOpenStream } from '../harness/assert.ts';
 import { assertNoMasterValidationErrors, createClusterHarness, makePartitionLocation } from '../harness/cluster.ts';
@@ -46,7 +48,8 @@ export const MAP_SCENARIOS: readonly Scenario[] = [
       );
 
       const r0 = deterministicPayload('map-sub0-r0', 4096);
-      const r1 = deterministicPayload('map-sub1-r0', 4096);
+      const r1a = deterministicPayload('map-sub1-r0-a', 4096);
+      const r1b = deterministicPayload('map-sub1-r0-b', 4096);
       const rBroadcast = deterministicPayload('map-bcast-r1', 2048);
 
       {
@@ -54,11 +57,12 @@ export const MAP_SCENARIOS: readonly Scenario[] = [
         await mapPartitionHandshake(pc, { shuffleKey, partitionUniqueId: '0-0', attemptId: 0, numPartitions: 2, bufferSize: 8192 }, ctx.timeoutMs);
         await mapPartitionRegionStart(pc, { shuffleKey, partitionUniqueId: '0-0', attemptId: 0, currentRegionIndex: 0, isBroadcast: false }, ctx.timeoutMs);
         assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: buildMapRecord(0, 0, 0, r0) }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'Map PushData(sub=0)');
-        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: buildMapRecord(1, 0, 1, r1) }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'Map PushData(sub=1)');
+        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: buildMapRecord(1, 0, 1, r1a) }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'Map PushData(sub=1 a)');
+        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: buildMapRecord(1, 0, 2, r1b) }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'Map PushData(sub=1 b)');
         await mapPartitionRegionFinish(pc, { shuffleKey, partitionUniqueId: '0-0', attemptId: 0 }, ctx.timeoutMs);
 
         await mapPartitionRegionStart(pc, { shuffleKey, partitionUniqueId: '0-0', attemptId: 0, currentRegionIndex: 1, isBroadcast: true }, ctx.timeoutMs);
-        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: buildMapRecord(0, 0, 2, rBroadcast) }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'Map PushData(broadcast)');
+        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: buildMapRecord(0, 0, 3, rBroadcast) }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'Map PushData(broadcast)');
         await mapPartitionRegionFinish(pc, { shuffleKey, partitionUniqueId: '0-0', attemptId: 0 }, ctx.timeoutMs);
       }
 
@@ -75,15 +79,27 @@ export const MAP_SCENARIOS: readonly Scenario[] = [
           'Map OpenStream failed',
         );
         await assertNoDataWhileBlocked(fc, 300, 'Worker sent READ_DATA while initialCredit=0 before any ReadAddCredit');
-        const { data, creditsAdded } = await drainCreditStream(fc, opened.streamId, ctx.timeoutMs, 1);
-        assert(data.length >= r1.length + rBroadcast.length, `Credit stream returned too few bytes: ${data.length}`);
-        assert(data.includes(r1), 'Credit stream missing subpartition 1 payload');
+
+        sendReadAddCredit(fc, { streamId: opened.streamId, credit: 1 });
+        const firstFrame = await readSingleCreditFrame(fc, opened.streamId, ctx.timeoutMs);
+        assert(firstFrame.length > 0, 'First READ_DATA frame after credit=1 was empty');
+        await assertNoDataWhileBlocked(
+          fc,
+          300,
+          'Worker sent additional READ_DATA frame after credit=1 was exhausted before next ReadAddCredit',
+        );
+
+        const { data: rest, creditsAdded } = await drainCreditStream(fc, opened.streamId, ctx.timeoutMs, 1);
+        assert(rest.length > 0, 'Expected remaining map partition buffers after first credit=1 pause');
+        const data = Buffer.concat([firstFrame, rest]);
+        assert(data.length >= r1a.length + r1b.length + rBroadcast.length, `Credit stream returned too few bytes: ${data.length}`);
+        assert(data.includes(r1a) && data.includes(r1b), 'Credit stream missing subpartition 1 payloads');
         assert(data.includes(rBroadcast), 'Credit stream missing broadcast region payload');
         assert(!data.includes(r0), 'Credit stream for subpartition [1,1] leaked subpartition 0 payload');
-        assert(creditsAdded >= 2, 'Credit flow did not exercise ReadAddCredit');
+        assert(creditsAdded >= 2, 'Credit flow did not exercise subsequent ReadAddCredit');
       }
       assertNoMasterValidationErrors(ctx);
-      return 'map partition subpartition [1,1] filtering, broadcast delivery, and strict initialCredit=0 backpressure verified';
+      return 'map partition subpartition [1,1] filtering, broadcast delivery, initialCredit=0 block, and strict credit=1 step-pause backpressure verified';
     },
   },
   {

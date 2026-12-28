@@ -1,4 +1,4 @@
-import { MismatchError, httpRequest, openSession } from '../client/session.ts';
+import { MismatchError, openSession } from '../client/session.ts';
 import {
   commitFiles,
   destroyWorkerSlots,
@@ -17,9 +17,10 @@ import {
   createClusterHarness,
   makePartitionLocation,
 } from '../harness/cluster.ts';
-import { buildBatch, deterministicPayload, parsePrometheusMetrics } from '../wire/batch.ts';
+import { buildBatch, deterministicPayload } from '../wire/batch.ts';
 import { STATUS_CODE, STORAGE_MASK, STORAGE_TYPE } from '../wire/frame.ts';
 import { type PartitionLocationInit, StreamType } from '../wire/transport.ts';
+import { PROMETHEUS_METRICS_PROPS, memoryEvictionProps, runMemoryEvictionFlow } from './storage-helpers.ts';
 import type { Scenario } from './types.ts';
 
 function garageBaseProps(ctx: OracleContext, extra: Record<string, string> = {}): Record<string, string> {
@@ -39,6 +40,7 @@ function garageBaseProps(ctx: OracleContext, extra: Record<string, string> = {})
     'celeborn.hadoop.fs.s3a.aws.credentials.provider': 'org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider',
     'celeborn.hadoop.fs.s3a.access.key': ctx.s3.accessKey,
     'celeborn.hadoop.fs.s3a.secret.key': ctx.s3.secretKey,
+    'celeborn.shuffle.minPartitionSizeToEstimate': '1b',
     'celeborn.worker.heartbeat.timeout': '2000',
     ...extra,
   };
@@ -102,6 +104,12 @@ export const S3_SCENARIOS: readonly Scenario[] = [
         assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '1-0', body: bAbort }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(Garage S3 abort target)');
       }
 
+      const activeUploadsBeforeDestroy = await ctx.s3.listMultipartUploads();
+      assert(
+        activeUploadsBeforeDestroy.length >= 1,
+        `Expected >=1 in-progress multipart upload in Garage before DestroyWorkerSlots/CommitFiles, got ${activeUploadsBeforeDestroy.length}`,
+      );
+
       assertStatus(
         (
           await destroyWorkerSlots(
@@ -133,6 +141,19 @@ export const S3_SCENARIOS: readonly Scenario[] = [
       assert(info0.filePath.includes('/0-0-0'), `Expected S3 filePath ending in /0-0-0, got ${info0.filePath}`);
 
       const expectedBytes = Buffer.concat([b0, b1]);
+      assert(commit.totalWritten === BigInt(expectedBytes.length), `Garage CommitFiles totalWritten mismatch: ${commit.totalWritten} != ${expectedBytes.length}`);
+      assert(commit.fileCount === 1, `Garage CommitFiles fileCount expected 1, got ${commit.fileCount}`);
+      assert(info0.fileSize === BigInt(expectedBytes.length), `Garage storageInfo.fileSize mismatch: ${info0.fileSize} != ${expectedBytes.length}`);
+
+      const head = await ctx.s3.headObject(info0.filePath);
+      assert(head !== null, `HEAD ${info0.filePath} failed in Garage`);
+      assert(head.contentLength === expectedBytes.length, `Garage HEAD contentLength mismatch: ${head.contentLength} != ${expectedBytes.length}`);
+      const multipartEtag = /^[0-9a-f]{32}-(\d+)$/i.exec(head.etag);
+      assert(
+        multipartEtag !== null && Number(multipartEtag[1]) >= 2,
+        `Expected Garage multipart ETag <md5>-<parts>=2 (not single PutObject), got ETag=${JSON.stringify(head.etag)}`,
+      );
+
       assertBytesEqual(expectedBytes, await ctx.s3.readObject(info0.filePath), 'Garage S3 committed 0-0-0 bytes');
 
       const keys = await ctx.s3.listKeys();
@@ -163,7 +184,7 @@ export const S3_SCENARIOS: readonly Scenario[] = [
         },
       );
       assertNoMasterValidationErrors(ctx);
-      return `Garage S3 SigV4 multipart upload (${expectedBytes.length}B), DestroyWorkerSlots abort (0 leaked uploads), and expiry deletion verified`;
+      return `Garage S3 SigV4 multipart upload (${expectedBytes.length}B, etag=${head.etag}), DestroyWorkerSlots abort (0 leaked uploads), and expiry deletion verified`;
     },
   },
   {
@@ -176,91 +197,20 @@ export const S3_SCENARIOS: readonly Scenario[] = [
       const worker = await cluster.startWorker({
         id: 's3-garage-evict-worker',
         prefix: 'worker',
-        extraProps: garageBaseProps(ctx, {
-          'celeborn.storage.availableTypes': 'MEMORY,S3',
-          'celeborn.worker.directMemoryRatioForReadBuffer': '0.1',
-          'celeborn.worker.directMemoryRatioForMemoryFileStorage': '0.5',
-          'celeborn.worker.directMemoryRatioToResume': '0.7',
-          'celeborn.worker.directMemoryRatioToPauseReceive': '0.85',
-          'celeborn.worker.directMemoryRatioToPauseReplicate': '0.95',
-          'celeborn.worker.memoryFileStorage.maxFileSize': '16k',
-          'celeborn.worker.storage.createFilePolicy': 'MEMORY,S3',
-          'celeborn.worker.storage.evictFilePolicy': 'MEMORY,S3',
-          'celeborn.metrics.enabled': 'true',
-          'celeborn.metrics.conf.*.sink.prometheusServlet.class':
-            'org.apache.celeborn.common.metrics.sink.PrometheusServlet',
-        }),
+        extraProps: garageBaseProps(ctx, memoryEvictionProps('MEMORY,S3', PROMETHEUS_METRICS_PROPS)),
       });
 
-      const appId = 'oracle-garage-evict';
-      const shuffleId = 202;
-      const shuffleKey = `${appId}-${shuffleId}`;
-      const mask = STORAGE_MASK.MEMORY | STORAGE_MASK.S3;
-      const memInfo = { type: STORAGE_TYPE.MEMORY, mountPoint: '', availableStorageTypes: mask };
-      assertStatus(
-        (
-          await reserveSlots(
-            worker.ports.rpc,
-            {
-              applicationId: appId,
-              shuffleId,
-              primaryLocations: [
-                makePartitionLocation(worker, { id: 0, storageInfo: memInfo }),
-                makePartitionLocation(worker, { id: 1, storageInfo: memInfo }),
-              ],
-              availableStorageTypes: mask,
-            },
-            { timeoutMs: ctx.timeoutMs },
-          )
-        ).status,
-        STATUS_CODE.SUCCESS,
-        'ReserveSlots(MEMORY,S3 Garage)',
-      );
-
-      const small = buildBatch(0, 0, 0, deterministicPayload('garage-mem-small', 1024));
-      const largeA = buildBatch(0, 0, 1, deterministicPayload('garage-evict-a', 20480));
-      const largeB = buildBatch(0, 0, 2, deterministicPayload('garage-evict-b', 20480));
-      {
-        using pc = await openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs });
-        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: small }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(MEMORY small)');
-        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '1-0', body: largeA }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(evict large A)');
-        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '1-0', body: largeB }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(evict large B)');
-      }
-
-      const commit = await commitFiles(
-        worker.ports.rpc,
-        {
-          applicationId: appId,
-          shuffleId,
-          primaryIds: ['0-0', '1-0'],
-          mapAttempts: [0],
-          epoch: 1,
-        },
-        { timeoutMs: ctx.timeoutMs },
-      );
-      assertStatus(commit.status, STATUS_CODE.SUCCESS, 'CommitFiles(MEMORY,S3 Garage)');
-      const smallInfo = commit.committedPrimaryStorageInfos['0-0'];
-      const largeInfo = commit.committedPrimaryStorageInfos['1-0'];
-      if (smallInfo?.type !== STORAGE_TYPE.MEMORY) {
-        throw new MismatchError(`Expected 0-0 to remain MEMORY (${STORAGE_TYPE.MEMORY}), got ${smallInfo?.type}`);
-      }
-      if (largeInfo?.type !== STORAGE_TYPE.S3) {
-        throw new MismatchError(`Expected 1-0 to evict to S3 (${STORAGE_TYPE.S3}), got ${largeInfo?.type}`);
-      }
-
-      {
-        using fc = await openSession(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
-        const open0 = requireOpenStream(await openStream(fc, { shuffleKey, fileName: '0-0-0' }, ctx.timeoutMs), 'OpenStream(MEMORY 0-0-0) failed');
-        assertBytesEqual(small, await readAllChunks(fc, open0, ctx.timeoutMs), 'MEMORY-resident partition 0-0-0');
-      }
-      assertBytesEqual(Buffer.concat([largeA, largeB]), await ctx.s3.readObject(largeInfo.filePath), 'Evicted Garage S3 partition 1-0-0 bytes');
-
-      const prom = await httpRequest(worker.ports.http, { path: '/metrics/prometheus' }, ctx.timeoutMs);
-      assert(prom.status === 200, `Expected 200 from /metrics/prometheus, got ${prom.status}`);
-      const evicted = parsePrometheusMetrics(prom.body).find(
-        s => s.name === 'metrics_EvictedFileCount_Value' || s.name === 'metrics_EvictedDfsFileCount_Value',
-      );
-      assert(evicted && typeof evicted.value === 'number' && evicted.value >= 1, 'Expected evicted file metric >= 1');
+      const { largeExpected, largeInfo } = await runMemoryEvictionFlow({
+        ctx,
+        worker,
+        appId: 'oracle-garage-evict',
+        shuffleId: 202,
+        tagPrefix: 'garage-evict',
+        storageMask: STORAGE_MASK.MEMORY | STORAGE_MASK.S3,
+        expectedEvictedType: STORAGE_TYPE.S3,
+        evictedMetricNames: ['metrics_EvictedFileCount_Value', 'metrics_EvictedDfsFileCount_Value'],
+      });
+      assertBytesEqual(largeExpected, await ctx.s3.readObject(largeInfo.filePath), 'Evicted Garage S3 partition 1-0-0 bytes');
       assertNoMasterValidationErrors(ctx);
       return 'MEMORY->Garage S3 eviction (small stays in MEMORY, large evicted to Garage S3 with byte-exact persistence and metrics) verified';
     },

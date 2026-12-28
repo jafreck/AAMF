@@ -183,7 +183,7 @@ async function runSingleScenario(
   const start = Date.now();
   try {
     if (ownedMasters) masters = await startMockMasters();
-    if (ownedS3) mockS3 = await startMockS3();
+    if (ownedS3) mockS3 = await startMockS3({ requireAuth: true });
     const scenarioCtx: OracleContext = {
       ...baseCtx,
       masters,

@@ -1,7 +1,10 @@
-import { createServer, type Server, type Socket } from 'node:net';
+import { createServer, type Server } from 'node:net';
+import { createServer as createTlsServer, type SecureVersion, type Server as TlsServer } from 'node:tls';
 import {
   FRAME_TYPE,
   RPC_ENDPOINT,
+  STORAGE_TYPE,
+  type TransportSocket,
   attachFrameReader,
   decodeFrame,
   decodeRpcRequestFrame,
@@ -30,10 +33,19 @@ import {
   encodeProto,
 } from '../wire/transport.ts';
 
+export interface MockMasterTlsOptions {
+  pfx: Buffer;
+  passphrase: string;
+  ca?: string;
+  minVersion?: SecureVersion;
+  maxVersion?: SecureVersion;
+}
+
 export interface MockMasterSpec {
   name: string;
   masterId: string;
   port?: number;
+  tls?: MockMasterTlsOptions;
 }
 
 export type RegisteredWorker = PbRegisterWorker & { masterId: string; at: number };
@@ -123,8 +135,8 @@ export async function startMockMasters(
     { name: 'master2-rpc', masterId: 'master2' },
   ],
 ): Promise<MockMastersHandle> {
-  const servers = new Map<string, { server: Server; masterId: string; port: number }>();
-  const socketsByMaster = new Map<string, Set<Socket>>();
+  const servers = new Map<string, { server: Server | TlsServer; masterId: string; port: number }>();
+  const socketsByMaster = new Map<string, Set<TransportSocket>>();
   let state = createEmptyState();
 
   function notifyWaiters(): void {
@@ -140,7 +152,7 @@ export async function startMockMasters(
     state.validationErrors.push(message);
   }
 
-  function handleRpc(masterId: string, socket: Socket, frameBytes: Buffer): void {
+  function handleRpc(masterId: string, socket: TransportSocket, frameBytes: Buffer): void {
     const decoded = decodeFrame(frameBytes);
     if (decoded.frameType !== FRAME_TYPE.RPC_REQUEST) return;
 
@@ -212,6 +224,16 @@ export async function startMockMasters(
 
     if (messageType === MessageType.HEARTBEAT_FROM_WORKER) {
       const hb = decodeProto(PbHeartbeatFromWorkerSchema, payload);
+      for (const disk of hb.disks) {
+        if (
+          (disk.storageType === STORAGE_TYPE.HDD || disk.storageType === STORAGE_TYPE.SSD)
+          && disk.totalSpace <= 0n
+        ) {
+          recordError(
+            `${masterId}: PbHeartbeatFromWorker disk ${disk.mountPoint || '<empty>'} has non-positive totalSpace=${disk.totalSpace}`,
+          );
+        }
+      }
       const key = `${hb.host}:${hb.rpcPort}`;
       let list = state.heartbeats.get(masterId);
       if (!list) {
@@ -305,9 +327,13 @@ export async function startMockMasters(
   for (const spec of specs) {
     const { masterId } = spec;
     if (!socketsByMaster.has(masterId)) socketsByMaster.set(masterId, new Set());
-    const server = createServer(socket => {
+    const onSocket = (socket: TransportSocket): void => {
       if (state.disabledMasters.has(masterId)) {
-        socket.resetAndDestroy();
+        if ('resetAndDestroy' in socket && typeof socket.resetAndDestroy === 'function') {
+          socket.resetAndDestroy();
+        } else {
+          socket.destroy();
+        }
         return;
       }
       const active = socketsByMaster.get(masterId)!;
@@ -316,7 +342,19 @@ export async function startMockMasters(
       socket.on('close', () => active.delete(socket));
       socket.on('error', () => active.delete(socket));
       attachFrameReader(socket, frame => handleRpc(masterId, socket, frame));
-    });
+    };
+    const server: Server | TlsServer = spec.tls
+      ? createTlsServer(
+          {
+            pfx: spec.tls.pfx,
+            passphrase: spec.tls.passphrase,
+            ...(spec.tls.ca ? { ca: spec.tls.ca, requestCert: true, rejectUnauthorized: true } : {}),
+            minVersion: spec.tls.minVersion ?? 'TLSv1.3',
+            maxVersion: spec.tls.maxVersion ?? spec.tls.minVersion ?? 'TLSv1.3',
+          },
+          onSocket,
+        )
+      : createServer(onSocket);
     await new Promise<void>((resolveListen, rejectListen) => {
       server.once('error', rejectListen);
       server.listen(spec.port ?? 0, '127.0.0.1', resolveListen);
@@ -343,7 +381,13 @@ export async function startMockMasters(
       state.disabledMasters.add(masterId);
       const sockets = socketsByMaster.get(masterId);
       if (sockets) {
-        for (const socket of sockets) socket.resetAndDestroy();
+        for (const socket of sockets) {
+          if ('resetAndDestroy' in socket && typeof socket.resetAndDestroy === 'function') {
+            socket.resetAndDestroy();
+          } else {
+            socket.destroy();
+          }
+        }
         sockets.clear();
       }
     },

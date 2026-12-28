@@ -12,7 +12,7 @@ import {
   reserveSlots,
   sendBufferStreamEnd,
 } from '../client/worker-client.ts';
-import { assert, assertBytesEqual, assertStatus, requireOpenStream } from '../harness/assert.ts';
+import { assert, assertBytesEqual, assertStatus, listFilesRecursive, requireOpenStream, waitFor } from '../harness/assert.ts';
 import { assertNoMasterValidationErrors, createClusterHarness, makePartitionLocation } from '../harness/cluster.ts';
 import {
   buildBatch,
@@ -29,6 +29,36 @@ import { PARTITION_TYPE, SPLIT_MODE, STATUS_CODE, STORAGE_MASK } from '../wire/f
 import { StreamType } from '../wire/transport.ts';
 import type { Scenario } from './types.ts';
 
+function assertStorageAccounting(
+  info: { fileSize: bigint; chunkOffsets: readonly bigint[] } | undefined,
+  expectedSize: number,
+  label: string,
+): void {
+  assert(info !== undefined, `${label}: missing PbStorageInfo`);
+  assert(
+    info.fileSize === BigInt(expectedSize),
+    `${label}: storageInfo.fileSize mismatch (${info.fileSize} != ${expectedSize})`,
+  );
+  assert(
+    info.chunkOffsets.length >= 2,
+    `${label}: storageInfo.chunkOffsets expected >=2 entries, got ${info.chunkOffsets.length}`,
+  );
+  assert(
+    info.chunkOffsets[0] === 0n,
+    `${label}: storageInfo.chunkOffsets[0] expected 0, got ${info.chunkOffsets[0]}`,
+  );
+  assert(
+    info.chunkOffsets[info.chunkOffsets.length - 1] === BigInt(expectedSize),
+    `${label}: storageInfo.chunkOffsets last entry expected ${expectedSize}, got ${info.chunkOffsets[info.chunkOffsets.length - 1]}`,
+  );
+  for (let i = 1; i < info.chunkOffsets.length; i += 1) {
+    assert(
+      info.chunkOffsets[i] > info.chunkOffsets[i - 1],
+      `${label}: storageInfo.chunkOffsets must be strictly ascending (${info.chunkOffsets.join(',')})`,
+    );
+  }
+}
+
 export const REDUCE_SCENARIOS: readonly Scenario[] = [
   {
     id: 'reduce-push-commit-fetch-none',
@@ -36,19 +66,24 @@ export const REDUCE_SCENARIOS: readonly Scenario[] = [
     tags: ['reduce', 'push', 'fetch'],
     async run(ctx) {
       await using cluster = createClusterHarness(ctx);
-      const worker = await cluster.startWorker({ id: 'worker', prefix: 'worker' });
+      const worker = await cluster.startWorker({
+        id: 'worker',
+        prefix: 'worker',
+        extraProps: { 'celeborn.shuffle.minPartitionSizeToEstimate': '1b' },
+      });
       const appId = 'oracle-reduce-none';
       const shuffleId = 1;
       const shuffleKey = `${appId}-${shuffleId}`;
 
       const p0 = makePartitionLocation(worker, { id: 0, epoch: 0 });
       const p1 = makePartitionLocation(worker, { id: 1, epoch: 0 });
+      const pDestroy = makePartitionLocation(worker, { id: 2, epoch: 0 });
       assertStatus(
         (
           await reserveSlots(worker.ports.rpc, {
             applicationId: appId,
             shuffleId,
-            primaryLocations: [p0, p1],
+            primaryLocations: [p0, p1, pDestroy],
             partitionType: PARTITION_TYPE.REDUCE,
             availableStorageTypes: STORAGE_MASK.LOCAL_DISK,
           })
@@ -61,11 +96,13 @@ export const REDUCE_SCENARIOS: readonly Scenario[] = [
       const batch1 = buildBatch(0, 0, 1, deterministicPayload('reduce-B', 32768));
       const batch2 = buildBatch(0, 0, 2, deterministicPayload('reduce-C', 4096));
       const batch3 = buildBatch(0, 0, 3, deterministicPayload('reduce-D', 8192));
+      const destroyBatch = buildBatch(0, 0, 4, deterministicPayload('reduce-destroy-local', 16384));
 
       {
         using pc = await openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs });
         assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: batch0 }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(0-0, batch0)');
         assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: batch1 }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(0-0, batch1)');
+        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '2-0', body: destroyBatch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(2-0, destroy target)');
         assertStatus(
           (
             await pushMergedData(
@@ -84,6 +121,20 @@ export const REDUCE_SCENARIOS: readonly Scenario[] = [
         );
       }
 
+      assertStatus(
+        (await destroyWorkerSlots(worker.ports.rpc, { shuffleKey, primaryLocations: ['2-0'] })).status,
+        STATUS_CODE.SUCCESS,
+        'DestroyWorkerSlots(uncommitted 2-0)',
+      );
+      await waitFor(
+        async () => !(await listFilesRecursive(worker.storage)).some(f => f.endsWith('/2-0-0') || f === '2-0-0'),
+        {
+          timeoutMs: 5000,
+          description: 'Local-disk file deletion for destroyed uncommitted partition 2-0-0',
+        },
+      );
+
+      const expected0 = Buffer.concat([batch0, batch1, batch2]);
       const commit = await commitFiles(worker.ports.rpc, {
         applicationId: appId,
         shuffleId,
@@ -93,6 +144,13 @@ export const REDUCE_SCENARIOS: readonly Scenario[] = [
       });
       assertStatus(commit.status, STATUS_CODE.SUCCESS, 'CommitFiles');
       assert(commit.committedPrimaryIds.includes('0-0') && commit.committedPrimaryIds.includes('1-0'), 'CommitFiles missing committed IDs');
+      assert(
+        commit.totalWritten === BigInt(expected0.length + batch3.length),
+        `CommitFiles totalWritten mismatch: expected ${expected0.length + batch3.length}, got ${commit.totalWritten}`,
+      );
+      assert(commit.fileCount === 2, `CommitFiles fileCount expected 2, got ${commit.fileCount}`);
+      assertStorageAccounting(commit.committedPrimaryStorageInfos['0-0'], expected0.length, 'CommitFiles 0-0');
+      assertStorageAccounting(commit.committedPrimaryStorageInfos['1-0'], batch3.length, 'CommitFiles 1-0');
 
       {
         using fc = await openSession(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
@@ -100,7 +158,6 @@ export const REDUCE_SCENARIOS: readonly Scenario[] = [
           await openStream(fc, { shuffleKey, fileName: '0-0-0', startIndex: 0, endIndex: 0x7fffffff }, ctx.timeoutMs),
           'OpenStream(0-0-0) failed',
         );
-        const expected0 = Buffer.concat([batch0, batch1, batch2]);
         assertBytesEqual(expected0, await readAllChunks(fc, opened, ctx.timeoutMs), 'partition 0-0 fetched bytes');
 
         const sliceStream = requireOpenStream(
@@ -151,7 +208,11 @@ export const REDUCE_SCENARIOS: readonly Scenario[] = [
     tags: ['reduce', 'compression'],
     async run(ctx) {
       await using cluster = createClusterHarness(ctx);
-      const worker = await cluster.startWorker({ id: 'worker', prefix: 'worker' });
+      const worker = await cluster.startWorker({
+        id: 'worker',
+        prefix: 'worker',
+        extraProps: { 'celeborn.shuffle.minPartitionSizeToEstimate': '1b' },
+      });
       const appId = 'oracle-compression';
       const shuffleId = 2;
       const shuffleKey = `${appId}-${shuffleId}`;
@@ -211,7 +272,10 @@ export const REDUCE_SCENARIOS: readonly Scenario[] = [
       const worker = await cluster.startWorker({
         id: 'worker',
         prefix: 'worker',
-        extraProps: { 'celeborn.shuffle.chunk.size': '16k' },
+        extraProps: {
+          'celeborn.shuffle.chunk.size': '16k',
+          'celeborn.shuffle.minPartitionSizeToEstimate': '1b',
+        },
       });
       const appId = 'oracle-sort';
       const shuffleId = 3;
@@ -235,14 +299,16 @@ export const REDUCE_SCENARIOS: readonly Scenario[] = [
       const m0Rec = deterministicPayload('map-0', 18432);
       const m1RecA = deterministicPayload('map-1-a', 12288);
       const m1RecB = deterministicPayload('map-1-b', 10240);
+      const sortBatches = [
+        buildBatch(2, 0, 0, m2Rec),
+        buildBatch(0, 0, 0, m0Rec),
+        buildBatch(1, 0, 0, m1RecA),
+        buildBatch(1, 0, 1, m1RecB),
+      ];
+      const totalSortBytes = sortBatches.reduce((sum, b) => sum + b.length, 0);
       {
         using pc = await openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs });
-        for (const batch of [
-          buildBatch(2, 0, 0, m2Rec),
-          buildBatch(0, 0, 0, m0Rec),
-          buildBatch(1, 0, 0, m1RecA),
-          buildBatch(1, 0, 1, m1RecB),
-        ]) {
+        for (const batch of sortBatches) {
           assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: batch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(sort)');
         }
       }
@@ -255,6 +321,9 @@ export const REDUCE_SCENARIOS: readonly Scenario[] = [
         epoch: 1,
       });
       assertStatus(commit.status, STATUS_CODE.SUCCESS, 'CommitFiles(sort)');
+      assert(commit.totalWritten === BigInt(totalSortBytes), `CommitFiles(sort) totalWritten mismatch: ${commit.totalWritten} != ${totalSortBytes}`);
+      assert(commit.fileCount === 1, `CommitFiles(sort) fileCount expected 1, got ${commit.fileCount}`);
+      assertStorageAccounting(commit.committedPrimaryStorageInfos['0-0'], totalSortBytes, 'CommitFiles(sort) 0-0');
       const rawBitmap = commit.mapIdBitmap['0-0'];
       assert(rawBitmap && rawBitmap.length > 0, 'CommitFiles(sort) with rangeReadFilter=true must populate mapIdBitmap[0-0]');
       const mapIds = decodeRoaringBitmap(rawBitmap);
@@ -504,7 +573,10 @@ export const REDUCE_SCENARIOS: readonly Scenario[] = [
       const worker = await cluster.startWorker({
         id: 'worker',
         prefix: 'worker',
-        extraProps: { 'celeborn.shuffle.chunk.size': '16k' },
+        extraProps: {
+          'celeborn.shuffle.chunk.size': '16k',
+          'celeborn.shuffle.minPartitionSizeToEstimate': '1b',
+        },
       });
       const appId = 'oracle-concurrent';
       const shuffleId = 26;
@@ -609,7 +681,11 @@ export const REDUCE_SCENARIOS: readonly Scenario[] = [
     tags: ['reduce', 'attempts', 'commit'],
     async run(ctx) {
       await using cluster = createClusterHarness(ctx);
-      const worker = await cluster.startWorker({ id: 'worker', prefix: 'worker' });
+      const worker = await cluster.startWorker({
+        id: 'worker',
+        prefix: 'worker',
+        extraProps: { 'celeborn.shuffle.minPartitionSizeToEstimate': '1b' },
+      });
       const appId = 'oracle-attempts';
       const shuffleId = 27;
       const shuffleKey = `${appId}-${shuffleId}`;

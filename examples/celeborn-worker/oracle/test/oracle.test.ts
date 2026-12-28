@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { parseConfig } from '../../../../src/config.ts';
 import { runInSandbox } from '../../../../src/verification/sandbox.ts';
+import { signAwsV4Headers, verifyAwsV4Request } from '../harness/aws-sigv4.ts';
 import {
   ARM64_HDFS_IMAGE,
   DEFAULT_HDFS_IMAGE,
@@ -23,7 +24,6 @@ import {
   normalizeS3Key,
   parseGarageKeyOutput,
   parseGarageNodeId,
-  signAwsV4Headers,
 } from '../harness/s3-container.ts';
 import { CORE_SCENARIO_IDS, HDFS_SCENARIO_IDS, LIVE_SCENARIO_IDS, S3_SCENARIO_IDS } from '../scenarios/index.ts';
 import {
@@ -35,6 +35,12 @@ import {
   encodeRoaringBitmap,
   parsePrometheusMetrics,
 } from '../wire/batch.ts';
+import {
+  decodeJavaObject,
+  encodeJavaBoolean,
+  encodeJavaCheckExistence,
+  encodeJavaTransportMessage,
+} from '../wire/rpc-envelope.ts';
 import {
   PbApplicationLostResponseSchema,
   PbApplicationLostSchema,
@@ -79,6 +85,7 @@ async function createWorkerTarget(profile: 'debug' | 'release' = 'debug') {
 
 const MUTATION_CASES: ReadonlyArray<readonly [string, string, string]> = [
   ['reduce-push-commit-fetch-none', 'corrupt-fetch', 'first diff at byte 0'],
+  ['reduce-push-commit-fetch-none', 'bad-commit-accounting', 'totalWritten mismatch'],
   ['settings-validation', 'accept-unknown-conf', 'unknown celeborn.worker.*'],
   ['reduce-sort-subrange-fetch', 'bad-sort', 'Sub-range [1,2)'],
   ['reduce-sort-subrange-fetch', 'drop-map-bitmap', 'mapIdBitmap'],
@@ -86,6 +93,7 @@ const MUTATION_CASES: ReadonlyArray<readonly [string, string, string]> = [
   ['cpp-v2-serde-and-packed-reserve', 'skip-v2-serde', 'V2 serde disabled'],
   ['map-partition-credit-flow', 'bad-map-filter', 'leaked subpartition 0 payload'],
   ['map-partition-credit-flow', 'ignore-credit', 'initialCredit=0'],
+  ['map-partition-credit-flow', 'ignore-credit-step', 'after credit=1 was exhausted'],
   ['map-partition-segment-granularity', 'ignore-segment-gate', 'before NotifyRequiredSegment'],
   ['replication-two-workers', 'drop-replica', 'worker2 replica'],
   ['replication-two-workers', 'skip-unavailable-peers', 'unavailable_peers'],
@@ -94,20 +102,23 @@ const MUTATION_CASES: ReadonlyArray<readonly [string, string, string]> = [
   ['worker-events-decommission-recommission', 'skip-decommission', 'REPORT_WORKER_DECOMMISSION'],
   ['worker-events-decommission-recommission', 'empty-decommission-report', 'PbReportWorkerDecommission missing workers'],
   ['tls-pkcs12-transport', 'skip-mtls', 'untrusted client certificate'],
-  ['sasl-digest-md5-enforcement', 'accept-unauth-sasl', 'Unauthenticated PushData'],
+  ['tls-pkcs12-transport', 'bad-tls-downgrade', 'TLS 1.2 version downgrade'],
+  ['sasl-digest-md5-enforcement', 'accept-unauth-sasl', 'Unauthenticated'],
   ['sasl-digest-md5-enforcement', 'skip-cross-app-auth', 'Cross-app ReserveSlots'],
   ['rest-v1-legacy-and-metrics', 'bad-rest', '/api/v1/workers rpcPort mismatch'],
   ['rest-v1-legacy-and-metrics', 'bad-openapi-diskinfos', 'OpenAPI schema mismatch'],
   ['rest-v1-legacy-and-metrics', 'bad-metrics', 'metrics_WriteDataSuccessCount_Count'],
-  ['remote-storage-s3-multipart', 'skip-s3', 'Expected DestroyWorkerSlots to abort S3 multipart upload'],
-  ['remote-storage-s3-multipart', 'single-put-s3', 'Expected DestroyWorkerSlots to abort S3 multipart upload'],
+  ['remote-storage-s3-multipart', 'skip-s3', 'Expected S3 multipart upload'],
+  ['remote-storage-s3-multipart', 'single-put-s3', '"multipartCompleted":0'],
   ['remote-storage-s3-multipart', 'skip-s3-abort', 'Expected DestroyWorkerSlots to abort S3 multipart upload'],
+  ['remote-storage-s3-multipart', 'bad-s3-sigv4', 'PushData(S3 batch0)'],
   ['remote-storage-s3-multipart', 'skip-s3-expiry-delete', 'S3 data object deletion'],
-  ['remote-storage-oss-multipart', 'skip-oss', 'Expected DestroyWorkerSlots to abort OSS multipart upload'],
+  ['remote-storage-oss-multipart', 'skip-oss', 'Expected OSS multipart upload'],
   ['remote-storage-oss-multipart', 'skip-oss-abort', 'Expected DestroyWorkerSlots to abort OSS multipart upload'],
   ['congestion-control-backpressure', 'skip-congestion', 'PUSH_DATA_SUCCESS_PRIMARY_CONGESTED'],
   ['ha-master-failover-and-expiry', 'skip-expired-cleanup', 'expired shuffle'],
   ['startup-registration-and-malformed-input', 'bad-register-port', 'PbRegisterWorker'],
+  ['startup-registration-and-malformed-input', 'bad-suid', 'Invalid serialVersionUID'],
 ];
 
 describe('protocol-native Celeborn 0.7.0 oracle', () => {
@@ -119,11 +130,11 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     expect(spec.target.oracle?.loopbackListeners).toBeUndefined();
   });
 
-  it('passes all 31 behavioral parity scenarios in a single non-fail-fast verify run', async () => {
+  it('passes all 32 behavioral parity scenarios in a single non-fail-fast verify run', async () => {
     const { target } = await createWorkerTarget();
     const res = runOracle(['verify', '--target', target]);
     expect(res.status, `${res.stdout}\n${res.stderr}`).toBe(0);
-    expect(res.stdout).toContain('31 passed, 0 failed');
+    expect(res.stdout).toContain('32 passed, 0 failed');
     for (const id of CORE_SCENARIO_IDS) {
       expect(res.stdout).toContain(`PASS [${id}]`);
     }
@@ -571,5 +582,65 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     expect(headers.authorization).toMatch(
       /^AWS4-HMAC-SHA256 Credential=GK12345\/20260101\/garage\/s3\/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=[0-9a-f]{64}$/,
     );
+
+    const verified = verifyAwsV4Request({
+      method: 'GET',
+      rawUrl: '/celeborn-oracle?list-type=2&prefix=shuffle%2F',
+      headers: { host: '127.0.0.1:3900', ...headers },
+      rawBody: Buffer.alloc(0),
+      credentials: { GK12345: '99aabbcc' },
+    });
+    expect(verified).toEqual({ ok: true, accessKey: 'GK12345', region: 'garage', service: 's3' });
+
+    const tampered = verifyAwsV4Request({
+      method: 'GET',
+      rawUrl: '/celeborn-oracle?list-type=2&prefix=shuffle%2F',
+      headers: { host: '127.0.0.1:3900', ...headers },
+      rawBody: Buffer.alloc(0),
+      credentials: { GK12345: 'wrong-secret' },
+    });
+    expect(tampered.ok).toBe(false);
+    if (!tampered.ok) expect(tampered.code).toBe('SignatureDoesNotMatch');
+
+    const badPayload = verifyAwsV4Request({
+      method: 'PUT',
+      rawUrl: '/celeborn-oracle/obj',
+      headers: {
+        host: '127.0.0.1:3900',
+        ...signAwsV4Headers({
+          method: 'PUT',
+          url: new URL('http://127.0.0.1:3900/celeborn-oracle/obj'),
+          region: 'garage',
+          accessKey: 'GK12345',
+          secretKey: '99aabbcc',
+          payload: Buffer.from('expected'),
+        }),
+      },
+      rawBody: Buffer.from('tampered'),
+      credentials: { GK12345: '99aabbcc' },
+    });
+    expect(badPayload.ok).toBe(false);
+    if (!badPayload.ok) expect(badPayload.code).toBe('XAmzContentSHA256Mismatch');
+  });
+
+  it('rejects corrupted Java serialVersionUID and serialization flags in rpc-envelope', () => {
+    const cases: ReadonlyArray<readonly [string, Buffer]> = [
+      ['org.apache.celeborn.common.network.protocol.TransportMessage', encodeJavaTransportMessage(1, Buffer.from([1, 2]))],
+      ['org.apache.celeborn.common.rpc.netty.RpcEndpointVerifier$CheckExistence', encodeJavaCheckExistence('WorkerEndpoint')],
+      ['java.lang.Boolean', encodeJavaBoolean(true)],
+    ];
+    for (const [className, valid] of cases) {
+      expect(() => decodeJavaObject(valid)).not.toThrow();
+      const idx = valid.indexOf(Buffer.from(className, 'utf8'));
+      expect(idx).toBeGreaterThan(0);
+
+      const badSuid = Buffer.from(valid);
+      badSuid[idx + className.length] ^= 0xff;
+      expect(() => decodeJavaObject(badSuid)).toThrow(/Invalid serialVersionUID/);
+
+      const badFlags = Buffer.from(valid);
+      badFlags[idx + className.length + 8] = 0x04;
+      expect(() => decodeJavaObject(badFlags)).toThrow(/Invalid serialization flags/);
+    }
   });
 });

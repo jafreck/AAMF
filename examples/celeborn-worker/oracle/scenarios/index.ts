@@ -47,6 +47,7 @@ const CORE_ORDER: readonly string[] = [
   'replication-two-workers',
   'replication-split-and-error-paths',
   'crash-recovery-durability',
+  'fault-injection-rst-commit-race-and-sigkill',
   'ha-master-failover-and-expiry',
   'graceful-drain-active-slot',
   'worker-events-decommission-recommission',
