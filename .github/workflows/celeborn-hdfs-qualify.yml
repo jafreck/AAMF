@@ -65,6 +65,8 @@ jobs:
       - name: Build Celeborn 0.7.0 JVM Worker
         working-directory: ${{ runner.temp }}/celeborn-0.7.0
         run: mvn -q -DskipTests -pl worker,master -am package
+      - name: Install dependencies and build Celeborn protobuf bundle
+        run: npm ci && npm run build:celeborn-proto
       - name: Certify HDFS oracle scenarios against Celeborn 0.7.0 JVM Worker
         shell: bash
         run: |
