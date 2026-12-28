@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { endianness } from 'node:os';
 import { crc32, zstdCompressSync, zstdDecompressSync } from 'node:zlib';
+import { decodeProtoMessage, encodeProto } from './generated/transport-messages.mjs';
 
 export const FRAME_TYPE = Object.freeze({
   CHUNK_FETCH_REQUEST: 0,
@@ -187,99 +188,149 @@ export function sha256(value) {
   return createHash('sha256').update(value).digest('hex');
 }
 
-export function writeVarint(value) {
-  let current = BigInt.asUintN(64, BigInt(value));
-  const bytes = [];
-  do {
-    let byte = Number(current & 0x7fn);
-    current >>= 7n;
-    if (current > 0n) byte |= 0x80;
-    bytes.push(byte);
-  } while (current > 0n);
-  return Buffer.from(bytes);
+function toBigInt64(value) {
+  if (typeof value === 'bigint') return BigInt.asIntN(64, value);
+  if (value === undefined || value === null || value === '') return 0n;
+  return BigInt.asIntN(64, BigInt(value));
 }
 
-export function readVarint(buffer, offset) {
-  let value = 0n;
-  let shift = 0n;
-  let cursor = offset;
-  while (cursor < buffer.length) {
-    const byte = buffer[cursor];
-    cursor += 1;
-    value |= BigInt(byte & 0x7f) << shift;
-    if ((byte & 0x80) === 0) return { value, next: cursor };
-    shift += 7n;
-    if (shift > 63n) throw new Error('Protobuf varint overflow');
-  }
-  throw new Error('Truncated protobuf varint');
+function normalizeStorageInfoOut(info) {
+  return {
+    type: info?.type ?? 0,
+    mountPoint: info?.mountPoint ?? '',
+    finalResult: Boolean(info?.finalResult),
+    filePath: info?.filePath ?? '',
+    availableStorageTypes: info?.availableStorageTypes ?? 0,
+    fileSize: toBigInt64(info?.fileSize),
+    chunkOffsets: (info?.chunkOffsets ?? []).map(toBigInt64),
+  };
 }
 
-export function pbVarint(field, value) {
-  return Buffer.concat([writeVarint((field << 3) | 0), writeVarint(value)]);
+function normalizePartitionLocationOut(loc) {
+  return {
+    mode: loc?.mode ?? 0,
+    id: loc?.id ?? 0,
+    epoch: loc?.epoch ?? 0,
+    host: loc?.host ?? '',
+    rpcPort: loc?.rpcPort ?? 0,
+    pushPort: loc?.pushPort ?? 0,
+    fetchPort: loc?.fetchPort ?? 0,
+    replicatePort: loc?.replicatePort ?? 0,
+    peer: loc?.peer ? normalizePartitionLocationOut(loc.peer) : null,
+    storageInfo: loc?.storageInfo ? normalizeStorageInfoOut(loc.storageInfo) : null,
+  };
 }
 
-export function pbBool(field, value) {
-  return pbVarint(field, value ? 1 : 0);
+function normalizeDiskInfoOut(disk) {
+  return {
+    mountPoint: disk?.mountPoint ?? '',
+    usableSpace: toBigInt64(disk?.usableSpace),
+    avgFlushTime: toBigInt64(disk?.avgFlushTime),
+    usedSlots: toBigInt64(disk?.usedSlots),
+    status: disk?.status ?? 0,
+    avgFetchTime: toBigInt64(disk?.avgFetchTime),
+    storageType: disk?.storageType ?? 0,
+    totalSpace: toBigInt64(disk?.totalSpace),
+  };
 }
 
-export function pbBytes(field, bytes) {
-  const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
-  return Buffer.concat([writeVarint((field << 3) | 2), writeVarint(buf.length), buf]);
+function normalizeWorkerInfoOut(info) {
+  return {
+    host: info?.host ?? '',
+    rpcPort: info?.rpcPort ?? 0,
+    pushPort: info?.pushPort ?? 0,
+    fetchPort: info?.fetchPort ?? 0,
+    replicatePort: info?.replicatePort ?? 0,
+    disks: (info?.disks ?? []).map(normalizeDiskInfoOut),
+    internalPort: info?.internalPort ?? 0,
+    networkLocation: info?.networkLocation ?? '',
+  };
 }
 
-export function pbString(field, text) {
-  return pbBytes(field, Buffer.from(text, 'utf8'));
+function normalizeStreamHandlerOut(handler) {
+  return {
+    streamId: toBigInt64(handler?.streamId),
+    numChunks: handler?.numChunks ?? 0,
+    chunkOffsets: (handler?.chunkOffsets ?? []).map(toBigInt64),
+    fullPath: handler?.fullPath ?? '',
+  };
 }
 
-export function pbMessage(field, parts) {
-  return pbBytes(field, Buffer.concat(parts));
-}
+function unpackPartitionLocationsPair(pair) {
+  const loc = pair?.locations;
+  if (!loc) return { primaryLocations: [], replicaLocations: [] };
+  const ids = loc.ids ?? [];
+  const epoches = loc.epoches ?? [];
+  const workerIds = loc.workerIds ?? [];
+  const workerIdsSet = loc.workerIdsSet ?? [];
+  const types = loc.types ?? [];
+  const mountPoints = loc.mountPoints ?? [];
+  const mountPointsSet = loc.mountPointsSet ?? [];
+  const availableStorageTypes = loc.availableStorageTypes ?? [];
+  const modes = loc.modes ?? [];
+  const peerIndexes = pair.peerIndexes ?? [];
+  const inputLocationSize = pair.inputLocationSize ?? 0;
 
-export function pbMapEntry(field, keyPart, valuePart) {
-  return pbBytes(field, Buffer.concat([keyPart, valuePart]));
-}
-
-export function decodeProto(buffer) {
-  const fields = [];
-  let offset = 0;
-  while (offset < buffer.length) {
-    const tag = readVarint(buffer, offset);
-    offset = tag.next;
-    const field = Number(tag.value >> 3n);
-    const wire = Number(tag.value & 7n);
-    if (field === 0) throw new Error('Protobuf field number zero');
-    if (wire === 0) {
-      const value = readVarint(buffer, offset);
-      offset = value.next;
-      fields.push({ field, wire, value: value.value });
-    } else if (wire === 2) {
-      const length = readVarint(buffer, offset);
-      offset = length.next;
-      const end = offset + Number(length.value);
-      if (end > buffer.length) throw new Error(`Truncated protobuf field ${field}`);
-      fields.push({ field, wire, bytes: buffer.subarray(offset, end) });
-      offset = end;
-    } else if (wire === 1) {
-      if (offset + 8 > buffer.length) throw new Error(`Truncated fixed64 field ${field}`);
-      fields.push({ field, wire, bytes: buffer.subarray(offset, offset + 8) });
-      offset += 8;
-    } else if (wire === 5) {
-      if (offset + 4 > buffer.length) throw new Error(`Truncated fixed32 field ${field}`);
-      fields.push({ field, wire, bytes: buffer.subarray(offset, offset + 4) });
-      offset += 4;
-    } else {
-      throw new Error(`Unsupported protobuf wire type ${wire}`);
+  const all = ids.map((id, idx) => {
+    const [host, rpc, push, fetch, replicate] = (workerIdsSet[workerIds[idx]] ?? '127.0.0.1:0:0:0:0').split(':');
+    return {
+      id,
+      epoch: epoches[idx] ?? 0,
+      mode: modes[idx] ?? 0,
+      host,
+      rpcPort: Number(rpc),
+      pushPort: Number(push),
+      fetchPort: Number(fetch),
+      replicatePort: Number(replicate),
+      peer: null,
+      storageInfo: {
+        type: types[idx] ?? STORAGE_TYPE.HDD,
+        mountPoint: mountPointsSet[mountPoints[idx]] ?? '',
+        availableStorageTypes: availableStorageTypes[idx] ?? STORAGE_MASK.LOCAL_DISK,
+      },
+    };
+  });
+  for (let i = 0; i < inputLocationSize && i < all.length; i += 1) {
+    const pIdx = peerIndexes[i];
+    if (pIdx !== undefined && pIdx !== 0x7fffffff && all[pIdx]) {
+      all[i].peer = all[pIdx];
     }
   }
-  return fields;
+  const primaryLocations = [];
+  const replicaLocations = [];
+  for (let i = 0; i < inputLocationSize && i < all.length; i += 1) {
+    if (all[i].mode === 1) replicaLocations.push(all[i]);
+    else primaryLocations.push(all[i]);
+  }
+  return { primaryLocations, replicaLocations };
 }
 
-export function pbInt32(value) {
-  return Number(BigInt.asIntN(32, value));
+function encodeStorageInfoObj(info = {}) {
+  return {
+    type: info.type ?? 0,
+    mountPoint: info.mountPoint ?? '',
+    finalResult: Boolean(info.finalResult),
+    filePath: info.filePath ?? '',
+    availableStorageTypes: info.availableStorageTypes ?? 0,
+    fileSize: info.fileSize ?? 0,
+    chunkOffsets: info.chunkOffsets ?? [],
+  };
 }
 
-export function pbInt64(value) {
-  return BigInt.asIntN(64, value);
+function encodePartitionLocationObj(loc) {
+  return {
+    mode: loc.mode ?? 0,
+    id: loc.id ?? 0,
+    epoch: loc.epoch ?? 0,
+    host: loc.host ?? '',
+    rpcPort: loc.rpcPort ?? 0,
+    pushPort: loc.pushPort ?? 0,
+    fetchPort: loc.fetchPort ?? 0,
+    replicatePort: loc.replicatePort ?? 0,
+    ...(loc.peer ? { peer: encodePartitionLocationObj(loc.peer) } : {}),
+    ...(loc.storageInfo ? { storageInfo: encodeStorageInfoObj(loc.storageInfo) } : {}),
+    ...(loc.mapIdBitmap ? { mapIdBitmap: Buffer.from(loc.mapIdBitmap) } : {}),
+  };
 }
 
 export function encodeFrame(frameType, messageBuf, bodyBuf = Buffer.alloc(0)) {
@@ -981,266 +1032,217 @@ export function decodeNettyRpcRequest(body) {
 }
 
 export function encodePbStorageInfo(info = {}) {
-  const parts = [];
-  if (info.type !== undefined) parts.push(pbVarint(1, info.type));
-  if (info.mountPoint) parts.push(pbString(2, info.mountPoint));
-  if (info.finalResult) parts.push(pbBool(3, true));
-  if (info.filePath) parts.push(pbString(4, info.filePath));
-  if (info.availableStorageTypes !== undefined) parts.push(pbVarint(5, info.availableStorageTypes));
-  if (info.fileSize) parts.push(pbVarint(6, info.fileSize));
-  for (const offset of info.chunkOffsets ?? []) parts.push(pbVarint(7, offset));
-  return Buffer.concat(parts);
+  return encodeProto('PbStorageInfo', encodeStorageInfoObj(info));
 }
 
 export function decodePbStorageInfo(bytes) {
-  const result = {
-    type: 0,
-    mountPoint: '',
-    finalResult: false,
-    filePath: '',
-    availableStorageTypes: 0,
-    fileSize: 0n,
-    chunkOffsets: [],
-  };
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 0) result.type = pbInt32(item.value);
-    else if (item.field === 2 && item.wire === 2) result.mountPoint = item.bytes.toString('utf8');
-    else if (item.field === 3 && item.wire === 0) result.finalResult = item.value !== 0n;
-    else if (item.field === 4 && item.wire === 2) result.filePath = item.bytes.toString('utf8');
-    else if (item.field === 5 && item.wire === 0) result.availableStorageTypes = pbInt32(item.value);
-    else if (item.field === 6 && item.wire === 0) result.fileSize = pbInt64(item.value);
-    else if (item.field === 7 && item.wire === 0) result.chunkOffsets.push(pbInt64(item.value));
-    else if (item.field === 7 && item.wire === 2) {
-      let off = 0;
-      while (off < item.bytes.length) {
-        const next = readVarint(item.bytes, off);
-        result.chunkOffsets.push(pbInt64(next.value));
-        off = next.next;
-      }
-    }
-  }
-  return result;
+  return normalizeStorageInfoOut(decodeProtoMessage('PbStorageInfo', bytes));
 }
 
 export function encodePbPartitionLocation(loc) {
-  const parts = [];
-  if (loc.mode) parts.push(pbVarint(1, loc.mode));
-  if (loc.id !== undefined) parts.push(pbVarint(2, loc.id));
-  if (loc.epoch !== undefined) parts.push(pbVarint(3, loc.epoch));
-  if (loc.host) parts.push(pbString(4, loc.host));
-  if (loc.rpcPort !== undefined) parts.push(pbVarint(5, loc.rpcPort));
-  if (loc.pushPort !== undefined) parts.push(pbVarint(6, loc.pushPort));
-  if (loc.fetchPort !== undefined) parts.push(pbVarint(7, loc.fetchPort));
-  if (loc.replicatePort !== undefined) parts.push(pbVarint(8, loc.replicatePort));
-  if (loc.peer) parts.push(pbBytes(9, encodePbPartitionLocation(loc.peer)));
-  if (loc.storageInfo) parts.push(pbBytes(10, encodePbStorageInfo(loc.storageInfo)));
-  if (loc.mapIdBitmap) parts.push(pbBytes(11, loc.mapIdBitmap));
-  return Buffer.concat(parts);
+  return encodeProto('PbPartitionLocation', encodePartitionLocationObj(loc));
 }
 
 export function decodePbPartitionLocation(bytes) {
-  const result = {
-    mode: 0,
-    id: 0,
-    epoch: 0,
-    host: '',
-    rpcPort: 0,
-    pushPort: 0,
-    fetchPort: 0,
-    replicatePort: 0,
-    peer: null,
-    storageInfo: null,
-  };
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 0) result.mode = pbInt32(item.value);
-    else if (item.field === 2 && item.wire === 0) result.id = pbInt32(item.value);
-    else if (item.field === 3 && item.wire === 0) result.epoch = pbInt32(item.value);
-    else if (item.field === 4 && item.wire === 2) result.host = item.bytes.toString('utf8');
-    else if (item.field === 5 && item.wire === 0) result.rpcPort = pbInt32(item.value);
-    else if (item.field === 6 && item.wire === 0) result.pushPort = pbInt32(item.value);
-    else if (item.field === 7 && item.wire === 0) result.fetchPort = pbInt32(item.value);
-    else if (item.field === 8 && item.wire === 0) result.replicatePort = pbInt32(item.value);
-    else if (item.field === 9 && item.wire === 2) result.peer = decodePbPartitionLocation(item.bytes);
-    else if (item.field === 10 && item.wire === 2) result.storageInfo = decodePbStorageInfo(item.bytes);
-  }
-  return result;
+  return normalizePartitionLocationOut(decodeProtoMessage('PbPartitionLocation', bytes));
 }
 
 export function encodePbUserIdentifier(tenantId = 'default', name = 'oracle') {
-  return Buffer.concat([pbString(1, tenantId), pbString(2, name)]);
+  return encodeProto('PbUserIdentifier', { tenantId, name });
 }
 
 export function decodePbDiskInfo(bytes) {
-  const result = {
-    mountPoint: '',
-    usableSpace: 0n,
-    avgFlushTime: 0n,
-    usedSlots: 0n,
-    status: 0,
-    avgFetchTime: 0n,
-    storageType: 0,
-    totalSpace: 0n,
-  };
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 2) result.mountPoint = item.bytes.toString('utf8');
-    else if (item.field === 2 && item.wire === 0) result.usableSpace = pbInt64(item.value);
-    else if (item.field === 3 && item.wire === 0) result.avgFlushTime = pbInt64(item.value);
-    else if (item.field === 4 && item.wire === 0) result.usedSlots = pbInt64(item.value);
-    else if (item.field === 5 && item.wire === 0) result.status = pbInt32(item.value);
-    else if (item.field === 6 && item.wire === 0) result.avgFetchTime = pbInt64(item.value);
-    else if (item.field === 7 && item.wire === 0) result.storageType = pbInt32(item.value);
-    else if (item.field === 8 && item.wire === 0) result.totalSpace = pbInt64(item.value);
-  }
-  return result;
+  return normalizeDiskInfoOut(decodeProtoMessage('PbDiskInfo', bytes));
+}
+
+export function encodePbRegisterWorker({ host, rpcPort, pushPort, fetchPort, replicatePort, internalPort = 0, disks = [], requestId = '' }) {
+  return encodeProto('PbRegisterWorker', {
+    host,
+    rpcPort,
+    pushPort,
+    fetchPort,
+    replicatePort,
+    disks: disks.map(d => ({
+      mountPoint: d.mountPoint ?? d.path ?? '',
+      usableSpace: d.usableSpace ?? 1024 * 1024 * 1024,
+      storageType: d.storageType ?? (d.diskType === 'SSD' ? 2 : 1),
+    })),
+    requestId: requestId || `reg-${Date.now()}`,
+    ...(internalPort ? { internalPort } : {}),
+  });
 }
 
 export function decodePbRegisterWorker(bytes) {
-  const result = {
-    host: '',
-    rpcPort: 0,
-    pushPort: 0,
-    fetchPort: 0,
-    replicatePort: 0,
-    disks: [],
-    requestId: '',
-    internalPort: 0,
-    networkLocation: '',
+  const msg = decodeProtoMessage('PbRegisterWorker', bytes);
+  return {
+    host: msg.host ?? '',
+    rpcPort: msg.rpcPort ?? 0,
+    pushPort: msg.pushPort ?? 0,
+    fetchPort: msg.fetchPort ?? 0,
+    replicatePort: msg.replicatePort ?? 0,
+    disks: (msg.disks ?? []).map(normalizeDiskInfoOut),
+    requestId: msg.requestId ?? '',
+    internalPort: msg.internalPort ?? 0,
+    networkLocation: msg.networkLocation ?? '',
   };
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 2) result.host = item.bytes.toString('utf8');
-    else if (item.field === 2 && item.wire === 0) result.rpcPort = pbInt32(item.value);
-    else if (item.field === 3 && item.wire === 0) result.pushPort = pbInt32(item.value);
-    else if (item.field === 4 && item.wire === 0) result.fetchPort = pbInt32(item.value);
-    else if (item.field === 5 && item.wire === 0) result.replicatePort = pbInt32(item.value);
-    else if (item.field === 6 && item.wire === 2) result.disks.push(decodePbDiskInfo(item.bytes));
-    else if (item.field === 9 && item.wire === 2) result.requestId = item.bytes.toString('utf8');
-    else if (item.field === 10 && item.wire === 0) result.internalPort = pbInt32(item.value);
-    else if (item.field === 11 && item.wire === 2) result.networkLocation = item.bytes.toString('utf8');
-  }
-  return result;
 }
 
 export function encodePbRegisterWorkerResponse(success, message = '') {
-  const parts = [];
-  if (success) parts.push(pbBool(1, true));
-  if (message) parts.push(pbString(2, message));
-  return Buffer.concat(parts);
+  return encodeProto('PbRegisterWorkerResponse', { success: Boolean(success), message });
+}
+
+export function encodePbHeartbeatFromWorker({
+  host,
+  rpcPort,
+  pushPort,
+  fetchPort,
+  replicatePort,
+  disks = [],
+  activeShuffleKeys = [],
+  requestId = '',
+  highWorkload = false,
+  workerStateCode = WORKER_STATE.NORMAL,
+}) {
+  return encodeProto('PbHeartbeatFromWorker', {
+    host,
+    rpcPort,
+    pushPort,
+    fetchPort,
+    replicatePort,
+    disks: disks.map(d => ({
+      mountPoint: d.mountPoint ?? d.path ?? '',
+      usableSpace: d.usableSpace ?? 1024 * 1024 * 1024,
+      storageType: d.storageType ?? (d.diskType === 'SSD' ? 2 : 1),
+    })),
+    activeShuffleKeys,
+    requestId: requestId || `hb-${Date.now()}`,
+    highWorkload: Boolean(highWorkload),
+    workerStatus: { state: workerStateCode, stateStartTime: Date.now() },
+  });
 }
 
 export function decodePbHeartbeatFromWorker(bytes) {
-  const result = {
-    host: '',
-    rpcPort: 0,
-    pushPort: 0,
-    fetchPort: 0,
-    replicatePort: 0,
-    disks: [],
-    activeShuffleKeys: [],
-    requestId: '',
-    highWorkload: false,
-    workerStatus: null,
+  const msg = decodeProtoMessage('PbHeartbeatFromWorker', bytes);
+  return {
+    host: msg.host ?? '',
+    rpcPort: msg.rpcPort ?? 0,
+    pushPort: msg.pushPort ?? 0,
+    fetchPort: msg.fetchPort ?? 0,
+    replicatePort: msg.replicatePort ?? 0,
+    disks: (msg.disks ?? []).map(normalizeDiskInfoOut),
+    activeShuffleKeys: msg.activeShuffleKeys ?? [],
+    requestId: msg.requestId ?? '',
+    highWorkload: Boolean(msg.highWorkload),
+    workerStatus: msg.workerStatus
+      ? { state: msg.workerStatus.state ?? 0, stateStartTime: toBigInt64(msg.workerStatus.stateStartTime) }
+      : null,
   };
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 2) result.host = item.bytes.toString('utf8');
-    else if (item.field === 2 && item.wire === 0) result.rpcPort = pbInt32(item.value);
-    else if (item.field === 3 && item.wire === 0) result.pushPort = pbInt32(item.value);
-    else if (item.field === 4 && item.wire === 0) result.fetchPort = pbInt32(item.value);
-    else if (item.field === 5 && item.wire === 0) result.replicatePort = pbInt32(item.value);
-    else if (item.field === 6 && item.wire === 2) result.disks.push(decodePbDiskInfo(item.bytes));
-    else if (item.field === 7 && item.wire === 2) result.activeShuffleKeys.push(item.bytes.toString('utf8'));
-    else if (item.field === 8 && item.wire === 2) result.requestId = item.bytes.toString('utf8');
-    else if (item.field === 11 && item.wire === 0) result.highWorkload = item.value !== 0n;
-    else if (item.field === 12 && item.wire === 2) {
-      const ws = { state: 0, stateStartTime: 0n };
-      for (const inner of decodeProto(item.bytes)) {
-        if (inner.field === 1 && inner.wire === 0) ws.state = pbInt32(inner.value);
-        else if (inner.field === 2 && inner.wire === 0) ws.stateStartTime = pbInt64(inner.value);
-      }
-      result.workerStatus = ws;
-    }
-  }
-  return result;
 }
 
 export function encodePbHeartbeatFromWorkerResponse({ expiredShuffleKeys = [], registered = true, workerEventType = 0 }) {
-  const parts = [];
-  for (const key of expiredShuffleKeys) parts.push(pbString(1, key));
-  if (registered) parts.push(pbBool(2, true));
-  if (workerEventType) parts.push(pbVarint(3, workerEventType));
-  return Buffer.concat(parts);
+  return encodeProto('PbHeartbeatFromWorkerResponse', {
+    expiredShuffleKeys,
+    registered: Boolean(registered),
+    workerEventType,
+  });
+}
+
+export function decodePbHeartbeatFromWorkerResponse(bytes) {
+  const msg = decodeProtoMessage('PbHeartbeatFromWorkerResponse', bytes);
+  return {
+    expiredShuffleKeys: msg.expiredShuffleKeys ?? [],
+    registered: Boolean(msg.registered),
+    workerEventType: msg.workerEventType ?? 0,
+  };
 }
 
 export function decodePbWorkerInfo(bytes) {
-  const result = {
-    host: '',
-    rpcPort: 0,
-    pushPort: 0,
-    fetchPort: 0,
-    replicatePort: 0,
-    disks: [],
-    internalPort: 0,
-    networkLocation: '',
-  };
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 2) result.host = item.bytes.toString('utf8');
-    else if (item.field === 2 && item.wire === 0) result.rpcPort = pbInt32(item.value);
-    else if (item.field === 3 && item.wire === 0) result.pushPort = pbInt32(item.value);
-    else if (item.field === 4 && item.wire === 0) result.fetchPort = pbInt32(item.value);
-    else if (item.field === 5 && item.wire === 0) result.replicatePort = pbInt32(item.value);
-    else if (item.field === 6 && item.wire === 2) result.disks.push(decodePbDiskInfo(item.bytes));
-    else if (item.field === 8 && item.wire === 0) result.internalPort = pbInt32(item.value);
-    else if (item.field === 9 && item.wire === 2) result.networkLocation = item.bytes.toString('utf8');
-  }
-  return result;
+  return normalizeWorkerInfoOut(decodeProtoMessage('PbWorkerInfo', bytes));
+}
+
+export function encodePbReportWorkerDecommission({ workers = [], requestId = '' }) {
+  return encodeProto('PbReportWorkerDecommission', {
+    workers: workers.map(w => ({
+      host: w.host,
+      rpcPort: w.rpcPort,
+      pushPort: w.pushPort,
+      fetchPort: w.fetchPort,
+      replicatePort: w.replicatePort,
+      internalPort: w.internalPort ?? 0,
+    })),
+    requestId: requestId || `decomm-${Date.now()}`,
+  });
 }
 
 export function decodePbReportWorkerDecommission(bytes) {
-  const result = { workers: [], requestId: '' };
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 2) result.workers.push(decodePbWorkerInfo(item.bytes));
-    else if (item.field === 2 && item.wire === 2) result.requestId = item.bytes.toString('utf8');
-  }
-  return result;
+  const msg = decodeProtoMessage('PbReportWorkerDecommission', bytes);
+  return {
+    workers: (msg.workers ?? []).map(normalizeWorkerInfoOut),
+    requestId: msg.requestId ?? '',
+  };
+}
+
+export function encodePbReportWorkerUnavailable({ unavailable = [], requestId = '' }) {
+  return encodeProto('PbReportWorkerUnavailable', {
+    unavailable: unavailable.map(w => ({
+      host: w.host,
+      rpcPort: w.rpcPort,
+      pushPort: w.pushPort,
+      fetchPort: w.fetchPort,
+      replicatePort: w.replicatePort,
+      internalPort: w.internalPort ?? 0,
+    })),
+    requestId: requestId || `unavail-${Date.now()}`,
+  });
 }
 
 export function decodePbReportWorkerUnavailable(bytes) {
-  const result = { unavailable: [], requestId: '' };
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 2) result.unavailable.push(decodePbWorkerInfo(item.bytes));
-    else if (item.field === 2 && item.wire === 2) result.requestId = item.bytes.toString('utf8');
-  }
-  return result;
+  const msg = decodeProtoMessage('PbReportWorkerUnavailable', bytes);
+  return {
+    unavailable: (msg.unavailable ?? []).map(normalizeWorkerInfoOut),
+    requestId: msg.requestId ?? '',
+  };
+}
+
+export function encodePbWorkerLost({ host, rpcPort, pushPort, fetchPort, replicatePort, requestId = '' }) {
+  return encodeProto('PbWorkerLost', {
+    host,
+    rpcPort,
+    pushPort,
+    fetchPort,
+    replicatePort,
+    requestId: requestId || `lost-${Date.now()}`,
+  });
 }
 
 export function decodePbWorkerLost(bytes) {
-  const result = { host: '', rpcPort: 0, pushPort: 0, fetchPort: 0, replicatePort: 0, requestId: '' };
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 2) result.host = item.bytes.toString('utf8');
-    else if (item.field === 2 && item.wire === 0) result.rpcPort = pbInt32(item.value);
-    else if (item.field === 3 && item.wire === 0) result.pushPort = pbInt32(item.value);
-    else if (item.field === 4 && item.wire === 0) result.fetchPort = pbInt32(item.value);
-    else if (item.field === 5 && item.wire === 0) result.replicatePort = pbInt32(item.value);
-    else if (item.field === 6 && item.wire === 2) result.requestId = item.bytes.toString('utf8');
-  }
-  return result;
+  const msg = decodeProtoMessage('PbWorkerLost', bytes);
+  return {
+    host: msg.host ?? '',
+    rpcPort: msg.rpcPort ?? 0,
+    pushPort: msg.pushPort ?? 0,
+    fetchPort: msg.fetchPort ?? 0,
+    replicatePort: msg.replicatePort ?? 0,
+    requestId: msg.requestId ?? '',
+  };
 }
 
 export function encodePbWorkerLostResponse(success = true) {
-  return success ? pbBool(1, true) : Buffer.alloc(0);
+  return encodeProto('PbWorkerLostResponse', { success: Boolean(success) });
 }
 
-export function encodePbPackedPartitionLocationsPair(inputLocations) {
+function buildPackedPartitionLocationsPairObj(inputLocations) {
   const peers = inputLocations.map(loc => loc.peer).filter(Boolean);
   const all = [...inputLocations, ...peers];
-  const workerIdSet = [];
+  const workerIdsSet = [];
   const workerIdIndex = new Map();
   const mountPointsSet = [];
   const mountPointIndex = new Map();
   for (const loc of all) {
     const wid = `${loc.host}:${loc.rpcPort}:${loc.pushPort}:${loc.fetchPort}:${loc.replicatePort}`;
     if (!workerIdIndex.has(wid)) {
-      workerIdIndex.set(wid, workerIdSet.length);
-      workerIdSet.push(wid);
+      workerIdIndex.set(wid, workerIdsSet.length);
+      workerIdsSet.push(wid);
     }
     const mp = loc.storageInfo?.mountPoint ?? '';
     if (!mountPointIndex.has(mp)) {
@@ -1248,118 +1250,51 @@ export function encodePbPackedPartitionLocationsPair(inputLocations) {
       mountPointsSet.push(mp);
     }
   }
-  const locParts = [];
-  for (const wid of workerIdSet) locParts.push(pbString(4, wid));
-  for (const mp of mountPointsSet) locParts.push(pbString(8, mp));
+  const locations = {
+    ids: [],
+    epoches: [],
+    workerIds: [],
+    workerIdsSet,
+    mapIdBitMap: [],
+    types: [],
+    mountPoints: [],
+    mountPointsSet,
+    finalResult: [],
+    filePaths: [],
+    availableStorageTypes: [],
+    modes: [],
+    fileSizes: [],
+    chunksOffsets: [],
+  };
   const peerIndexes = [];
   for (const loc of all) {
     const wid = `${loc.host}:${loc.rpcPort}:${loc.pushPort}:${loc.fetchPort}:${loc.replicatePort}`;
     const mp = loc.storageInfo?.mountPoint ?? '';
     const si = loc.storageInfo ?? {};
-    locParts.push(
-      pbVarint(1, loc.id ?? 0),
-      pbVarint(2, loc.epoch ?? 0),
-      pbVarint(3, workerIdIndex.get(wid)),
-      pbBytes(5, loc.mapIdBitmap ?? Buffer.alloc(0)),
-      pbVarint(6, si.type ?? STORAGE_TYPE.HDD),
-      pbVarint(7, mountPointIndex.get(mp)),
-      pbBool(9, Boolean(si.finalResult)),
-      pbString(10, si.filePath ?? ''),
-      pbVarint(11, si.availableStorageTypes ?? STORAGE_MASK.LOCAL_DISK),
-      pbVarint(12, loc.mode ?? 0),
-      pbVarint(13, si.fileSize ?? 0),
-      pbBytes(14, Buffer.concat((si.chunkOffsets ?? []).map(off => pbVarint(1, off)))),
-    );
+    locations.ids.push(loc.id ?? 0);
+    locations.epoches.push(loc.epoch ?? 0);
+    locations.workerIds.push(workerIdIndex.get(wid));
+    locations.mapIdBitMap.push(loc.mapIdBitmap ? Buffer.from(loc.mapIdBitmap) : Buffer.alloc(0));
+    locations.types.push(si.type ?? STORAGE_TYPE.HDD);
+    locations.mountPoints.push(mountPointIndex.get(mp));
+    locations.finalResult.push(Boolean(si.finalResult));
+    locations.filePaths.push(si.filePath ?? '');
+    locations.availableStorageTypes.push(si.availableStorageTypes ?? STORAGE_MASK.LOCAL_DISK);
+    locations.modes.push(loc.mode ?? 0);
+    locations.fileSizes.push(si.fileSize ?? 0);
+    locations.chunksOffsets.push({ chunkOffset: si.chunkOffsets ?? [] });
     const peerIdx = loc.peer ? all.indexOf(loc.peer) : 0x7fffffff;
     peerIndexes.push(peerIdx >= 0 ? peerIdx : 0x7fffffff);
   }
-  const pairParts = [
-    pbBytes(1, Buffer.concat(locParts)),
-    ...peerIndexes.map(idx => pbVarint(2, idx)),
-    pbVarint(3, inputLocations.length),
-  ];
-  return Buffer.concat(pairParts);
+  return { locations, peerIndexes, inputLocationSize: inputLocations.length };
+}
+
+export function encodePbPackedPartitionLocationsPair(inputLocations) {
+  return encodeProto('PbPackedPartitionLocationsPair', buildPackedPartitionLocationsPairObj(inputLocations));
 }
 
 export function decodePbPackedPartitionLocationsPair(bytes) {
-  let locBytes = Buffer.alloc(0);
-  const peerIndexes = [];
-  let inputLocationSize = 0;
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 2) locBytes = item.bytes;
-    else if (item.field === 2 && item.wire === 0) peerIndexes.push(pbInt32(item.value));
-    else if (item.field === 2 && item.wire === 2) {
-      let off = 0;
-      while (off < item.bytes.length) {
-        const next = readVarint(item.bytes, off);
-        peerIndexes.push(pbInt32(next.value));
-        off = next.next;
-      }
-    } else if (item.field === 3 && item.wire === 0) inputLocationSize = pbInt32(item.value);
-  }
-  const readPackedInts = (target, item) => {
-    if (item.wire === 0) target.push(pbInt32(item.value));
-    else if (item.wire === 2) {
-      let off = 0;
-      while (off < item.bytes.length) {
-        const next = readVarint(item.bytes, off);
-        target.push(pbInt32(next.value));
-        off = next.next;
-      }
-    }
-  };
-  const ids = [];
-  const epoches = [];
-  const workerIds = [];
-  const workerIdsSet = [];
-  const types = [];
-  const mountPoints = [];
-  const mountPointsSet = [];
-  const availableStorageTypes = [];
-  const modes = [];
-  for (const item of decodeProto(locBytes)) {
-    if (item.field === 1) readPackedInts(ids, item);
-    else if (item.field === 2) readPackedInts(epoches, item);
-    else if (item.field === 3) readPackedInts(workerIds, item);
-    else if (item.field === 4 && item.wire === 2) workerIdsSet.push(item.bytes.toString('utf8'));
-    else if (item.field === 6) readPackedInts(types, item);
-    else if (item.field === 7) readPackedInts(mountPoints, item);
-    else if (item.field === 8 && item.wire === 2) mountPointsSet.push(item.bytes.toString('utf8'));
-    else if (item.field === 11) readPackedInts(availableStorageTypes, item);
-    else if (item.field === 12) readPackedInts(modes, item);
-  }
-  const all = ids.map((id, idx) => {
-    const [host, rpc, push, fetch, replicate] = (workerIdsSet[workerIds[idx]] ?? '127.0.0.1:0:0:0:0').split(':');
-    return {
-      id,
-      epoch: epoches[idx] ?? 0,
-      mode: modes[idx] ?? 0,
-      host,
-      rpcPort: Number(rpc),
-      pushPort: Number(push),
-      fetchPort: Number(fetch),
-      replicatePort: Number(replicate),
-      peer: null,
-      storageInfo: {
-        type: types[idx] ?? STORAGE_TYPE.HDD,
-        mountPoint: mountPointsSet[mountPoints[idx]] ?? '',
-        availableStorageTypes: availableStorageTypes[idx] ?? STORAGE_MASK.LOCAL_DISK,
-      },
-    };
-  });
-  for (let i = 0; i < inputLocationSize && i < all.length; i += 1) {
-    const pIdx = peerIndexes[i];
-    if (pIdx !== undefined && pIdx !== 0x7fffffff && all[pIdx]) {
-      all[i].peer = all[pIdx];
-    }
-  }
-  const primaryLocations = [];
-  const replicaLocations = [];
-  for (let i = 0; i < inputLocationSize && i < all.length; i += 1) {
-    if (all[i].mode === 1) replicaLocations.push(all[i]);
-    else primaryLocations.push(all[i]);
-  }
-  return { primaryLocations, replicaLocations };
+  return unpackPartitionLocationsPair(decodeProtoMessage('PbPackedPartitionLocationsPair', bytes));
 }
 
 export function encodePbReserveSlots({
@@ -1377,111 +1312,78 @@ export function encodePbReserveSlots({
   availableStorageTypes = STORAGE_MASK.LOCAL_DISK,
   isSegmentGranularityVisible = false,
 }) {
-  const parts = [
-    pbString(1, applicationId),
-    pbVarint(2, shuffleId),
-    ...primaryLocations.map(loc => pbBytes(3, encodePbPartitionLocation(loc))),
-    ...replicaLocations.map(loc => pbBytes(4, encodePbPartitionLocation(loc))),
-    pbVarint(5, splitThreshold),
-    pbVarint(6, splitMode),
-    pbVarint(7, partitionType),
-    pbBool(8, rangeReadFilter),
-    pbBytes(9, encodePbUserIdentifier()),
-    pbVarint(10, pushDataTimeout),
-    pbBool(11, partitionSplitEnabled),
-    pbVarint(12, availableStorageTypes),
-  ];
-  if (packedLocations) {
-    parts.push(pbBytes(13, encodePbPackedPartitionLocationsPair(packedLocations)));
-  }
-  if (isSegmentGranularityVisible) {
-    parts.push(pbBool(14, true));
-  }
-  return Buffer.concat(parts);
+  return encodeProto('PbReserveSlots', {
+    applicationId,
+    shuffleId,
+    primaryLocations: primaryLocations.map(encodePartitionLocationObj),
+    replicaLocations: replicaLocations.map(encodePartitionLocationObj),
+    splitThreshold,
+    splitMode,
+    partitionType,
+    rangeReadFilter: Boolean(rangeReadFilter),
+    userIdentifier: { tenantId: 'default', name: 'oracle' },
+    pushDataTimeout,
+    partitionSplitEnabled: Boolean(partitionSplitEnabled),
+    availableStorageTypes,
+    ...(packedLocations ? { partitionLocationsPair: buildPackedPartitionLocationsPairObj(packedLocations) } : {}),
+    isSegmentGranularityVisible: Boolean(isSegmentGranularityVisible),
+  });
 }
 
 export function decodePbReserveSlots(bytes) {
-  const result = {
-    applicationId: '',
-    shuffleId: 0,
-    primaryLocations: [],
-    replicaLocations: [],
-    splitThreshold: 0n,
-    splitMode: 0,
-    partitionType: 0,
-    rangeReadFilter: false,
-    partitionSplitEnabled: false,
-    availableStorageTypes: 0,
-    isSegmentGranularityVisible: false,
+  const msg = decodeProtoMessage('PbReserveSlots', bytes);
+  let primaryLocations = (msg.primaryLocations ?? []).map(normalizePartitionLocationOut);
+  let replicaLocations = (msg.replicaLocations ?? []).map(normalizePartitionLocationOut);
+  if (msg.partitionLocationsPair && primaryLocations.length === 0 && replicaLocations.length === 0) {
+    const unpacked = unpackPartitionLocationsPair(msg.partitionLocationsPair);
+    primaryLocations = unpacked.primaryLocations;
+    replicaLocations = unpacked.replicaLocations;
+  }
+  return {
+    applicationId: msg.applicationId ?? '',
+    shuffleId: msg.shuffleId ?? 0,
+    primaryLocations,
+    replicaLocations,
+    splitThreshold: toBigInt64(msg.splitThreshold),
+    splitMode: msg.splitMode ?? 0,
+    partitionType: msg.partitionType ?? 0,
+    rangeReadFilter: Boolean(msg.rangeReadFilter),
+    partitionSplitEnabled: Boolean(msg.partitionSplitEnabled),
+    availableStorageTypes: msg.availableStorageTypes ?? 0,
+    isSegmentGranularityVisible: Boolean(msg.isSegmentGranularityVisible),
   };
-  let packed = null;
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 2) result.applicationId = item.bytes.toString('utf8');
-    else if (item.field === 2 && item.wire === 0) result.shuffleId = pbInt32(item.value);
-    else if (item.field === 3 && item.wire === 2) result.primaryLocations.push(decodePbPartitionLocation(item.bytes));
-    else if (item.field === 4 && item.wire === 2) result.replicaLocations.push(decodePbPartitionLocation(item.bytes));
-    else if (item.field === 5 && item.wire === 0) result.splitThreshold = pbInt64(item.value);
-    else if (item.field === 6 && item.wire === 0) result.splitMode = pbInt32(item.value);
-    else if (item.field === 7 && item.wire === 0) result.partitionType = pbInt32(item.value);
-    else if (item.field === 8 && item.wire === 0) result.rangeReadFilter = item.value !== 0n;
-    else if (item.field === 11 && item.wire === 0) result.partitionSplitEnabled = item.value !== 0n;
-    else if (item.field === 12 && item.wire === 0) result.availableStorageTypes = pbInt32(item.value);
-    else if (item.field === 13 && item.wire === 2) packed = decodePbPackedPartitionLocationsPair(item.bytes);
-    else if (item.field === 14 && item.wire === 0) result.isSegmentGranularityVisible = item.value !== 0n;
-  }
-  if (packed && result.primaryLocations.length === 0 && result.replicaLocations.length === 0) {
-    result.primaryLocations = packed.primaryLocations;
-    result.replicaLocations = packed.replicaLocations;
-  }
-  return result;
 }
 
 export function encodePbReserveSlotsResponse(status, reason = '') {
-  const parts = [];
-  if (status) parts.push(pbVarint(1, status));
-  if (reason) parts.push(pbString(2, reason));
-  return Buffer.concat(parts);
+  return encodeProto('PbReserveSlotsResponse', { status, reason });
 }
 
 export function decodePbReserveSlotsResponse(bytes) {
-  const result = { status: 0, reason: '' };
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 0) result.status = pbInt32(item.value);
-    else if (item.field === 2 && item.wire === 2) result.reason = item.bytes.toString('utf8');
-  }
-  return result;
+  const msg = decodeProtoMessage('PbReserveSlotsResponse', bytes);
+  return { status: msg.status ?? 0, reason: msg.reason ?? '' };
 }
 
 export function encodePbCommitFiles({ applicationId, shuffleId, primaryIds = [], replicaIds = [], mapAttempts = [], epoch = 1 }) {
-  const parts = [
-    pbString(1, applicationId),
-    pbVarint(2, shuffleId),
-    ...primaryIds.map(id => pbString(3, id)),
-    ...replicaIds.map(id => pbString(4, id)),
-    ...mapAttempts.map(attempt => pbVarint(5, attempt)),
-    pbVarint(6, epoch),
-  ];
-  return Buffer.concat(parts);
+  return encodeProto('PbCommitFiles', {
+    applicationId,
+    shuffleId,
+    primaryIds,
+    replicaIds,
+    mapAttempts,
+    epoch,
+  });
 }
 
 export function decodePbCommitFiles(bytes) {
-  const result = { applicationId: '', shuffleId: 0, primaryIds: [], replicaIds: [], mapAttempts: [], epoch: 0n };
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 2) result.applicationId = item.bytes.toString('utf8');
-    else if (item.field === 2 && item.wire === 0) result.shuffleId = pbInt32(item.value);
-    else if (item.field === 3 && item.wire === 2) result.primaryIds.push(item.bytes.toString('utf8'));
-    else if (item.field === 4 && item.wire === 2) result.replicaIds.push(item.bytes.toString('utf8'));
-    else if (item.field === 5 && item.wire === 0) result.mapAttempts.push(pbInt32(item.value));
-    else if (item.field === 5 && item.wire === 2) {
-      let off = 0;
-      while (off < item.bytes.length) {
-        const next = readVarint(item.bytes, off);
-        result.mapAttempts.push(pbInt32(next.value));
-        off = next.next;
-      }
-    } else if (item.field === 6 && item.wire === 0) result.epoch = pbInt64(item.value);
-  }
-  return result;
+  const msg = decodeProtoMessage('PbCommitFiles', bytes);
+  return {
+    applicationId: msg.applicationId ?? '',
+    shuffleId: msg.shuffleId ?? 0,
+    primaryIds: msg.primaryIds ?? [],
+    replicaIds: msg.replicaIds ?? [],
+    mapAttempts: msg.mapAttempts ?? [],
+    epoch: toBigInt64(msg.epoch),
+  };
 }
 
 export function encodePbCommitFilesResponse({
@@ -1496,352 +1398,262 @@ export function encodePbCommitFilesResponse({
   totalWritten = 0,
   fileCount = 0,
 }) {
-  const parts = [];
-  if (status) parts.push(pbVarint(1, status));
-  for (const id of committedPrimaryIds) parts.push(pbString(2, id));
-  for (const id of committedReplicaIds) parts.push(pbString(3, id));
-  for (const id of failedPrimaryIds) parts.push(pbString(4, id));
-  for (const id of failedReplicaIds) parts.push(pbString(5, id));
-  for (const [id, info] of Object.entries(committedPrimaryStorageInfos)) {
-    parts.push(pbMapEntry(6, pbString(1, id), pbBytes(2, encodePbStorageInfo(info))));
-  }
-  for (const [id, info] of Object.entries(committedReplicaStorageInfos)) {
-    parts.push(pbMapEntry(7, pbString(1, id), pbBytes(2, encodePbStorageInfo(info))));
-  }
-  if (totalWritten) parts.push(pbVarint(8, totalWritten));
-  if (fileCount) parts.push(pbVarint(9, fileCount));
-  for (const [id, bitmap] of Object.entries(mapIdBitmap)) {
-    parts.push(pbMapEntry(10, pbString(1, id), pbBytes(2, bitmap)));
-  }
-  return Buffer.concat(parts);
+  return encodeProto('PbCommitFilesResponse', {
+    status,
+    committedPrimaryIds,
+    committedReplicaIds,
+    failedPrimaryIds,
+    failedReplicaIds,
+    committedPrimaryStorageInfos: Object.fromEntries(
+      Object.entries(committedPrimaryStorageInfos).map(([k, v]) => [k, encodeStorageInfoObj(v)]),
+    ),
+    committedReplicaStorageInfos: Object.fromEntries(
+      Object.entries(committedReplicaStorageInfos).map(([k, v]) => [k, encodeStorageInfoObj(v)]),
+    ),
+    mapIdBitmap: Object.fromEntries(Object.entries(mapIdBitmap).map(([k, v]) => [k, Buffer.from(v)])),
+    totalWritten,
+    fileCount,
+  });
 }
 
 export function decodePbCommitFilesResponse(bytes) {
-  const result = {
-    status: 0,
-    committedPrimaryIds: [],
-    committedReplicaIds: [],
-    failedPrimaryIds: [],
-    failedReplicaIds: [],
-    committedPrimaryStorageInfos: {},
-    committedReplicaStorageInfos: {},
-    mapIdBitmap: {},
-    totalWritten: 0n,
-    fileCount: 0,
+  const msg = decodeProtoMessage('PbCommitFilesResponse', bytes);
+  return {
+    status: msg.status ?? 0,
+    committedPrimaryIds: msg.committedPrimaryIds ?? [],
+    committedReplicaIds: msg.committedReplicaIds ?? [],
+    failedPrimaryIds: msg.failedPrimaryIds ?? [],
+    failedReplicaIds: msg.failedReplicaIds ?? [],
+    committedPrimaryStorageInfos: Object.fromEntries(
+      Object.entries(msg.committedPrimaryStorageInfos ?? {}).map(([k, v]) => [k, normalizeStorageInfoOut(v)]),
+    ),
+    committedReplicaStorageInfos: Object.fromEntries(
+      Object.entries(msg.committedReplicaStorageInfos ?? {}).map(([k, v]) => [k, normalizeStorageInfoOut(v)]),
+    ),
+    mapIdBitmap: Object.fromEntries(Object.entries(msg.mapIdBitmap ?? {}).map(([k, v]) => [k, Buffer.from(v)])),
+    totalWritten: toBigInt64(msg.totalWritten),
+    fileCount: msg.fileCount ?? 0,
   };
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 0) result.status = pbInt32(item.value);
-    else if (item.field === 2 && item.wire === 2) result.committedPrimaryIds.push(item.bytes.toString('utf8'));
-    else if (item.field === 3 && item.wire === 2) result.committedReplicaIds.push(item.bytes.toString('utf8'));
-    else if (item.field === 4 && item.wire === 2) result.failedPrimaryIds.push(item.bytes.toString('utf8'));
-    else if (item.field === 5 && item.wire === 2) result.failedReplicaIds.push(item.bytes.toString('utf8'));
-    else if ((item.field === 6 || item.field === 7) && item.wire === 2) {
-      let key = '';
-      let info = null;
-      for (const entry of decodeProto(item.bytes)) {
-        if (entry.field === 1 && entry.wire === 2) key = entry.bytes.toString('utf8');
-        else if (entry.field === 2 && entry.wire === 2) info = decodePbStorageInfo(entry.bytes);
-      }
-      if (item.field === 6) result.committedPrimaryStorageInfos[key] = info;
-      else result.committedReplicaStorageInfos[key] = info;
-    } else if (item.field === 8 && item.wire === 0) result.totalWritten = pbInt64(item.value);
-    else if (item.field === 9 && item.wire === 0) result.fileCount = pbInt32(item.value);
-    else if (item.field === 10 && item.wire === 2) {
-      let key = '';
-      let value = Buffer.alloc(0);
-      for (const entry of decodeProto(item.bytes)) {
-        if (entry.field === 1 && entry.wire === 2) key = entry.bytes.toString('utf8');
-        else if (entry.field === 2 && entry.wire === 2) value = Buffer.from(entry.bytes);
-      }
-      if (key) result.mapIdBitmap[key] = value;
-    }
-  }
-  return result;
 }
 
 export function encodePbDestroyWorkerSlots({ shuffleKey, primaryLocations = [], replicaLocations = [] }) {
-  return Buffer.concat([
-    pbString(1, shuffleKey),
-    ...primaryLocations.map(id => pbString(2, id)),
-    ...replicaLocations.map(id => pbString(3, id)),
-  ]);
+  return encodeProto('PbDestroyWorkerSlots', {
+    shuffleKey,
+    primaryLocations,
+    replicaLocation: replicaLocations,
+  });
 }
 
 export function decodePbDestroyWorkerSlots(bytes) {
-  const result = { shuffleKey: '', primaryLocations: [], replicaLocations: [] };
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 2) result.shuffleKey = item.bytes.toString('utf8');
-    else if (item.field === 2 && item.wire === 2) result.primaryLocations.push(item.bytes.toString('utf8'));
-    else if (item.field === 3 && item.wire === 2) result.replicaLocations.push(item.bytes.toString('utf8'));
-  }
-  return result;
+  const msg = decodeProtoMessage('PbDestroyWorkerSlots', bytes);
+  return {
+    shuffleKey: msg.shuffleKey ?? '',
+    primaryLocations: msg.primaryLocations ?? [],
+    replicaLocations: msg.replicaLocation ?? [],
+  };
+}
+
+export function encodePbDestroyWorkerSlotsResponse({ status = 0, failedPrimaries = [], failedReplicas = [] }) {
+  return encodeProto('PbDestroyWorkerSlotsResponse', { status, failedPrimaries, failedReplicas });
 }
 
 export function decodePbDestroyWorkerSlotsResponse(bytes) {
-  const result = { status: 0, failedPrimaries: [], failedReplicas: [] };
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 0) result.status = pbInt32(item.value);
-    else if (item.field === 2 && item.wire === 2) result.failedPrimaries.push(item.bytes.toString('utf8'));
-    else if (item.field === 3 && item.wire === 2) result.failedReplicas.push(item.bytes.toString('utf8'));
-  }
-  return result;
+  const msg = decodeProtoMessage('PbDestroyWorkerSlotsResponse', bytes);
+  return {
+    status: msg.status ?? 0,
+    failedPrimaries: msg.failedPrimaries ?? [],
+    failedReplicas: msg.failedReplicas ?? [],
+  };
 }
 
 export function encodePbOpenStream({ shuffleKey, fileName, startIndex = 0, endIndex = 0x7fffffff, initialCredit = 0, readLocalShuffle = false }) {
-  const parts = [pbString(1, shuffleKey), pbString(2, fileName)];
-  if (startIndex) parts.push(pbVarint(3, startIndex));
-  if (endIndex) parts.push(pbVarint(4, endIndex));
-  if (initialCredit) parts.push(pbVarint(5, initialCredit));
-  if (readLocalShuffle) parts.push(pbBool(6, true));
-  return Buffer.concat(parts);
+  return encodeProto('PbOpenStream', {
+    shuffleKey,
+    fileName,
+    startIndex,
+    endIndex,
+    initialCredit,
+    readLocalShuffle: Boolean(readLocalShuffle),
+  });
 }
 
 export function decodePbOpenStream(bytes) {
-  const result = { shuffleKey: '', fileName: '', startIndex: 0, endIndex: 0, initialCredit: 0, readLocalShuffle: false };
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 2) result.shuffleKey = item.bytes.toString('utf8');
-    else if (item.field === 2 && item.wire === 2) result.fileName = item.bytes.toString('utf8');
-    else if (item.field === 3 && item.wire === 0) result.startIndex = pbInt32(item.value);
-    else if (item.field === 4 && item.wire === 0) result.endIndex = pbInt32(item.value);
-    else if (item.field === 5 && item.wire === 0) result.initialCredit = pbInt32(item.value);
-    else if (item.field === 6 && item.wire === 0) result.readLocalShuffle = item.value !== 0n;
-  }
-  return result;
+  const msg = decodeProtoMessage('PbOpenStream', bytes);
+  return {
+    shuffleKey: msg.shuffleKey ?? '',
+    fileName: msg.fileName ?? '',
+    startIndex: msg.startIndex ?? 0,
+    endIndex: msg.endIndex ?? 0,
+    initialCredit: msg.initialCredit ?? 0,
+    readLocalShuffle: Boolean(msg.readLocalShuffle),
+  };
 }
 
 export function encodePbOpenStreamList({ shuffleKey, items }) {
-  const parts = [pbString(1, shuffleKey)];
-  for (const entry of items) {
-    parts.push(pbString(2, entry.fileName));
-    parts.push(pbVarint(3, entry.startIndex ?? 0));
-    parts.push(pbVarint(4, entry.endIndex ?? 0x7fffffff));
-    parts.push(pbVarint(5, entry.initialCredit ?? 0));
-    parts.push(pbBool(6, Boolean(entry.readLocalShuffle)));
-  }
-  return Buffer.concat(parts);
+  return encodeProto('PbOpenStreamList', {
+    shuffleKey,
+    fileName: items.map(entry => entry.fileName),
+    startIndex: items.map(entry => entry.startIndex ?? 0),
+    endIndex: items.map(entry => entry.endIndex ?? 0x7fffffff),
+    initialCredit: items.map(entry => entry.initialCredit ?? 0),
+    readLocalShuffle: items.map(entry => Boolean(entry.readLocalShuffle)),
+  });
 }
 
 export function decodePbOpenStreamList(bytes) {
-  const result = { shuffleKey: '', fileName: [], startIndex: [], endIndex: [], initialCredit: [], readLocalShuffle: [] };
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 2) result.shuffleKey = item.bytes.toString('utf8');
-    else if (item.field === 2 && item.wire === 2) result.fileName.push(item.bytes.toString('utf8'));
-    else if (item.field === 3 && item.wire === 0) result.startIndex.push(pbInt32(item.value));
-    else if (item.field === 4 && item.wire === 0) result.endIndex.push(pbInt32(item.value));
-    else if (item.field === 5 && item.wire === 0) result.initialCredit.push(pbInt32(item.value));
-    else if (item.field === 6 && item.wire === 0) result.readLocalShuffle.push(item.value !== 0n);
-  }
-  return result;
+  const msg = decodeProtoMessage('PbOpenStreamList', bytes);
+  return {
+    shuffleKey: msg.shuffleKey ?? '',
+    fileName: msg.fileName ?? [],
+    startIndex: msg.startIndex ?? [],
+    endIndex: msg.endIndex ?? [],
+    initialCredit: msg.initialCredit ?? [],
+    readLocalShuffle: (msg.readLocalShuffle ?? []).map(Boolean),
+  };
 }
 
 export function encodePbStreamHandler({ streamId, numChunks = 0, chunkOffsets = [], fullPath = '' }) {
-  const parts = [];
-  if (streamId) parts.push(pbVarint(1, streamId));
-  if (numChunks) parts.push(pbVarint(2, numChunks));
-  for (const offset of chunkOffsets) parts.push(pbVarint(3, offset));
-  if (fullPath) parts.push(pbString(4, fullPath));
-  return Buffer.concat(parts);
+  return encodeProto('PbStreamHandler', { streamId, numChunks, chunkOffsets, fullPath });
 }
 
 export function decodePbStreamHandler(bytes) {
-  const result = { streamId: 0n, numChunks: 0, chunkOffsets: [], fullPath: '' };
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 0) result.streamId = pbInt64(item.value);
-    else if (item.field === 2 && item.wire === 0) result.numChunks = pbInt32(item.value);
-    else if (item.field === 3 && item.wire === 0) result.chunkOffsets.push(pbInt64(item.value));
-    else if (item.field === 3 && item.wire === 2) {
-      let off = 0;
-      while (off < item.bytes.length) {
-        const next = readVarint(item.bytes, off);
-        result.chunkOffsets.push(pbInt64(next.value));
-        off = next.next;
-      }
-    } else if (item.field === 4 && item.wire === 2) result.fullPath = item.bytes.toString('utf8');
-  }
-  return result;
+  return normalizeStreamHandlerOut(decodeProtoMessage('PbStreamHandler', bytes));
+}
+
+export function encodePbOpenStreamListResponse(streamHandlerOpt) {
+  return encodeProto('PbOpenStreamListResponse', { streamHandlerOpt });
 }
 
 export function decodePbOpenStreamListResponse(bytes) {
-  const opts = [];
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 2 && item.wire === 2) {
-      const opt = { status: 0, streamHandler: null, errorMsg: '' };
-      for (const inner of decodeProto(item.bytes)) {
-        if (inner.field === 1 && inner.wire === 0) opt.status = pbInt32(inner.value);
-        else if (inner.field === 2 && inner.wire === 2) opt.streamHandler = decodePbStreamHandler(inner.bytes);
-        else if (inner.field === 3 && inner.wire === 2) opt.errorMsg = inner.bytes.toString('utf8');
-      }
-      opts.push(opt);
-    }
-  }
-  return opts;
+  const msg = decodeProtoMessage('PbOpenStreamListResponse', bytes);
+  return (msg.streamHandlerOpt ?? []).map(opt => ({
+    status: opt.status ?? 0,
+    streamHandler: opt.streamHandler ? normalizeStreamHandlerOut(opt.streamHandler) : null,
+    errorMsg: opt.errorMsg ?? '',
+  }));
 }
 
 export function encodePbChunkFetchRequest({ streamId, chunkIndex, offset = 0, len = 0x7fffffff }) {
-  const slice = Buffer.concat([
-    pbVarint(1, streamId),
-    ...(chunkIndex ? [pbVarint(2, chunkIndex)] : []),
-    ...(offset ? [pbVarint(3, offset)] : []),
-    pbVarint(4, len),
-  ]);
-  return pbBytes(1, slice);
+  return encodeProto('PbChunkFetchRequest', { streamChunkSlice: { streamId, chunkIndex, offset, len } });
 }
 
 export function decodePbChunkFetchRequest(bytes) {
-  const result = { streamId: 0n, chunkIndex: 0, offset: 0, len: 0x7fffffff };
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 2) {
-      for (const inner of decodeProto(item.bytes)) {
-        if (inner.field === 1 && inner.wire === 0) result.streamId = pbInt64(inner.value);
-        else if (inner.field === 2 && inner.wire === 0) result.chunkIndex = pbInt32(inner.value);
-        else if (inner.field === 3 && inner.wire === 0) result.offset = pbInt32(inner.value);
-        else if (inner.field === 4 && inner.wire === 0) result.len = pbInt32(inner.value);
-      }
-    }
-  }
-  return result;
+  const msg = decodeProtoMessage('PbChunkFetchRequest', bytes);
+  const slice = msg.streamChunkSlice ?? {};
+  return {
+    streamId: toBigInt64(slice.streamId),
+    chunkIndex: slice.chunkIndex ?? 0,
+    offset: slice.offset ?? 0,
+    len: slice.len ?? 0x7fffffff,
+  };
 }
 
 export function encodePbPushDataHandShake({ mode = 0, shuffleKey, partitionUniqueId, attemptId = 0, numPartitions, bufferSize = 65536 }) {
-  return Buffer.concat([
-    ...(mode ? [pbVarint(1, mode)] : []),
-    pbString(2, shuffleKey),
-    pbString(3, partitionUniqueId),
-    ...(attemptId ? [pbVarint(4, attemptId)] : []),
-    pbVarint(5, numPartitions),
-    pbVarint(6, bufferSize),
-  ]);
+  return encodeProto('PbPushDataHandShake', {
+    mode,
+    shuffleKey,
+    partitionUniqueId,
+    attemptId,
+    numPartitions,
+    bufferSize,
+  });
 }
 
 export function decodePbPushDataHandShake(bytes) {
-  const result = { mode: 0, shuffleKey: '', partitionUniqueId: '', attemptId: 0, numPartitions: 0, bufferSize: 0 };
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 0) result.mode = pbInt32(item.value);
-    else if (item.field === 2 && item.wire === 2) result.shuffleKey = item.bytes.toString('utf8');
-    else if (item.field === 3 && item.wire === 2) result.partitionUniqueId = item.bytes.toString('utf8');
-    else if (item.field === 4 && item.wire === 0) result.attemptId = pbInt32(item.value);
-    else if (item.field === 5 && item.wire === 0) result.numPartitions = pbInt32(item.value);
-    else if (item.field === 6 && item.wire === 0) result.bufferSize = pbInt32(item.value);
-  }
-  return result;
+  const msg = decodeProtoMessage('PbPushDataHandShake', bytes);
+  return {
+    mode: msg.mode ?? 0,
+    shuffleKey: msg.shuffleKey ?? '',
+    partitionUniqueId: msg.partitionUniqueId ?? '',
+    attemptId: msg.attemptId ?? 0,
+    numPartitions: msg.numPartitions ?? 0,
+    bufferSize: msg.bufferSize ?? 0,
+  };
 }
 
 export function encodePbRegionStart({ mode = 0, shuffleKey, partitionUniqueId, attemptId = 0, currentRegionIndex = 0, isBroadcast = false }) {
-  return Buffer.concat([
-    ...(mode ? [pbVarint(1, mode)] : []),
-    pbString(2, shuffleKey),
-    pbString(3, partitionUniqueId),
-    ...(attemptId ? [pbVarint(4, attemptId)] : []),
-    ...(currentRegionIndex ? [pbVarint(5, currentRegionIndex)] : []),
-    ...(isBroadcast ? [pbBool(6, true)] : []),
-  ]);
+  return encodeProto('PbRegionStart', {
+    mode,
+    shuffleKey,
+    partitionUniqueId,
+    attemptId,
+    currentRegionIndex,
+    isBroadcast: Boolean(isBroadcast),
+  });
 }
 
 export function decodePbRegionStart(bytes) {
-  const result = { mode: 0, shuffleKey: '', partitionUniqueId: '', attemptId: 0, currentRegionIndex: 0, isBroadcast: false };
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 0) result.mode = pbInt32(item.value);
-    else if (item.field === 2 && item.wire === 2) result.shuffleKey = item.bytes.toString('utf8');
-    else if (item.field === 3 && item.wire === 2) result.partitionUniqueId = item.bytes.toString('utf8');
-    else if (item.field === 4 && item.wire === 0) result.attemptId = pbInt32(item.value);
-    else if (item.field === 5 && item.wire === 0) result.currentRegionIndex = pbInt32(item.value);
-    else if (item.field === 6 && item.wire === 0) result.isBroadcast = item.value !== 0n;
-  }
-  return result;
+  const msg = decodeProtoMessage('PbRegionStart', bytes);
+  return {
+    mode: msg.mode ?? 0,
+    shuffleKey: msg.shuffleKey ?? '',
+    partitionUniqueId: msg.partitionUniqueId ?? '',
+    attemptId: msg.attemptId ?? 0,
+    currentRegionIndex: msg.currentRegionIndex ?? 0,
+    isBroadcast: Boolean(msg.isBroadcast),
+  };
 }
 
 export function encodePbRegionFinish({ mode = 0, shuffleKey, partitionUniqueId, attemptId = 0 }) {
-  return Buffer.concat([
-    ...(mode ? [pbVarint(1, mode)] : []),
-    pbString(2, shuffleKey),
-    pbString(3, partitionUniqueId),
-    ...(attemptId ? [pbVarint(4, attemptId)] : []),
-  ]);
+  return encodeProto('PbRegionFinish', { mode, shuffleKey, partitionUniqueId, attemptId });
 }
 
 export function decodePbRegionFinish(bytes) {
-  const result = { mode: 0, shuffleKey: '', partitionUniqueId: '', attemptId: 0 };
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 0) result.mode = pbInt32(item.value);
-    else if (item.field === 2 && item.wire === 2) result.shuffleKey = item.bytes.toString('utf8');
-    else if (item.field === 3 && item.wire === 2) result.partitionUniqueId = item.bytes.toString('utf8');
-    else if (item.field === 4 && item.wire === 0) result.attemptId = pbInt32(item.value);
-  }
-  return result;
+  const msg = decodeProtoMessage('PbRegionFinish', bytes);
+  return {
+    mode: msg.mode ?? 0,
+    shuffleKey: msg.shuffleKey ?? '',
+    partitionUniqueId: msg.partitionUniqueId ?? '',
+    attemptId: msg.attemptId ?? 0,
+  };
 }
 
 export function encodePbSegmentStart({ mode = 0, shuffleKey, partitionUniqueId, attemptId = 0, subPartitionId = 0, segmentId = 0 }) {
-  return Buffer.concat([
-    ...(mode ? [pbVarint(1, mode)] : []),
-    pbString(2, shuffleKey),
-    pbString(3, partitionUniqueId),
-    ...(attemptId ? [pbVarint(4, attemptId)] : []),
-    ...(subPartitionId ? [pbVarint(5, subPartitionId)] : []),
-    ...(segmentId ? [pbVarint(6, segmentId)] : []),
-  ]);
+  return encodeProto('PbSegmentStart', {
+    mode,
+    shuffleKey,
+    partitionUniqueId,
+    attemptId,
+    subPartitionId,
+    segmentId,
+  });
 }
 
 export function decodePbSegmentStart(bytes) {
-  const result = { mode: 0, shuffleKey: '', partitionUniqueId: '', attemptId: 0, subPartitionId: 0, segmentId: 0 };
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 0) result.mode = pbInt32(item.value);
-    else if (item.field === 2 && item.wire === 2) result.shuffleKey = item.bytes.toString('utf8');
-    else if (item.field === 3 && item.wire === 2) result.partitionUniqueId = item.bytes.toString('utf8');
-    else if (item.field === 4 && item.wire === 0) result.attemptId = pbInt32(item.value);
-    else if (item.field === 5 && item.wire === 0) result.subPartitionId = pbInt32(item.value);
-    else if (item.field === 6 && item.wire === 0) result.segmentId = pbInt32(item.value);
-  }
-  return result;
+  const msg = decodeProtoMessage('PbSegmentStart', bytes);
+  return {
+    mode: msg.mode ?? 0,
+    shuffleKey: msg.shuffleKey ?? '',
+    partitionUniqueId: msg.partitionUniqueId ?? '',
+    attemptId: msg.attemptId ?? 0,
+    subPartitionId: msg.subPartitionId ?? 0,
+    segmentId: msg.segmentId ?? 0,
+  };
 }
 
 export function encodePbNotifyRequiredSegment({ streamId, requiredSegmentId = 0, subPartitionId = 0 }) {
-  return Buffer.concat([
-    pbVarint(1, streamId),
-    ...(requiredSegmentId ? [pbVarint(2, requiredSegmentId)] : []),
-    ...(subPartitionId ? [pbVarint(3, subPartitionId)] : []),
-  ]);
+  return encodeProto('PbNotifyRequiredSegment', { streamId, requiredSegmentId, subPartitionId });
 }
 
 export function decodePbNotifyRequiredSegment(bytes) {
-  const result = { streamId: 0n, requiredSegmentId: 0, subPartitionId: 0 };
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 0) result.streamId = pbInt64(item.value);
-    else if (item.field === 2 && item.wire === 0) result.requiredSegmentId = pbInt32(item.value);
-    else if (item.field === 3 && item.wire === 0) result.subPartitionId = pbInt32(item.value);
-  }
-  return result;
+  const msg = decodeProtoMessage('PbNotifyRequiredSegment', bytes);
+  return {
+    streamId: toBigInt64(msg.streamId),
+    requiredSegmentId: msg.requiredSegmentId ?? 0,
+    subPartitionId: msg.subPartitionId ?? 0,
+  };
 }
 
 export function encodePbPushMergedDataSplitPartitionInfo({ splitPartitionIndexes = [], statusCodes = [] }) {
-  return Buffer.concat([
-    ...splitPartitionIndexes.map(idx => pbVarint(1, idx)),
-    ...statusCodes.map(code => pbVarint(2, code)),
-  ]);
+  return encodeProto('PbPushMergedDataSplitPartitionInfo', { splitPartitionIndexes, statusCodes });
 }
 
 export function decodePbPushMergedDataSplitPartitionInfo(bytes) {
-  const splitPartitionIndexes = [];
-  const statusCodes = [];
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 0) splitPartitionIndexes.push(pbInt32(item.value));
-    else if (item.field === 1 && item.wire === 2) {
-      let off = 0;
-      while (off < item.bytes.length) {
-        const next = readVarint(item.bytes, off);
-        splitPartitionIndexes.push(pbInt32(next.value));
-        off = next.next;
-      }
-    } else if (item.field === 2 && item.wire === 0) statusCodes.push(pbInt32(item.value));
-    else if (item.field === 2 && item.wire === 2) {
-      let off = 0;
-      while (off < item.bytes.length) {
-        const next = readVarint(item.bytes, off);
-        statusCodes.push(pbInt32(next.value));
-        off = next.next;
-      }
-    }
-  }
-  return { splitPartitionIndexes, statusCodes };
+  const msg = decodeProtoMessage('PbPushMergedDataSplitPartitionInfo', bytes);
+  return {
+    splitPartitionIndexes: msg.splitPartitionIndexes ?? [],
+    statusCodes: msg.statusCodes ?? [],
+  };
 }
 
 export function encodeRoaringBitmap(values) {
@@ -1950,52 +1762,52 @@ export function decodeRoaringBitmap(bytes) {
 }
 
 export function encodePbReadAddCredit({ streamId, credit }) {
-  return Buffer.concat([pbVarint(1, streamId), pbVarint(2, credit)]);
+  return encodeProto('PbReadAddCredit', { streamId, credit });
+}
+
+export function decodePbReadAddCredit(bytes) {
+  const msg = decodeProtoMessage('PbReadAddCredit', bytes);
+  return { streamId: toBigInt64(msg.streamId), credit: msg.credit ?? 0 };
 }
 
 export function encodePbBufferStreamEnd({ streamType, streamId }) {
-  return Buffer.concat([
-    ...(streamType ? [pbVarint(1, streamType)] : []),
-    pbVarint(2, streamId),
-  ]);
+  return encodeProto('PbBufferStreamEnd', { streamType, streamId });
 }
 
 export function decodePbBufferStreamEnd(bytes) {
-  const result = { streamType: 0, streamId: 0n };
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 0) result.streamType = pbInt32(item.value);
-    else if (item.field === 2 && item.wire === 0) result.streamId = pbInt64(item.value);
-  }
-  return result;
+  const msg = decodeProtoMessage('PbBufferStreamEnd', bytes);
+  return { streamType: msg.streamType ?? 0, streamId: toBigInt64(msg.streamId) };
 }
 
 export function encodePbSaslRequest({ method = '', authType = 2, payload = Buffer.alloc(0) }) {
-  const parts = [];
-  if (method) parts.push(pbString(1, method));
-  if (authType) parts.push(pbVarint(2, authType));
-  parts.push(pbBytes(3, payload));
-  return Buffer.concat(parts);
+  return encodeProto('PbSaslRequest', { method, authType, payload: Buffer.from(payload) });
 }
 
 export function decodePbSaslRequest(bytes) {
-  const result = { method: '', authType: 0, payload: Buffer.alloc(0) };
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 2) result.method = item.bytes.toString('utf8');
-    else if (item.field === 2 && item.wire === 0) result.authType = pbInt32(item.value);
-    else if (item.field === 3 && item.wire === 2) result.payload = Buffer.from(item.bytes);
-  }
-  return result;
+  const msg = decodeProtoMessage('PbSaslRequest', bytes);
+  return {
+    method: msg.method ?? '',
+    authType: msg.authType ?? 0,
+    payload: Buffer.from(msg.payload ?? []),
+  };
+}
+
+export function encodePbApplicationMetaRequest(appId) {
+  return encodeProto('PbApplicationMetaRequest', { appId });
 }
 
 export function decodePbApplicationMetaRequest(bytes) {
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 2) return { appId: item.bytes.toString('utf8') };
-  }
-  return { appId: '' };
+  const msg = decodeProtoMessage('PbApplicationMetaRequest', bytes);
+  return { appId: msg.appId ?? '' };
 }
 
 export function encodePbApplicationMeta(appId, secret) {
-  return Buffer.concat([pbString(1, appId), pbString(2, secret)]);
+  return encodeProto('PbApplicationMeta', { appId, secret });
+}
+
+export function decodePbApplicationMeta(bytes) {
+  const msg = decodeProtoMessage('PbApplicationMeta', bytes);
+  return { appId: msg.appId ?? '', secret: msg.secret ?? '' };
 }
 
 export function encodePbRequestSlots({
@@ -2012,93 +1824,73 @@ export function encodePbRequestSlots({
   packed = false,
   tagsExpr = '',
 }) {
-  const parts = [
-    pbString(1, applicationId),
-    pbVarint(2, shuffleId),
-    ...partitionIdList.map(id => pbVarint(3, id)),
-    pbString(4, hostname),
-    ...(shouldReplicate ? [pbBool(5, true)] : []),
-    pbString(6, requestId),
-    ...(storageType ? [pbVarint(7, storageType)] : []),
-    pbBytes(8, encodePbUserIdentifier()),
-    ...(shouldRackAware ? [pbBool(9, true)] : []),
-    ...(maxWorkers ? [pbVarint(10, maxWorkers)] : []),
-    pbVarint(11, availableStorageTypes),
-    ...(packed ? [pbBool(13, true)] : []),
-    ...(tagsExpr ? [pbString(14, tagsExpr)] : []),
-  ];
-  return Buffer.concat(parts);
+  return encodeProto('PbRequestSlots', {
+    applicationId,
+    shuffleId,
+    partitionIdList,
+    hostname,
+    shouldReplicate: Boolean(shouldReplicate),
+    requestId,
+    storageType,
+    userIdentifier: { tenantId: 'default', name: 'oracle' },
+    shouldRackAware: Boolean(shouldRackAware),
+    maxWorkers,
+    availableStorageTypes,
+    packed: Boolean(packed),
+    tagsExpr,
+  });
+}
+
+export function encodePbRequestSlotsResponse({ status = 0, workerResource = {}, packedWorkerResource = {} }) {
+  return encodeProto('PbRequestSlotsResponse', { status, workerResource, packedWorkerResource });
 }
 
 export function decodePbWorkerResource(bytes) {
-  const result = { primaryPartitions: [], replicaPartitions: [], networkLocation: '' };
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 2) result.primaryPartitions.push(decodePbPartitionLocation(item.bytes));
-    else if (item.field === 2 && item.wire === 2) result.replicaPartitions.push(decodePbPartitionLocation(item.bytes));
-    else if (item.field === 3 && item.wire === 2) result.networkLocation = item.bytes.toString('utf8');
-  }
-  return result;
+  const msg = decodeProtoMessage('PbWorkerResource', bytes);
+  return {
+    primaryPartitions: (msg.primaryPartitions ?? []).map(normalizePartitionLocationOut),
+    replicaPartitions: (msg.replicaPartitions ?? []).map(normalizePartitionLocationOut),
+    networkLocation: msg.networkLocation ?? '',
+  };
 }
 
 export function decodePbRequestSlotsResponse(bytes) {
-  const result = { status: 0, workerResource: {} };
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 0) result.status = pbInt32(item.value);
-    else if (item.field === 2 && item.wire === 2) {
-      let key = '';
-      let resource = null;
-      for (const entry of decodeProto(item.bytes)) {
-        if (entry.field === 1 && entry.wire === 2) key = entry.bytes.toString('utf8');
-        else if (entry.field === 2 && entry.wire === 2) resource = decodePbWorkerResource(entry.bytes);
-      }
-      if (key && resource) result.workerResource[key] = resource;
-    } else if (item.field === 3 && item.wire === 2) {
-      let key = '';
-      let packed = null;
-      let networkLocation = '';
-      for (const entry of decodeProto(item.bytes)) {
-        if (entry.field === 1 && entry.wire === 2) key = entry.bytes.toString('utf8');
-        else if (entry.field === 2 && entry.wire === 2) {
-          for (const inner of decodeProto(entry.bytes)) {
-            if (inner.field === 1 && inner.wire === 2) packed = decodePbPackedPartitionLocationsPair(inner.bytes);
-            else if (inner.field === 2 && inner.wire === 2) networkLocation = inner.bytes.toString('utf8');
-          }
-        }
-      }
-      if (key && packed) {
-        result.workerResource[key] = {
-          primaryPartitions: packed.primaryLocations,
-          replicaPartitions: packed.replicaLocations,
-          networkLocation,
-        };
-      }
-    }
+  const msg = decodeProtoMessage('PbRequestSlotsResponse', bytes);
+  const workerResource = {};
+  for (const [key, res] of Object.entries(msg.workerResource ?? {})) {
+    workerResource[key] = {
+      primaryPartitions: (res.primaryPartitions ?? []).map(normalizePartitionLocationOut),
+      replicaPartitions: (res.replicaPartitions ?? []).map(normalizePartitionLocationOut),
+      networkLocation: res.networkLocation ?? '',
+    };
   }
-  return result;
+  for (const [key, packed] of Object.entries(msg.packedWorkerResource ?? {})) {
+    const unpacked = unpackPartitionLocationsPair(packed.locationPairs);
+    workerResource[key] = {
+      primaryPartitions: unpacked.primaryLocations,
+      replicaPartitions: unpacked.replicaLocations,
+      networkLocation: packed.networkLocation ?? '',
+    };
+  }
+  return { status: msg.status ?? 0, workerResource };
 }
 
 export function encodePbUnregisterShuffle({ appId, shuffleId, requestId = `unreg-${Date.now()}` }) {
-  return Buffer.concat([pbString(1, appId), pbVarint(2, shuffleId), pbString(3, requestId)]);
+  return encodeProto('PbUnregisterShuffle', { appId, shuffleId, requestId });
 }
 
 export function decodePbUnregisterShuffleResponse(bytes) {
-  let status = 0;
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 0) status = pbInt32(item.value);
-  }
-  return { status };
+  const msg = decodeProtoMessage('PbUnregisterShuffleResponse', bytes);
+  return { status: msg.status ?? 0 };
 }
 
 export function encodePbApplicationLost({ appId, requestId = `lost-${Date.now()}` }) {
-  return Buffer.concat([pbString(1, appId), pbString(2, requestId)]);
+  return encodeProto('PbApplicationLost', { appId, requestId });
 }
 
 export function decodePbApplicationLostResponse(bytes) {
-  let status = 0;
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 0) status = pbInt32(item.value);
-  }
-  return { status };
+  const msg = decodeProtoMessage('PbApplicationLostResponse', bytes);
+  return { status: msg.status ?? 0 };
 }
 
 export function encodePbAuthenticationInitiationRequest({
@@ -2109,54 +1901,32 @@ export function encodePbAuthenticationInitiationRequest({
     { mechanism: 'DIGEST-MD5', authTypes: [2] },
   ],
 } = {}) {
-  const parts = [pbString(1, version)];
-  if (authEnabled) parts.push(pbBool(2, true));
-  for (const item of saslMechanisms) {
-    parts.push(
-      pbBytes(
-        3,
-        Buffer.concat([pbString(1, item.mechanism), ...item.authTypes.map(authType => pbVarint(2, authType))]),
-      ),
-    );
-  }
-  return Buffer.concat(parts);
+  return encodeProto('PbAuthenticationInitiationRequest', {
+    version,
+    authEnabled: Boolean(authEnabled),
+    saslMechanisms,
+  });
 }
 
 export function decodePbAuthenticationInitiationResponse(bytes) {
-  const result = { version: '', authEnabled: false, saslMechanisms: [] };
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 2) result.version = item.bytes.toString('utf8');
-    else if (item.field === 2 && item.wire === 0) result.authEnabled = item.value !== 0n;
-    else if (item.field === 3 && item.wire === 2) {
-      const mech = { mechanism: '', authTypes: [] };
-      for (const inner of decodeProto(item.bytes)) {
-        if (inner.field === 1 && inner.wire === 2) mech.mechanism = inner.bytes.toString('utf8');
-        else if (inner.field === 2 && inner.wire === 0) mech.authTypes.push(pbInt32(inner.value));
-        else if (inner.field === 2 && inner.wire === 2) {
-          let off = 0;
-          while (off < inner.bytes.length) {
-            const next = readVarint(inner.bytes, off);
-            mech.authTypes.push(pbInt32(next.value));
-            off = next.next;
-          }
-        }
-      }
-      result.saslMechanisms.push(mech);
-    }
-  }
-  return result;
+  const msg = decodeProtoMessage('PbAuthenticationInitiationResponse', bytes);
+  return {
+    version: msg.version ?? '',
+    authEnabled: Boolean(msg.authEnabled),
+    saslMechanisms: (msg.saslMechanisms ?? []).map(item => ({
+      mechanism: item.mechanism ?? '',
+      authTypes: item.authTypes ?? [],
+    })),
+  };
 }
 
 export function encodePbRegisterApplicationRequest({ id, secret }) {
-  return Buffer.concat([pbString(1, id), pbString(2, secret)]);
+  return encodeProto('PbRegisterApplicationRequest', { id, secret });
 }
 
 export function decodePbRegisterApplicationResponse(bytes) {
-  let status = false;
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 0) status = item.value !== 0n;
-  }
-  return { status };
+  const msg = decodeProtoMessage('PbRegisterApplicationResponse', bytes);
+  return { status: Boolean(msg.status) };
 }
 
 const HOST_IS_BE = endianness() === 'BE';

@@ -27,15 +27,17 @@ import {
   decodePbCommitFiles,
   decodePbDestroyWorkerSlots,
   decodePbNotifyRequiredSegment,
+  decodePbApplicationMeta,
+  decodePbHeartbeatFromWorkerResponse,
   decodePbOpenStream,
   decodePbOpenStreamList,
   decodePbPushDataHandShake,
+  decodePbReadAddCredit,
   decodePbRegionFinish,
   decodePbRegionStart,
   decodePbReserveSlots,
   decodePbSaslRequest,
   decodePbSegmentStart,
-  decodeProto,
   decodePushDataFrame,
   decodePushMergedDataFrame,
   decodeRpcContent,
@@ -47,11 +49,19 @@ import {
   encodeJavaBoolean,
   encodeJavaTransportMessage,
   encodeNettyRpcRequest,
+  encodePbApplicationMetaRequest,
   encodePbBufferStreamEnd,
   encodePbCommitFilesResponse,
+  encodePbDestroyWorkerSlotsResponse,
+  encodePbHeartbeatFromWorker,
+  encodePbOpenStreamListResponse,
   encodePbPushMergedDataSplitPartitionInfo,
+  encodePbRegisterWorker,
+  encodePbReportWorkerDecommission,
+  encodePbReportWorkerUnavailable,
   encodePbReserveSlotsResponse,
   encodePbStreamHandler,
+  encodePbWorkerLost,
   encodePushDataFrame,
   encodePushMergedDataFrame,
   encodeReadDataFrame,
@@ -62,11 +72,6 @@ import {
   encodeSubPartitionReadDataFrame,
   encodeTransportMessage,
   parseBatches,
-  pbBytes,
-  pbInt32,
-  pbMessage,
-  pbString,
-  pbVarint,
 } from '../protocol.mjs';
 
 const mutation = process.env.CELEBORN_ORACLE_MUTATION ?? '';
@@ -194,66 +199,8 @@ function attachFrameReader(socket, onFrame) {
   });
 }
 
-function encodePbRegisterWorker({ host, rpcPort, pushPort, fetchPort, replicatePort, internalPort, disks }) {
-  return Buffer.concat([
-    pbString(1, host),
-    pbVarint(2, rpcPort),
-    pbVarint(3, pushPort),
-    pbVarint(4, fetchPort),
-    pbVarint(5, replicatePort),
-    ...disks.map(d =>
-      pbMessage(6, [pbString(1, d.path), pbVarint(2, 1024 * 1024 * 1024), pbVarint(7, d.diskType === 'SSD' ? 2 : 1)]),
-    ),
-    pbString(9, `reg-${Date.now()}`),
-    ...(internalPort ? [pbVarint(10, internalPort)] : []),
-  ]);
-}
-
-function encodePbWorkerInfo({ host, rpcPort, pushPort, fetchPort, replicatePort, internalPort = 0 }) {
-  return Buffer.concat([
-    pbString(1, host),
-    pbVarint(2, rpcPort),
-    pbVarint(3, pushPort),
-    pbVarint(4, fetchPort),
-    pbVarint(5, replicatePort),
-    ...(internalPort ? [pbVarint(8, internalPort)] : []),
-  ]);
-}
-
-function encodePbHeartbeatFromWorker({ host, rpcPort, pushPort, fetchPort, replicatePort, disks = [], activeShuffleKeys, highWorkload = false, workerStateCode = WORKER_STATE.NORMAL }) {
-  return Buffer.concat([
-    pbString(1, host),
-    pbVarint(2, rpcPort),
-    pbVarint(3, pushPort),
-    pbVarint(4, fetchPort),
-    pbVarint(5, replicatePort),
-    ...disks.map(d =>
-      pbMessage(6, [pbString(1, d.path), pbVarint(2, 1024 * 1024 * 1024), pbVarint(7, d.diskType === 'SSD' ? 2 : 1)]),
-    ),
-    ...activeShuffleKeys.map(k => pbString(7, k)),
-    pbString(8, `hb-${Date.now()}`),
-    ...(highWorkload ? [pbVarint(11, 1)] : []),
-    pbMessage(12, [pbVarint(1, workerStateCode), pbVarint(2, Date.now())]),
-  ]);
-}
-
 function decodePbHeartbeatResponse(bytes) {
-  const result = { expiredShuffleKeys: [], registered: false, workerEventType: 0 };
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 2) result.expiredShuffleKeys.push(item.bytes.toString('utf8'));
-    else if (item.field === 2 && item.wire === 0) result.registered = item.value !== 0n;
-    else if (item.field === 3 && item.wire === 0) result.workerEventType = pbInt32(item.value);
-  }
-  return result;
-}
-
-function decodePbApplicationMeta(bytes) {
-  const result = { appId: '', secret: '' };
-  for (const item of decodeProto(bytes)) {
-    if (item.field === 1 && item.wire === 2) result.appId = item.bytes.toString('utf8');
-    else if (item.field === 2 && item.wire === 2) result.secret = item.bytes.toString('utf8');
-  }
-  return result;
+  return decodePbHeartbeatFromWorkerResponse(bytes);
 }
 
 function sendOneShotRpc(host, port, endpoint, messageType, payload, timeoutMs = 4000) {
@@ -566,14 +513,13 @@ async function main() {
   async function reportWorkerLost() {
     const target = masterEndpoints[currentMasterIndex];
     if (!target) return;
-    const payload = Buffer.concat([
-      pbString(1, host),
-      pbVarint(2, rolePorts.rpc),
-      pbVarint(3, rolePorts.push),
-      pbVarint(4, rolePorts.fetch),
-      pbVarint(5, rolePorts.replicate),
-      pbString(6, `lost-${Date.now()}`),
-    ]);
+    const payload = encodePbWorkerLost({
+      host,
+      rpcPort: rolePorts.rpc,
+      pushPort: rolePorts.push,
+      fetchPort: rolePorts.fetch,
+      replicatePort: rolePorts.replicate,
+    });
     try {
       await sendOneShotRpc(target.host, target.port, RPC_ENDPOINT.MASTER, MESSAGE_TYPE.WORKER_LOST, payload, 1500);
     } catch {
@@ -584,15 +530,18 @@ async function main() {
   async function reportWorkerUnavailable() {
     const target = masterEndpoints[currentMasterIndex];
     if (!target) return;
-    const workerInfo = encodePbWorkerInfo({
-      host,
-      rpcPort: rolePorts.rpc,
-      pushPort: rolePorts.push,
-      fetchPort: rolePorts.fetch,
-      replicatePort: rolePorts.replicate,
-      internalPort: rolePorts.internal ?? 0,
+    const payload = encodePbReportWorkerUnavailable({
+      unavailable: [
+        {
+          host,
+          rpcPort: rolePorts.rpc,
+          pushPort: rolePorts.push,
+          fetchPort: rolePorts.fetch,
+          replicatePort: rolePorts.replicate,
+          internalPort: rolePorts.internal ?? 0,
+        },
+      ],
     });
-    const payload = Buffer.concat([pbBytes(1, workerInfo), pbString(2, `unavail-${Date.now()}`)]);
     try {
       await sendOneShotRpc(target.host, target.port, RPC_ENDPOINT.MASTER, MESSAGE_TYPE.REPORT_WORKER_FAILURE, payload, 1500);
     } catch {
@@ -662,18 +611,21 @@ async function main() {
         workerState =
           decoded.workerEventType === WORKER_EVENT_TYPE.DECOMMISSION ? 'InDecommission' : 'InDecommissionThenIdle';
         if (decoded.workerEventType === WORKER_EVENT_TYPE.DECOMMISSION) decommissionExitRequested = true;
-        const workerInfo = encodePbWorkerInfo({
-          host,
-          rpcPort: rolePorts.rpc,
-          pushPort: rolePorts.push,
-          fetchPort: rolePorts.fetch,
-          replicatePort: rolePorts.replicate,
-          internalPort: rolePorts.internal ?? 0,
-        });
         const decommPayload =
           mutation === 'empty-decommission-report'
             ? Buffer.alloc(0)
-            : Buffer.concat([pbBytes(1, workerInfo), pbString(2, `decomm-${Date.now()}`)]);
+            : encodePbReportWorkerDecommission({
+                workers: [
+                  {
+                    host,
+                    rpcPort: rolePorts.rpc,
+                    pushPort: rolePorts.push,
+                    fetchPort: rolePorts.fetch,
+                    replicatePort: rolePorts.replicate,
+                    internalPort: rolePorts.internal ?? 0,
+                  },
+                ],
+              });
         try {
           await sendOneShotRpc(target.host, target.port, RPC_ENDPOINT.MASTER, MESSAGE_TYPE.REPORT_WORKER_DECOMMISSION, decommPayload, 1500);
         } catch {
@@ -712,7 +664,7 @@ async function main() {
           target.port,
           RPC_ENDPOINT.MASTER_INTERNAL,
           MESSAGE_TYPE.APPLICATION_META_REQUEST,
-          pbString(1, appId),
+          encodePbApplicationMetaRequest(appId),
         );
         const meta = decodePbApplicationMeta(reply.payload);
         secretCache.set(appId, meta.secret);
@@ -1080,7 +1032,10 @@ async function main() {
       socket.write(
         encodeRpcResponseFrame(
           rpc.requestId,
-          encodeJavaTransportMessage(MESSAGE_TYPE.DESTROY_RESPONSE, pbVarint(1, STATUS_CODE.SUCCESS)),
+          encodeJavaTransportMessage(
+            MESSAGE_TYPE.DESTROY_RESPONSE,
+            encodePbDestroyWorkerSlotsResponse({ status: STATUS_CODE.SUCCESS }),
+          ),
         ),
       );
     }
@@ -1509,11 +1464,11 @@ async function main() {
         socket.write(encodeRpcFailureFrame(rpc.requestId, `Access denied: ${saslState.clientId} != ${reqAppId}`));
         return;
       }
-      const optParts = [];
+      const opts = [];
       for (let i = 0; i < req.fileName.length; i += 1) {
         const meta = committedFiles.get(fileKey(req.shuffleKey, req.fileName[i]));
         if (!meta) {
-          optParts.push(pbMessage(2, [pbVarint(1, STATUS_CODE.OPEN_STREAM_FAILED), pbString(3, 'not found')]));
+          opts.push({ status: STATUS_CODE.OPEN_STREAM_FAILED, errorMsg: 'not found' });
           continue;
         }
         const raw = await loadCommittedBytes(meta);
@@ -1522,17 +1477,15 @@ async function main() {
         const streamId = nextStreamId++;
         streams.set(streamId, { streamId, chunks, data });
         metrics.openSuccess += 1;
-        optParts.push(
-          pbMessage(2, [
-            pbVarint(1, STATUS_CODE.SUCCESS),
-            pbBytes(2, encodePbStreamHandler({ streamId, numChunks: chunks.length, chunkOffsets: offsets })),
-          ]),
-        );
+        opts.push({
+          status: STATUS_CODE.SUCCESS,
+          streamHandler: { streamId, numChunks: chunks.length, chunkOffsets: offsets },
+        });
       }
       socket.write(
         encodeRpcResponseFrame(
           rpc.requestId,
-          encodeTransportMessage(MESSAGE_TYPE.BATCH_OPEN_STREAM_RESPONSE, Buffer.concat(optParts)),
+          encodeTransportMessage(MESSAGE_TYPE.BATCH_OPEN_STREAM_RESPONSE, encodePbOpenStreamListResponse(opts)),
         ),
       );
       return;
@@ -1552,12 +1505,7 @@ async function main() {
       return;
     }
     if (inner.messageType === MESSAGE_TYPE.READ_ADD_CREDIT) {
-      let sid = 0n;
-      let credit = 0;
-      for (const item of decodeProto(inner.payload)) {
-        if (item.field === 1 && item.wire === 0) sid = item.value;
-        else if (item.field === 2 && item.wire === 0) credit = pbInt32(item.value);
-      }
+      const { streamId: sid, credit } = decodePbReadAddCredit(inner.payload);
       const stream = streams.get(sid);
       if (stream) {
         stream.credit += credit;

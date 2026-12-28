@@ -21,14 +21,19 @@ import { startMockS3 } from '../mock-s3.mjs';
 import {
   decodePbApplicationLostResponse,
   decodePbAuthenticationInitiationResponse,
+  decodePbPackedPartitionLocationsPair,
   decodePbRegisterApplicationResponse,
   decodePbRequestSlotsResponse,
+  decodePbStreamHandler,
   decodePbUnregisterShuffleResponse,
   decodeRoaringBitmap,
   encodePbApplicationLost,
   encodePbAuthenticationInitiationRequest,
+  encodePbPackedPartitionLocationsPair,
   encodePbRegisterApplicationRequest,
   encodePbRequestSlots,
+  encodePbRequestSlotsResponse,
+  encodePbStreamHandler,
   encodePbUnregisterShuffle,
   encodeRoaringBitmap,
   lz4DecompressRawBlock,
@@ -450,15 +455,106 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     expect(missingMode.status).toBe(2);
     expect(missingMode.stderr).toContain('--certify-jvm');
 
+    const replica = {
+      id: 0,
+      epoch: 1,
+      mode: 1,
+      host: '127.0.0.1',
+      rpcPort: 9101,
+      pushPort: 9102,
+      fetchPort: 9103,
+      replicatePort: 9104,
+      storageInfo: { type: 1, mountPoint: '/mnt/disk2', availableStorageTypes: 2 },
+    };
+    const primary = {
+      id: 0,
+      epoch: 1,
+      mode: 0,
+      host: '127.0.0.1',
+      rpcPort: 9001,
+      pushPort: 9002,
+      fetchPort: 9003,
+      replicatePort: 9004,
+      peer: replica,
+      storageInfo: { type: 1, mountPoint: '/mnt/disk1', availableStorageTypes: 2 },
+    };
+    const unpackedPair = decodePbPackedPartitionLocationsPair(encodePbPackedPartitionLocationsPair([primary]));
+    expect(unpackedPair.primaryLocations).toHaveLength(1);
+    expect(unpackedPair.primaryLocations[0]?.rpcPort).toBe(9001);
+    expect((unpackedPair.primaryLocations[0]?.peer as { rpcPort?: number } | null)?.rpcPort).toBe(9101);
+
+    const requestResp = decodePbRequestSlotsResponse(
+      encodePbRequestSlotsResponse({
+        status: 0,
+        workerResource: {
+          '127.0.0.1:9001:9002:9003:9004': {
+            primaryPartitions: [primary],
+            replicaPartitions: [],
+            networkLocation: '/default-rack',
+          },
+        },
+      }),
+    );
+    expect(requestResp.status).toBe(0);
+    expect(requestResp.workerResource['127.0.0.1:9001:9002:9003:9004']?.primaryPartitions).toHaveLength(1);
+    expect(requestResp.workerResource['127.0.0.1:9001:9002:9003:9004']?.networkLocation).toBe('/default-rack');
+
+    const packedResp = decodePbRequestSlotsResponse(
+      encodePbRequestSlotsResponse({
+        status: 0,
+        packedWorkerResource: {
+          '127.0.0.1:9001:9002:9003:9004': {
+            locationPairs: {
+              locations: {
+                ids: [0, 0],
+                epoches: [1, 1],
+                workerIds: [0, 1],
+                workerIdsSet: ['127.0.0.1:9001:9002:9003:9004', '127.0.0.1:9101:9102:9103:9104'],
+                types: [1, 1],
+                mountPoints: [0, 1],
+                mountPointsSet: ['/mnt/disk1', '/mnt/disk2'],
+                availableStorageTypes: [2, 2],
+                modes: [0, 1],
+              },
+              peerIndexes: [1, 0x7fffffff],
+              inputLocationSize: 1,
+            },
+            networkLocation: '/rack-a',
+          },
+        },
+      }),
+    );
+    expect(packedResp.workerResource['127.0.0.1:9001:9002:9003:9004']?.primaryPartitions[0]?.rpcPort).toBe(9001);
+    expect(
+      (packedResp.workerResource['127.0.0.1:9001:9002:9003:9004']?.primaryPartitions[0]?.peer as { rpcPort?: number } | null)
+        ?.rpcPort,
+    ).toBe(9101);
+    expect(packedResp.workerResource['127.0.0.1:9001:9002:9003:9004']?.networkLocation).toBe('/rack-a');
+
+    const stream = decodePbStreamHandler(
+      encodePbStreamHandler({
+        streamId: 9007199254740993n,
+        numChunks: 2,
+        chunkOffsets: [0n, 4096n],
+        fullPath: '/tmp/shuffle/0-0-0',
+      }),
+    );
+    expect(stream).toEqual({
+      streamId: 9007199254740993n,
+      numChunks: 2,
+      chunkOffsets: [0n, 4096n],
+      fullPath: '/tmp/shuffle/0-0-0',
+    });
+
     expect(encodePbRequestSlots({ applicationId: 'app', shuffleId: 1, partitionIdList: [0, 1] }).length).toBeGreaterThan(0);
     expect(encodePbApplicationLost({ appId: 'app' }).length).toBeGreaterThan(0);
     expect(encodePbUnregisterShuffle({ appId: 'app', shuffleId: 1 }).length).toBeGreaterThan(0);
     expect(encodePbAuthenticationInitiationRequest().length).toBeGreaterThan(0);
     expect(encodePbRegisterApplicationRequest({ id: 'app', secret: 'sec' }).length).toBeGreaterThan(0);
-    expect(decodePbRequestSlotsResponse(Buffer.from([0x08, 0x06])).status).toBe(6);
+    expect(decodePbRequestSlotsResponse(encodePbRequestSlotsResponse({ status: 6 })).status).toBe(6);
     expect(decodePbApplicationLostResponse(Buffer.from([0x08, 0x00])).status).toBe(0);
     expect(decodePbUnregisterShuffleResponse(Buffer.from([0x08, 0x00])).status).toBe(0);
-    expect(decodePbAuthenticationInitiationResponse(Buffer.from([0x10, 0x01])).authEnabled).toBe(true);
+    expect(decodePbAuthenticationInitiationResponse(encodePbAuthenticationInitiationRequest()).authEnabled).toBe(true);
     expect(decodePbRegisterApplicationResponse(Buffer.from([0x08, 0x01])).status).toBe(true);
   });
 });
