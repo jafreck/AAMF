@@ -127,8 +127,9 @@ export async function startMockS3(spec) {
       const { bucket, key, searchParams } = parsePath(req.url ?? '/');
       const fullKey = `${bucket}/${key}`;
       const method = req.method ?? 'GET';
+      const authHeader = String(req.headers.authorization ?? '');
       const isOss =
-        String(req.headers.authorization ?? '').startsWith('OSS ') ||
+        /^OSS4?(?:\s|-)/i.test(authHeader) ||
         String(req.headers['user-agent'] ?? '').toLowerCase().includes('aliyun');
       const xmlNs = isOss ? '' : ' xmlns="http://s3.amazonaws.com/doc/2006-03-01/"';
 
@@ -194,7 +195,7 @@ export async function startMockS3(spec) {
           const itemsXml = page
             .map(
               item =>
-                `<Contents><Key>${escapeXml(item.key)}</Key><LastModified>${escapeXml(item.lastModified)}</LastModified><ETag>&quot;${item.etag}&quot;</ETag><Size>${item.size}</Size><StorageClass>STANDARD</StorageClass></Contents>`,
+                `<Contents><Key>${escapeXml(item.key)}</Key><LastModified>${escapeXml(item.lastModified)}</LastModified><ETag>&quot;${item.etag}&quot;</ETag><Size>${item.size}</Size><StorageClass>STANDARD</StorageClass><Owner><ID>oracle</ID><DisplayName>oracle</DisplayName></Owner></Contents>`,
             )
             .join('');
           const prefixesXml = sortedPrefixes
@@ -365,6 +366,7 @@ export async function startMockS3(spec) {
         res.writeHead(200, {
           'content-length': String(obj.data.length),
           etag: `"${obj.etag}"`,
+          'last-modified': new Date(obj.lastModified).toUTCString(),
           'accept-ranges': 'bytes',
         });
         res.end();
@@ -407,6 +409,7 @@ export async function startMockS3(spec) {
         res.writeHead(200, {
           'content-length': String(obj.data.length),
           etag: `"${obj.etag}"`,
+          'last-modified': new Date(obj.lastModified).toUTCString(),
           'accept-ranges': 'bytes',
         });
         res.end(obj.data);

@@ -48,6 +48,8 @@ export const MESSAGE_TYPE = Object.freeze({
   DESTROY_RESPONSE: 33,
   REMOVE_EXPIRED_SHUFFLE: 39,
   ONE_WAY_MESSAGE_RESPONSE: 40,
+  WORKER_LOST: 43,
+  WORKER_LOST_RESPONSE: 44,
   OPEN_STREAM: 51,
   STREAM_HANDLER: 52,
   PUSH_DATA_HAND_SHAKE: 56,
@@ -1200,6 +1202,23 @@ export function decodePbReportWorkerUnavailable(bytes) {
     else if (item.field === 2 && item.wire === 2) result.requestId = item.bytes.toString('utf8');
   }
   return result;
+}
+
+export function decodePbWorkerLost(bytes) {
+  const result = { host: '', rpcPort: 0, pushPort: 0, fetchPort: 0, replicatePort: 0, requestId: '' };
+  for (const item of decodeProto(bytes)) {
+    if (item.field === 1 && item.wire === 2) result.host = item.bytes.toString('utf8');
+    else if (item.field === 2 && item.wire === 0) result.rpcPort = pbInt32(item.value);
+    else if (item.field === 3 && item.wire === 0) result.pushPort = pbInt32(item.value);
+    else if (item.field === 4 && item.wire === 0) result.fetchPort = pbInt32(item.value);
+    else if (item.field === 5 && item.wire === 0) result.replicatePort = pbInt32(item.value);
+    else if (item.field === 6 && item.wire === 2) result.requestId = item.bytes.toString('utf8');
+  }
+  return result;
+}
+
+export function encodePbWorkerLostResponse(success = true) {
+  return success ? pbBool(1, true) : Buffer.alloc(0);
 }
 
 export function encodePbPackedPartitionLocationsPair(inputLocations) {

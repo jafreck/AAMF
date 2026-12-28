@@ -10,12 +10,14 @@ import {
   decodePbRegisterWorker,
   decodePbReportWorkerDecommission,
   decodePbReportWorkerUnavailable,
+  decodePbWorkerLost,
   decodeRpcRequestFrame,
   encodeJavaBoolean,
   encodeJavaTransportMessage,
   encodePbApplicationMeta,
   encodePbHeartbeatFromWorkerResponse,
   encodePbRegisterWorkerResponse,
+  encodePbWorkerLostResponse,
   encodeRpcFailureFrame,
   encodeRpcResponseFrame,
   encodeTransportMessage,
@@ -65,6 +67,7 @@ export async function startMockMasters(specs) {
       workerEventType: 0,
       decommissionReports: [],
       unavailableReports: [],
+      workerLostReports: [],
       waiters: [],
     };
   }
@@ -221,6 +224,22 @@ export async function startMockMasters(specs) {
       return;
     }
 
+    if (messageType === MESSAGE_TYPE.WORKER_LOST) {
+      const lost = decodePbWorkerLost(payload);
+      if (!lost.host || lost.rpcPort <= 0 || lost.pushPort <= 0 || lost.fetchPort <= 0 || lost.replicatePort <= 0) {
+        recordError(`${masterId}: PbWorkerLost contains invalid worker ${lost.host}:${lost.rpcPort}`);
+      }
+      state.workerLostReports.push({ ...lost, masterId, at: Date.now() });
+      socket.write(
+        encodeRpcResponseFrame(
+          requestId,
+          wrapReply(serdeVersion, MESSAGE_TYPE.WORKER_LOST_RESPONSE, encodePbWorkerLostResponse(true)),
+        ),
+      );
+      notifyWaiters();
+      return;
+    }
+
     socket.write(encodeRpcFailureFrame(requestId, `Unsupported master message type ${messageType}`));
   }
 
@@ -282,6 +301,9 @@ export async function startMockMasters(specs) {
     },
     unavailableReports() {
       return [...state.unavailableReports];
+    },
+    workerLostReports() {
+      return [...state.workerLostReports];
     },
     registrationsFor(masterId) {
       return [...(state.registered.get(masterId)?.values() ?? [])];
