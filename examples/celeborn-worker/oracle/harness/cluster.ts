@@ -156,6 +156,7 @@ export function buildCelebornJvmClasspath(source: string, skipBuild: boolean | u
       [
         '-q',
         '-DskipTests',
+        '-Paws,aliyun',
         '-pl',
         'worker,master,client,multipart-uploader/multipart-uploader-s3,multipart-uploader/multipart-uploader-oss',
         '-am',

@@ -63,7 +63,7 @@ jobs:
           git -C "${CELEBORN_DIR}" checkout --detach FETCH_HEAD
       - name: Build Celeborn 0.7.0 JVM Worker, Master, Client, and Uploaders
         working-directory: ${{ runner.temp }}/celeborn-0.7.0
-        run: mvn -q -DskipTests -pl worker,master,client,multipart-uploader/multipart-uploader-s3,multipart-uploader/multipart-uploader-oss -am package
+        run: mvn -q -DskipTests -Paws,aliyun -pl worker,master,client,multipart-uploader/multipart-uploader-s3,multipart-uploader/multipart-uploader-oss -am package
       - name: Install dependencies and build Celeborn protobuf bundle
         run: npm ci && npm run build:celeborn-proto
       - name: Certify core oracle scenarios against Celeborn 0.7.0 JVM Worker
@@ -126,7 +126,7 @@ jobs:
           git -C "${CELEBORN_DIR}" checkout --detach FETCH_HEAD
       - name: Build Celeborn 0.7.0 JVM Worker, Master, and S3 Uploader
         working-directory: ${{ runner.temp }}/celeborn-0.7.0
-        run: mvn -q -DskipTests -pl worker,master,multipart-uploader/multipart-uploader-s3 -am package
+        run: mvn -q -DskipTests -Paws -pl worker,master,multipart-uploader/multipart-uploader-s3 -am package
       - name: Install dependencies and build Celeborn protobuf bundle
         run: npm ci && npm run build:celeborn-proto
       - name: Certify HDFS oracle scenarios against Celeborn 0.7.0 JVM Worker
