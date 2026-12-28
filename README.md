@@ -1,6 +1,14 @@
-# RAA: Rewrite Almost Anything
+<h1 align="center">Rewrite Almost Anything</h1>
 
-RAA migrates codebases between programming languages with deterministic orchestration, Git-native state management, and autonomous coding agents.
+<p align="center"><strong>Agent-orchestrated rewrites of large codebases with deterministic scheduling, confined checks, and Git-native state.</strong></p>
+
+<p align="center">
+  <a href="https://github.com/jafreck/RewriteAlmostAnything/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/jafreck/RewriteAlmostAnything/actions/workflows/ci.yml/badge.svg"></a>
+  <img alt="Node.js 26+" src="https://img.shields.io/badge/node-26%2B-5FA04E?logo=node.js&logoColor=white">
+  <img alt="TypeScript 6" src="https://img.shields.io/badge/TypeScript-6-3178C6?logo=typescript&logoColor=white">
+  <a href="vitest.config.ts"><img alt="Coverage thresholds" src="https://img.shields.io/badge/coverage-L%2FB%2FF%2FS%2045%2F35%2F45%2F45-0A7F5A"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
+</p>
 
 <p align="center">
   <a href="https://github.com/jafreck/RewriteAlmostAnything/releases/download/demo-assets/aamf-demo-dark.mp4">
