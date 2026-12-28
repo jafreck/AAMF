@@ -121,6 +121,13 @@ export type OracleNetwork = z.infer<typeof oracleNetworkSchema>;
 const oracleConfinementSchema = z.enum(['confined', 'none']);
 export type OracleConfinement = z.infer<typeof oracleConfinementSchema>;
 
+const oracleServiceSchema = z.strictObject({
+  name: z.string().regex(/^[A-Za-z][A-Za-z0-9_.-]{0,63}$/),
+  command: text,
+  readyTimeoutMs: timeout.optional(),
+});
+export type OracleService = z.infer<typeof oracleServiceSchema>;
+
 const oracleSchema = z.strictObject({
   command: text,
   timeoutMs: timeout.optional(),
@@ -133,6 +140,10 @@ const oracleSchema = z.strictObject({
   })).nonempty().refine(
     listeners => new Set(listeners.map(item => item.name)).size === listeners.length,
     'Duplicate loopback listener name',
+  ).optional(),
+  services: z.array(oracleServiceSchema).nonempty().refine(
+    services => new Set(services.map(item => item.name)).size === services.length,
+    'Duplicate oracle service name',
   ).optional(),
 }).superRefine((value, ctx) => {
   if (value.network === 'loopback' && value.loopbackListeners?.length) {
@@ -147,6 +158,13 @@ const oracleSchema = z.strictObject({
       code: 'custom',
       path: ['loopbackListeners'],
       message: 'loopbackListeners requires OS confinement',
+    });
+  }
+  if (value.services?.length && value.confinement !== 'none' && value.network !== 'loopback') {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['services'],
+      message: 'oracle services require network: loopback when confined',
     });
   }
 });

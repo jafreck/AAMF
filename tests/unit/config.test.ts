@@ -112,6 +112,16 @@ describe('config schema', () => {
       network: 'loopback',
       confinement: 'confined',
     });
+    expect(parseOracle({
+      network: 'loopback',
+      services: [
+        { name: 'hdfs', command: 'node services.ts hdfs', readyTimeoutMs: 60_000 },
+        { name: 's3', command: 'node services.ts s3' },
+      ],
+    }).target.oracle?.services).toEqual([
+      { name: 'hdfs', command: 'node services.ts hdfs', readyTimeoutMs: 60_000 },
+      { name: 's3', command: 'node services.ts s3' },
+    ]);
     expect(parseOracle({ confinement: 'none' }).target.oracle?.confinement).toBe('none');
 
     for (const invalid of [
@@ -128,6 +138,15 @@ describe('config schema', () => {
       expect((caught as ConfigurationError).issues).toContainEqual(
         expect.objectContaining({ path: ['target', 'oracle', 'loopbackListeners'] }),
       );
+    }
+
+    for (const invalid of [
+      { services: [{ name: 'hdfs', command: 'node svc.js' }] },
+      { network: 'none', services: [{ name: 'hdfs', command: 'node svc.js' }] },
+      { network: 'loopback', services: [{ name: 'dup', command: 'a' }, { name: 'dup', command: 'b' }] },
+      { network: 'loopback', services: [] },
+    ]) {
+      expect(() => parseOracle(invalid)).toThrow(ConfigurationError);
     }
   });
 
