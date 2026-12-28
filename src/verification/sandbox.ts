@@ -251,7 +251,7 @@ export interface SandboxJob {
   readonly cwd: string;
   readonly files: readonly string[];
   readonly adapter: LanguageAdapter;
-  publishBuildCache(): Promise<void>;
+  publishBuildCache(): void;
   exec(
     command: string,
     vars?: Record<string, string | undefined>,
@@ -267,7 +267,6 @@ interface SandboxContext {
   readonly cwd: string;
   readonly scratch: string;
   readonly adapter: LanguageAdapter;
-  readonly offline: boolean;
   exec(
     command: string,
     options?: {
@@ -306,7 +305,13 @@ async function withSandbox<T>(
     await options.beforeClone?.(root);
     const adapter = language(spec, spec.target.language);
     if (options.seedCache) {
-      await seedBuildCache(state, adapter, scratch);
+      try {
+        await seedBuildCache(state, adapter, scratch);
+      } catch (error) {
+        process.emitWarning(
+          `Failed to seed sandbox build cache: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
     }
     await cloneDirectory(
       resolve(sourceCwd),
@@ -314,10 +319,9 @@ async function withSandbox<T>(
       [join(resolve(sourceCwd), '.git'), state],
       signal,
     );
-    const offline = spec.checks.offline;
     const sharedCacheSource = join(state, 'sandbox', 'shared-cache');
     const sharedCacheStat = options.sharedCache
-      && !offline
+      && !spec.checks.offline
       && Object.keys(adapter.env.sharedCache).length > 0
       ? await statIfPresent(sharedCacheSource)
       : undefined;
@@ -348,7 +352,6 @@ async function withSandbox<T>(
       cwd,
       scratch,
       adapter,
-      offline: true,
       async exec(command, execOptions = {}) {
         signal.throwIfAborted();
         const direct = directCommand(command);
@@ -406,11 +409,14 @@ export async function runInSandbox<T>(
     },
   }, async ctx => {
     const files = await listFiles(ctx.cwd, ctx.adapter);
-    return fn({
+    let shouldPublishCache = false;
+    const result = await fn({
       cwd: ctx.cwd,
       files,
       adapter: ctx.adapter,
-      publishBuildCache: () => publishBuildCache(spec.stateDir, ctx.adapter, ctx.scratch),
+      publishBuildCache: () => {
+        shouldPublishCache = true;
+      },
       exec(command, vars, options = {}) {
         return ctx.exec(command, {
           writableRoots: [
@@ -435,6 +441,16 @@ export async function runInSandbox<T>(
         });
       },
     });
+    if (shouldPublishCache && !env.signal.aborted) {
+      try {
+        await publishBuildCache(spec.stateDir, ctx.adapter, ctx.scratch);
+      } catch (error) {
+        process.emitWarning(
+          `Failed to publish sandbox build cache: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+    return result;
   });
 }
 
@@ -492,7 +508,7 @@ export async function reconcileInSandbox(
       }
       return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode } satisfies CommandOutput;
     };
-    const candidates = await fn(ctx.cwd, files, runner, ctx.offline);
+    const candidates = await fn(ctx.cwd, files, runner, true);
     signal.throwIfAborted();
     const updated: string[] = [];
     for (const raw of new Set(candidates)) {

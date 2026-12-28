@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { parseConfig } from '../../../src/config.ts';
 import { preservesPosixMode } from '../../../src/platform.ts';
 import { createChecker, createFormatter, createReconciler } from '../../../src/verification/index.ts';
+import { reconcileInSandbox } from '../../../src/verification/sandbox.ts';
 
 const pythonBin = preservesPosixMode() ? 'python3' : 'python';
 
@@ -132,6 +133,23 @@ describe('non-JS language packs under OS confinement', () => {
       );
       expect(await onlineReconciler!(targetDir, new AbortController().signal)).toEqual(['Cargo.lock']);
       expect(await readFile(join(targetDir, 'Cargo.lock'), 'utf8')).toContain('name = "app"');
+
+      let observedOffline = false;
+      let observedCargoOffline = '';
+      await reconcileInSandbox(
+        onlineConfigSpec,
+        targetDir,
+        new AbortController().signal,
+        async (_cwd, _files, run, offline) => {
+          observedOffline = offline;
+          const res = await run(`"${process.execPath}" -e "process.stdout.write(process.env.CARGO_NET_OFFLINE ?? '')"`);
+          expect(res.exitCode).toBe(0);
+          observedCargoOffline = res.stdout;
+          return [];
+        },
+      );
+      expect(observedOffline).toBe(true);
+      expect(observedCargoOffline).toBe('true');
 
       const checker = createChecker(spec);
       const workspaceResults = await checker({
