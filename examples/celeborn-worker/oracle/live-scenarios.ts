@@ -1,8 +1,11 @@
-import { spawn } from 'node:child_process';
+import { type ChildProcessByStdio, type SpawnOptionsWithStdioTuple, type StdioNull, type StdioPipe, spawn } from 'node:child_process';
+import type { Readable } from 'node:stream';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  type OpenStreamResult,
+  type RequestSlotsResult,
   MismatchError,
   SetupError,
   applicationLost,
@@ -19,6 +22,7 @@ import {
   unregisterShuffle,
 } from './client.mjs';
 import {
+  type PbStreamHandler,
   STATUS_CODE,
   STORAGE_MASK,
   buildBatch,
@@ -38,9 +42,109 @@ import {
 
 const MAX_CAPTURED_LOG_BYTES = 16384;
 
-function spawnTrackedProcess(label, command, args, options) {
+type WorkerKind = 'jvm' | 'rust';
+
+interface TrackedProcess {
+  label: string;
+  child: ChildProcessByStdio<null, Readable, Readable>;
+  output: string;
+  exited: boolean;
+  exitCode: number | null;
+  signalCode: NodeJS.Signals | null;
+  spawnError: Error | null;
+  exitPromise: Promise<void>;
+}
+
+interface WorkerPorts {
+  rpc: number;
+  push: number;
+  fetch: number;
+  replicate: number;
+  http: number;
+  internal?: number;
+}
+
+interface LiveMaster {
+  ports: { rpc: number; http: number; internal?: number };
+  proc: TrackedProcess;
+  getWorkers(): Promise<Record<string, unknown>>;
+  getShuffles(): Promise<string[]>;
+  sendWorkerEvent(eventType: string, workers: LiveWorker[]): Promise<Record<string, unknown>>;
+}
+
+interface LiveWorker {
+  kind: WorkerKind;
+  label: string;
+  ports: WorkerPorts;
+  storage: string;
+  recovery: string;
+  proc: TrackedProcess;
+}
+
+export interface LiveScenarioContext {
+  subjectKind: WorkerKind;
+  source: string;
+  target: string;
+  rustBinary: string;
+  classpath: string;
+  jvmFlags: string[];
+  timeoutMs: number;
+}
+
+export interface LiveScenario {
+  id: string;
+  mixedOnly?: boolean;
+  run(ctx: LiveScenarioContext): Promise<string>;
+}
+
+interface WorkerApiEntry {
+  host?: unknown;
+  rpcPort?: unknown;
+  pushPort?: unknown;
+  fetchPort?: unknown;
+  replicatePort?: unknown;
+  diskInfos?: unknown;
+  workerState?: unknown;
+  lastHeartbeatTimestamp?: unknown;
+  worker?: WorkerApiEntry;
+}
+
+function asEntries(value: unknown): WorkerApiEntry[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is WorkerApiEntry => typeof item === 'object' && item !== null);
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function stringOf(value: unknown): string {
+  return typeof value === 'string' ? value : '';
+}
+
+function display(value: unknown): string {
+  return typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint'
+    ? String(value)
+    : JSON.stringify(value);
+}
+
+function partitionUniqueId(loc: Record<string, unknown>): string {
+  return `${display(loc.id)}-${display(loc.epoch)}`;
+}
+
+function requireStream(result: OpenStreamResult, context: string): PbStreamHandler {
+  if (!result.ok) throw new MismatchError(`${context}: ${result.error}`);
+  return result.handler;
+}
+
+function spawnTrackedProcess(
+  label: string,
+  command: string,
+  args: string[],
+  options: SpawnOptionsWithStdioTuple<StdioNull, StdioPipe, StdioPipe>,
+): TrackedProcess {
   const child = spawn(command, args, options);
-  const tracked = {
+  const tracked: TrackedProcess = {
     label,
     child,
     output: '',
@@ -48,8 +152,9 @@ function spawnTrackedProcess(label, command, args, options) {
     exitCode: null,
     signalCode: null,
     spawnError: null,
+    exitPromise: Promise.resolve(),
   };
-  const collect = chunk => {
+  const collect = (chunk: Buffer) => {
     tracked.output = `${tracked.output}${chunk.toString('utf8')}`.slice(-MAX_CAPTURED_LOG_BYTES);
   };
   child.stdout?.on('data', collect);
@@ -58,7 +163,7 @@ function spawnTrackedProcess(label, command, args, options) {
     tracked.spawnError = error;
     tracked.exited = true;
   });
-  tracked.exitPromise = new Promise(resolveExit => {
+  tracked.exitPromise = new Promise<void>(resolveExit => {
     child.once('exit', (code, signal) => {
       tracked.exited = true;
       tracked.exitCode = code;
@@ -69,7 +174,7 @@ function spawnTrackedProcess(label, command, args, options) {
   return tracked;
 }
 
-async function stopTrackedProcess(tracked, signal = 'SIGKILL') {
+async function stopTrackedProcess(tracked: TrackedProcess, signal: NodeJS.Signals = 'SIGKILL') {
   const { child } = tracked;
   if (!tracked.exited && child.exitCode === null && child.signalCode === null) {
     try {
@@ -81,7 +186,7 @@ async function stopTrackedProcess(tracked, signal = 'SIGKILL') {
   await Promise.race([tracked.exitPromise, delay(5000)]);
 }
 
-function assertProcessAlive(proc) {
+function assertProcessAlive(proc: TrackedProcess) {
   if (proc.spawnError) {
     throw new SetupError(`${proc.label} failed to spawn: ${proc.spawnError.message}`);
   }
@@ -92,9 +197,14 @@ function assertProcessAlive(proc) {
   }
 }
 
-async function waitForCondition(predicate, timeoutMs, description, processes = []) {
+async function waitForCondition<T>(
+  predicate: () => Promise<T> | T,
+  timeoutMs: number,
+  description: string,
+  processes: TrackedProcess[] = [],
+): Promise<T> {
   const deadline = Date.now() + timeoutMs;
-  let lastError = null;
+  let lastError: unknown = null;
   while (Date.now() < deadline) {
     for (const proc of processes) assertProcessAlive(proc);
     try {
@@ -109,11 +219,11 @@ async function waitForCondition(predicate, timeoutMs, description, processes = [
   const logs = processes
     .map(proc => `--- ${proc.label} ---\n${proc.output}`)
     .join('\n');
-  const suffix = lastError ? `\nLast error: ${lastError.message}` : '';
+  const suffix = lastError ? `\nLast error: ${errorMessage(lastError)}` : '';
   throw new MismatchError(`Timed out after ${timeoutMs}ms waiting for ${description}${suffix}\n${logs}`);
 }
 
-function writePropsText(props) {
+function writePropsText(props: Record<string, string>) {
   return (
     Object.entries(props)
       .sort(([a], [b]) => a.localeCompare(b))
@@ -122,7 +232,7 @@ function writePropsText(props) {
   );
 }
 
-function workerIdOf(worker) {
+function workerIdOf(worker: LiveWorker) {
   return {
     host: '127.0.0.1',
     rpcPort: worker.ports.rpc,
@@ -132,20 +242,22 @@ function workerIdOf(worker) {
   };
 }
 
-function matchWorker(entry, worker) {
-  return entry && entry.rpcPort === worker.ports.rpc && entry.pushPort === worker.ports.push;
+function matchWorker(entry: WorkerApiEntry | undefined, worker: LiveWorker): boolean {
+  return Boolean(entry && entry.rpcPort === worker.ports.rpc && entry.pushPort === worker.ports.push);
 }
 
-function createLiveClusterHarness(ctx) {
-  const processes = [];
-  let workDir = null;
+function createLiveClusterHarness(ctx: LiveScenarioContext) {
+  const processes: TrackedProcess[] = [];
+  let workDir: string | null = null;
 
-  async function ensureWorkDir() {
+  async function ensureWorkDir(): Promise<string> {
     if (!workDir) workDir = await mkdtemp(join(tmpdir(), 'celeborn-live-'));
     return workDir;
   }
 
-  async function startMaster({ extraProps = {}, internalPort = false } = {}) {
+  async function startMaster(
+    { extraProps = {}, internalPort = false }: { extraProps?: Record<string, string>; internalPort?: boolean } = {},
+  ): Promise<LiveMaster> {
     const dir = await ensureWorkDir();
     const rpc = await allocateFreePort();
     const http = await allocateFreePort();
@@ -189,7 +301,7 @@ function createLiveClusterHarness(ctx) {
       [proc],
     );
 
-    const master = {
+    const master: LiveMaster = {
       ports: { rpc, http, ...(internalPort ? { internal } : {}) },
       proc,
       async getWorkers() {
@@ -200,9 +312,9 @@ function createLiveClusterHarness(ctx) {
       async getShuffles() {
         const res = await httpRequest(http, { path: '/api/v1/shuffles' }, Math.min(ctx.timeoutMs, 5000));
         assert(res.status === 200 && Array.isArray(res.json?.shuffleIds), `Master GET /api/v1/shuffles failed: ${res.status} ${res.body}`);
-        return res.json.shuffleIds;
+        return res.json.shuffleIds.filter((id): id is string => typeof id === 'string');
       },
-      async sendWorkerEvent(eventType, workers) {
+      async sendWorkerEvent(eventType: string, workers: LiveWorker[]) {
         const res = await httpRequest(
           http,
           {
@@ -233,7 +345,17 @@ function createLiveClusterHarness(ctx) {
     includeInternal = false,
     extraProps = {},
     waitForRegister = true,
-  }) {
+  }: {
+    kind: WorkerKind;
+    label: string;
+    master: LiveMaster;
+    storageDir?: string;
+    recoveryDir?: string;
+    ports?: WorkerPorts;
+    includeInternal?: boolean;
+    extraProps?: Record<string, string>;
+    waitForRegister?: boolean;
+  }): Promise<LiveWorker> {
     const dir = await ensureWorkDir();
     const storage = storageDir ?? join(dir, `storage-${label}-${Date.now()}`);
     const recovery = recoveryDir ?? join(dir, `recovery-${label}-${Date.now()}`);
@@ -304,7 +426,7 @@ function createLiveClusterHarness(ctx) {
       await waitForCondition(
         async () => {
           const info = await master.getWorkers();
-          return info.workers.some(entry => matchWorker(entry, worker));
+          return asEntries(info.workers).some(entry => matchWorker(entry, worker));
         },
         ctx.timeoutMs,
         `${label} appearing in Master /api/v1/workers`,
@@ -326,9 +448,9 @@ function createLiveClusterHarness(ctx) {
   return { ensureWorkDir, startMaster, startWorker, cleanup };
 }
 
-function findMasterAllocatedLocations(requestResp, worker) {
-  const primaries = [];
-  const replicas = [];
+function findMasterAllocatedLocations(requestResp: RequestSlotsResult, worker: LiveWorker) {
+  const primaries: Array<Record<string, unknown>> = [];
+  const replicas: Array<Record<string, unknown>> = [];
   for (const resource of Object.values(requestResp.workerResource)) {
     for (const loc of resource.primaryPartitions) {
       if (loc.rpcPort === worker.ports.rpc) primaries.push(loc);
@@ -340,7 +462,25 @@ function findMasterAllocatedLocations(requestResp, worker) {
   return { primaries, replicas };
 }
 
-async function allocateAndPush({ master, worker, appId, shuffleId, payloadTag, payloadBytes = 4096, commit = false, timeoutMs }) {
+async function allocateAndPush({
+  master,
+  worker,
+  appId,
+  shuffleId,
+  payloadTag,
+  payloadBytes = 4096,
+  commit = false,
+  timeoutMs,
+}: {
+  master: LiveMaster;
+  worker: LiveWorker;
+  appId: string;
+  shuffleId: number;
+  payloadTag: string;
+  payloadBytes?: number;
+  commit?: boolean;
+  timeoutMs: number;
+}) {
   const shuffleKey = `${appId}-${shuffleId}`;
   const slotResp = await requestSlots(
     master.ports.rpc,
@@ -350,7 +490,7 @@ async function allocateAndPush({ master, worker, appId, shuffleId, payloadTag, p
   assertStatus(slotResp.status, STATUS_CODE.SUCCESS, `Master RequestSlots(${appId})`);
   const { primaries } = findMasterAllocatedLocations(slotResp, worker);
   assert(primaries.length === 1, `Expected 1 allocated slot for ${shuffleKey}, got ${primaries.length}`);
-  const pId = `${primaries[0].id}-${primaries[0].epoch}`;
+  const pId = partitionUniqueId(primaries[0]);
   assertStatus(
     (await reserveSlots(worker.ports.rpc, { applicationId: appId, shuffleId, primaryLocations: primaries })).status,
     STATUS_CODE.SUCCESS,
@@ -377,10 +517,16 @@ async function allocateAndPush({ master, worker, appId, shuffleId, payloadTag, p
   return { shuffleKey, primaries, pId, batch };
 }
 
-async function runReplicationPair(label, primary, replica, shuffleId, timeoutMs) {
+async function runReplicationPair(
+  label: string,
+  primary: LiveWorker,
+  replica: LiveWorker,
+  shuffleId: number,
+  timeoutMs: number,
+) {
   const appId = 'qualify-mixed-cluster';
   const shuffleKey = `${appId}-${shuffleId}`;
-  const makePair = id => {
+  const makePair = (id: number) => {
     const replicaLoc = {
       mode: 1,
       id,
@@ -479,23 +625,30 @@ async function runReplicationPair(label, primary, replica, shuffleId, timeoutMs)
   );
 
   const expected0 = Buffer.concat([batchA, batchB, batchC]);
-  for (const [side, worker, mode] of [
+  const sides: Array<readonly [string, LiveWorker, number]> = [
     ['primary', primary, 0],
     ['replica', replica, 1],
-  ]) {
+  ];
+  for (const [side, worker, mode] of sides) {
     const fc = await openConnection(worker.ports.fetch, { timeoutMs });
     try {
-      const opened0 = await openStream(fc, { shuffleKey, fileName: `0-0-${mode}` }, timeoutMs);
-      assert(opened0.ok, `${label}: ${side} OpenStream(0-0-${mode}) failed: ${opened0.error}`);
-      assertBytesEqual(expected0, await readAllChunks(fc, opened0.handler, timeoutMs), `${label}: ${side} 0-0-${mode}`);
+      const opened0 = requireStream(
+        await openStream(fc, { shuffleKey, fileName: `0-0-${mode}` }, timeoutMs),
+        `${label}: ${side} OpenStream(0-0-${mode}) failed`,
+      );
+      assertBytesEqual(expected0, await readAllChunks(fc, opened0, timeoutMs), `${label}: ${side} 0-0-${mode}`);
 
-      const opened1 = await openStream(fc, { shuffleKey, fileName: `1-0-${mode}` }, timeoutMs);
-      assert(opened1.ok, `${label}: ${side} OpenStream(1-0-${mode}) failed: ${opened1.error}`);
-      assertBytesEqual(batchP1, await readAllChunks(fc, opened1.handler, timeoutMs), `${label}: ${side} 1-0-${mode}`);
+      const opened1 = requireStream(
+        await openStream(fc, { shuffleKey, fileName: `1-0-${mode}` }, timeoutMs),
+        `${label}: ${side} OpenStream(1-0-${mode}) failed`,
+      );
+      assertBytesEqual(batchP1, await readAllChunks(fc, opened1, timeoutMs), `${label}: ${side} 1-0-${mode}`);
 
-      const subOpen = await openStream(fc, { shuffleKey, fileName: `0-0-${mode}`, startIndex: 1, endIndex: 2 }, timeoutMs);
-      assert(subOpen.ok, `${label}: ${side} sub-range OpenStream failed: ${subOpen.error}`);
-      const subBatches = parseBatches(await readAllChunks(fc, subOpen.handler, timeoutMs));
+      const subOpen = requireStream(
+        await openStream(fc, { shuffleKey, fileName: `0-0-${mode}`, startIndex: 1, endIndex: 2 }, timeoutMs),
+        `${label}: ${side} sub-range OpenStream failed`,
+      );
+      const subBatches = parseBatches(await readAllChunks(fc, subOpen, timeoutMs));
       assert(
         subBatches.length === 1 && subBatches[0].mapId === 1 && subBatches[0].payload.equals(p0m1Payload),
         `${label}: ${side} sub-range [1,2) sort/payload verification failed`,
@@ -506,7 +659,7 @@ async function runReplicationPair(label, primary, replica, shuffleId, timeoutMs)
   }
 }
 
-export const LIVE_SCENARIOS = [
+export const LIVE_SCENARIOS: LiveScenario[] = [
   {
     id: 'live-register-heartbeat-and-request-slots',
     async run(ctx) {
@@ -516,28 +669,28 @@ export const LIVE_SCENARIOS = [
         const worker = await harness.startWorker({ kind: ctx.subjectKind, label: `${ctx.subjectKind}-worker`, master });
 
         const info0 = await master.getWorkers();
-        const entry0 = info0.workers.find(item => matchWorker(item, worker));
+        const entry0 = asEntries(info0.workers).find(item => matchWorker(item, worker));
         assert(entry0, 'Master /api/v1/workers missing registered worker');
-        assert(entry0.host === '127.0.0.1', `Expected worker host 127.0.0.1, got ${entry0.host}`);
-        assert(entry0.rpcPort === worker.ports.rpc, `rpcPort mismatch: ${entry0.rpcPort}`);
-        assert(entry0.pushPort === worker.ports.push, `pushPort mismatch: ${entry0.pushPort}`);
-        assert(entry0.fetchPort === worker.ports.fetch, `fetchPort mismatch: ${entry0.fetchPort}`);
-        assert(entry0.replicatePort === worker.ports.replicate, `replicatePort mismatch: ${entry0.replicatePort}`);
+        assert(entry0.host === '127.0.0.1', `Expected worker host 127.0.0.1, got ${display(entry0.host)}`);
+        assert(entry0.rpcPort === worker.ports.rpc, `rpcPort mismatch: ${display(entry0.rpcPort)}`);
+        assert(entry0.pushPort === worker.ports.push, `pushPort mismatch: ${display(entry0.pushPort)}`);
+        assert(entry0.fetchPort === worker.ports.fetch, `fetchPort mismatch: ${display(entry0.fetchPort)}`);
+        assert(entry0.replicatePort === worker.ports.replicate, `replicatePort mismatch: ${display(entry0.replicatePort)}`);
         assert(
           typeof entry0.diskInfos === 'object' && entry0.diskInfos !== null && Object.keys(entry0.diskInfos).length >= 1,
           `Expected non-empty diskInfos on Master /api/v1/workers, got ${JSON.stringify(entry0.diskInfos)}`,
         );
         assert(
-          String(entry0.workerState ?? '').toLowerCase() === 'normal',
-          `Expected workerState=Normal on Master, got ${entry0.workerState}`,
+          stringOf(entry0.workerState).toLowerCase() === 'normal',
+          `Expected workerState=Normal on Master, got ${display(entry0.workerState)}`,
         );
         const firstHb = Number(entry0.lastHeartbeatTimestamp ?? 0);
-        assert(firstHb > 0, `Expected positive lastHeartbeatTimestamp, got ${entry0.lastHeartbeatTimestamp}`);
+        assert(firstHb > 0, `Expected positive lastHeartbeatTimestamp, got ${display(entry0.lastHeartbeatTimestamp)}`);
 
         await waitForCondition(
           async () => {
             const info = await master.getWorkers();
-            const entry = info.workers.find(item => matchWorker(item, worker));
+            const entry = asEntries(info.workers).find(item => matchWorker(item, worker));
             return entry && Number(entry.lastHeartbeatTimestamp ?? 0) > firstHb;
           },
           Math.min(ctx.timeoutMs, 15000),
@@ -569,8 +722,8 @@ export const LIVE_SCENARIOS = [
         const bA = buildBatch(2, 0, 0, m2);
         const bB = buildBatch(0, 0, 0, m0);
         const bC = buildBatch(1, 0, 0, m1);
-        const p0Id = `${primaries[0].id}-${primaries[0].epoch}`;
-        const p1Id = `${primaries[1].id}-${primaries[1].epoch}`;
+        const p0Id = partitionUniqueId(primaries[0]);
+        const p1Id = partitionUniqueId(primaries[1]);
         const p1Batch = buildBatch(0, 0, 0, deterministicPayload('live-p1', 4096));
 
         const pc = await openConnection(worker.ports.push, { timeoutMs: ctx.timeoutMs });
@@ -605,12 +758,16 @@ export const LIVE_SCENARIOS = [
 
         const fc = await openConnection(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
         try {
-          const opened = await openStream(fc, { shuffleKey, fileName: `${p0Id}-0` }, ctx.timeoutMs);
-          assert(opened.ok, `OpenStream failed: ${opened.error}`);
-          assertBytesEqual(Buffer.concat([bA, bB, bC]), await readAllChunks(fc, opened.handler, ctx.timeoutMs), 'Master-allocated partition');
-          const subOpen = await openStream(fc, { shuffleKey, fileName: `${p0Id}-0`, startIndex: 1, endIndex: 2 }, ctx.timeoutMs);
-          assert(subOpen.ok, `Sub-range OpenStream failed: ${subOpen.error}`);
-          const subBatches = parseBatches(await readAllChunks(fc, subOpen.handler, ctx.timeoutMs));
+          const opened = requireStream(
+            await openStream(fc, { shuffleKey, fileName: `${p0Id}-0` }, ctx.timeoutMs),
+            'OpenStream failed',
+          );
+          assertBytesEqual(Buffer.concat([bA, bB, bC]), await readAllChunks(fc, opened, ctx.timeoutMs), 'Master-allocated partition');
+          const subOpen = requireStream(
+            await openStream(fc, { shuffleKey, fileName: `${p0Id}-0`, startIndex: 1, endIndex: 2 }, ctx.timeoutMs),
+            'Sub-range OpenStream failed',
+          );
+          const subBatches = parseBatches(await readAllChunks(fc, subOpen, ctx.timeoutMs));
           assert(subBatches.length === 1 && subBatches[0].mapId === 1 && subBatches[0].payload.equals(m1), 'Sub-range [1,2) mismatch');
         } finally {
           fc.close();
@@ -718,7 +875,7 @@ export const LIVE_SCENARIOS = [
             const wInfo = await httpRequest(worker.ports.http, { path: '/api/v1/workers' }, 3000);
             return (
               Array.isArray(mInfo.decommissioningWorkers) &&
-              mInfo.decommissioningWorkers.some(item => matchWorker(item, worker)) &&
+              asEntries(mInfo.decommissioningWorkers).some(item => matchWorker(item, worker)) &&
               wInfo.status === 200 &&
               wInfo.json?.isDecommissioning === true &&
               wInfo.json?.isShutdown === true
@@ -737,7 +894,7 @@ export const LIVE_SCENARIOS = [
         await waitForCondition(
           async () => {
             const wInfo = await httpRequest(worker.ports.http, { path: '/api/v1/workers' }, 3000);
-            return wInfo.status === 200 && String(wInfo.json?.workerState ?? '').toLowerCase() === 'idle';
+            return wInfo.status === 200 && stringOf(wInfo.json?.workerState).toLowerCase() === 'idle';
           },
           Math.min(ctx.timeoutMs, 15000),
           'Worker transitioning to Idle after shuffle expiry',
@@ -749,13 +906,13 @@ export const LIVE_SCENARIOS = [
           async () => {
             const wInfo = await httpRequest(worker.ports.http, { path: '/api/v1/workers' }, 3000);
             const mInfo = await master.getWorkers();
-            const mEntry = mInfo.workers.find(item => matchWorker(item, worker));
+            const mEntry = asEntries(mInfo.workers).find(item => matchWorker(item, worker));
             return (
               wInfo.status === 200 &&
               wInfo.json?.isShutdown === false &&
               wInfo.json?.isDecommissioning === false &&
               mEntry &&
-              String(mEntry.workerState ?? '').toLowerCase() === 'normal'
+              stringOf(mEntry.workerState).toLowerCase() === 'normal'
             );
           },
           Math.min(ctx.timeoutMs, 15000),
@@ -784,8 +941,8 @@ export const LIVE_SCENARIOS = [
             const mInfo = await master.getWorkers();
             return (
               Array.isArray(mInfo.lostWorkers) &&
-              mInfo.lostWorkers.some(item => matchWorker(item.worker, worker)) &&
-              !mInfo.workers.some(item => matchWorker(item, worker))
+              asEntries(mInfo.lostWorkers).some(item => matchWorker(item.worker, worker)) &&
+              !asEntries(mInfo.workers).some(item => matchWorker(item, worker))
             );
           },
           Math.min(ctx.timeoutMs, 10000),
@@ -845,8 +1002,8 @@ export const LIVE_SCENARIOS = [
             const wInfo = await httpRequest(worker.ports.http, { path: '/api/v1/workers' }, 3000);
             const mInfo = await master.getWorkers();
             const reportedOnMaster =
-              (mInfo.shutdownWorkers ?? []).some(item => matchWorker(item, worker)) ||
-              (mInfo.excludedWorkers ?? []).some(item => matchWorker(item, worker));
+              asEntries(mInfo.shutdownWorkers).some(item => matchWorker(item, worker)) ||
+              asEntries(mInfo.excludedWorkers).some(item => matchWorker(item, worker));
             return wInfo.status === 200 && wInfo.json?.isShutdown === true && reportedOnMaster;
           },
           Math.min(ctx.timeoutMs, 15000),
@@ -956,9 +1113,11 @@ export const LIVE_SCENARIOS = [
         });
         const fc = await openConnection(w2.ports.fetch, { timeoutMs: ctx.timeoutMs });
         try {
-          const okOpen = await openStream(fc, { shuffleKey: committed.shuffleKey, fileName: `${committed.pId}-0` }, ctx.timeoutMs);
-          assert(okOpen.ok, `Committed partition lost after SIGKILL + restart: ${okOpen.error}`);
-          assertBytesEqual(committed.batch, await readAllChunks(fc, okOpen.handler, ctx.timeoutMs), 'recovered committed partition');
+          const okOpen = requireStream(
+            await openStream(fc, { shuffleKey: committed.shuffleKey, fileName: `${committed.pId}-0` }, ctx.timeoutMs),
+            'Committed partition lost after SIGKILL + restart',
+          );
+          assertBytesEqual(committed.batch, await readAllChunks(fc, okOpen, ctx.timeoutMs), 'recovered committed partition');
           const badOpen = await openStream(fc, { shuffleKey: uncommitted.shuffleKey, fileName: `${uncommitted.pId}-0` }, ctx.timeoutMs);
           assert(!badOpen.ok, 'Uncommitted partition must be rejected after crash recovery');
         } finally {
@@ -1007,10 +1166,10 @@ export const LIVE_SCENARIOS = [
 
         const sasl = { appId, secret };
         const shuffleKey = `${appId}-20`;
-        const pId = `${primaries[0].id}-${primaries[0].epoch}`;
+        const pId = partitionUniqueId(primaries[0]);
 
         let reserved = false;
-        let lastErr = null;
+        let lastErr: unknown = null;
         const reserveDeadline = Date.now() + Math.min(ctx.timeoutMs, 10000);
         while (Date.now() < reserveDeadline) {
           try {
@@ -1027,7 +1186,7 @@ export const LIVE_SCENARIOS = [
             await delay(100);
           }
         }
-        assert(reserved, `Worker did not authenticate ${appId} after Master pushed ApplicationMeta: ${lastErr?.message ?? lastErr}`);
+        assert(reserved, `Worker did not authenticate ${appId} after Master pushed ApplicationMeta: ${errorMessage(lastErr)}`);
 
         const batch = buildBatch(0, 0, 0, deterministicPayload('live-sasl', 4096));
         const pc = await openConnection(worker.ports.push, { sasl, timeoutMs: ctx.timeoutMs });
@@ -1044,9 +1203,11 @@ export const LIVE_SCENARIOS = [
 
         const fc = await openConnection(worker.ports.fetch, { sasl, timeoutMs: ctx.timeoutMs });
         try {
-          const opened = await openStream(fc, { shuffleKey, fileName: `${pId}-0` }, ctx.timeoutMs);
-          assert(opened.ok, `OpenStream(SASL) failed: ${opened.error}`);
-          assertBytesEqual(batch, await readAllChunks(fc, opened.handler, ctx.timeoutMs), 'SASL fetched bytes');
+          const opened = requireStream(
+            await openStream(fc, { shuffleKey, fileName: `${pId}-0` }, ctx.timeoutMs),
+            'OpenStream(SASL) failed',
+          );
+          assertBytesEqual(batch, await readAllChunks(fc, opened, ctx.timeoutMs), 'SASL fetched bytes');
         } finally {
           fc.close();
         }
@@ -1065,7 +1226,7 @@ export const LIVE_SCENARIOS = [
           const opened = await openStream(unauth, { shuffleKey, fileName: `${pId}-0` }, 5000);
           if (!opened.ok) unauthRejected = true;
         } catch (error) {
-          const msg = String(error?.message ?? error);
+          const msg = errorMessage(error);
           if (!/timed out/i.test(msg) && /Connection closed|Authentication|SASL|ECONNRESET|EPIPE/i.test(msg)) {
             unauthRejected = true;
           } else {

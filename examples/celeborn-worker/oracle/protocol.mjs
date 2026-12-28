@@ -1,9 +1,26 @@
 import { createHash } from 'node:crypto';
 import { endianness } from 'node:os';
 import { crc32, zstdCompressSync, zstdDecompressSync } from 'node:zlib';
-import { decodeProtoMessage, encodeProto, enumValues } from './generated/transport-messages.mjs';
+import {
+  MessageType,
+  PbPackedPartitionLocationsPairSchema,
+  PbRequestSlotsResponseSchema,
+  PbReserveSlotsSchema,
+  PbWorkerStatus_State,
+  StreamType,
+  WorkerEventType,
+  create,
+  fromBinary,
+  toBinary,
+} from './generated/transport-messages.mjs';
 
-export { decodeProtoMessage, encodeProto };
+export * from './generated/transport-messages.mjs';
+
+export function encodeProto(schema, init = {}) {
+  return Buffer.from(toBinary(schema, create(schema, init)));
+}
+
+export { fromBinary as decodeProto };
 
 export const FRAME_TYPE = Object.freeze({
   CHUNK_FETCH_REQUEST: 0,
@@ -36,21 +53,29 @@ export const FRAME_TYPE_NAME = Object.freeze(
   Object.fromEntries(Object.entries(FRAME_TYPE).map(([name, value]) => [value, name])),
 );
 
-function upperSnakeEnum(name) {
+function numericEnum(enumObj) {
+  return Object.freeze(
+    Object.fromEntries(Object.entries(enumObj).filter(([, value]) => typeof value === 'number')),
+  );
+}
+
+function upperSnakeEnum(enumObj) {
   return Object.freeze(
     Object.fromEntries(
-      Object.entries(enumValues(name)).map(([key, value]) => [
-        key
-          .replaceAll('GraceFul', 'Graceful')
-          .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
-          .toUpperCase(),
-        value,
-      ]),
+      Object.entries(enumObj)
+        .filter(([, value]) => typeof value === 'number')
+        .map(([key, value]) => [
+          key
+            .replaceAll('GraceFul', 'Graceful')
+            .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+            .toUpperCase(),
+          value,
+        ]),
     ),
   );
 }
 
-export const MESSAGE_TYPE = enumValues('MessageType');
+export const MESSAGE_TYPE = numericEnum(MessageType);
 
 export const MESSAGE_TYPE_NAME = Object.freeze(
   Object.fromEntries(Object.entries(MESSAGE_TYPE).map(([name, value]) => [value, name])),
@@ -119,11 +144,11 @@ export const SPLIT_MODE = Object.freeze({
   HARD: 1,
 });
 
-export const STREAM_TYPE = upperSnakeEnum('StreamType');
+export const STREAM_TYPE = upperSnakeEnum(StreamType);
 
-export const WORKER_EVENT_TYPE = upperSnakeEnum('WorkerEventType');
+export const WORKER_EVENT_TYPE = upperSnakeEnum(WorkerEventType);
 
-export const WORKER_STATE = upperSnakeEnum('PbWorkerStatus.State');
+export const WORKER_STATE = upperSnakeEnum(PbWorkerStatus_State);
 
 export const RPC_ENDPOINT = Object.freeze({
   VERIFIER: 'endpoint-verifier',
@@ -979,10 +1004,10 @@ function buildPackedPartitionLocationsPairObj(inputLocations) {
 }
 
 export const encodePbPackedPartitionLocationsPair = inputLocations =>
-  encodeProto('PbPackedPartitionLocationsPair', buildPackedPartitionLocationsPairObj(inputLocations));
+  encodeProto(PbPackedPartitionLocationsPairSchema, buildPackedPartitionLocationsPairObj(inputLocations));
 
 export const decodePbPackedPartitionLocationsPair = bytes =>
-  unpackPartitionLocationsPair(decodeProtoMessage('PbPackedPartitionLocationsPair', bytes));
+  unpackPartitionLocationsPair(fromBinary(PbPackedPartitionLocationsPairSchema, bytes));
 
 export const encodePbReserveSlots = ({
   applicationId,
@@ -999,17 +1024,17 @@ export const encodePbReserveSlots = ({
   availableStorageTypes = STORAGE_MASK.LOCAL_DISK,
   isSegmentGranularityVisible = false,
 }) =>
-  encodeProto('PbReserveSlots', {
+  encodeProto(PbReserveSlotsSchema, {
     applicationId,
     shuffleId,
     primaryLocations: primaryLocations.map(encodePartitionLocationObj),
     replicaLocations: replicaLocations.map(encodePartitionLocationObj),
-    splitThreshold,
+    splitThreshold: BigInt(splitThreshold),
     splitMode,
     partitionType,
     rangeReadFilter: Boolean(rangeReadFilter),
     userIdentifier: { tenantId: 'default', name: 'oracle' },
-    pushDataTimeout,
+    pushDataTimeout: BigInt(pushDataTimeout),
     partitionSplitEnabled: Boolean(partitionSplitEnabled),
     availableStorageTypes,
     ...(packedLocations ? { partitionLocationsPair: buildPackedPartitionLocationsPairObj(packedLocations) } : {}),
@@ -1017,7 +1042,7 @@ export const encodePbReserveSlots = ({
   });
 
 export function decodePbReserveSlots(bytes) {
-  const msg = decodeProtoMessage('PbReserveSlots', bytes);
+  const msg = fromBinary(PbReserveSlotsSchema, bytes);
   let primaryLocations = msg.primaryLocations.map(withNullableLoc);
   let replicaLocations = msg.replicaLocations.map(withNullableLoc);
   if (msg.partitionLocationsPair && primaryLocations.length === 0 && replicaLocations.length === 0) {
@@ -1134,7 +1159,7 @@ export function decodeRoaringBitmap(bytes) {
 }
 
 export function decodePbRequestSlotsResponse(bytes) {
-  const msg = decodeProtoMessage('PbRequestSlotsResponse', bytes);
+  const msg = fromBinary(PbRequestSlotsResponseSchema, bytes);
   const workerResource = {};
   for (const [key, res] of Object.entries(msg.workerResource)) {
     workerResource[key] = {

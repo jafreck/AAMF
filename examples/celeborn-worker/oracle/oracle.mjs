@@ -9,7 +9,7 @@ import { startMockMasters } from './mock-master.mjs';
 import { startMockS3 } from './mock-s3.mjs';
 import { startHdfsBackend } from './hdfs-container.mjs';
 import { HDFS_SCENARIOS, HDFS_SCENARIO_IDS } from './hdfs-scenarios.mjs';
-import { LIVE_SCENARIOS, LIVE_SCENARIO_IDS } from './live-scenarios.mjs';
+import { LIVE_SCENARIOS, LIVE_SCENARIO_IDS } from './live-scenarios.ts';
 import { SCENARIOS, SCENARIO_IDS, allocateFreePort } from './scenarios.mjs';
 
 const PINNED_COMMIT = '90d79ff96ed26d3ce9ccac0b0d4f653601d73c23';

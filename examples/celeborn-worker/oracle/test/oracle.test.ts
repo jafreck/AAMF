@@ -16,12 +16,23 @@ import {
   runtimeSpecForId,
 } from '../hdfs-container.mjs';
 import { HDFS_SCENARIO_IDS } from '../hdfs-scenarios.mjs';
-import { LIVE_SCENARIO_IDS } from '../live-scenarios.mjs';
+import { LIVE_SCENARIO_IDS } from '../live-scenarios.ts';
 import { startMockS3 } from '../mock-s3.mjs';
 import {
+  PbApplicationLostResponseSchema,
+  PbApplicationLostSchema,
+  PbAuthenticationInitiationRequestSchema,
+  PbAuthenticationInitiationResponseSchema,
+  PbRegisterApplicationRequestSchema,
+  PbRegisterApplicationResponseSchema,
+  PbRequestSlotsResponseSchema,
+  PbRequestSlotsSchema,
+  PbStreamHandlerSchema,
+  PbUnregisterShuffleResponseSchema,
+  PbUnregisterShuffleSchema,
   decodePbPackedPartitionLocationsPair,
   decodePbRequestSlotsResponse,
-  decodeProtoMessage,
+  decodeProto,
   decodeRoaringBitmap,
   encodePbPackedPartitionLocationsPair,
   encodeProto,
@@ -474,7 +485,7 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     expect((unpackedPair.primaryLocations[0]?.peer as { rpcPort?: number } | null)?.rpcPort).toBe(9101);
 
     const requestResp = decodePbRequestSlotsResponse(
-      encodeProto('PbRequestSlotsResponse', {
+      encodeProto(PbRequestSlotsResponseSchema, {
         status: 0,
         workerResource: {
           '127.0.0.1:9001:9002:9003:9004': {
@@ -490,7 +501,7 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     expect(requestResp.workerResource['127.0.0.1:9001:9002:9003:9004']?.networkLocation).toBe('/default-rack');
 
     const packedResp = decodePbRequestSlotsResponse(
-      encodeProto('PbRequestSlotsResponse', {
+      encodeProto(PbRequestSlotsResponseSchema, {
         status: 0,
         packedWorkerResource: {
           '127.0.0.1:9001:9002:9003:9004': {
@@ -521,16 +532,21 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     ).toBe(9101);
     expect(packedResp.workerResource['127.0.0.1:9001:9002:9003:9004']?.networkLocation).toBe('/rack-a');
 
-    const stream = decodeProtoMessage(
-      'PbStreamHandler',
-      encodeProto('PbStreamHandler', {
+    const stream = decodeProto(
+      PbStreamHandlerSchema,
+      encodeProto(PbStreamHandlerSchema, {
         streamId: 9007199254740993n,
         numChunks: 2,
         chunkOffsets: [0n, 4096n],
         fullPath: '/tmp/shuffle/0-0-0',
       }),
     );
-    expect(stream).toEqual({
+    expect({
+      streamId: stream.streamId,
+      numChunks: stream.numChunks,
+      chunkOffsets: stream.chunkOffsets,
+      fullPath: stream.fullPath,
+    }).toEqual({
       streamId: 9007199254740993n,
       numChunks: 2,
       chunkOffsets: [0n, 4096n],
@@ -538,23 +554,23 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     });
 
     expect(
-      encodeProto('PbRequestSlots', { applicationId: 'app', shuffleId: 1, partitionIdList: [0, 1] }).length,
+      encodeProto(PbRequestSlotsSchema, { applicationId: 'app', shuffleId: 1, partitionIdList: [0, 1] }).length,
     ).toBeGreaterThan(0);
-    expect(encodeProto('PbApplicationLost', { appId: 'app' }).length).toBeGreaterThan(0);
-    expect(encodeProto('PbUnregisterShuffle', { appId: 'app', shuffleId: 1 }).length).toBeGreaterThan(0);
-    expect(encodeProto('PbRegisterApplicationRequest', { id: 'app', secret: 'sec' }).length).toBeGreaterThan(0);
-    expect(decodePbRequestSlotsResponse(encodeProto('PbRequestSlotsResponse', { status: 6 })).status).toBe(6);
+    expect(encodeProto(PbApplicationLostSchema, { appId: 'app' }).length).toBeGreaterThan(0);
+    expect(encodeProto(PbUnregisterShuffleSchema, { appId: 'app', shuffleId: 1 }).length).toBeGreaterThan(0);
+    expect(encodeProto(PbRegisterApplicationRequestSchema, { id: 'app', secret: 'sec' }).length).toBeGreaterThan(0);
+    expect(decodePbRequestSlotsResponse(encodeProto(PbRequestSlotsResponseSchema, { status: 6 })).status).toBe(6);
     expect(
-      decodeProtoMessage('PbApplicationLostResponse', encodeProto('PbApplicationLostResponse', { status: 0 })).status,
+      decodeProto(PbApplicationLostResponseSchema, encodeProto(PbApplicationLostResponseSchema, { status: 0 })).status,
     ).toBe(0);
     expect(
-      decodeProtoMessage('PbUnregisterShuffleResponse', encodeProto('PbUnregisterShuffleResponse', { status: 0 }))
+      decodeProto(PbUnregisterShuffleResponseSchema, encodeProto(PbUnregisterShuffleResponseSchema, { status: 0 }))
         .status,
     ).toBe(0);
     expect(
-      decodeProtoMessage(
-        'PbAuthenticationInitiationResponse',
-        encodeProto('PbAuthenticationInitiationRequest', {
+      decodeProto(
+        PbAuthenticationInitiationResponseSchema,
+        encodeProto(PbAuthenticationInitiationRequestSchema, {
           version: '1.0',
           authEnabled: true,
           saslMechanisms: [
@@ -565,7 +581,7 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
       ).authEnabled,
     ).toBe(true);
     expect(
-      decodeProtoMessage('PbRegisterApplicationResponse', encodeProto('PbRegisterApplicationResponse', { status: true }))
+      decodeProto(PbRegisterApplicationResponseSchema, encodeProto(PbRegisterApplicationResponseSchema, { status: true }))
         .status,
     ).toBe(true);
   });
