@@ -3,11 +3,11 @@
 RAA migrates codebases between programming languages with deterministic orchestration, Git-native state management, and autonomous coding agents.
 
 <p align="center">
-  <a href="https://github.com/jafreck/AAMF/releases/download/demo-assets/aamf-demo-dark.mp4">
+  <a href="https://github.com/jafreck/RewriteAlmostAnything/releases/download/demo-assets/aamf-demo-dark.mp4">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://github.com/jafreck/AAMF/releases/download/demo-assets/aamf-demo-dark.webp">
-      <source media="(prefers-color-scheme: light)" srcset="https://github.com/jafreck/AAMF/releases/download/demo-assets/aamf-demo-light.webp">
-      <img alt="RAA migration pipeline animation" src="https://github.com/jafreck/AAMF/releases/download/demo-assets/aamf-demo-dark.webp" width="100%">
+      <source media="(prefers-color-scheme: dark)" srcset="https://github.com/jafreck/RewriteAlmostAnything/releases/download/demo-assets/aamf-demo-dark.webp">
+      <source media="(prefers-color-scheme: light)" srcset="https://github.com/jafreck/RewriteAlmostAnything/releases/download/demo-assets/aamf-demo-light.webp">
+      <img alt="RAA migration pipeline animation" src="https://github.com/jafreck/RewriteAlmostAnything/releases/download/demo-assets/aamf-demo-dark.webp" width="100%">
     </picture>
   </a>
 </p>
