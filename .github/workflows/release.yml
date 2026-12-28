@@ -12,7 +12,7 @@ jobs:
     timeout-minutes: 35
     outputs:
       version: ${{ steps.version.outputs.version }}
-      sha256: ${{ steps.npm_tarball.outputs.sha256 }}
+      sha256: ${{ steps.tarball.outputs.sha256 }}
 
     permissions:
       contents: write
@@ -53,35 +53,47 @@ jobs:
       - name: Full test suite
         run: npm run test:all
 
-      - name: Package
+      - name: Package npm tarball
         run: mv "$(npm pack --silent)" raa.tgz
+
+      - name: Build self-contained release tarball
+        id: tarball
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          root="${RUNNER_TEMP}/raa-release"
+          stage="${root}/raa-v${VERSION}"
+          rm -rf "$root"
+          mkdir -p "$stage/examples"
+          cp -R dist package.json package-lock.json LICENSE README.md "$stage/"
+          cp -R examples/weekday "$stage/examples/weekday"
+          rm -f "$stage/examples/weekday/.gitignore"
+          (
+            cd "$stage"
+            npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+            rm -f package-lock.json
+          )
+          node --input-type=module -e "import { createRequire } from 'node:module'; import { DatabaseSync } from 'node:sqlite'; import assert from 'node:assert/strict'; const req = createRequire(import.meta.url); const Database = req('${stage}/node_modules/better-sqlite3'); assert.equal(new Database(':memory:').prepare('SELECT 1 AS ok').get().ok, 1); assert.equal(new DatabaseSync(':memory:').prepare('SELECT 1 AS ok').get().ok, 1);"
+          node "${stage}/dist/index.js" --version
+          node "${stage}/dist/index.js" --help >/dev/null
+          archive="raa-v${VERSION}.tar.gz"
+          tar -C "$root" -czf "$archive" "raa-v${VERSION}"
+          sha256sum "$archive" > "${archive}.sha256"
+          sha="$(awk '{print $1}' "${archive}.sha256")"
+          echo "sha256=${sha}" >> "$GITHUB_OUTPUT"
 
       - name: Publish to npm
         run: npm publish ./raa.tgz --access public --provenance
 
-      - name: Wait for npm tarball and compute SHA256
-        id: npm_tarball
+      - name: Create GitHub Release and upload assets
         env:
           VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          url="https://registry.npmjs.org/@rewrite-almost-anything/raa/-/raa-${VERSION}.tgz"
-          for attempt in 1 2 3 4 5 6; do
-            echo "Attempt ${attempt}/6: fetching ${url}"
-            if curl -fsSL "$url" -o npm-raa.tgz; then
-              sha="$(sha256sum npm-raa.tgz | awk '{print $1}')"
-              echo "sha256=${sha}" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            sleep 10
-          done
-          echo "Failed to fetch published npm tarball: $url" >&2
-          exit 1
-
-      - name: Create GitHub Release and upload asset
         uses: actions/github-script@v9
         with:
           script: |
             const fs = require('fs');
+            const archive = `raa-v${process.env.VERSION}.tar.gz`;
             const release = await github.rest.repos.createRelease({
               owner: context.repo.owner,
               repo: context.repo.repo,
@@ -89,17 +101,108 @@ jobs:
               name: context.ref_name,
               generate_release_notes: true,
             });
-            await github.rest.repos.uploadReleaseAsset({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              release_id: release.data.id,
-              name: 'raa.tgz',
-              data: fs.readFileSync('raa.tgz'),
-            });
+            for (const file of ['raa.tgz', archive, `${archive}.sha256`]) {
+              await github.rest.repos.uploadReleaseAsset({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                release_id: release.data.id,
+                name: file,
+                data: fs.readFileSync(file),
+              });
+            }
+
+  homebrew-test:
+    name: Gate Homebrew formula on Apple Silicon
+    needs: release
+    runs-on: macos-15
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      formula: ${{ steps.test.outputs.formula }}
+    steps:
+      - name: Generate, install, and test Formula/raa.rb
+        id: test
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+          TARBALL_SHA256: ${{ needs.release.outputs.sha256 }}
+          REPOSITORY: ${{ github.repository }}
+          XDG_CONFIG_HOME: ${{ runner.temp }}/homebrew-gate-config
+        run: |
+          set -euo pipefail
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid release version: $VERSION" >&2
+            exit 1
+          fi
+          if [[ ! "$TARBALL_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Invalid tarball SHA256: $TARBALL_SHA256" >&2
+            exit 1
+          fi
+          formula_path="${RUNNER_TEMP}/raa.rb"
+          cat > "$formula_path" <<EOF
+          class Raa < Formula
+            desc "Rewrite Almost Anything"
+            homepage "https://github.com/${REPOSITORY}"
+            url "https://github.com/${REPOSITORY}/releases/download/v${VERSION}/raa-v${VERSION}.tar.gz"
+            sha256 "${TARBALL_SHA256}"
+            license "MIT"
+
+            depends_on "node"
+
+            def install
+              libexec.install Dir["*"]
+              (bin/"raa").write <<~EOS
+                #!/bin/sh
+                exec "#{Formula["node"].opt_bin}/node" "#{libexec}/dist/index.js" "\$@"
+              EOS
+              chmod 0755, bin/"raa"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/raa --version")
+              assert_match "Rewrite Almost Anything", shell_output("#{bin}/raa --help")
+              node = Formula["node"].opt_bin/"node"
+              script = <<~JS
+                import { createRequire } from 'node:module';
+                import { DatabaseSync } from 'node:sqlite';
+                const require = createRequire(import.meta.url);
+                const Database = require('#{libexec}/node_modules/better-sqlite3');
+                if (new Database(':memory:').prepare('SELECT 1 AS ok').get().ok !== 1) process.exit(1);
+                if (new DatabaseSync(':memory:').prepare('SELECT 1 AS ok').get().ok !== 1) process.exit(1);
+              JS
+              system node, "--input-type=module", "-e", script
+            end
+          end
+          EOF
+          ruby -c "$formula_path"
+
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ANALYTICS=1
+          export HOMEBREW_NO_AUTOREMOVE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 HOMEBREW_DEVELOPER=1
+          tap="raa-ci/gate"
+          name="${tap}/raa"
+          repo="$(brew --repository "$tap")"
+          cellar="$(brew --cellar)/raa"
+          if [[ -e "$repo" || -e "$cellar" ]]; then
+            echo "Use a clean Homebrew prefix: $tap or raa already exists" >&2
+            exit 1
+          fi
+          brew tap-new --no-git "$tap"
+          cleanup() {
+            if [[ -d "$cellar" ]]; then brew uninstall "$name"; fi
+            brew untap "$tap"
+          }
+          trap cleanup EXIT
+          mkdir -p "$repo/Formula"
+          cp "$formula_path" "$repo/Formula/raa.rb"
+          if brew command trust >/dev/null 2>&1; then brew trust --formula "$name"; fi
+          brew install --formula "$name"
+          brew test "$name"
+          encoded="$(base64 < "$formula_path" | tr -d '\n')"
+          echo "formula=${encoded}" >> "$GITHUB_OUTPUT"
 
   homebrew:
-    name: Publish Homebrew formula (GitHub App)
-    needs: release
+    name: Publish tested Homebrew formula (GitHub App)
+    needs: [release, homebrew-test]
     runs-on: ubuntu-latest
     environment: homebrew
     permissions: {}
@@ -118,40 +221,18 @@ jobs:
         uses: actions/github-script@v9
         env:
           RELEASE_VERSION: ${{ needs.release.outputs.version }}
-          TARBALL_SHA256: ${{ needs.release.outputs.sha256 }}
+          TESTED_FORMULA: ${{ needs.homebrew-test.outputs.formula }}
         with:
           github-token: ${{ steps.app.outputs.token }}
           script: |
             const version = process.env.RELEASE_VERSION;
-            const sha256 = process.env.TARBALL_SHA256;
+            const encoded = process.env.TESTED_FORMULA;
             if (!version || !/^\d+\.\d+\.\d+$/.test(version)) {
               throw new Error(`Invalid release version: ${version}`);
             }
-            if (!sha256 || !/^[0-9a-f]{64}$/.test(sha256)) {
-              throw new Error(`Invalid tarball SHA256: ${sha256}`);
+            if (!encoded) {
+              throw new Error('Missing Apple Silicon-tested formula');
             }
-            const formula = [
-              'class Raa < Formula',
-              '  desc "Rewrite Almost Anything"',
-              '  homepage "https://github.com/jafreck/AAMF"',
-              `  url "https://registry.npmjs.org/@rewrite-almost-anything/raa/-/raa-${version}.tgz"`,
-              `  sha256 "${sha256}"`,
-              '  license "MIT"',
-              '',
-              '  depends_on "node"',
-              '',
-              '  def install',
-              '    system "npm", "install", *std_npm_args',
-              '    bin.install_symlink libexec.glob("bin/*")',
-              '  end',
-              '',
-              '  test do',
-              '    assert_match version.to_s, shell_output("#{bin}/raa --version")',
-              '  end',
-              'end',
-              '',
-            ].join('\n');
-            const encoded = Buffer.from(formula, 'utf8').toString('base64');
             const target = { owner: 'jafreck', repo: 'homebrew-tap', path: 'Formula/raa.rb' };
             let sha;
             try {
@@ -162,7 +243,8 @@ jobs:
                 return;
               }
               const text = Buffer.from(data.content, 'base64').toString('utf8');
-              const current = text.match(/\/raa-(\d+\.\d+\.\d+)\.tgz/)?.[1]
+              const current = text.match(/\/raa-v(\d+\.\d+\.\d+)\.tar\.gz/)?.[1]
+                ?? text.match(/\/raa-(\d+\.\d+\.\d+)\.tgz/)?.[1]
                 ?? text.match(/^  version "(\d+\.\d+\.\d+)"$/m)?.[1];
               if (!current) throw new Error('Cannot determine current tap version');
               const compare = (a, b) => {
