@@ -19,7 +19,7 @@ import {
 import { Sandbox } from '@cadre-dev/framework/sandbox';
 import type { ModelRoute, Spec } from '../config.ts';
 import type { AgentAssignment, DispatchEnvironment } from '../contracts.ts';
-import { cacheEnvironment, language, seedBuildCache, sharedCacheEnvironment } from '../languages/index.ts';
+import { cacheEnvironment, language, sharedCacheEnvironment } from '../languages/index.ts';
 import { makeWritableRecursive, verifyConfinement } from '../platform.ts';
 import type { BuiltPrompt } from './prompt.ts';
 import { ROLES, type RoleGrants } from './roles.ts';
@@ -209,14 +209,6 @@ export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, 
     const cacheRoot = grants.shell && hasCache ? join(stateDir, 'sandbox', `agent-cache-${randomUUID()}`) : undefined;
     if (cacheRoot) {
       await mkdir(cacheRoot, { recursive: true, mode: 0o700 });
-      try {
-        await seedBuildCache(stateDir, adapterPack, cacheRoot);
-      } catch (error) {
-        logger.warn('Failed to seed agent build cache', {
-          cacheRoot,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
       writableRoots.push(cacheRoot);
     }
     const sharedCacheRoot = grants.shell && !spec.checks.offline && hasSharedCache

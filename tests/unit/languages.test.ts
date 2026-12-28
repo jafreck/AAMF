@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -10,9 +10,7 @@ import {
   isIgnoredPath,
   isLockfile,
   language,
-  publishBuildCache,
   resolveCommands,
-  seedBuildCache,
 } from '../../src/languages/index.ts';
 
 describe('unified LanguageAdapter registry', () => {
@@ -274,96 +272,6 @@ describe('unified LanguageAdapter registry', () => {
     expect(isLockfile(adapter, 'Cargo.lock')).toBe(true);
     expect(isLockfile(adapter, 'sub/Cargo.lock')).toBe(true);
     expect(isLockfile(adapter, 'src/lib.rs')).toBe(false);
-  });
-
-  it('publishes, replaces, and seeds build caches safely across nested and concurrent scratch roots', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-rust-build-cache-'));
-    try {
-      const spec = parseConfig({
-        name: 'rust-build-cache',
-        stateDir: join(root, 'state'),
-        source: { path: root, languages: ['c'] },
-        target: { path: root, language: 'rust' },
-        languages: {
-          nested: {
-            extensions: ['.nst'],
-            build: 'true',
-            test: 'true',
-            cacheEnv: {
-              NESTED_CACHE: 'nested/sub/dir',
-              OVERLAP_CACHE: 'cache/child',
-            },
-          },
-        },
-      }, root);
-      const rust = language(spec, 'rust');
-      const srcScratch = join(root, 'src-scratch');
-      const dstScratch = join(root, 'dst-scratch');
-      await mkdir(join(srcScratch, 'target/debug'), { recursive: true });
-      await mkdir(dstScratch, { recursive: true });
-      await writeFile(join(srcScratch, 'target/debug/dep.rlib'), 'v1', 'utf8');
-
-      const cowPublished = await publishBuildCache(spec.stateDir, rust, srcScratch);
-      const cowSeeded = await seedBuildCache(spec.stateDir, rust, dstScratch);
-      expect(cowSeeded).toBe(cowPublished);
-      if (cowSeeded) {
-        expect(await readFile(join(dstScratch, 'target/debug/dep.rlib'), 'utf8')).toBe('v1');
-      }
-
-      const copyOpts = { fallbackToCopy: true } as const;
-      expect(await publishBuildCache(spec.stateDir, rust, srcScratch, copyOpts)).toBe(true);
-      const dstV1 = join(root, 'dst-v1');
-      await mkdir(dstV1, { recursive: true });
-      expect(await seedBuildCache(spec.stateDir, rust, dstV1, copyOpts)).toBe(true);
-      expect(await readFile(join(dstV1, 'target/debug/dep.rlib'), 'utf8')).toBe('v1');
-
-      await writeFile(join(srcScratch, 'target/debug/dep.rlib'), 'v2', 'utf8');
-      expect(await publishBuildCache(spec.stateDir, rust, srcScratch, copyOpts)).toBe(true);
-      const dstV2 = join(root, 'dst-v2');
-      await mkdir(dstV2, { recursive: true });
-      expect(await seedBuildCache(spec.stateDir, rust, dstV2, copyOpts)).toBe(true);
-      expect(await readFile(join(dstV2, 'target/debug/dep.rlib'), 'utf8')).toBe('v2');
-
-      const nested = language(spec, 'nested');
-      const nestedSrc = join(root, 'nested-src');
-      const nestedDst = join(root, 'nested-dst');
-      await mkdir(join(nestedSrc, 'nested/sub/dir'), { recursive: true });
-      await mkdir(join(nestedSrc, 'cache/child'), { recursive: true });
-      await mkdir(nestedDst, { recursive: true });
-      await writeFile(join(nestedSrc, 'nested/sub/dir/item.bin'), 'nested-data', 'utf8');
-      await writeFile(join(nestedSrc, 'cache/child/child.bin'), 'child-data', 'utf8');
-      const nestedState = join(root, 'nested-state');
-      expect(await publishBuildCache(nestedState, nested, nestedSrc, copyOpts)).toBe(true);
-      expect(await seedBuildCache(nestedState, nested, nestedDst, copyOpts)).toBe(true);
-      expect(await readFile(join(nestedDst, 'nested/sub/dir/item.bin'), 'utf8')).toBe('nested-data');
-      expect(await readFile(join(nestedDst, 'cache/child/child.bin'), 'utf8')).toBe('child-data');
-
-      const versions = ['a', 'b', 'c', 'd'];
-      const pubSources = await Promise.all(versions.map(async tag => {
-        const dir = join(root, `concurrent-src-${tag}`);
-        await mkdir(join(dir, 'target/debug'), { recursive: true });
-        await writeFile(join(dir, 'target/debug/dep.rlib'), tag, 'utf8');
-        return dir;
-      }));
-      const seedTargets = await Promise.all(versions.map(async (_, idx) => {
-        const dir = join(root, `concurrent-dst-${idx}`);
-        await mkdir(dir, { recursive: true });
-        return dir;
-      }));
-      const results = await Promise.all([
-        ...pubSources.map(dir => publishBuildCache(spec.stateDir, rust, dir, copyOpts)),
-        ...seedTargets.map(dir => seedBuildCache(spec.stateDir, rust, dir, copyOpts)),
-      ]);
-      expect(results.every(Boolean)).toBe(true);
-      for (const dir of seedTargets) {
-        const content = await readFile(join(dir, 'target/debug/dep.rlib'), 'utf8');
-        expect(['v2', ...versions]).toContain(content);
-      }
-      const sandboxEntries = await readdir(join(spec.stateDir, 'sandbox'));
-      expect(sandboxEntries).toEqual(['build-cache']);
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
   });
 
   it('enforces prohibited and external transitive dependencies in Cargo.lock while allowing workspace crates', async () => {
