@@ -37,7 +37,26 @@ async function runService(
     readonly timeout?: string;
   },
 ): Promise<void> {
+  const abortController = new AbortController();
   let close: (() => Promise<void>) | undefined;
+  let shuttingDown = false;
+  let keepAlive: ReturnType<typeof setInterval> | undefined;
+
+  const shutdown = async (): Promise<void> => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    abortController.abort(new Error('Service interrupted'));
+    if (keepAlive) clearInterval(keepAlive);
+    if (!close) return;
+    try {
+      await close();
+    } finally {
+      process.exit(0);
+    }
+  };
+  process.on('SIGTERM', () => void shutdown());
+  process.on('SIGINT', () => void shutdown());
+
   let readyPayload: { readonly ready: true; readonly env: Record<string, string>; readonly ports: readonly number[] };
 
   if (kind === 'hdfs') {
@@ -45,6 +64,7 @@ async function runService(
       preferredRuntime: options.preferredRuntime,
       image: options.hdfsImage,
       timeoutMs: parseTimeout(options.timeout, 120_000),
+      signal: abortController.signal,
     });
     close = () => hdfs.close();
     const env: Record<string, string> = { RAA_HDFS_URI: hdfs.hdfsUri };
@@ -59,6 +79,7 @@ async function runService(
       preferredRuntime: options.preferredRuntime,
       image: options.garageImage,
       timeoutMs: parseTimeout(options.timeout, 90_000),
+      signal: abortController.signal,
     });
     close = () => s3.close();
     readyPayload = {
@@ -74,21 +95,12 @@ async function runService(
     };
   }
 
-  let shuttingDown = false;
-  const keepAlive = setInterval(() => undefined, 60_000);
-  const shutdown = async (): Promise<void> => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    clearInterval(keepAlive);
-    try {
-      await close?.();
-    } finally {
-      process.exit(0);
-    }
-  };
-  process.on('SIGTERM', () => void shutdown());
-  process.on('SIGINT', () => void shutdown());
+  if (shuttingDown) {
+    await close();
+    process.exit(0);
+  }
 
+  keepAlive = setInterval(() => undefined, 60_000);
   process.stdout.write(`${JSON.stringify(readyPayload)}\n`);
 }
 

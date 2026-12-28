@@ -78,6 +78,7 @@ export interface StartGarageBackendOptions {
   accessKey?: string;
   secretKey?: string;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 export function buildGarageConfigToml({
@@ -248,7 +249,9 @@ export async function startGarageBackend({
   accessKey,
   secretKey,
   timeoutMs = 60000,
+  signal,
 }: StartGarageBackendOptions = {}): Promise<S3Backend> {
+  signal?.throwIfAborted();
   if (s3Endpoint) {
     if (!accessKey || !secretKey) {
       throw new SetupError('External --s3-endpoint requires --s3-access-key and --s3-secret-key');
@@ -302,6 +305,7 @@ export async function startGarageBackend({
       timeoutMs,
       intervalMs: 300,
       description: 'a reported node ID',
+      signal,
       probe: () => {
         const status = garageExec(['status']);
         return status.status === 0 ? parseGarageNodeId(status.stdout) : null;
@@ -350,11 +354,13 @@ export async function startGarageBackend({
     const readyDeadline = Date.now() + 10000;
     let lastReadyError = '';
     while (Date.now() < readyDeadline) {
+      signal?.throwIfAborted();
       try {
         await backend.listKeys();
         return backend;
       } catch (error) {
         lastReadyError = error instanceof Error ? error.message : String(error);
+        signal?.throwIfAborted();
         await delay(200);
       }
     }

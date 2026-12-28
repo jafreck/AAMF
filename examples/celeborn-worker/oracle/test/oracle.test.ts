@@ -111,6 +111,18 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     expect(LIVE_SCENARIO_IDS).toHaveLength(8);
     expect(HDFS_SCENARIO_IDS).toHaveLength(5);
     expect(S3_SCENARIO_IDS).toHaveLength(2);
+
+    const filteredSuite = runOracle(['list'], { RAA_ORACLE_FILTER: 's3' });
+    expect(filteredSuite.status).toBe(0);
+    expect(filteredSuite.stdout.trim().split('\n')).toEqual(S3_SCENARIO_IDS);
+
+    const filteredCase = runOracle(['list'], { RAA_ORACLE_FILTER: 'hdfs-reduce-push-commit-read' });
+    expect(filteredCase.status).toBe(0);
+    expect(filteredCase.stdout.trim().split('\n')).toEqual(['hdfs-reduce-push-commit-read']);
+
+    const badFilter = runOracle(['list'], { RAA_ORACLE_FILTER: 'no-such-scenario' });
+    expect(badFilter.status).toBe(2);
+    expect(badFilter.stderr).toContain('Unknown oracle case');
   });
 
   it('allocates collision-free ports under concurrent calls and releases them cleanly', async () => {

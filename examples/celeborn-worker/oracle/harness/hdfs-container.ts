@@ -75,6 +75,7 @@ export interface StartHdfsBackendOptions {
   hdfsUri?: string;
   webHdfsUri?: string;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 export function buildHdfsBootstrapScript({ nnPort, nnHttpPort, dnPort, dnIpcPort, dnHttpPort }: HdfsPorts): string {
@@ -269,7 +270,9 @@ export async function startHdfsBackend({
   hdfsUri,
   webHdfsUri,
   timeoutMs = 90000,
+  signal,
 }: StartHdfsBackendOptions = {}): Promise<HdfsBackend> {
+  signal?.throwIfAborted();
   if (hdfsUri) {
     return createWebHdfsBackend({
       hdfsUri,
@@ -310,6 +313,7 @@ export async function startHdfsBackend({
       timeoutMs,
       intervalMs: 1000,
       description: 'NameNode leaving safemode with 1 live DataNode',
+      signal,
       probe: async () => {
         try {
           const jmxRes = await fetch(`${spec.webHdfsUri}/jmx?qry=Hadoop:service=NameNode,name=NameNodeInfo`, {
@@ -340,6 +344,7 @@ export async function startHdfsBackend({
       },
     });
 
+    signal?.throwIfAborted();
     const basePath = '/celeborn';
     const mk = execInContainer(['hdfs', '--config', '/tmp/hdfs-conf', 'dfs', '-mkdir', '-p', basePath], { timeout: 15000 });
     if (mk.status !== 0) throw new SetupError(`Failed to create ${basePath} in HDFS: ${mk.stderr || mk.stdout}`);

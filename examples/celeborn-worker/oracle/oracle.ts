@@ -276,13 +276,29 @@ async function persistReport(logDir: string, outcomes: readonly ScenarioOutcome[
   return reportPath;
 }
 
+function resolveFilterSelection(
+  suiteRaw: string | undefined,
+  caseRaw: string | undefined,
+): { readonly suite?: ScenarioSuite; readonly caseId?: string } {
+  const explicitSuite = parseSuite(suiteRaw);
+  if (explicitSuite !== undefined || caseRaw !== undefined) {
+    return { suite: explicitSuite, caseId: caseRaw };
+  }
+  const envFilter = process.env.RAA_ORACLE_FILTER?.trim();
+  if (!envFilter) return {};
+  if ((VALID_SUITES as readonly string[]).includes(envFilter)) {
+    return { suite: envFilter as ScenarioSuite };
+  }
+  return { caseId: envFilter };
+}
+
 async function executeOracle(subjectKind: SubjectKind, options: CliOptions): Promise<void> {
   const timeoutMs = parseTimeout(options.timeout);
-  const suite = parseSuite(options.suite);
+  const { suite, caseId } = resolveFilterSelection(options.suite, options.case);
   const logDir = resolveLogDir(options['log-dir']);
   const selected = selectScenarios({
     suite,
-    caseId: options.case,
+    caseId,
     tag: options.tag,
     includeMixedOnly: subjectKind === 'rust',
   });
@@ -397,9 +413,10 @@ async function main(): Promise<void> {
     return;
   }
   if (command === 'list') {
-    const suite = parseSuite(values.suite);
+    const { suite, caseId } = resolveFilterSelection(values.suite, values.case);
     const scenarios = selectScenarios({
       suite,
+      caseId,
       tag: values.tag,
       includeMixedOnly: true,
     });
