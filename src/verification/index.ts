@@ -235,7 +235,7 @@ export function createChecker(spec: Spec): CheckRunner {
       if (request.scope === 'scaffold') return;
 
       const testCmd = scoped ? (commands.test?.unit ?? commands.test?.workspace) : commands.test?.workspace;
-      if (testCmd) {
+      if (request.includeTest !== false && testCmd) {
         results.push(await runCommandCheck(
           job,
           'test',
@@ -269,7 +269,10 @@ export function createChecker(spec: Spec): CheckRunner {
       }
 
       if (request.scope === 'workspace' && request.includeOracle !== false && spec.target.oracle) {
-        results.push(await runCommandCheck(job, 'oracle', spec.target.oracle.command, 'hard', vars, true));
+        const oracleVars = request.oracleFilter
+          ? { ...vars, RAA_ORACLE_FILTER: request.oracleFilter }
+          : vars;
+        results.push(await runCommandCheck(job, 'oracle', spec.target.oracle.command, 'hard', oracleVars, true));
       }
     });
     return results;
