@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { SetupError } from './client.mjs';
 
 export const DEFAULT_HDFS_IMAGE = 'apache/hadoop:3.3.6';
-export const ARM64_HDFS_IMAGE = 'aamf-celeborn-hdfs:3.3.6-arm64';
+export const ARM64_HDFS_IMAGE = 'raa-celeborn-hdfs:3.3.6-arm64';
 const ORACLE_DIR = dirname(fileURLToPath(import.meta.url));
 
 const RUNTIME_CANDIDATES = [

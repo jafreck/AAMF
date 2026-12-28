@@ -1,6 +1,6 @@
 # Language Adapters, Sandboxing & Verification
 
-AAMF replaces language-specific test output parsers and custom build probes with a single opt-in `LanguageAdapter` contract and exit-code invariant checks executed inside an OS-confined sandbox.
+RAA replaces language-specific test output parsers and custom build probes with a single opt-in `LanguageAdapter` contract and exit-code invariant checks executed inside an OS-confined sandbox.
 
 ## Opt-In `LanguageAdapter` Contract (`src/languages/`)
 
@@ -50,14 +50,14 @@ Every verification check, auto-format, and lockfile reconciliation runs inside a
 
 ```mermaid
 flowchart LR
-  WT["Leased Git Worktree\n(target checkout)"] -- "CoW clone\n(excludes .git, stateDir;\nrejects symlinks)" --> Tree["{stateDir}/checks/check-*/tree\n(AAMF_TARGET_PATH)"]
+  WT["Leased Git Worktree\n(target checkout)"] -- "CoW clone\n(excludes .git, stateDir;\nrejects symlinks)" --> Tree["{stateDir}/checks/check-*/tree\n(RAA_TARGET_PATH)"]
   Shared["{stateDir}/sandbox/shared-cache\n(optional, online only)"] -- "CoW clone" --> Scratch["{stateDir}/checks/check-*/scratch\n(adapter cache env)"]
 
   subgraph Confined["OS-Confined Sandbox (offline-verify)"]
-    Tree --> Exec["Direct exec or shell\nCI=1 + adapter cache/offline env\n+ AAMF_SCOPE / AAMF_UNIT_*"]
+    Tree --> Exec["Direct exec or shell\nCI=1 + adapter cache/offline env\n+ RAA_SCOPE / RAA_UNIT_*"]
     Scratch --> Exec
-    Src["Immutable Source Snapshot\n(read-only: AAMF_SOURCE_PATH)"] -.-> Exec
-    OracleAssets["oracle.assetsPath\n(read-only: AAMF_ORACLE_ASSETS)"] -.-> Exec
+    Src["Immutable Source Snapshot\n(read-only: RAA_SOURCE_PATH)"] -.-> Exec
+    OracleAssets["oracle.assetsPath\n(read-only: RAA_ORACLE_ASSETS)"] -.-> Exec
     Net["Optional Oracle IPC\nunix-socket dir or loopbackListeners"] -.-> Exec
   end
 
@@ -65,13 +65,13 @@ flowchart LR
   Result --> Cleanup["Remove ephemeral check-* dir"]
 ```
 
-- **Environment variables exposed to checks:** `AAMF_SCOPE` (`scaffold` | `unit` | `workspace`), `AAMF_SOURCE_PATH`, `AAMF_TARGET_PATH`, and when unit-scoped: `AAMF_UNIT_ID`, `AAMF_UNIT_PATH`, `AAMF_UNIT_PACKAGE`.
-- **Oracle configuration (`target.oracle`):** Runs only at `workspace` scope during `finalize`. Supports `command`, custom `timeoutMs`, read-only `assetsPath` (`$AAMF_ORACLE_ASSETS`), `network: "unix-socket"` (`$AAMF_ORACLE_SOCKET_DIR`), and `loopbackListeners` (inherited loopback FDs managed by Cadre).
+- **Environment variables exposed to checks:** `RAA_SCOPE` (`scaffold` | `unit` | `workspace`), `RAA_SOURCE_PATH`, `RAA_TARGET_PATH`, and when unit-scoped: `RAA_UNIT_ID`, `RAA_UNIT_PATH`, `RAA_UNIT_PACKAGE`.
+- **Oracle configuration (`target.oracle`):** Runs only at `workspace` scope during `finalize`. Supports `command`, custom `timeoutMs`, read-only `assetsPath` (`$RAA_ORACLE_ASSETS`), `network: "unix-socket"` (`$RAA_ORACLE_SOCKET_DIR`), and `loopbackListeners` (inherited loopback FDs managed by Cadre).
 - **Formatting & reconciliation write-back:** `formatInSandbox` and `reconcileInSandbox` execute in an isolated clone and copy back only changed regular files within the allowed target paths before committing.
 
 ## Cohesive Check, Repair & Review Loops
 
-AAMF verifies invariants via exit codes—passing bounded raw diagnostics (up to 32 KiB, head + tail preserved) directly to a `worker` repair agent instead of parsing tool-specific JSON or XML schemas.
+RAA verifies invariants via exit codes—passing bounded raw diagnostics (up to 32 KiB, head + tail preserved) directly to a `worker` repair agent instead of parsing tool-specific JSON or XML schemas.
 
 ```mermaid
 flowchart TD
@@ -111,4 +111,4 @@ flowchart TD
 
 ### Severity Rules
 - **Checks:** `dependencies`, `build`, `test`, and `oracle` are always `hard`. `lint` follows `checks.lint` (`"advisory"` default, `"hard"`, or `"off"`). `format` check is `advisory`. Only `hard` failures trigger repair loops or block advancement.
-- **Reviews:** Only findings with severity `critical` or `major` are blocking (`minor` and `info` are recorded without forcing another round). If a reviewer returns `status: "failed"` with no blocking findings, AAMF synthesizes a `major` finding from its summary.
+- **Reviews:** Only findings with severity `critical` or `major` are blocking (`minor` and `info` are recorded without forcing another round). If a reviewer returns `status: "failed"` with no blocking findings, RAA synthesizes a `major` finding from its summary.

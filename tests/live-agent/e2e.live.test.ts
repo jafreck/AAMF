@@ -14,7 +14,7 @@ const execFile = promisify(execFileCb);
 describe('full-chain live agent E2E smoke', () => {
   it('completes init -> plan -> scaffold -> units -> review -> finalize -> export with real runtime', async () => {
     const env = requireLiveEnv();
-    const root = await mkdtemp(join(tmpdir(), `aamf-live-e2e-${env.runtime}-`));
+    const root = await mkdtemp(join(tmpdir(), `raa-live-e2e-${env.runtime}-`));
     try {
       const workspace = await createLiveWorkspace(root, 'javascript', env.runtime);
       const session = createLiveSession(workspace.spec, {
@@ -42,7 +42,7 @@ describe('full-chain live agent E2E smoke', () => {
       await execFile('git', ['clone', '--quiet', '--branch', 'live-e2e', workspace.targetDir, verifyDir]);
       await execFile(process.execPath, [join(workspace.sourceDir, 'oracle.mjs')], {
         cwd: verifyDir,
-        env: { ...process.env, AAMF_TARGET_PATH: verifyDir, AAMF_SOURCE_PATH: workspace.sourceDir },
+        env: { ...process.env, RAA_TARGET_PATH: verifyDir, RAA_SOURCE_PATH: workspace.sourceDir },
       });
     } finally {
       await rm(root, { recursive: true, force: true });

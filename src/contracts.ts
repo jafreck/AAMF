@@ -339,5 +339,5 @@ export function canonical(value: unknown): string {
 
 export function digest(domain: string, value: unknown): string {
   if (!domain.trim()) throw new TypeError('A digest domain is required');
-  return createHash('sha256').update(canonical(['aamf', 2, domain, value]), 'utf8').digest('hex');
+  return createHash('sha256').update(canonical(['raa', 2, domain, value]), 'utf8').digest('hex');
 }

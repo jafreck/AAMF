@@ -22,7 +22,7 @@ function safeLore(lorePath: string, entryPoints?: readonly string[]) {
   try {
     return readLoreOverview(lorePath, entryPoints);
   } catch (error) {
-    process.emitWarning(`Failed to read Lore overview: ${String(error)}`, { code: 'AAMF_LORE_OVERVIEW' });
+    process.emitWarning(`Failed to read Lore overview: ${String(error)}`, { code: 'RAA_LORE_OVERVIEW' });
     return null;
   }
 }

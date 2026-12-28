@@ -123,7 +123,7 @@ describe('runtime-swappable guarded dispatch and replay', () => {
   it.each<FakeCliRuntime>(['antigravity', 'claude-code'])(
     'runs full migration, real Lore MCP, record/replay, and selective routing on %s',
     async runtime => {
-      const root = await mkdtemp(join(tmpdir(), `aamf-sys-rt-${runtime}-`));
+      const root = await mkdtemp(join(tmpdir(), `raa-sys-rt-${runtime}-`));
       try {
         const workspace = await createLiveWorkspace(join(root, 'full'), 'javascript', runtime);
         const replayDir = join(root, 'recorded');
@@ -199,7 +199,7 @@ describe('runtime-swappable guarded dispatch and replay', () => {
   );
 
   it('aborts before spawning when the call budget is exceeded', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-sys-budget-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-budget-'));
     try {
       const workspace = await createLiveWorkspace(root, 'javascript', 'antigravity');
       const cliCommand = await createFakeCliAgent(join(root, 'fake-cli'), jsScenario(), 'antigravity');
@@ -223,7 +223,7 @@ describe('runtime-swappable guarded dispatch and replay', () => {
   });
 
   it('denies sandboxed agent reads of unfiltered host source.path and uses read-only permissionMode for DeepSeek planner/reviewer', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-sys-confinement-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-confinement-'));
     try {
       const hostSource = join(root, 'host-source');
       const snapshotSource = join(root, 'snapshot-source');
@@ -249,7 +249,7 @@ describe('runtime-swappable guarded dispatch and replay', () => {
         'const args = process.argv.slice(2);',
         "const permIndex = args.indexOf('--permission-mode');",
         'const permMode = permIndex >= 0 ? args[permIndex + 1] : null;',
-        'const snapshotOk = readFileSync(join(process.env.AAMF_SOURCE_PATH, "allowed.ts"), "utf8").includes("export const x");',
+        'const snapshotOk = readFileSync(join(process.env.RAA_SOURCE_PATH, "allowed.ts"), "utf8").includes("export const x");',
         'let leakedHost = false;',
         `try { leakedHost = readFileSync(${JSON.stringify(hostSecret)}, "utf8").includes("TOP_SECRET"); } catch { leakedHost = false; }`,
         'const payload = JSON.stringify({ status: "pass", summary: JSON.stringify({ permMode, snapshotOk, leakedHost }), findings: [] });',

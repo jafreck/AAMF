@@ -158,7 +158,7 @@ export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, 
   const adapterPack = language(spec, spec.target.language);
   const hasCache = Object.keys(adapterPack.env.cache).length > 0;
   const hasSharedCache = Object.keys(adapterPack.env.sharedCache).length > 0;
-  const logSink = new FileAgentLogSink(join(stateDir, '.aamf-agent-logs'));
+  const logSink = new FileAgentLogSink(join(stateDir, '.raa-agent-logs'));
   const sandbox = new Sandbox({
     mode: 'auto',
     scratchBaseDir: join(stateDir, 'sandbox'),
@@ -258,8 +258,8 @@ export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, 
         },
         env: {
           ...agentEnv,
-          AAMF_SOURCE_PATH: sourceRoot,
-          AAMF_INPUT_PATH: inputRoot,
+          RAA_SOURCE_PATH: sourceRoot,
+          RAA_INPUT_PATH: inputRoot,
           ...(cacheRoot ? cacheEnvironment(adapterPack, cacheRoot) : {}),
           ...sharedCache,
           ...(grants.shell && spec.checks.offline ? adapterPack.env.offline : {}),

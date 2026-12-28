@@ -411,10 +411,10 @@ export async function runInSandbox<T>(
           unixSocketDir: options.oracle ? oracleSocketDir : undefined,
           loopbackListeners: options.oracle ? spec.target.oracle?.loopbackListeners : undefined,
           vars: {
-            AAMF_SOURCE_PATH: env.sourceRoot,
-            AAMF_TARGET_PATH: ctx.cwd,
-            AAMF_ORACLE_ASSETS: oracleAssets,
-            AAMF_ORACLE_SOCKET_DIR: options.oracle ? oracleSocketDir : undefined,
+            RAA_SOURCE_PATH: env.sourceRoot,
+            RAA_TARGET_PATH: ctx.cwd,
+            RAA_ORACLE_ASSETS: oracleAssets,
+            RAA_ORACLE_SOCKET_DIR: options.oracle ? oracleSocketDir : undefined,
             ...vars,
           },
         });

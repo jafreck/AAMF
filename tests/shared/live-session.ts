@@ -100,7 +100,7 @@ export async function createLiveWorkspace(
     [
       "import { join } from 'node:path';",
       "import { pathToFileURL } from 'node:url';",
-      "const { summary } = await import(pathToFileURL(join(process.env.AAMF_TARGET_PATH, 'src', 'app', 'app.js')).href);",
+      "const { summary } = await import(pathToFileURL(join(process.env.RAA_TARGET_PATH, 'src', 'app', 'app.js')).href);",
       "if (summary(4, 6) !== 'sum=10') {",
       "  console.error('ORACLE_MISMATCH: expected sum=10');",
       '  process.exit(1);',
@@ -119,8 +119,8 @@ export async function createLiveWorkspace(
         },
         oracle: {
           command: preservesPosixMode()
-            ? 'node "$AAMF_SOURCE_PATH/oracle.mjs"'
-            : 'node "%AAMF_SOURCE_PATH%\\oracle.mjs"',
+            ? 'node "$RAA_SOURCE_PATH/oracle.mjs"'
+            : 'node "%RAA_SOURCE_PATH%\\oracle.mjs"',
         },
       }
     : targetLanguage === 'rust'

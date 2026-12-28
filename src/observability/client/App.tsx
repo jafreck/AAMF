@@ -171,7 +171,7 @@ export function App({ initialRun, initialLore, live }: AppProps) {
     <div className="shell">
       <header className="topbar">
         <div className="brand">
-          <strong>AAMF</strong>
+          <strong>RAA</strong>
           <span>{snapshot.run?.name ?? 'Waiting for run'}</span>
           <span className={`live-dot ${snapshot.live.active ? 'on' : ''}`}>
             {snapshot.live.active ? (snapshot.live.phase ?? 'running') : (snapshot.run?.status ?? snapshot.availability)}

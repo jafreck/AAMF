@@ -28,7 +28,7 @@ flowchart LR
   subgraph Consumers["Interfaces"]
     HTTP["HTTP + SSE Server\n127.0.0.1 (src/observability/server.ts)"]
     ReactApp["React 19 + React Flow Client\n(esbuild bundle, zero runtime deps)"]
-    CLI["CLI: aamf inspect / report"]
+    CLI["CLI: raa inspect / report"]
     SessionRpt["{stateDir}/reports/{session}.{json,md}"]
   end
 
@@ -42,12 +42,12 @@ flowchart LR
 ### Live Session Detection (`src/state/live.ts`)
 While a session runs, `openLiveSession()` atomically writes `<stateDir>/live.json` with the active `phase` (`starting`, `indexing`, `planning`, `scaffolding`, `executing`, `finalizing`, `recovery`, `finishing`), `detail`, `runId`, `session`, and `pid`. Observers combine `probeSessionLock()` on `session.lock` with `live.json` and `runs.owner` to distinguish an actively running process from a crashed or idle run.
 
-## React Flow Dashboard (`aamf visualize`)
+## React Flow Dashboard (`raa visualize`)
 
 Launch locally with:
 
 ```bash
-aamf visualize -c migration.config.json --port 0 --open
+raa visualize -c migration.config.json --port 0 --open
 ```
 
 The server binds strictly to `127.0.0.1` and serves an `esbuild`-bundled React 19 + `@xyflow/react` + ELK client with four workspace views and a synchronized Inspector side pane:
@@ -72,7 +72,7 @@ The server binds strictly to `127.0.0.1` and serves an `esbuild`-bundled React 1
 
 ## CLI Inspection & Reports
 
-### `aamf inspect [view] [id]` (alias: `aamf status`)
+### `raa inspect [view] [id]` (alias: `raa status`)
 - With no arguments, prints the full `DashboardSnapshot` JSON.
 - With a view name (or `--view <name>`):
   - `overview` — JSON summary report (`ReportJson`)
@@ -86,6 +86,6 @@ The server binds strictly to `127.0.0.1` and serves an `esbuild`-bundled React 1
   - `attempts` — Full attempt history
   - `attempt <id>` — Single attempt record by numeric ID
 
-### `aamf report` & Session Reports
-- `aamf report` prints a concise Markdown summary (run status, head commit, unit/task counts, agent calls/tokens/cost, checkpoints, and active guidance); pass `--json` for `ReportJson`.
+### `raa report` & Session Reports
+- `raa report` prints a concise Markdown summary (run status, head commit, unit/task counts, agent calls/tokens/cost, checkpoints, and active guidance); pass `--json` for `ReportJson`.
 - Every completed, paused, cancelled, or failed session automatically writes atomic `<stateDir>/reports/<session>.md` and `<stateDir>/reports/<session>.json` files.

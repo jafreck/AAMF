@@ -40,7 +40,7 @@ export function indexerConfiguration(spec: Spec): IndexerConfiguration {
   for (const adapter of sourceAdapters(spec)) {
     if (!effective[adapter.id] && adapter.scip?.command) {
       effective[adapter.id] = {
-        id: `aamf:${adapter.id}`,
+        id: `raa:${adapter.id}`,
         command: adapter.scip.command,
         args: [],
         requiresCompdb: false,
@@ -115,7 +115,7 @@ export function indexerConfiguration(spec: Spec): IndexerConfiguration {
   const overrides: ScipIndexerSpec[] = [...grouped.values()].map(entry => {
     const langs = entry.languages.toSorted();
     return {
-      id: `aamf:${langs.join('+')}`,
+      id: `raa:${langs.join('+')}`,
       languages: langs,
       command: entry.command,
       args: entry.args,

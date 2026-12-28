@@ -281,7 +281,7 @@ try {
   }
 
   if (findings.length > 0) {
-    console.log('AAMF_ORACLE_FINDINGS_V1 ' + JSON.stringify({ findings }));
+    console.log('RAA_ORACLE_FINDINGS_V1 ' + JSON.stringify({ findings }));
     process.exitCode = 1;
   }
 } catch (error) {

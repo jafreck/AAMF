@@ -1,24 +1,24 @@
-# AAMF — Autonomous Agent Migration Framework
+# RAA — Rewrite Almost Anything
 
-AAMF migrates codebases between programming languages with deterministic orchestration, Git-native state management, and autonomous coding agents.
+RAA migrates codebases between programming languages with deterministic orchestration, Git-native state management, and autonomous coding agents.
 
 <p align="center">
   <a href="https://github.com/jafreck/AAMF/releases/download/demo-assets/aamf-demo-dark.mp4">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="https://github.com/jafreck/AAMF/releases/download/demo-assets/aamf-demo-dark.webp">
       <source media="(prefers-color-scheme: light)" srcset="https://github.com/jafreck/AAMF/releases/download/demo-assets/aamf-demo-light.webp">
-      <img alt="AAMF migration pipeline animation" src="https://github.com/jafreck/AAMF/releases/download/demo-assets/aamf-demo-dark.webp" width="100%">
+      <img alt="RAA migration pipeline animation" src="https://github.com/jafreck/AAMF/releases/download/demo-assets/aamf-demo-dark.webp" width="100%">
     </picture>
   </a>
 </p>
 
 **Core design**
 - **Deterministic orchestration:** [Cadre](https://github.com/jafreck/cadre) weighted DAG scheduling, `FileLockManager` exclusive write locks, and `CommitQueue` serialized merges coordinate concurrent work.
-- **Git-native state & surgical undo:** Every task, repair, conflict resolution, and unit merge is a native Git commit with structured trailers (`AAMF-*`) under `refs/aamf/<runId>/`. Undoing a task or unit replays unrelated sibling commits via `git merge-tree --write-tree`.
+- **Git-native state & surgical undo:** Every task, repair, conflict resolution, and unit merge is a native Git commit with structured trailers (`RAA-*`) under `refs/raa/<runId>/`. Undoing a task or unit replays unrelated sibling commits via `git merge-tree --write-tree`.
 - **Relational SQLite ledger:** A 9-table `STRICT` SQLite database (`run.db`) stores the migration plan, DAG edges, persistent scoped guidance, attempt telemetry, checkpoints, and recovery events.
 - **3-role agents:** Only `planner`, `worker`, and `reviewer` roles exist, driven by one prompt builder (`buildPrompt`) and backed by [Lore](https://github.com/jafreck/lore) SCIP source indexing and MCP symbol retrieval.
 - **Opt-in language adapters & invariant checks:** 21 built-in `LanguageAdapter` packs (plus custom config packs) run standard toolchains inside an OS-confined sandbox and verify exit codes directly—no brittle test-output parsers.
-- **Live React Flow dashboard:** Local HTTP + SSE dashboard (`aamf visualize`) powered by React 19, `@xyflow/react`, ELK, and an HTML/CSS attempt timeline.
+- **Live React Flow dashboard:** Local HTTP + SSE dashboard (`raa visualize`) powered by React 19, `@xyflow/react`, ELK, and an HTML/CSS attempt timeline.
 
 ## Requirements
 
@@ -56,7 +56,7 @@ Create a `migration.config.json` (simplified from [examples/weekday/migration.co
     "path": "./target",
     "language": "rust",
     "oracle": {
-      "command": "node \"$AAMF_SOURCE_PATH/oracle.mjs\" verify"
+      "command": "node \"$RAA_SOURCE_PATH/oracle.mjs\" verify"
     }
   },
   "guidance": [
@@ -87,19 +87,19 @@ Run the migration workflow:
 
 ```bash
 # 1. Verify paths, Git >= 2.38, OS confinement, SCIP indexers, toolchain, and agent runtime
-aamf preflight -c migration.config.json
+raa preflight -c migration.config.json
 
 # 2. Preview without invoking agents
-aamf run -c migration.config.json --dry-run
+raa run -c migration.config.json --dry-run
 
 # 3. Execute the migration (or stop early with --until plan | skeleton | unit:<id>)
-aamf run -c migration.config.json
+raa run -c migration.config.json
 
 # 4. Monitor live in a browser
-aamf visualize -c migration.config.json --open
+raa visualize -c migration.config.json --open
 
 # 5. Export the verified result to a target branch or tag
-aamf export head --ref refs/heads/migrated -c migration.config.json
+raa export head --ref refs/heads/migrated -c migration.config.json
 ```
 
 ## CLI Reference
@@ -108,20 +108,20 @@ All commands accept `-c, --config <path>` (default `migration.config.json`) and 
 
 | Command | Purpose | Key Options |
 |---|---|---|
-| `aamf preflight` | Validate source, Git, sandbox confinement, indexers, toolchain, and runtime | `--skip-index` |
-| `aamf run` | Start a fresh migration (runs preflight unless `--dry-run`) | `--until <boundary>`, `--dry-run` |
-| `aamf resume` | Continue a paused, failed, or interrupted migration | `--until <boundary>`, `--dry-run` |
-| `aamf undo <target>` | Selectively undo a task or unit and its dependents while preserving siblings | `<unit\|task\|unit:id\|task:id>` |
-| `aamf rewind <checkpoint>` | Reset migration head to `init`, `plan`, `skeleton`, or `unit:<id>` | — |
-| `aamf retry <target>` | Undo target if committed, persist optional guidance, and re-run | `--until`, `--model`, `--guidance` (repeatable), `--dry-run` |
-| `aamf replan <unitId>` | Ask `planner` to patch an unfinished unit in SQLite | `--reason`, `--guidance` (repeatable) |
-| `aamf guidance add <text>` | Add persistent active guidance to `run.db` | `--unit <id>` or `--task <id>` (omit for global) |
-| `aamf guidance list` | List stored guidance entries | `--active` |
-| `aamf guidance enable\|disable <id>` | Toggle a guidance entry without deleting it | — |
-| `aamf export [source]` | Compare-and-swap export `head`, `safe:<name>`, or `<checkpoint>` to a Git ref | `--ref <refs/heads/...\|refs/tags/...>`, `--expect <oid>` |
-| `aamf inspect [view] [id]` (`status`) | Print dashboard snapshot, named view, or single `attempt <id>` | `--view overview\|units\|tasks\|guidance\|checkpoints\|cost\|failures\|events\|attempts` |
-| `aamf report` | Render run summary as Markdown or JSON | `--json` |
-| `aamf visualize` | Serve the live React Flow dashboard on `127.0.0.1` | `--port <port>`, `--open` |
+| `raa preflight` | Validate source, Git, sandbox confinement, indexers, toolchain, and runtime | `--skip-index` |
+| `raa run` | Start a fresh migration (runs preflight unless `--dry-run`) | `--until <boundary>`, `--dry-run` |
+| `raa resume` | Continue a paused, failed, or interrupted migration | `--until <boundary>`, `--dry-run` |
+| `raa undo <target>` | Selectively undo a task or unit and its dependents while preserving siblings | `<unit\|task\|unit:id\|task:id>` |
+| `raa rewind <checkpoint>` | Reset migration head to `init`, `plan`, `skeleton`, or `unit:<id>` | — |
+| `raa retry <target>` | Undo target if committed, persist optional guidance, and re-run | `--until`, `--model`, `--guidance` (repeatable), `--dry-run` |
+| `raa replan <unitId>` | Ask `planner` to patch an unfinished unit in SQLite | `--reason`, `--guidance` (repeatable) |
+| `raa guidance add <text>` | Add persistent active guidance to `run.db` | `--unit <id>` or `--task <id>` (omit for global) |
+| `raa guidance list` | List stored guidance entries | `--active` |
+| `raa guidance enable\|disable <id>` | Toggle a guidance entry without deleting it | — |
+| `raa export [source]` | Compare-and-swap export `head`, `safe:<name>`, or `<checkpoint>` to a Git ref | `--ref <refs/heads/...\|refs/tags/...>`, `--expect <oid>` |
+| `raa inspect [view] [id]` (`status`) | Print dashboard snapshot, named view, or single `attempt <id>` | `--view overview\|units\|tasks\|guidance\|checkpoints\|cost\|failures\|events\|attempts` |
+| `raa report` | Render run summary as Markdown or JSON | `--json` |
+| `raa visualize` | Serve the live React Flow dashboard on `127.0.0.1` | `--port <port>`, `--open` |
 
 `--until <boundary>` accepts `init`, `plan`, `skeleton`, `unit:<id>`, or `final` (default).
 
@@ -131,7 +131,7 @@ Only `name`, `source.path`, `target.path`, and `stateDir` are bound to run ident
 
 | Section | Key Fields & Defaults |
 |---|---|
-| Top-level | `name` (required ID), `stateDir` (`".aamf"`), `guidance` (`string \| string[]`) |
+| Top-level | `name` (required ID), `stateDir` (`".raa"`), `guidance` (`string \| string[]`) |
 | `source` | `path`, `languages` (`string \| string[]`), `branch` (`"main"`), `include` (`["**/*"]`), `exclude` (`[".git"]`), `entryPoints`, `assets` (`role: "deliverable" \| "reference"`), `indexers` (per-language SCIP overrides) |
 | `target` | `path`, `language`, `commands` (`build`, `test`, `lint`, `format` — string, `{ workspace, unit? }`, or `false` to disable), `oracle` (`command`, `timeoutMs`, `assetsPath`, `network: "none" \| "unix-socket"`, `loopbackListeners`), `git` (`authorName`, `authorEmail`, `autoInit: true`) |
 | `policy` | `allowExternalDependencies` (`true`), `allowedDependencies`, `prohibitedDependencies` |
@@ -142,10 +142,10 @@ Only `name`, `source.path`, `target.path`, and `stateDir` are bound to run ident
 
 ## Programmatic API
 
-`@jafreck/aamf` exports the runtime backend and read-model types from [src/backend.ts](src/backend.ts):
+`@rewrite-almost-anything/raa` exports the runtime backend and read-model types from [src/backend.ts](src/backend.ts):
 
 ```ts
-import { createBackend, database } from '@jafreck/aamf';
+import { createBackend, database } from '@rewrite-almost-anything/raa';
 
 const backend = createBackend();
 await backend.preflight(spec);
@@ -159,7 +159,7 @@ const report = backend.inspect(database(spec)).report('json');
 ```mermaid
 flowchart LR
   Source["Source Repo"] --> Lore["Lore SCIP Indexer\n(lore.db + MCP)"]
-  Config["migration.config.json"] --> Runner["AAMF Runner\n(Cadre DAG + Pool)"]
+  Config["migration.config.json"] --> Runner["RAA Runner\n(Cadre DAG + Pool)"]
   Lore --> Runner
 
   subgraph Pipeline["4-Phase Pipeline"]
@@ -173,12 +173,12 @@ flowchart LR
   Runner --> Pipeline
   Pipeline --> Agents["Agent Runtimes\ncopilot | claude-code | deepseek | antigravity | replay"]
   Pipeline --> Sandbox["Confined Sandbox\nbuild / test / lint / format / oracle / deps"]
-  Pipeline <--> Git["Target Git Repo\nrefs/aamf/{runId}/*"]
+  Pipeline <--> Git["Target Git Repo\nrefs/raa/{runId}/*"]
   Pipeline <--> DB["SQLite Ledger\nrun.db (9 STRICT tables)"]
 
   DB --> UI["Observability\nReact Flow UI · CLI inspect · report"]
   Lore --> UI
-  Git --> Export["aamf export\nCAS update to refs/heads/* or refs/tags/*"]
+  Git --> Export["raa export\nCAS update to refs/heads/* or refs/tags/*"]
 ```
 
 - [Pipeline, DAG Execution & Agents](docs/pipeline-and-execution.md) — End-to-end 4-phase pipeline, Lore SCIP indexing & plan validation, Cadre critical-path scheduling, concurrency locking, dynamic replanning, and the 3-role agent contract.

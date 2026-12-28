@@ -26,8 +26,8 @@ const stopSchema = z.union([
 
 export async function main(argv: string[]): Promise<number> {
   let code = 0;
-  const cli = new Command('aamf')
-    .description('Autonomous Agent Migration Framework')
+  const cli = new Command('raa')
+    .description('Rewrite Almost Anything')
     .version(version)
     .exitOverride()
     .option('-c, --config <path>', 'migration configuration file', 'migration.config.json');

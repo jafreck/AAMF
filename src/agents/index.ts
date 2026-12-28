@@ -36,7 +36,7 @@ async function withAttachments<T>(
   fn: (dir?: string) => Promise<T>,
 ): Promise<T> {
   if (!attachments.length) return fn(undefined);
-  const dir = join(stateDir, `aamf-input-${randomUUID()}`);
+  const dir = join(stateDir, `raa-input-${randomUUID()}`);
   await mkdir(dir, { recursive: true, mode: 0o700 });
   try {
     for (const file of attachments) {
@@ -143,7 +143,7 @@ export function createDispatch(spec: Spec, options?: DispatchOptions): Dispatch 
   const { agents } = spec;
   let launch: ReturnType<typeof createRuntimeLauncher> | undefined;
   if (agents.runtime !== 'replay') {
-    const eventLogger = createEventLogger(join(spec.stateDir, '.aamf-agent-logs'));
+    const eventLogger = createEventLogger(join(spec.stateDir, '.raa-agent-logs'));
     const gate = new RateLimitGate({ logger: eventLogger, sleep: options?.sleep });
     launch = createRuntimeLauncher(spec, gate, eventLogger);
   }

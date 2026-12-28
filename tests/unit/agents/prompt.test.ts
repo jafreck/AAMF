@@ -76,7 +76,7 @@ describe('3-role agents and prompt builder', () => {
     });
 
     expect(built.prompt).toContain('Avoid recursion');
-    expect(built.prompt).toContain('$AAMF_INPUT_PATH/diagnostics-');
+    expect(built.prompt).toContain('$RAA_INPUT_PATH/diagnostics-');
     expect(built.attachments).toHaveLength(1);
     expect(built.attachments[0].content).toBe(bigDiagnostics);
   });
@@ -235,7 +235,7 @@ describe('3-role agents and prompt builder', () => {
   });
 
   it('updates promptHash with schemaError when retrying ResponseCorrection in replay mode', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-replay-retry-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-replay-retry-'));
     try {
       const replayDir = join(root, 'replay');
       const sourceDir = join(root, 'source');

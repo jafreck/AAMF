@@ -11,7 +11,7 @@ const pythonBin = preservesPosixMode() ? 'python3' : 'python';
 
 describe('non-JS language packs under OS confinement', () => {
   it('verifies, formats, reconciles, and enforces dependency policy for the Rust language pack', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-sys-rust-pack-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-rust-pack-'));
     try {
       const sourceDir = join(root, 'source');
       const targetDir = join(root, 'target');
@@ -216,7 +216,7 @@ describe('non-JS language packs under OS confinement', () => {
   });
 
   it('verifies workspace and unit compilation, tests, and dependency policy for the Python language pack', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-sys-python-pack-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-python-pack-'));
     try {
       const sourceDir = join(root, 'source');
       const targetDir = join(root, 'target');

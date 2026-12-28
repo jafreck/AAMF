@@ -150,7 +150,7 @@ class RuntimeRun implements MigrationRun {
   }
 }
 
-export class AamfRuntime implements MigrationBackend {
+export class RaaRuntime implements MigrationBackend {
   preflight(spec: MigrationSpec, options: PreflightOptions = {}): Promise<PreflightReport> {
     return runPreflight(spec, options.skipIndex ?? false, signalOf(options));
   }
@@ -164,4 +164,4 @@ export class AamfRuntime implements MigrationBackend {
   }
 }
 
-export const createBackend = (): MigrationBackend => new AamfRuntime();
+export const createBackend = (): MigrationBackend => new RaaRuntime();

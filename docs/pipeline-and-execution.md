@@ -1,6 +1,6 @@
 # Pipeline, DAG Execution & Agents
 
-AAMF runs migrations through a deterministic 4-phase pipeline orchestrated by Cadre DAG scheduling, exclusive file-path locks, and serialized merge queues. Model reasoning is strictly isolated to three registered agent roles (`planner`, `worker`, and `reviewer`).
+RAA runs migrations through a deterministic 4-phase pipeline orchestrated by Cadre DAG scheduling, exclusive file-path locks, and serialized merge queues. Model reasoning is strictly isolated to three registered agent roles (`planner`, `worker`, and `reviewer`).
 
 ## End-to-End Migration Lifecycle
 
@@ -40,11 +40,11 @@ flowchart TD
 1. **File selection:** Walks `source.path` with `source.include`, `source.exclude`, and extensions from `source.languages` adapters (automatically excluding `stateDir`, `target.path`, and configured `source.assets`).
 2. **Immutable snapshot:** Copies selected source files and assets into a read-only (`0400`/`0500`) snapshot directory under `<stateDir>/source-<uuid>/snapshot`, recording SHA-256 digests, line counts, and POSIX executable bits.
 3. **SCIP build & promotion:** Runs Lore SCIP indexing (`migration-grade` validation profile) in a staging copy, verifies every file hash matches, builds a structured `SourceOverview` (file line counts, declarations, module graph, dependency cycles, cross-file seams, unresolved references), and promotes `lore.db` into `<stateDir>/lore.db`.
-4. **Resume reuse & identity guard:** On subsequent sessions, `reuseSource()` validates `source_manifest` and `source_fingerprint` against current files and `lore.db` without re-running SCIP indexers. If source contents change after `init`, AAMF aborts with `Source identity changed`.
-5. **MCP retrieval:** Every agent invocation receives a read-only Lore MCP server (`lore mcp --db <stateDir>/lore.db`) plus `$AAMF_SOURCE_PATH` pointing to the immutable source snapshot.
+4. **Resume reuse & identity guard:** On subsequent sessions, `reuseSource()` validates `source_manifest` and `source_fingerprint` against current files and `lore.db` without re-running SCIP indexers. If source contents change after `init`, RAA aborts with `Source identity changed`.
+5. **MCP retrieval:** Every agent invocation receives a read-only Lore MCP server (`lore mcp --db <stateDir>/lore.db`) plus `$RAA_SOURCE_PATH` pointing to the immutable source snapshot.
 
 ### Structural Plan Validation (`src/knowledge/plan.ts`)
-Before saving a plan (or applying a `planPatch` during replan), AAMF enforces deterministic invariants:
+Before saving a plan (or applying a `planPatch` during replan), RAA enforces deterministic invariants:
 - **Unique IDs:** All unit IDs and task IDs are globally unique.
 - **Acyclic DAGs:** Both the unit graph (`unit.dependsOn`) and each unit's task graph (`task.dependsOn`) must be valid acyclic DAGs (`planDag`).
 - **Disjoint unit roots:** No two units may have overlapping `root` paths.
@@ -63,7 +63,7 @@ flowchart TD
 
   subgraph UnitExec["Per-Unit Lifecycle (runUnit)"]
     direction TB
-    UnitStart["Fork unit branch from head\nrefs/aamf/{runId}/units/{unitId}"] --> TaskDAG["Task DAG (Cadre FlowRunner)\nPriority = -(unitTail - unitWeight + taskTail)"]
+    UnitStart["Fork unit branch from head\nrefs/raa/{runId}/units/{unitId}"] --> TaskDAG["Task DAG (Cadre FlowRunner)\nPriority = -(unitTail - unitWeight + taskTail)"]
     TaskDAG --> Lock["FileLockManager.acquire(task.paths)"]
     Lock --> Work["worker: task\n(checkout branch tip in PrivateWorktreePool)"]
     Work --> TaskReview{"checks.review\n== 'task'?"}
@@ -87,16 +87,16 @@ flowchart TD
     Reconcile --> Overlap{"Concurrent head changes\noverlap unit/upstream?"}
     Overlap -- Yes --> PostCheck["Post-merge unit Check & Repair on head"]
     Overlap -- No --> Publish
-    PostCheck --> Publish["Advance refs/aamf/{runId}/head\nRecord checkpoint unit:{id}\nMark unit done"]
+    PostCheck --> Publish["Advance refs/raa/{runId}/head\nRecord checkpoint unit:{id}\nMark unit done"]
   end
 ```
 
 ### Re-Verification After Selective Undo
-If a previous `aamf undo` resolved a textual replay conflict on a preserved unit, that unit is flagged `needs_reverify = 1`. On the next `resume`, `runUnit` skips re-running tasks and executes a head-level unit check-and-repair under `mainQueue`, updating `checkpoints/unit/<id>` and clearing `needs_reverify`.
+If a previous `raa undo` resolved a textual replay conflict on a preserved unit, that unit is flagged `needs_reverify = 1`. On the next `resume`, `runUnit` skips re-running tasks and executes a head-level unit check-and-repair under `mainQueue`, updating `checkpoints/unit/<id>` and clearing `needs_reverify`.
 
 ## Dynamic Replanning
 
-Replanning can be triggered either autonomously by an agent returning `{ status: "failed", replanReason: "..." }` or manually via `aamf replan <unitId>`.
+Replanning can be triggered either autonomously by an agent returning `{ status: "failed", replanReason: "..." }` or manually via `raa replan <unitId>`.
 
 ```mermaid
 sequenceDiagram
@@ -130,7 +130,7 @@ All LLM reasoning flows through three roles (`src/agents/roles.ts`) with strict 
 
 ### Single Prompt Pipeline (`src/agents/prompt.ts` & `src/agents/index.ts`)
 - **Unified prompt assembly:** `buildPrompt()` generates deterministic system instructions, canonical JSON project/unit/task sections, active scoped guidance, output JSON schema (`z.toJSONSchema`), and a SHA-256 `promptHash`.
-- **64 KiB attachment spillover:** Large payloads (`architecture`, `details`, `sourceContext`, `targetDiff`, `diagnostics`) exceeding 64 KiB are written read-only (`0400`) to a temporary directory exposed as `$AAMF_INPUT_PATH` and referenced inline.
+- **64 KiB attachment spillover:** Large payloads (`architecture`, `details`, `sourceContext`, `targetDiff`, `diagnostics`) exceeding 64 KiB are written read-only (`0400`) to a temporary directory exposed as `$RAA_INPUT_PATH` and referenced inline.
 - **Model routing & escalation:** `resolveModelRoute()` merges `agents.models.default` -> role override (`planner`/`worker`/`reviewer`) -> `agents.models.escalate` whenever `assignment.attempt >= escalate.onAttempt`.
 - **Retries & budgets:** Cadre's `RetryExecutor` and `RateLimitGate` handle `transportRetries` (rate limits and transient CLI transport errors) and `schemaRetries` (re-prompting with the Zod validation error on `ResponseCorrection`). `budgets.tokenBudget` is checked before every dispatch, throwing `TokenBudgetExceededError` once reached.
 - **Runtimes:** Supports `copilot`, `claude-code`, `deepseek`, `antigravity` (each confined via `SandboxService` with write access limited to the leased worktree and per-invocation caches), plus `replay` (loads `<replayDir>/<promptHash>.json` fixtures for deterministic offline testing).

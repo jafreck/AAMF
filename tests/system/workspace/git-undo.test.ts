@@ -19,7 +19,7 @@ const gitEnv = {
 
 describe('real Git state store and selective replay undo', () => {
   it('commits worktree edits excluding ignorePatterns, preserves siblings on undo, and resolves conflicts via callback', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-sys-git-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-git-'));
     try {
       await mkdir(join(root, 'source'), { recursive: true });
       const spec = parseConfig({
@@ -120,7 +120,7 @@ describe('real Git state store and selective replay undo', () => {
   });
 
   it('preserves commit trailers on zero-diff replay', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-sys-zerodiff-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-zerodiff-'));
     try {
       await mkdir(join(root, 'source'), { recursive: true });
       const spec = parseConfig({
@@ -166,7 +166,7 @@ describe('real Git state store and selective replay undo', () => {
   });
 
   it('preserves tracked ignored files from parent tree and locks uninitialized repos consistently across stateDirs', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-sys-tracked-ignored-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-tracked-ignored-'));
     try {
       const targetDir = join(root, 'target');
       await mkdir(join(root, 'source'), { recursive: true });
@@ -223,14 +223,14 @@ describe('real Git state store and selective replay undo', () => {
       expect(trackedContent).toBe('original-tracked\n');
 
       const stateEntries = await readdir(spec.stateDir);
-      expect(stateEntries.some(name => name.startsWith('aamf-stage-'))).toBe(false);
+      expect(stateEntries.some(name => name.startsWith('raa-stage-'))).toBe(false);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
   });
 
   it('resolves the linked worktree HEAD instead of the main repository HEAD in openGit', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-sys-linked-wt-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-linked-wt-'));
     try {
       const mainRepo = join(root, 'main-repo');
       const linkedWt = join(root, 'linked-wt');

@@ -64,7 +64,7 @@ export const ROLES: Record<Role, RoleDefinition> = {
       'Implement, scaffold, repair, or resolve conflicts cleanly in the target working directory.',
       'Honor the unit contract, architecture, and all active guidance.',
       'Prefer editing files within the assigned scope; keep changes minimal, idiomatic, and well-tested.',
-      'Never run git commit or modify .git directly; AAMF manages commits and refs.',
+      'Never run git commit or modify .git directly; RAA manages commits and refs.',
       'If the current unit plan is fundamentally infeasible, return status "failed" with replanReason.',
     ].join('\n'),
   },

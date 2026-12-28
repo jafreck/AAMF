@@ -17,7 +17,7 @@ async function runCli(args: readonly string[]): Promise<{ stdout: string; stderr
 
 describe('compiled CLI full lifecycle', () => {
   it('executes preflight, dry-run, run, resume, undo, retry, export, and rewind via CLI subprocess', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-sys-cli-subproc-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-cli-subproc-'));
     try {
       const sourceDir = join(root, 'source');
       const targetDir = join(root, 'target');

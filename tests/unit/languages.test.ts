@@ -140,7 +140,7 @@ describe('unified LanguageAdapter registry', () => {
   });
 
   it('fails closed when dependency policy is enabled on a language without a dependency parser', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-lang-fail-closed-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-lang-fail-closed-'));
     try {
       const noExtSpec = parseConfig({
         name: 'zig-no-ext',
@@ -167,7 +167,7 @@ describe('unified LanguageAdapter registry', () => {
   });
 
   it('allows Cargo workspace-local crates and ignores pip flag lines in requirements.txt', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-lang-deps-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-lang-deps-'));
     try {
       await mkdir(join(root, 'crates/core'), { recursive: true });
       await mkdir(join(root, 'crates/app'), { recursive: true });
@@ -217,7 +217,7 @@ describe('unified LanguageAdapter registry', () => {
   });
 
   it('reconciles nested and conflicted Cargo.lock files by removing conflict markers before regeneration', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-rust-lock-unit-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-rust-lock-unit-'));
     try {
       await mkdir(join(root, 'sub'), { recursive: true });
       await writeFile(join(root, 'sub/Cargo.toml'), '[package]\nname = "sub"\nversion = "0.1.0"\n');

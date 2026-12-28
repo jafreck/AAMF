@@ -68,7 +68,7 @@ async function writeTsSourceFixture(sourceDir: string) {
     [
       "import { join } from 'node:path';",
       "import { pathToFileURL } from 'node:url';",
-      "const { summary } = await import(pathToFileURL(join(process.env.AAMF_TARGET_PATH, 'src', 'app', 'app.js')).href);",
+      "const { summary } = await import(pathToFileURL(join(process.env.RAA_TARGET_PATH, 'src', 'app', 'app.js')).href);",
       "if (summary(4, 6) !== 'sum=10') {",
       "  console.error('ORACLE_MISMATCH: expected sum=10');",
       '  process.exit(1);',
@@ -419,8 +419,8 @@ function jsSpec(root: string, sourceDir: string, suffix: string, agents: Record<
       },
       oracle: {
         command: preservesPosixMode()
-          ? 'node "$AAMF_SOURCE_PATH/oracle.mjs"'
-          : 'node "%AAMF_SOURCE_PATH%\\oracle.mjs"',
+          ? 'node "$RAA_SOURCE_PATH/oracle.mjs"'
+          : 'node "%RAA_SOURCE_PATH%\\oracle.mjs"',
       },
     },
     checks: { lint: 'off', review: 'unit', offline: true },
@@ -432,7 +432,7 @@ function jsSpec(root: string, sourceDir: string, suffix: string, agents: Record<
 
 describe('end-to-end real-subsystem migrations', () => {
   it('runs preflight, real Lore indexing, real Git, confined fake-CLI dispatch, repair, undo/resume, export, and full recorded replay', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-sys-e2e-js-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-e2e-js-'));
     try {
       const sourceDir = join(root, 'source');
       const replayDir = join(root, 'replay');
@@ -524,7 +524,7 @@ describe('end-to-end real-subsystem migrations', () => {
   });
 
   it('completes a full TypeScript-to-Rust migration with real Lore, Git, Rust pack checks, formatting, reconciliation, and replay', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-sys-e2e-rust-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-e2e-rust-'));
     try {
       const sourceDir = join(root, 'source');
       const replayDir = join(root, 'replay');
@@ -590,7 +590,7 @@ describe('end-to-end real-subsystem migrations', () => {
   });
 
   it('completes a full TypeScript-to-Python migration with real Lore, Git, Python pack checks, and replay', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-sys-e2e-py-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-e2e-py-'));
     try {
       const sourceDir = join(root, 'source');
       const replayDir = join(root, 'replay');
@@ -663,7 +663,7 @@ describe('end-to-end real-subsystem migrations', () => {
   });
 
   it('runs concurrent units with real Git, resolves real merge/replay conflict, reads spilled attachments, and supports rewind', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-sys-e2e-concurrent-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-e2e-concurrent-'));
     try {
       const sourceDir = join(root, 'source');
       await writeTsSourceFixture(sourceDir);
@@ -790,7 +790,7 @@ describe('end-to-end real-subsystem migrations', () => {
   });
 
   it('rejects read-only role writes and protected-path overlaps in replay mode', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-sys-replay-guard-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-replay-guard-'));
     try {
       const sourceDir = join(root, 'source');
       const targetDir = join(root, 'target');

@@ -64,7 +64,7 @@ describe('indexer configuration', () => {
     expect(envAndCwd.timeoutMs).toBe(90_000);
     expect(envAndCwd.overrides).toEqual([
       {
-        id: 'aamf:typescript',
+        id: 'raa:typescript',
         languages: ['typescript'],
         command: 'scip-typescript',
         args: ['index', '--output', '{output}'],
@@ -89,7 +89,7 @@ describe('indexer configuration', () => {
     const sharedJvm = indexerConfiguration(sharedJvmSpec);
     expect(sharedJvm.overrides).toEqual([
       {
-        id: 'aamf:java+scala',
+        id: 'raa:java+scala',
         languages: ['java', 'scala'],
         command: '/bin/sh',
         args: ['-c', 'echo ok', 'sh', '{output}'],

@@ -135,8 +135,8 @@ const targetSchema = z.strictObject({
   commands: targetCommandsSchema.prefault({}),
   oracle: oracleSchema.optional(),
   git: z.strictObject({
-    authorName: text.default('AAMF Migration Bot'),
-    authorEmail: text.default('aamf@local.invalid'),
+    authorName: text.default('RAA Migration Bot'),
+    authorEmail: text.default('raa@local.invalid'),
     autoInit: z.boolean().default(true),
   }).prefault({}),
 });
@@ -202,7 +202,7 @@ const agentsSchema = z.strictObject({
 
 export const schema = z.strictObject({
   name: id,
-  stateDir: text.default('.aamf'),
+  stateDir: text.default('.raa'),
   source: sourceSchema,
   target: targetSchema,
   guidance: z.union([text, z.array(text)]).default([]).transform(value => Array.isArray(value) ? value : [value]),

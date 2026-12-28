@@ -53,7 +53,7 @@ export class FakeGit implements Git {
   private seq = 0;
 
   constructor(runId = 'test-run', initialFiles: Record<string, string> = {}) {
-    this.runPrefix = `refs/aamf/${runId}`;
+    this.runPrefix = `refs/raa/${runId}`;
     this.createCommit(new Map(Object.entries(initialFiles)), null, 'initial', { runId, kind: 'init' });
   }
 
@@ -119,7 +119,7 @@ export class FakeGit implements Git {
   async checkout<T>(rev: Revision, fn: (cwd: string) => Promise<T>): Promise<T> {
     const rec = this.commits.get(rev.commit);
     if (!rec) throw new Error(`Unknown commit: ${rev.commit}`);
-    const dir = await mkdtemp(join(tmpdir(), 'aamf-fake-git-'));
+    const dir = await mkdtemp(join(tmpdir(), 'raa-fake-git-'));
     try {
       for (const [file, content] of rec.files) {
         const dest = join(dir, file);

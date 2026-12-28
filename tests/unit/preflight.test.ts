@@ -31,9 +31,9 @@ describe('preflight targetTools oracle validation', () => {
 
   it('rejects a missing executable in oracle.command', () => {
     const spec = makeOracleSpec({
-      command: 'aamf-missing-oracle-cmd-99999 --verify',
+      command: 'raa-missing-oracle-cmd-99999 --verify',
     });
-    expect(() => targetTools(spec)).toThrow('Missing target tool executable: aamf-missing-oracle-cmd-99999');
+    expect(() => targetTools(spec)).toThrow('Missing target tool executable: raa-missing-oracle-cmd-99999');
   });
 
   it('allows relative executable paths built during migration', () => {

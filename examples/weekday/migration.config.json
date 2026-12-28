@@ -15,7 +15,7 @@
     "path": "./target",
     "language": "rust",
     "oracle": {
-      "command": "node \"$AAMF_SOURCE_PATH/oracle.mjs\" verify"
+      "command": "node \"$RAA_SOURCE_PATH/oracle.mjs\" verify"
     }
   },
   "guidance": [

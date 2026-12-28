@@ -1,7 +1,7 @@
 {
-  "name": "@jafreck/aamf",
+  "name": "@rewrite-almost-anything/raa",
   "version": "0.1.0",
-  "description": "Autonomous Agent Migration Framework",
+  "description": "Rewrite Almost Anything",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -17,7 +17,7 @@
     "examples/weekday/source"
   ],
   "bin": {
-    "aamf": "dist/index.js"
+    "raa": "dist/index.js"
   },
   "exports": {
     ".": {

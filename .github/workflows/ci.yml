@@ -61,7 +61,7 @@ jobs:
           NODE
       - run: npm run lint
         env:
-          AAMF_LINT_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          RAA_LINT_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
       - run: npm run build && node dist/index.js --help
       - name: Run tests
         id: tests

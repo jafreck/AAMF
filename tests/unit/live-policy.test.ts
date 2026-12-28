@@ -21,7 +21,7 @@ describe('live-agent policy and runtime selection', () => {
   });
 
   it('resolves environment overrides and requires explicit non-CI authorization', () => {
-    expect(resolveLiveEnv({ CI: 'true', AAMF_LIVE_AUTHORIZE: '1' })).toEqual({
+    expect(resolveLiveEnv({ CI: 'true', RAA_LIVE_AUTHORIZE: '1' })).toEqual({
       blocked: true,
       authorized: false,
       runtime: 'antigravity',
@@ -30,10 +30,10 @@ describe('live-agent policy and runtime selection', () => {
     });
 
     expect(resolveLiveEnv({
-      AAMF_LIVE_AUTHORIZE: '1',
-      AAMF_LIVE_RUNTIME: 'claude-code',
-      AAMF_LIVE_MODEL: 'sonnet',
-      AAMF_LIVE_CLI: '/custom/claude',
+      RAA_LIVE_AUTHORIZE: '1',
+      RAA_LIVE_RUNTIME: 'claude-code',
+      RAA_LIVE_MODEL: 'sonnet',
+      RAA_LIVE_CLI: '/custom/claude',
     })).toEqual({
       blocked: false,
       authorized: true,

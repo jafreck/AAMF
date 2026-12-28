@@ -34,15 +34,15 @@ export const goAdapter = defineAdapter({
   ignorePatterns: [],
   build: {
     workspace: 'go build ./...',
-    unit: `go build "./${envReference('AAMF_UNIT_PATH')}/..."`,
+    unit: `go build "./${envReference('RAA_UNIT_PATH')}/..."`,
   },
   test: {
     workspace: 'go test ./...',
-    unit: `go test "./${envReference('AAMF_UNIT_PATH')}/..."`,
+    unit: `go test "./${envReference('RAA_UNIT_PATH')}/..."`,
   },
   lint: {
     workspace: 'go vet ./...',
-    unit: `go vet "./${envReference('AAMF_UNIT_PATH')}/..."`,
+    unit: `go vet "./${envReference('RAA_UNIT_PATH')}/..."`,
   },
   format: {
     fix: 'gofmt -w .',

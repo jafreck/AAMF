@@ -85,7 +85,7 @@ function resolveUnitPackage(
 ): string {
   if (unit.packageName) return assertSafePackageName(unit.packageName);
   if (manifestError) {
-    process.emitWarning(`Falling back to unit id ${unit.id}: ${manifestError}`, { code: 'AAMF_MANIFEST_PARSE' });
+    process.emitWarning(`Falling back to unit id ${unit.id}: ${manifestError}`, { code: 'RAA_MANIFEST_PARSE' });
   } else if (manifests) {
     for (const [manifestFile, manifest] of manifests) {
       if (dirname(manifestFile) === unit.root && manifest.name) {
@@ -189,12 +189,12 @@ export function createChecker(spec: Spec): CheckRunner {
         : undefined;
       const unitPath = request.unit ? assertSafeUnitPath(request.unit.root) : undefined;
       const vars: Record<string, string> = {
-        AAMF_SCOPE: request.scope,
+        RAA_SCOPE: request.scope,
         ...(request.unit
           ? {
-              AAMF_UNIT_ID: request.unit.id,
-              AAMF_UNIT_PATH: unitPath!,
-              AAMF_UNIT_PACKAGE: unitPkg ?? request.unit.id,
+              RAA_UNIT_ID: request.unit.id,
+              RAA_UNIT_PATH: unitPath!,
+              RAA_UNIT_PACKAGE: unitPkg ?? request.unit.id,
             }
           : {}),
       };
