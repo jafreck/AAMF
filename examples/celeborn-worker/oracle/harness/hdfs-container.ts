@@ -14,7 +14,7 @@ import {
   startDetachedContainer,
   waitForContainerCondition,
 } from './container-runtime.ts';
-import { allocateFreePort } from './listeners.ts';
+import { allocateFreePorts, releasePorts } from './listeners.ts';
 
 export {
   type ContainerRuntimeSpec,
@@ -278,13 +278,7 @@ export async function startHdfsBackend({
 
   const runtime = detectContainerRuntime(preferredRuntime);
   const resolvedImage = ensureHdfsImage(runtime, image);
-  const [nnPort, nnHttpPort, dnPort, dnIpcPort, dnHttpPort] = await Promise.all([
-    allocateFreePort(),
-    allocateFreePort(),
-    allocateFreePort(),
-    allocateFreePort(),
-    allocateFreePort(),
-  ]);
+  const [nnPort, nnHttpPort, dnPort, dnIpcPort, dnHttpPort] = await allocateFreePorts(5);
   const containerName = `celeborn-hdfs-oracle-${process.pid}-${randomBytes(4).toString('hex')}`;
   const spec = buildHdfsContainerSpec({
     runtime,
@@ -304,6 +298,7 @@ export async function startHdfsBackend({
 
   const cleanup = async (): Promise<void> => {
     removeContainer(runtime, containerName);
+    releasePorts([nnPort, nnHttpPort, dnPort, dnIpcPort, dnHttpPort]);
   };
 
   try {

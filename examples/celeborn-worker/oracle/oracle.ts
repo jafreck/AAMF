@@ -282,7 +282,7 @@ async function runCertifyJvm(options: CliOptions): Promise<void> {
   const logDir = resolveLogDir(options['log-dir']);
   verifyPinnedCelebornSource(source);
   const classpath = buildCelebornJvmClasspath(source, options['skip-build']);
-  const selected = selectScenarios('core', { caseId: options.case, tag: options.tag, includeRustOnly: false });
+  const selected = selectScenarios('core', { caseId: options.case, tag: options.tag });
 
   await runSuite(
     selected,

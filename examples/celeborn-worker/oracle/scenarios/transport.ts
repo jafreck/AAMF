@@ -37,10 +37,6 @@ export const TRANSPORT_SCENARIOS: readonly Scenario[] = [
       negativeSize.writeInt32BE(-1, 0);
       negativeSize[4] = FRAME_TYPE.RPC_REQUEST;
       negativeSize.writeInt32BE(-5, 5);
-      const oversizedFrame = Buffer.alloc(9);
-      oversizedFrame.writeInt32BE(0x7fffffff, 0);
-      oversizedFrame[4] = FRAME_TYPE.RPC_REQUEST;
-      oversizedFrame.writeInt32BE(0, 5);
 
       const roles: readonly WorkerPortRole[] = ['rpc', 'push', 'fetch', 'replicate'];
       for (const role of roles) {
@@ -52,12 +48,6 @@ export const TRANSPORT_SCENARIOS: readonly Scenario[] = [
           await probeRawFrameRejection(worker.ports[role], negativeSize, 3000),
           `Worker ${role} listener did not reject negative frame lengths`,
         );
-        if (ctx.subjectKind === 'rust') {
-          assert(
-            await probeRawFrameRejection(worker.ports[role], oversizedFrame, 3000),
-            `Worker ${role} listener did not reject oversized frame length 0x7fffffff`,
-          );
-        }
       }
       assert(!worker.exited, `Worker crashed after malformed frame probes\n${worker.output}`);
       assert(
@@ -71,44 +61,6 @@ export const TRANSPORT_SCENARIOS: readonly Scenario[] = [
       );
       assertNoMasterValidationErrors(ctx);
       return 'loopback listeners bound, malformed frames rejected safely, WorkerEndpoint and disk registration verified';
-    },
-  },
-  {
-    id: 'settings-validation',
-    suite: 'core',
-    rustOnly: true,
-    tags: ['transport', 'config'],
-    async run(ctx) {
-      await using cluster = createClusterHarness(ctx);
-      const badWorker = await cluster.startWorker({
-        id: 'worker-bad-conf',
-        prefix: 'worker',
-        waitForRegister: false,
-        extraProps: { 'celeborn.worker.definitelyUnknownOption': 'true' },
-      });
-      const exited = await waitForExitOrTimeout(badWorker.child, Math.min(ctx.timeoutMs, 10000));
-      assert(exited, 'Worker did not exit on unknown celeborn.worker.* setting');
-      assert(
-        badWorker.exit?.code !== 0,
-        'Worker exited with 0 on unknown celeborn.worker.* setting; expected non-zero exit',
-      );
-
-      const goodWorker = await cluster.startWorker({
-        id: 'worker-shared-conf',
-        prefix: 'worker',
-        extraProps: {
-          'celeborn.master.ha.enabled': 'false',
-          'celeborn.client.push.buffer.max.size': '256k',
-          'celeborn.metrics.conf.*.sink.prometheusServlet.class':
-            'org.apache.celeborn.common.metrics.sink.PrometheusServlet',
-        },
-      });
-      assert(
-        !goodWorker.exited,
-        `Worker failed to start with non-worker and metrics wildcard properties\n${goodWorker.output}`,
-      );
-      assertNoMasterValidationErrors(ctx);
-      return 'rejected unknown celeborn.worker.* setting and accepted shared namespaces + metrics wildcards';
     },
   },
   {

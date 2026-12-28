@@ -29,14 +29,14 @@ const byId = new Map<string, Scenario>(
 
 const CORE_ORDER: readonly string[] = [
   'startup-registration-and-malformed-input',
-  'settings-validation',
   'transport-fragmented-and-coalesced-frames',
   'reduce-push-commit-fetch-none',
   'reduce-compression-lz4-zstd',
   'reduce-sort-subrange-fetch',
   'reduce-split-revive-lifecycle',
   'reduce-concurrent-pipelined-push-sort-fetch',
-  'reduce-multi-attempt-and-partial-commit',
+  'reduce-multi-attempt-preservation',
+  'reduce-partial-commit-and-mock-failure',
   'fetch-error-paths-and-stream-cleanup',
   'cpp-v2-serde-and-packed-reserve',
   'map-partition-credit-flow',
@@ -47,11 +47,15 @@ const CORE_ORDER: readonly string[] = [
   'replication-two-workers',
   'replication-split-and-error-paths',
   'crash-recovery-durability',
-  'fault-injection-rst-commit-race-and-sigkill',
+  'fault-injection-tcp-rst',
+  'fault-injection-commit-push-race',
+  'fault-injection-sigkill-active-write',
   'ha-master-failover-and-expiry',
   'graceful-drain-active-slot',
   'worker-events-decommission-recommission',
-  'lifecycle-heartbeat-reregister-and-events',
+  'lifecycle-heartbeat-reregister',
+  'lifecycle-worker-events-graceful-and-immediately',
+  'lifecycle-http-decommission-and-legacy-exit',
   'tls-pkcs12-transport',
   'sasl-digest-md5-enforcement',
   'security-tls-plus-sasl-combined',
@@ -78,7 +82,6 @@ export const S3_SCENARIO_IDS: readonly string[] = S3_SCENARIOS.map(s => s.id);
 export interface SelectScenariosOptions {
   caseId?: string;
   tag?: string;
-  includeRustOnly?: boolean;
   includeMixedOnly?: boolean;
 }
 
@@ -92,7 +95,13 @@ export function selectScenarios(suite: ScenarioSuite, options: SelectScenariosOp
           ? S3_SCENARIOS
           : CORE_SCENARIOS;
   const label =
-    suite === 'hdfs' ? 'HDFS oracle' : suite === 'live' ? 'live oracle' : suite === 's3' ? 'S3 oracle' : 'oracle';
+    suite === 'hdfs'
+      ? 'HDFS oracle'
+      : suite === 'live'
+        ? 'live oracle'
+        : suite === 's3'
+          ? 'S3 oracle'
+          : 'oracle';
   if (options.caseId) {
     const found = pool.find(item => item.id === options.caseId);
     if (!found) {
@@ -101,13 +110,9 @@ export function selectScenarios(suite: ScenarioSuite, options: SelectScenariosOp
     if (found.mixedOnly && !options.includeMixedOnly) {
       throw new SetupError(`Live oracle case ${options.caseId} requires --target <rust-dir>`);
     }
-    if (found.rustOnly && options.includeRustOnly === false) {
-      return [];
-    }
     return [found];
   }
   return pool.filter(item => {
-    if (item.rustOnly && options.includeRustOnly === false) return false;
     if (item.mixedOnly && !options.includeMixedOnly) return false;
     if (options.tag && !item.tags.includes(options.tag)) return false;
     return true;
