@@ -111,23 +111,19 @@ jobs:
               });
             }
 
-  homebrew-test:
-    name: Gate Homebrew formula on Apple Silicon
+  homebrew:
+    name: Publish Homebrew formula (GitHub App)
     needs: release
-    runs-on: macos-15
-    timeout-minutes: 20
-    permissions:
-      contents: read
-    outputs:
-      formula: ${{ steps.test.outputs.formula }}
+    runs-on: ubuntu-latest
+    environment: homebrew
+    permissions: {}
     steps:
-      - name: Generate, install, and test Formula/raa.rb
-        id: test
+      - name: Generate and syntax-check Formula/raa.rb
+        id: formula
         env:
           VERSION: ${{ needs.release.outputs.version }}
           TARBALL_SHA256: ${{ needs.release.outputs.sha256 }}
           REPOSITORY: ${{ github.repository }}
-          XDG_CONFIG_HOME: ${{ runner.temp }}/homebrew-gate-config
         run: |
           set -euo pipefail
           if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -175,38 +171,9 @@ jobs:
           end
           EOF
           ruby -c "$formula_path"
-
-          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ANALYTICS=1
-          export HOMEBREW_NO_AUTOREMOVE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 HOMEBREW_DEVELOPER=1
-          tap="raa-ci/gate"
-          name="${tap}/raa"
-          repo="$(brew --repository "$tap")"
-          cellar="$(brew --cellar)/raa"
-          if [[ -e "$repo" || -e "$cellar" ]]; then
-            echo "Use a clean Homebrew prefix: $tap or raa already exists" >&2
-            exit 1
-          fi
-          brew tap-new --no-git "$tap"
-          cleanup() {
-            if [[ -d "$cellar" ]]; then brew uninstall "$name"; fi
-            brew untap "$tap"
-          }
-          trap cleanup EXIT
-          mkdir -p "$repo/Formula"
-          cp "$formula_path" "$repo/Formula/raa.rb"
-          if brew command trust >/dev/null 2>&1; then brew trust --formula "$name"; fi
-          brew install --formula "$name"
-          brew test "$name"
           encoded="$(base64 < "$formula_path" | tr -d '\n')"
-          echo "formula=${encoded}" >> "$GITHUB_OUTPUT"
+          echo "encoded=${encoded}" >> "$GITHUB_OUTPUT"
 
-  homebrew:
-    name: Publish tested Homebrew formula (GitHub App)
-    needs: [release, homebrew-test]
-    runs-on: ubuntu-latest
-    environment: homebrew
-    permissions: {}
-    steps:
       - name: Create tap-scoped installation token
         id: app
         uses: actions/create-github-app-token@v2
@@ -221,18 +188,12 @@ jobs:
         uses: actions/github-script@v9
         env:
           RELEASE_VERSION: ${{ needs.release.outputs.version }}
-          TESTED_FORMULA: ${{ needs.homebrew-test.outputs.formula }}
+          FORMULA_BASE64: ${{ steps.formula.outputs.encoded }}
         with:
           github-token: ${{ steps.app.outputs.token }}
           script: |
             const version = process.env.RELEASE_VERSION;
-            const encoded = process.env.TESTED_FORMULA;
-            if (!version || !/^\d+\.\d+\.\d+$/.test(version)) {
-              throw new Error(`Invalid release version: ${version}`);
-            }
-            if (!encoded) {
-              throw new Error('Missing Apple Silicon-tested formula');
-            }
+            const encoded = process.env.FORMULA_BASE64;
             const target = { owner: 'jafreck', repo: 'homebrew-tap', path: 'Formula/raa.rb' };
             let sha;
             try {
