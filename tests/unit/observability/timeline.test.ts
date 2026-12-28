@@ -5,6 +5,7 @@ import {
   formatAttemptKind,
   formatAttemptLabel,
   formatAttemptTarget,
+  formatCompactCount,
   formatDuration,
   formatOracleStatus,
   formatStepStatus,
@@ -13,6 +14,7 @@ import {
   shortCommit,
 } from '../../../src/observability/client/format.ts';
 import {
+  attemptBarColor,
   attemptBarMetrics,
   attemptBarSegments,
   buildTimelineModel,
@@ -86,6 +88,9 @@ describe('observability attempt formatting', () => {
     expect(formatOracleStatus(null)).toBe('pending');
     expect(formatStepStatus('failed')).toBe('fail');
     expect(formatStepStatus('done')).toBe('done');
+    expect(formatCompactCount(840)).toBe('840');
+    expect(formatCompactCount(227_400)).toBe('227.4k');
+    expect(formatCompactCount(1_250_000)).toBe('1.3M');
 
     expect(isBlockingFinding({ severity: 'major' })).toBe(true);
     expect(isBlockingFinding({ severity: 'minor' })).toBe(false);
@@ -181,5 +186,13 @@ describe('observability timeline model', () => {
     expect(segments).toHaveLength(2);
     expect(segments[0]?.ratio).toBeCloseTo(0.2, 5);
     expect(segments[1]?.ratio).toBeCloseTo(0.8, 5);
+
+    const oracleFiltered = buildTimelineModel(attempts, 'oracle');
+    expect(oracleFiltered.lanes).toEqual(['finalization']);
+
+    expect(attemptBarColor({ kind: 'task', status: 'paused' })).toBe('var(--status-paused-border)');
+    expect(attemptBarColor({ kind: 'task', status: 'cancelled' })).toBe('var(--status-cancelled-border)');
+    expect(attemptBarColor({ kind: 'task', status: 'interrupted' })).toBe('var(--status-interrupted-border)');
+    expect(attemptBarColor({ kind: 'task', status: 'passed' })).toBe('var(--status-done-border)');
   });
 });

@@ -213,3 +213,36 @@ export async function layoutGraph(
   collectRoutes(graph.edges, routes);
   return { nodes: nodeLayouts, routes, bounds: computeBounds(boxes, routes) };
 }
+
+export function orthogonalPath(points: readonly Point[], cornerRadius = 6): string {
+  if (points.length < 2) return '';
+  if (points.length === 2 || cornerRadius <= 0) {
+    return points.map((pt, i) => `${i === 0 ? 'M' : 'L'} ${pt.x} ${pt.y}`).join(' ');
+  }
+  const commands: string[] = [`M ${points[0]!.x} ${points[0]!.y}`];
+  for (let i = 1; i < points.length - 1; i++) {
+    const prev = points[i - 1]!;
+    const curr = points[i]!;
+    const next = points[i + 1]!;
+    const v1x = curr.x - prev.x;
+    const v1y = curr.y - prev.y;
+    const v2x = next.x - curr.x;
+    const v2y = next.y - curr.y;
+    const d1 = Math.hypot(v1x, v1y);
+    const d2 = Math.hypot(v2x, v2y);
+    const cross = v1x * v2y - v1y * v2x;
+    if (d1 < 1e-3 || d2 < 1e-3 || Math.abs(cross) < 1e-3) {
+      commands.push(`L ${curr.x} ${curr.y}`);
+      continue;
+    }
+    const r = Math.min(cornerRadius, d1 / 2, d2 / 2);
+    const ax = curr.x - (v1x / d1) * r;
+    const ay = curr.y - (v1y / d1) * r;
+    const bx = curr.x + (v2x / d2) * r;
+    const by = curr.y + (v2y / d2) * r;
+    commands.push(`L ${ax} ${ay} Q ${curr.x} ${curr.y} ${bx} ${by}`);
+  }
+  const last = points.at(-1)!;
+  commands.push(`L ${last.x} ${last.y}`);
+  return commands.join(' ');
+}

@@ -1,20 +1,63 @@
 import { z } from 'zod';
-import { blockingFinding, type CheckResult } from '../contracts.ts';
+import type { CheckResult } from '../contracts.ts';
 import type { LiveObservation } from '../state/live.ts';
 import type { RunFacts } from '../state/read-model.ts';
-import type { AttemptRecord, EventRecord } from '../state/store.ts';
-import type {
-  DashboardCapabilities,
-  DashboardFinalization,
-  DashboardSetup,
-  DashboardStageStep,
-  StageStepStatus,
+import type { AttemptRecord, CheckpointRecord, EventRecord } from '../state/store.ts';
+import {
+  formatDuration,
+  isBlockingFinding,
+  shortCommit,
+  type DashboardCapabilities,
+  type DashboardFinalization,
+  type DashboardSetup,
+  type DashboardStageStep,
+  type StageStepKind,
+  type StageStepStatus,
 } from './model.ts';
 
 const sessionDetailSchema = z.object({
   hasOracle: z.boolean().optional(),
   reviewMode: z.enum(['none', 'unit', 'task']).optional(),
 });
+
+const ACTIVE_SETUP_PHASES = new Set(['starting', 'indexing', 'planning', 'scaffolding']);
+
+interface StepTrigger {
+  readonly kind: 'check' | 'oracle' | 'review';
+  readonly label: string;
+}
+
+type StageStepExtras = Partial<
+  Omit<DashboardStageStep, 'id' | 'stage' | 'kind' | 'label' | 'meta' | 'status'>
+>;
+
+function createStageStep(
+  stage: 'setup' | 'finalization',
+  kind: StageStepKind,
+  id: string,
+  label: string,
+  meta: string,
+  status: StageStepStatus,
+  extras: StageStepExtras = {},
+): DashboardStageStep {
+  return {
+    id,
+    stage,
+    kind,
+    label,
+    meta,
+    status,
+    attemptId: extras.attemptId ?? null,
+    trigger: extras.trigger ?? null,
+    checks: extras.checks ?? [],
+    findings: extras.findings ?? [],
+    summary: extras.summary ?? null,
+    diagnostics: extras.diagnostics ?? null,
+    commit: extras.commit ?? null,
+    durationMs: extras.durationMs ?? null,
+    cost: extras.cost ?? 0,
+  };
+}
 
 function latestSessionCapabilities(events: readonly EventRecord[]): DashboardCapabilities {
   for (let i = events.length - 1; i >= 0; i--) {
@@ -26,46 +69,247 @@ function latestSessionCapabilities(events: readonly EventRecord[]): DashboardCap
   return {};
 }
 
-interface StepTrigger {
-  readonly kind: 'check' | 'oracle' | 'review';
-  readonly label: string;
-}
-
-function formatSeconds(durationMs: number | null): string {
-  return durationMs !== null ? `${(durationMs / 1000).toFixed(1)}s` : '';
-}
-
-function shortSha(sha: string | null | undefined, length = 7): string {
-  return sha ? sha.slice(0, length) : '';
-}
-
 function mapAttemptStatus(status: AttemptRecord['status']): StageStepStatus {
-  if (status === 'passed') return 'done';
-  return status;
+  return status === 'passed' ? 'done' : status;
+}
+
+function sumCost(attempts: readonly AttemptRecord[]): number {
+  return attempts.reduce((sum, attempt) => sum + (attempt.cost ?? 0), 0);
+}
+
+function joinMeta(head: string, tail: string): string {
+  return tail ? `${head} · ${tail}` : head;
 }
 
 function checkSummaryMeta(checks: readonly CheckResult[], status: StageStepStatus, durationMs: number | null): string {
   const hardFailures = checks.filter(c => !c.passed && c.severity === 'hard');
-  const dur = formatSeconds(durationMs);
+  const dur = formatDuration(durationMs, '');
   if (hardFailures.length) {
-    const names = hardFailures.map(c => c.name).join(', ');
-    return dur ? `${names} ✗ · ${dur}` : `${names} ✗`;
+    return joinMeta(`${hardFailures.map(c => c.name).join(', ')} ✗`, dur);
   }
   if (checks.length) {
     const passed = checks.filter(c => c.passed).length;
-    const base = `${passed}/${checks.length} ✓`;
-    return dur ? `${base} · ${dur}` : base;
+    return joinMeta(`${passed}/${checks.length} ✓`, dur);
   }
   if (status === 'running' || status === 'verifying') return 'running…';
-  if (status === 'done') return dur ? `passed · ${dur}` : 'passed';
+  if (status === 'done') return joinMeta('passed', dur);
   return status;
 }
 
-function formatCheckFailures(checks: readonly CheckResult[]): string | null {
-  return checks
-    .filter(c => !c.passed)
-    .map(c => `[${c.name} (${c.severity}, exit ${c.exitCode ?? 'n/a'})]\n${c.output}`)
-    .join('\n\n') || null;
+function repairMeta(trigger: string | null, status: StageStepStatus, commit: string | null): string {
+  const detail = status === 'running'
+    ? 'running…'
+    : status === 'failed'
+      ? 'failed'
+      : commit
+        ? shortCommit(commit, 7, '')
+        : status;
+  return trigger ? `${trigger} · ${detail}` : detail;
+}
+
+function reviewMeta(attempt: AttemptRecord, blockingCount: number, minorCount: number): string {
+  if (attempt.status === 'running') return 'reviewing…';
+  if (blockingCount > 0) {
+    return minorCount > 0 ? `${blockingCount} blocking · ${minorCount} minor` : `${blockingCount} blocking`;
+  }
+  if (attempt.status === 'passed') {
+    return minorCount > 0 ? `0 blocking · ${minorCount} minor` : '0 blocking ✓';
+  }
+  return attempt.status;
+}
+
+function oracleMeta(oracleCheck: CheckResult | null): string {
+  if (!oracleCheck) return 'running…';
+  const dur = formatDuration(oracleCheck.durationMs, '');
+  const head = oracleCheck.passed ? 'pass' : `exit ${oracleCheck.exitCode ?? 'err'}`;
+  return joinMeta(head, dur);
+}
+
+function projectInitStep(
+  initCp: CheckpointRecord | undefined,
+  liveActive: boolean,
+  livePhase: string | null,
+): DashboardStageStep {
+  const running = !initCp && liveActive && livePhase === 'indexing';
+  return createStageStep(
+    'setup',
+    'checkpoint',
+    'setup:init',
+    'Init',
+    initCp ? shortCommit(initCp.commit, 7, '') : running ? 'indexing…' : 'pending',
+    initCp ? 'done' : running ? 'running' : 'pending',
+    {
+      summary: initCp
+        ? `Captured initial revision ${shortCommit(initCp.commit, 12, '')}`
+        : 'Waiting for initial source indexing.',
+      commit: initCp?.commit ?? null,
+    },
+  );
+}
+
+function projectPlanStep(
+  facts: RunFacts,
+  planCp: CheckpointRecord | undefined,
+  planAttempts: readonly AttemptRecord[],
+  liveActive: boolean,
+  livePhase: string | null,
+): DashboardStageStep {
+  const latest = planAttempts.at(-1);
+  const status: StageStepStatus = planCp
+    ? 'done'
+    : latest?.status === 'running' || (liveActive && livePhase === 'planning')
+      ? 'running'
+      : latest
+        ? mapAttemptStatus(latest.status)
+        : 'pending';
+  const meta = planCp
+    ? `${facts.units.length} units · ${facts.tasks.length} tasks`
+    : status === 'running'
+      ? 'planning…'
+      : latest?.status ?? 'pending';
+  return createStageStep('setup', 'plan', 'setup:plan', 'Plan', meta, status, {
+    attemptId: latest?.id ?? null,
+    summary: latest?.summary ?? (planCp ? `Planned ${facts.units.length} unit(s) and ${facts.tasks.length} task(s).` : null),
+    diagnostics: latest?.diagnostics ?? null,
+    commit: planCp?.commit ?? latest?.resultCommit ?? null,
+    durationMs: latest?.durationMs ?? null,
+    cost: sumCost(planAttempts),
+  });
+}
+
+function projectScaffoldStep(
+  skeletonCp: CheckpointRecord | undefined,
+  scaffoldAttempts: readonly AttemptRecord[],
+  hasVerifyAttempts: boolean,
+  liveActive: boolean,
+  livePhase: string | null,
+): DashboardStageStep {
+  const latest = scaffoldAttempts.at(-1);
+  const status: StageStepStatus = skeletonCp
+    ? 'done'
+    : latest
+      ? mapAttemptStatus(latest.status)
+      : liveActive && livePhase === 'scaffolding' && !hasVerifyAttempts
+        ? 'running'
+        : 'pending';
+  const commit = latest?.resultCommit ?? skeletonCp?.commit ?? null;
+  const meta = commit
+    ? shortCommit(commit, 7, '')
+    : status === 'running'
+      ? 'scaffolding…'
+      : status;
+  return createStageStep('setup', 'scaffold', 'setup:scaffold', 'Scaffold', meta, status, {
+    attemptId: latest?.id ?? null,
+    summary: latest?.summary ?? (skeletonCp ? 'Target skeleton compiled and verified.' : null),
+    diagnostics: latest?.diagnostics ?? null,
+    commit,
+    durationMs: latest?.durationMs ?? null,
+    cost: sumCost(scaffoldAttempts),
+  });
+}
+
+function projectSetupVerifySteps(
+  verifyAttempts: readonly AttemptRecord[],
+  skeletonCp: CheckpointRecord | undefined,
+): { readonly steps: readonly DashboardStageStep[]; readonly repairCount: number } {
+  if (!verifyAttempts.length) {
+    if (skeletonCp) return { steps: [], repairCount: 0 };
+    return {
+      steps: [
+        createStageStep('setup', 'check', 'setup:check:1', 'Build Check', 'build', 'pending', {
+          summary: 'Verifies the target skeleton compiles.',
+        }),
+      ],
+      repairCount: 0,
+    };
+  }
+
+  const steps: DashboardStageStep[] = [];
+  const totalChecks = verifyAttempts.filter(a => a.kind === 'check').length;
+  let checkIdx = 0;
+  let repairIdx = 0;
+  let lastTrigger: string | null = null;
+
+  for (const attempt of verifyAttempts) {
+    if (attempt.kind === 'check') {
+      checkIdx++;
+      const status = attempt.status === 'running' ? 'verifying' : mapAttemptStatus(attempt.status);
+      const hardFailures = attempt.checks.filter(c => !c.passed && c.severity === 'hard');
+      if (hardFailures.length) lastTrigger = hardFailures.map(c => c.name).join(', ');
+      else if (attempt.status === 'failed') lastTrigger = 'build';
+      else if (attempt.status === 'passed') lastTrigger = null;
+
+      steps.push(
+        createStageStep(
+          'setup',
+          'check',
+          `setup:check:${checkIdx}`,
+          totalChecks > 1 ? `Build Check #${checkIdx}` : 'Build Check',
+          checkSummaryMeta(attempt.checks, status, attempt.durationMs),
+          status,
+          {
+            attemptId: attempt.id,
+            checks: attempt.checks,
+            summary: attempt.summary,
+            diagnostics: attempt.checks.some(c => !c.passed) ? null : attempt.diagnostics,
+            commit: attempt.resultCommit,
+            durationMs: attempt.durationMs,
+            cost: attempt.cost ?? 0,
+          },
+        ),
+      );
+    } else {
+      repairIdx++;
+      const status = mapAttemptStatus(attempt.status);
+      steps.push(
+        createStageStep(
+          'setup',
+          'repair',
+          `setup:repair:${repairIdx}`,
+          `Repair #${repairIdx}`,
+          repairMeta(lastTrigger, status, attempt.resultCommit),
+          status,
+          {
+            attemptId: attempt.id,
+            trigger: lastTrigger,
+            summary: attempt.summary,
+            diagnostics: attempt.diagnostics,
+            commit: attempt.resultCommit,
+            durationMs: attempt.durationMs,
+            cost: attempt.cost ?? 0,
+          },
+        ),
+      );
+      if (status === 'done') lastTrigger = null;
+    }
+  }
+
+  return { steps, repairCount: repairIdx };
+}
+
+function resolveSetupStatus(
+  facts: RunFacts,
+  skeletonCp: CheckpointRecord | undefined,
+  setupAttempts: readonly AttemptRecord[],
+  steps: readonly DashboardStageStep[],
+  liveActive: boolean,
+  livePhase: string | null,
+): StageStepStatus {
+  if (skeletonCp) return 'done';
+  if (
+    steps.some(s => s.status === 'running' || s.status === 'verifying')
+    || (liveActive && livePhase !== null && ACTIVE_SETUP_PHASES.has(livePhase))
+  ) {
+    return 'running';
+  }
+  const latest = setupAttempts.at(-1);
+  if (latest && latest.status !== 'passed') return mapAttemptStatus(latest.status);
+  if (setupAttempts.length > 0 && (facts.run.status === 'paused' || facts.run.status === 'cancelled')) {
+    return facts.run.status;
+  }
+  if (steps.some(s => s.status === 'paused')) return 'paused';
+  if (steps.some(s => s.status === 'failed')) return 'failed';
+  return 'pending';
 }
 
 export function emptySetup(): DashboardSetup {
@@ -89,7 +333,6 @@ export function emptyFinalization(capabilities?: DashboardCapabilities): Dashboa
     reviewConfigured,
     oracleStatus: oracleConfigured ? 'pending' : null,
     latestChecks: [],
-    latestOracle: null,
     repairCount: 0,
     reviewCount: 0,
     cost: 0,
@@ -115,277 +358,323 @@ export function buildSetup(
   const scaffoldAttempts = setupAttempts.filter(a => a.kind === 'scaffold');
   const verifyAttempts = setupAttempts.filter(a => a.kind === 'check' || a.kind === 'repair');
 
-  const steps: DashboardStageStep[] = [];
-
-  steps.push({
-    id: 'setup:init',
-    stage: 'setup',
-    kind: 'checkpoint',
-    label: 'Init',
-    meta: initCp ? shortSha(initCp.commit) : liveActive && livePhase === 'indexing' ? 'indexing…' : 'pending',
-    status: initCp ? 'done' : liveActive && livePhase === 'indexing' ? 'running' : 'pending',
-    attemptId: null,
-    trigger: null,
-    checks: [],
-    findings: [],
-    summary: initCp ? `Captured initial revision ${shortSha(initCp.commit, 12)}` : 'Waiting for initial source indexing.',
-    diagnostics: null,
-    commit: initCp?.commit ?? null,
-    durationMs: null,
-    cost: 0,
-  });
-
-  const latestPlan = planAttempts.at(-1);
-  const planStatus: StageStepStatus = planCp
-    ? 'done'
-    : latestPlan?.status === 'running' || (liveActive && livePhase === 'planning')
-      ? 'running'
-      : latestPlan
-        ? mapAttemptStatus(latestPlan.status)
-        : 'pending';
-  steps.push({
-    id: 'setup:plan',
-    stage: 'setup',
-    kind: 'plan',
-    label: 'Plan',
-    meta: planCp
-      ? `${facts.units.length} units · ${facts.tasks.length} tasks`
-      : planStatus === 'running'
-        ? 'planning…'
-        : latestPlan?.status ?? 'pending',
-    status: planStatus,
-    attemptId: latestPlan?.id ?? null,
-    trigger: null,
-    checks: [],
-    findings: [],
-    summary: latestPlan?.summary ?? (planCp ? `Planned ${facts.units.length} unit(s) and ${facts.tasks.length} task(s).` : null),
-    diagnostics: latestPlan?.diagnostics ?? null,
-    commit: planCp?.commit ?? latestPlan?.resultCommit ?? null,
-    durationMs: latestPlan?.durationMs ?? null,
-    cost: planAttempts.reduce((sum, a) => sum + (a.cost ?? 0), 0),
-  });
-
-  const latestScaffold = scaffoldAttempts.at(-1);
-  const scaffoldStatus: StageStepStatus = skeletonCp
-    ? 'done'
-    : latestScaffold?.status === 'running' || (liveActive && livePhase === 'scaffolding' && verifyAttempts.length === 0)
-      ? 'running'
-      : latestScaffold
-        ? mapAttemptStatus(latestScaffold.status)
-        : 'pending';
-  steps.push({
-    id: 'setup:scaffold',
-    stage: 'setup',
-    kind: 'scaffold',
-    label: 'Scaffold',
-    meta: latestScaffold?.resultCommit
-      ? shortSha(latestScaffold.resultCommit)
-      : skeletonCp
-        ? shortSha(skeletonCp.commit)
-        : scaffoldStatus === 'running'
-          ? 'scaffolding…'
-          : scaffoldStatus,
-    status: scaffoldStatus,
-    attemptId: latestScaffold?.id ?? null,
-    trigger: null,
-    checks: [],
-    findings: [],
-    summary: latestScaffold?.summary ?? (skeletonCp ? 'Target skeleton compiled and verified.' : null),
-    diagnostics: latestScaffold?.diagnostics ?? null,
-    commit: latestScaffold?.resultCommit ?? skeletonCp?.commit ?? null,
-    durationMs: latestScaffold?.durationMs ?? null,
-    cost: scaffoldAttempts.reduce((sum, a) => sum + (a.cost ?? 0), 0),
-  });
-
-  let checkIdx = 0;
-  let repairIdx = 0;
-  let lastTrigger: string | null = null;
-  const totalChecks = verifyAttempts.filter(a => a.kind === 'check').length;
-
-  for (const attempt of verifyAttempts) {
-    if (attempt.kind === 'check') {
-      checkIdx++;
-      const status = attempt.status === 'running' ? 'verifying' : mapAttemptStatus(attempt.status);
-      const hardFailures = attempt.checks.filter(c => !c.passed && c.severity === 'hard');
-      if (hardFailures.length) {
-        lastTrigger = hardFailures.map(c => c.name).join(', ');
-      } else if (attempt.status === 'failed') {
-        lastTrigger = 'build';
-      } else if (attempt.status === 'passed') {
-        lastTrigger = null;
-      }
-      steps.push({
-        id: `setup:check:${checkIdx}`,
-        stage: 'setup',
-        kind: 'check',
-        label: totalChecks > 1 ? `Build Check #${checkIdx}` : 'Build Check',
-        meta: checkSummaryMeta(attempt.checks, status, attempt.durationMs),
-        status,
-        attemptId: attempt.id,
-        trigger: null,
-        checks: attempt.checks,
-        findings: [],
-        summary: attempt.summary,
-        diagnostics: attempt.diagnostics,
-        commit: attempt.resultCommit,
-        durationMs: attempt.durationMs,
-        cost: attempt.cost ?? 0,
-      });
-    } else {
-      repairIdx++;
-      const status = mapAttemptStatus(attempt.status);
-      const detail = attempt.resultCommit
-        ? shortSha(attempt.resultCommit)
-        : status === 'running'
-          ? 'running…'
-          : status;
-      steps.push({
-        id: `setup:repair:${repairIdx}`,
-        stage: 'setup',
-        kind: 'repair',
-        label: `Repair #${repairIdx}`,
-        meta: lastTrigger ? `${lastTrigger} · ${detail}` : detail,
-        status,
-        attemptId: attempt.id,
-        trigger: lastTrigger,
-        checks: [],
-        findings: [],
-        summary: attempt.summary,
-        diagnostics: attempt.diagnostics,
-        commit: attempt.resultCommit,
-        durationMs: attempt.durationMs,
-        cost: attempt.cost ?? 0,
-      });
-      if (status === 'done') lastTrigger = null;
-    }
-  }
-
-  if (!verifyAttempts.length && !skeletonCp) {
-    steps.push({
-      id: 'setup:check:1',
-      stage: 'setup',
-      kind: 'check',
-      label: 'Build Check',
-      meta: 'build',
-      status: 'pending',
-      attemptId: null,
-      trigger: null,
-      checks: [],
-      findings: [],
-      summary: 'Verifies the target skeleton compiles.',
-      diagnostics: null,
-      commit: null,
-      durationMs: null,
-      cost: 0,
-    });
-  }
-
-  const doneCount = steps.filter(s => s.status === 'done').length;
-  const totalCount = steps.length;
-  const latestSetupAttempt = setupAttempts.at(-1);
-  let status: StageStepStatus;
-  if (skeletonCp) {
-    status = 'done';
-  } else if (
-    steps.some(s => s.status === 'running' || s.status === 'verifying')
-    || (liveActive && (livePhase === 'starting' || livePhase === 'indexing' || livePhase === 'planning' || livePhase === 'scaffolding'))
-  ) {
-    status = 'running';
-  } else if (latestSetupAttempt && latestSetupAttempt.status !== 'passed') {
-    status = mapAttemptStatus(latestSetupAttempt.status);
-  } else if (facts.run.status === 'paused' && setupAttempts.length > 0) {
-    status = 'paused';
-  } else if (facts.run.status === 'cancelled' && setupAttempts.length > 0) {
-    status = 'cancelled';
-  } else if (steps.some(s => s.status === 'paused')) {
-    status = 'paused';
-  } else if (steps.some(s => s.status === 'failed')) {
-    status = 'failed';
-  } else {
-    status = 'pending';
-  }
+  const verify = projectSetupVerifySteps(verifyAttempts, skeletonCp);
+  const steps: DashboardStageStep[] = [
+    projectInitStep(initCp, liveActive, livePhase),
+    projectPlanStep(facts, planCp, planAttempts, liveActive, livePhase),
+    projectScaffoldStep(skeletonCp, scaffoldAttempts, verifyAttempts.length > 0, liveActive, livePhase),
+    ...verify.steps,
+  ];
 
   return {
-    status,
-    doneCount,
-    totalCount,
-    repairCount: repairIdx,
-    cost: setupAttempts.reduce((sum, a) => sum + (a.cost ?? 0), 0),
+    status: resolveSetupStatus(facts, skeletonCp, setupAttempts, steps, liveActive, livePhase),
+    doneCount: steps.filter(s => s.status === 'done').length,
+    totalCount: steps.length,
+    repairCount: verify.repairCount,
+    cost: sumCost(setupAttempts),
     steps,
     attemptIds: setupAttempts.map(a => a.id),
   };
 }
 
 function buildPendingFinalizationSteps(
-  finalCp: { readonly commit: string } | null,
+  finalCp: CheckpointRecord | null,
   liveActive: boolean,
   livePhase: string | null,
   liveOracleRunning: boolean,
   oracleConfigured: boolean,
   reviewConfigured: boolean,
 ): DashboardStageStep[] {
-  const steps: DashboardStageStep[] = [];
+  const commit = finalCp?.commit ?? null;
   const baseStatus: StageStepStatus = finalCp
     ? 'done'
     : liveActive && livePhase === 'finalizing'
       ? 'verifying'
       : 'pending';
-  steps.push({
-    id: 'fin:check:1',
-    stage: 'finalization',
-    kind: 'check',
-    label: 'Workspace Checks',
-    meta: finalCp ? 'passed' : 'build · test · lint',
-    status: baseStatus,
-    attemptId: null,
-    trigger: null,
-    checks: [],
-    findings: [],
-    summary: finalCp ? 'Workspace checks completed.' : 'Full-workspace dependencies, build, test, lint, and format checks.',
-    diagnostics: null,
-    commit: finalCp?.commit ?? null,
-    durationMs: null,
-    cost: 0,
-  });
+  const steps: DashboardStageStep[] = [
+    createStageStep(
+      'finalization',
+      'check',
+      'fin:check:1',
+      'Workspace Checks',
+      finalCp ? 'passed' : 'build · test · lint',
+      baseStatus,
+      {
+        summary: finalCp ? 'Workspace checks completed.' : 'Full-workspace dependencies, build, test, lint, and format checks.',
+        commit,
+      },
+    ),
+  ];
   if (oracleConfigured) {
-    steps.push({
-      id: 'fin:oracle:1',
-      stage: 'finalization',
-      kind: 'oracle',
-      label: 'Oracle',
-      meta: finalCp ? 'passed' : liveOracleRunning ? 'running…' : 'parity suite',
-      status: finalCp ? 'done' : liveOracleRunning ? 'running' : 'pending',
-      attemptId: null,
-      trigger: null,
-      checks: [],
-      findings: [],
-      summary: finalCp ? 'Oracle verification passed.' : 'Target oracle parity verification.',
-      diagnostics: null,
-      commit: finalCp?.commit ?? null,
-      durationMs: null,
-      cost: 0,
-    });
+    steps.push(
+      createStageStep(
+        'finalization',
+        'oracle',
+        'fin:oracle:1',
+        'Oracle',
+        finalCp ? 'passed' : liveOracleRunning ? 'running…' : 'parity suite',
+        finalCp ? 'done' : liveOracleRunning ? 'running' : 'pending',
+        {
+          summary: finalCp ? 'Oracle verification passed.' : 'Target oracle parity verification.',
+          commit,
+        },
+      ),
+    );
   }
   if (reviewConfigured) {
-    steps.push({
-      id: 'fin:review:1',
-      stage: 'finalization',
-      kind: 'review',
-      label: 'Workspace Review',
-      meta: finalCp ? 'passed' : 'reviewer gate',
-      status: finalCp ? 'done' : 'pending',
-      attemptId: null,
-      trigger: null,
-      checks: [],
-      findings: [],
-      summary: finalCp ? 'Workspace review passed.' : 'Full-workspace reviewer gate after checks and oracle pass.',
-      diagnostics: null,
-      commit: finalCp?.commit ?? null,
-      durationMs: null,
-      cost: 0,
-    });
+    steps.push(
+      createStageStep(
+        'finalization',
+        'review',
+        'fin:review:1',
+        'Workspace Review',
+        finalCp ? 'passed' : 'reviewer gate',
+        finalCp ? 'done' : 'pending',
+        {
+          summary: finalCp ? 'Workspace review passed.' : 'Full-workspace reviewer gate after checks and oracle pass.',
+          commit,
+        },
+      ),
+    );
   }
   return steps;
+}
+
+interface FinalizationAccumulator {
+  readonly steps: DashboardStageStep[];
+  checkIdx: number;
+  repairIdx: number;
+  fixIdx: number;
+  reviewIdx: number;
+  lastTrigger: StepTrigger | null;
+  latestChecks: readonly CheckResult[];
+}
+
+function projectFinalizationCheck(
+  acc: FinalizationAccumulator,
+  attempt: AttemptRecord,
+  oracleConfigured: boolean,
+  liveOracleRunning: boolean,
+): void {
+  acc.checkIdx++;
+  if (attempt.checks.length) acc.latestChecks = attempt.checks;
+  const nonOracle = attempt.checks.filter(c => c.name !== 'oracle');
+  const oracleCheck = attempt.checks.find(c => c.name === 'oracle') ?? null;
+
+  const failedNonOracle = nonOracle.filter(c => !c.passed && c.severity === 'hard');
+  const nonOracleHardFailed = failedNonOracle.length > 0;
+  const oracleOnly = (oracleCheck !== null && nonOracle.length === 0)
+    || (attempt.status === 'running' && liveOracleRunning && nonOracle.length === 0);
+
+  let checksStatus: StageStepStatus = 'done';
+  if (!oracleOnly) {
+    const nonOracleDur = nonOracle.length
+      ? nonOracle.reduce((sum, c) => sum + c.durationMs, 0)
+      : attempt.durationMs;
+
+    if (nonOracleHardFailed) {
+      checksStatus = 'failed';
+    } else if (oracleCheck !== null) {
+      checksStatus = 'done';
+    } else if (attempt.status === 'running') {
+      checksStatus = liveOracleRunning && nonOracle.length > 0 ? 'done' : 'verifying';
+    } else {
+      checksStatus = mapAttemptStatus(attempt.status);
+    }
+
+    const hasFailedNonOracle = nonOracle.some(c => !c.passed);
+    acc.steps.push(
+      createStageStep(
+        'finalization',
+        'check',
+        `fin:check:${acc.checkIdx}`,
+        `Checks #${acc.checkIdx}`,
+        checkSummaryMeta(nonOracle, checksStatus, nonOracleDur),
+        checksStatus,
+        {
+          attemptId: attempt.id,
+          checks: nonOracle,
+          summary: nonOracleHardFailed
+            ? `${failedNonOracle.length} workspace check(s) failed`
+            : checksStatus === 'done'
+              ? 'Workspace checks passed'
+              : attempt.summary,
+          diagnostics: hasFailedNonOracle ? null : attempt.diagnostics,
+          commit: attempt.resultCommit,
+          durationMs: nonOracleDur,
+          cost: attempt.cost ?? 0,
+        },
+      ),
+    );
+  }
+
+  const showOracleNode = oracleCheck !== null
+    || (oracleConfigured && attempt.status === 'running' && (liveOracleRunning || (!oracleOnly && checksStatus === 'done')));
+  if (showOracleNode) {
+    const status: StageStepStatus = oracleCheck
+      ? (oracleCheck.passed ? 'done' : 'failed')
+      : 'running';
+    acc.steps.push(
+      createStageStep(
+        'finalization',
+        'oracle',
+        `fin:oracle:${acc.checkIdx}`,
+        `Oracle #${acc.checkIdx}`,
+        oracleMeta(oracleCheck),
+        status,
+        {
+          attemptId: attempt.id,
+          checks: oracleCheck ? [oracleCheck] : [],
+          summary: oracleCheck
+            ? (oracleCheck.passed ? 'Oracle verification passed.' : `Oracle failed (exit ${oracleCheck.exitCode ?? 'err'}).`)
+            : 'Running oracle verification…',
+          diagnostics: null,
+          commit: attempt.resultCommit,
+          durationMs: oracleCheck?.durationMs ?? null,
+          cost: oracleOnly ? (attempt.cost ?? 0) : 0,
+        },
+      ),
+    );
+  }
+
+  const failedNames = failedNonOracle.map(c => c.name);
+  if (oracleCheck && !oracleCheck.passed) {
+    acc.lastTrigger = { kind: 'oracle', label: [...failedNames, 'oracle'].join(', ') };
+  } else if (failedNames.length) {
+    acc.lastTrigger = { kind: 'check', label: failedNames.join(', ') };
+  } else if (attempt.status === 'failed') {
+    acc.lastTrigger = { kind: 'check', label: 'checks' };
+  } else if (attempt.status === 'passed') {
+    acc.lastTrigger = null;
+  }
+}
+
+function projectFinalizationRepair(acc: FinalizationAccumulator, attempt: AttemptRecord): void {
+  const status = mapAttemptStatus(attempt.status);
+  const isReviewFix = acc.lastTrigger?.kind === 'review';
+  const stepId = isReviewFix ? `fin:fix:${++acc.fixIdx}` : `fin:repair:${++acc.repairIdx}`;
+  const label = isReviewFix ? `Fix #${acc.fixIdx}` : `Repair #${acc.repairIdx}`;
+  const triggerLabel = acc.lastTrigger?.label ?? null;
+
+  acc.steps.push(
+    createStageStep(
+      'finalization',
+      'repair',
+      stepId,
+      label,
+      repairMeta(triggerLabel, status, attempt.resultCommit),
+      status,
+      {
+        attemptId: attempt.id,
+        trigger: triggerLabel,
+        summary: attempt.summary,
+        diagnostics: attempt.diagnostics,
+        commit: attempt.resultCommit,
+        durationMs: attempt.durationMs,
+        cost: attempt.cost ?? 0,
+      },
+    ),
+  );
+  if (status === 'done') acc.lastTrigger = null;
+}
+
+function projectFinalizationReview(acc: FinalizationAccumulator, attempt: AttemptRecord): void {
+  acc.reviewIdx++;
+  const blocking = attempt.findings.filter(isBlockingFinding);
+  const minorCount = attempt.findings.length - blocking.length;
+  const status: StageStepStatus = attempt.status === 'running'
+    ? 'reviewing'
+    : attempt.status === 'failed' || blocking.length > 0
+      ? 'failed'
+      : mapAttemptStatus(attempt.status);
+
+  acc.steps.push(
+    createStageStep(
+      'finalization',
+      'review',
+      `fin:review:${acc.reviewIdx}`,
+      `Review #${acc.reviewIdx}`,
+      reviewMeta(attempt, blocking.length, minorCount),
+      status,
+      {
+        attemptId: attempt.id,
+        findings: attempt.findings,
+        summary: attempt.summary,
+        diagnostics: attempt.diagnostics,
+        commit: attempt.resultCommit,
+        durationMs: attempt.durationMs,
+        cost: attempt.cost ?? 0,
+      },
+    ),
+  );
+
+  if (blocking.length > 0) {
+    acc.lastTrigger = { kind: 'review', label: `${blocking.length} ${blocking.length === 1 ? 'finding' : 'findings'}` };
+  } else if (attempt.status === 'failed') {
+    acc.lastTrigger = { kind: 'review', label: 'review' };
+  } else if (attempt.status === 'passed') {
+    acc.lastTrigger = null;
+  }
+}
+
+function appendAwaitingFinalizationSteps(
+  acc: FinalizationAccumulator,
+  finalCp: CheckpointRecord | null,
+  runStatus: string,
+  liveActive: boolean,
+  oracleConfigured: boolean,
+  reviewConfigured: boolean,
+): void {
+  if (finalCp) return;
+  const lastStep = acc.steps.at(-1);
+  if (oracleConfigured && lastStep?.kind === 'check' && lastStep.status === 'verifying') {
+    acc.steps.push(
+      createStageStep('finalization', 'oracle', `fin:oracle:${acc.checkIdx}`, `Oracle #${acc.checkIdx}`, 'waiting', 'pending', {
+        summary: 'Runs after workspace checks complete.',
+      }),
+    );
+  }
+  const tail = acc.steps.at(-1);
+  const awaitingReview = reviewConfigured
+    && acc.reviewIdx === 0
+    && (runStatus === 'running' || liveActive)
+    && tail !== undefined
+    && (tail.kind === 'check' || tail.kind === 'oracle')
+    && (tail.status === 'done' || tail.status === 'verifying' || tail.status === 'running' || tail.status === 'pending');
+  if (awaitingReview) {
+    acc.steps.push(
+      createStageStep('finalization', 'review', 'fin:review:1', 'Workspace Review', 'waiting', 'pending', {
+        summary: 'Full-workspace reviewer gate after checks and oracle pass.',
+      }),
+    );
+  }
+}
+
+function resolveFinalizationStatus(
+  facts: RunFacts,
+  finalCp: CheckpointRecord | null,
+  finalAttempts: readonly AttemptRecord[],
+  steps: readonly DashboardStageStep[],
+  liveActive: boolean,
+  livePhase: string | null,
+): StageStepStatus {
+  if (finalCp) return 'done';
+  const latest = finalAttempts.at(-1);
+  if (latest?.status === 'running') {
+    return latest.kind === 'review'
+      ? 'reviewing'
+      : latest.kind === 'check'
+        ? 'verifying'
+        : 'running';
+  }
+  if (liveActive && livePhase === 'finalizing') return 'verifying';
+  if (finalAttempts.length > 0) {
+    if (facts.run.status === 'paused' || facts.run.status === 'failed' || facts.run.status === 'cancelled') {
+      return facts.run.status;
+    }
+    return steps.at(-1)?.status ?? 'verifying';
+  }
+  return 'pending';
 }
 
 export function buildFinalization(
@@ -407,17 +696,18 @@ export function buildFinalization(
   const reviewMode = capabilities?.reviewMode ?? sessionCaps.reviewMode;
   const reviewConfigured = (reviewMode !== undefined && reviewMode !== 'none') || observedReview;
 
-  const steps: DashboardStageStep[] = [];
-  let checkIdx = 0;
-  let repairIdx = 0;
-  let fixIdx = 0;
-  let reviewIdx = 0;
-  let lastTrigger: StepTrigger | null = null;
-  let latestChecks: readonly CheckResult[] = [];
-  let latestOracle: CheckResult | null = null;
+  const acc: FinalizationAccumulator = {
+    steps: [],
+    checkIdx: 0,
+    repairIdx: 0,
+    fixIdx: 0,
+    reviewIdx: 0,
+    lastTrigger: null,
+    latestChecks: [],
+  };
 
   if (!finalAttempts.length) {
-    steps.push(
+    acc.steps.push(
       ...buildPendingFinalizationSteps(
         finalCp,
         liveActive,
@@ -430,264 +720,32 @@ export function buildFinalization(
   } else {
     for (const attempt of finalAttempts) {
       if (attempt.kind === 'check') {
-        checkIdx++;
-        if (attempt.checks.length) latestChecks = attempt.checks;
-        const nonOracle = attempt.checks.filter(c => c.name !== 'oracle');
-        const oracleCheck = attempt.checks.find(c => c.name === 'oracle') ?? null;
-        if (oracleCheck) latestOracle = oracleCheck;
-
-        const nonOracleHardFailed = nonOracle.some(c => !c.passed && c.severity === 'hard');
-        const oracleOnly = (oracleCheck !== null && nonOracle.length === 0)
-          || (attempt.status === 'running' && liveOracleRunning && nonOracle.length === 0);
-
-        let checksStatus: StageStepStatus = 'done';
-        if (!oracleOnly) {
-          const nonOracleDur = nonOracle.length
-            ? nonOracle.reduce((sum, c) => sum + c.durationMs, 0)
-            : attempt.durationMs;
-
-          if (nonOracleHardFailed) {
-            checksStatus = 'failed';
-          } else if (oracleCheck !== null) {
-            checksStatus = 'done';
-          } else if (attempt.status === 'running') {
-            checksStatus = liveOracleRunning && nonOracle.length > 0 ? 'done' : 'verifying';
-          } else {
-            checksStatus = mapAttemptStatus(attempt.status);
-          }
-
-          steps.push({
-            id: `fin:check:${checkIdx}`,
-            stage: 'finalization',
-            kind: 'check',
-            label: `Checks #${checkIdx}`,
-            meta: checkSummaryMeta(nonOracle, checksStatus, nonOracleDur),
-            status: checksStatus,
-            attemptId: attempt.id,
-            trigger: null,
-            checks: nonOracle,
-            findings: [],
-            summary: nonOracleHardFailed
-              ? `${nonOracle.filter(c => !c.passed && c.severity === 'hard').length} workspace check(s) failed`
-              : checksStatus === 'done'
-                ? 'Workspace checks passed'
-                : attempt.summary,
-            diagnostics: nonOracleHardFailed ? (formatCheckFailures(nonOracle) ?? attempt.diagnostics) : null,
-            commit: attempt.resultCommit,
-            durationMs: nonOracleDur,
-            cost: attempt.cost ?? 0,
-          });
-        }
-
-        const showOracleNode = oracleCheck !== null
-          || (oracleConfigured && attempt.status === 'running' && (liveOracleRunning || (!oracleOnly && checksStatus === 'done')));
-        if (showOracleNode) {
-          const oracleStatus: StageStepStatus = oracleCheck
-            ? (oracleCheck.passed ? 'done' : 'failed')
-            : 'running';
-          const oracleDur = oracleCheck ? formatSeconds(oracleCheck.durationMs) : '';
-          const oracleMeta = oracleCheck
-            ? oracleCheck.passed
-              ? (oracleDur ? `pass · ${oracleDur}` : 'pass')
-              : (oracleDur ? `exit ${oracleCheck.exitCode ?? 'err'} · ${oracleDur}` : `exit ${oracleCheck.exitCode ?? 'err'}`)
-            : 'running…';
-          steps.push({
-            id: `fin:oracle:${checkIdx}`,
-            stage: 'finalization',
-            kind: 'oracle',
-            label: `Oracle #${checkIdx}`,
-            meta: oracleMeta,
-            status: oracleStatus,
-            attemptId: attempt.id,
-            trigger: null,
-            checks: oracleCheck ? [oracleCheck] : [],
-            findings: [],
-            summary: oracleCheck
-              ? (oracleCheck.passed ? 'Oracle verification passed.' : `Oracle failed (exit ${oracleCheck.exitCode ?? 'err'}).`)
-              : 'Running oracle verification…',
-            diagnostics: oracleCheck && !oracleCheck.passed ? oracleCheck.output : null,
-            commit: attempt.resultCommit,
-            durationMs: oracleCheck?.durationMs ?? null,
-            cost: oracleOnly ? (attempt.cost ?? 0) : 0,
-          });
-        }
-
-        const failedNonOracleNames = nonOracle
-          .filter(c => !c.passed && c.severity === 'hard')
-          .map(c => c.name);
-        if (oracleCheck && !oracleCheck.passed) {
-          lastTrigger = { kind: 'oracle', label: [...failedNonOracleNames, 'oracle'].join(', ') };
-        } else if (failedNonOracleNames.length) {
-          lastTrigger = { kind: 'check', label: failedNonOracleNames.join(', ') };
-        } else if (attempt.status === 'failed') {
-          lastTrigger = { kind: 'check', label: 'checks' };
-        } else if (attempt.status === 'passed') {
-          lastTrigger = null;
-        }
+        projectFinalizationCheck(acc, attempt, oracleConfigured, liveOracleRunning);
       } else if (attempt.kind === 'repair' || attempt.kind === 'conflict') {
-        const status = mapAttemptStatus(attempt.status);
-        const isReviewFix = lastTrigger?.kind === 'review';
-        const stepId = isReviewFix ? `fin:fix:${++fixIdx}` : `fin:repair:${++repairIdx}`;
-        const label = isReviewFix ? `Fix #${fixIdx}` : `Repair #${repairIdx}`;
-        const triggerLabel = lastTrigger?.label ?? null;
-        const detail = status === 'running'
-          ? 'running…'
-          : status === 'failed'
-            ? 'failed'
-            : attempt.resultCommit
-              ? shortSha(attempt.resultCommit)
-              : status;
-        steps.push({
-          id: stepId,
-          stage: 'finalization',
-          kind: 'repair',
-          label,
-          meta: triggerLabel ? `${triggerLabel} · ${detail}` : detail,
-          status,
-          attemptId: attempt.id,
-          trigger: triggerLabel,
-          checks: [],
-          findings: [],
-          summary: attempt.summary,
-          diagnostics: attempt.diagnostics,
-          commit: attempt.resultCommit,
-          durationMs: attempt.durationMs,
-          cost: attempt.cost ?? 0,
-        });
-        if (status === 'done') lastTrigger = null;
+        projectFinalizationRepair(acc, attempt);
       } else if (attempt.kind === 'review') {
-        reviewIdx++;
-        const blocking = attempt.findings.filter(blockingFinding);
-        const minorCount = attempt.findings.length - blocking.length;
-        const status: StageStepStatus = attempt.status === 'running'
-          ? 'reviewing'
-          : attempt.status === 'failed' || blocking.length > 0
-            ? 'failed'
-            : mapAttemptStatus(attempt.status);
-        let meta: string;
-        if (attempt.status === 'running') {
-          meta = 'reviewing…';
-        } else if (blocking.length > 0) {
-          meta = minorCount > 0 ? `${blocking.length} blocking · ${minorCount} minor` : `${blocking.length} blocking`;
-        } else if (attempt.status === 'passed') {
-          meta = minorCount > 0 ? `0 blocking · ${minorCount} minor` : '0 blocking ✓';
-        } else {
-          meta = attempt.status;
-        }
-        steps.push({
-          id: `fin:review:${reviewIdx}`,
-          stage: 'finalization',
-          kind: 'review',
-          label: `Review #${reviewIdx}`,
-          meta,
-          status,
-          attemptId: attempt.id,
-          trigger: null,
-          checks: [],
-          findings: attempt.findings,
-          summary: attempt.summary,
-          diagnostics: attempt.diagnostics,
-          commit: attempt.resultCommit,
-          durationMs: attempt.durationMs,
-          cost: attempt.cost ?? 0,
-        });
-        if (blocking.length > 0) {
-          lastTrigger = { kind: 'review', label: `${blocking.length} ${blocking.length === 1 ? 'finding' : 'findings'}` };
-        } else if (attempt.status === 'failed') {
-          lastTrigger = { kind: 'review', label: 'review' };
-        } else if (attempt.status === 'passed') {
-          lastTrigger = null;
-        }
+        projectFinalizationReview(acc, attempt);
       }
     }
-
-    const lastStep = steps.at(-1);
-    if (!finalCp && oracleConfigured && lastStep?.kind === 'check' && lastStep.status === 'verifying') {
-      steps.push({
-        id: `fin:oracle:${checkIdx}`,
-        stage: 'finalization',
-        kind: 'oracle',
-        label: `Oracle #${checkIdx}`,
-        meta: 'waiting',
-        status: 'pending',
-        attemptId: null,
-        trigger: null,
-        checks: [],
-        findings: [],
-        summary: 'Runs after workspace checks complete.',
-        diagnostics: null,
-        commit: null,
-        durationMs: null,
-        cost: 0,
-      });
-    }
-    const afterOracleLast = steps.at(-1);
-    const awaitingReview = !finalCp
-      && reviewConfigured
-      && reviewIdx === 0
-      && (facts.run.status === 'running' || liveActive)
-      && afterOracleLast !== undefined
-      && (afterOracleLast.kind === 'check' || afterOracleLast.kind === 'oracle')
-      && (afterOracleLast.status === 'done' || afterOracleLast.status === 'verifying' || afterOracleLast.status === 'running' || afterOracleLast.status === 'pending');
-    if (awaitingReview) {
-      steps.push({
-        id: 'fin:review:1',
-        stage: 'finalization',
-        kind: 'review',
-        label: 'Workspace Review',
-        meta: 'waiting',
-        status: 'pending',
-        attemptId: null,
-        trigger: null,
-        checks: [],
-        findings: [],
-        summary: 'Full-workspace reviewer gate after checks and oracle pass.',
-        diagnostics: null,
-        commit: null,
-        durationMs: null,
-        cost: 0,
-      });
-    }
+    appendAwaitingFinalizationSteps(acc, finalCp, facts.run.status, liveActive, oracleConfigured, reviewConfigured);
   }
 
-  const latestOracleStep = [...steps].reverse().find(s => s.kind === 'oracle');
+  const latestOracleStep = [...acc.steps].reverse().find(s => s.kind === 'oracle');
   const oracleStatus: StageStepStatus | null = oracleConfigured
     ? (latestOracleStep?.status ?? (finalCp ? 'done' : 'pending'))
     : null;
 
-  const latestAttempt = finalAttempts.at(-1);
-  let status: StageStepStatus;
-  if (finalCp) {
-    status = 'done';
-  } else if (latestAttempt?.status === 'running') {
-    status = latestAttempt.kind === 'review'
-      ? 'reviewing'
-      : latestAttempt.kind === 'check'
-        ? 'verifying'
-        : 'running';
-  } else if (liveActive && livePhase === 'finalizing') {
-    status = 'verifying';
-  } else if (finalAttempts.length > 0) {
-    if (facts.run.status === 'paused') status = 'paused';
-    else if (facts.run.status === 'failed') status = 'failed';
-    else if (facts.run.status === 'cancelled') status = 'cancelled';
-    else status = steps.at(-1)?.status ?? 'verifying';
-  } else {
-    status = 'pending';
-  }
-
   return {
-    status,
+    status: resolveFinalizationStatus(facts, finalCp, finalAttempts, acc.steps, liveActive, livePhase),
     oracleConfigured,
     reviewConfigured,
     oracleStatus,
-    latestChecks,
-    latestOracle,
-    repairCount: repairIdx + fixIdx,
-    reviewCount: reviewIdx,
-    cost: finalAttempts.reduce((sum, a) => sum + (a.cost ?? 0), 0),
+    latestChecks: acc.latestChecks,
+    repairCount: acc.repairIdx + acc.fixIdx,
+    reviewCount: acc.reviewIdx,
+    cost: sumCost(finalAttempts),
     checkpointCommit: finalCp?.commit ?? null,
-    steps,
+    steps: acc.steps,
     attemptIds: finalAttempts.map(a => a.id),
   };
 }

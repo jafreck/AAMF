@@ -1,6 +1,7 @@
 import '@xyflow/react/dist/style.css';
 import { createRoot } from 'react-dom/client';
-import { App, isDashboardSnapshot, isSourceOverview } from './App.tsx';
+import { App } from './App.tsx';
+import { isDashboardSnapshot, isSourceOverview } from './validation.ts';
 
 function start() {
   const container = document.getElementById('app');
