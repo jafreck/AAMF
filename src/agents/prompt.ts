@@ -71,15 +71,7 @@ export function buildPrompt(
     targetLanguage: spec.target.language,
     commands,
     policy: spec.policy,
-    ...(spec.source.assets.length
-      ? {
-          assets: spec.source.assets.map(asset => ({
-            path: asset.path,
-            role: asset.role,
-            ...(asset.targetPath ? { targetPath: asset.targetPath } : {}),
-          })),
-        }
-      : {}),
+    ...(spec.source.assets.length ? { assets: spec.source.assets } : {}),
   });
 
   const sections: string[] = [
