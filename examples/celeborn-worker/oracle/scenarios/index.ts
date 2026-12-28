@@ -1,5 +1,4 @@
 import { SetupError } from '../client/session.ts';
-import { HARDENING_SCENARIOS } from './hardening.ts';
 import { HDFS_SCENARIOS } from './hdfs.ts';
 import { LIFECYCLE_SCENARIOS } from './lifecycle.ts';
 import { LIVE_SCENARIOS } from './live.ts';
@@ -73,10 +72,9 @@ export const CORE_SCENARIOS: readonly Scenario[] = CORE_ORDER.map(id => {
   return scenario;
 });
 
-export { HARDENING_SCENARIOS, HDFS_SCENARIOS, LIVE_SCENARIOS, S3_SCENARIOS };
+export { HDFS_SCENARIOS, LIVE_SCENARIOS, S3_SCENARIOS };
 
 export const CORE_SCENARIO_IDS: readonly string[] = CORE_SCENARIOS.map(s => s.id);
-export const HARDENING_SCENARIO_IDS: readonly string[] = HARDENING_SCENARIOS.map(s => s.id);
 export const HDFS_SCENARIO_IDS: readonly string[] = HDFS_SCENARIOS.map(s => s.id);
 export const LIVE_SCENARIO_IDS: readonly string[] = LIVE_SCENARIOS.map(s => s.id);
 export const S3_SCENARIO_IDS: readonly string[] = S3_SCENARIOS.map(s => s.id);
@@ -84,7 +82,6 @@ export const S3_SCENARIO_IDS: readonly string[] = S3_SCENARIOS.map(s => s.id);
 export interface SelectScenariosOptions {
   caseId?: string;
   tag?: string;
-  includeHardening?: boolean;
   includeMixedOnly?: boolean;
 }
 
@@ -96,11 +93,7 @@ export function selectScenarios(suite: ScenarioSuite, options: SelectScenariosOp
         ? LIVE_SCENARIOS
         : suite === 's3'
           ? S3_SCENARIOS
-          : suite === 'hardening'
-            ? HARDENING_SCENARIOS
-            : options.includeHardening
-              ? [...CORE_SCENARIOS, ...HARDENING_SCENARIOS]
-              : CORE_SCENARIOS;
+          : CORE_SCENARIOS;
   const label =
     suite === 'hdfs'
       ? 'HDFS oracle'
@@ -108,9 +101,7 @@ export function selectScenarios(suite: ScenarioSuite, options: SelectScenariosOp
         ? 'live oracle'
         : suite === 's3'
           ? 'S3 oracle'
-          : suite === 'hardening'
-            ? 'hardening oracle'
-            : 'oracle';
+          : 'oracle';
   if (options.caseId) {
     const found = pool.find(item => item.id === options.caseId);
     if (!found) {
