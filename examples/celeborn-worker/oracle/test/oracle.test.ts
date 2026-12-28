@@ -16,6 +16,7 @@ import {
   normalizeHdfsPath,
   runtimeSpecForId,
 } from '../harness/hdfs-container.ts';
+import { allocateFreePort, releasePorts } from '../harness/listeners.ts';
 import { startMockS3 } from '../harness/mock-s3.ts';
 import {
   DEFAULT_GARAGE_IMAGE,
@@ -95,12 +96,25 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     const all = runOracle(['list']);
     expect(all.status, `${all.stdout}\n${all.stderr}`).toBe(0);
     expect(all.stdout.trim().split('\n')).toEqual([...CORE_SCENARIO_IDS, ...HARDENING_SCENARIO_IDS]);
-    expect(CORE_SCENARIO_IDS).toHaveLength(31);
+    expect(CORE_SCENARIO_IDS).toHaveLength(36);
     expect(HARDENING_SCENARIO_IDS).toHaveLength(6);
 
     const hardening = runOracle(['list', '--hardening']);
     expect(hardening.status, `${hardening.stdout}\n${hardening.stderr}`).toBe(0);
     expect(hardening.stdout.trim().split('\n')).toEqual(HARDENING_SCENARIO_IDS);
+  });
+
+  it('allocates collision-free ports under concurrent calls and releases them cleanly', async () => {
+    const allocated = await Promise.all(Array.from({ length: 64 }, () => allocateFreePort()));
+    try {
+      expect(new Set(allocated).size).toBe(64);
+      for (const port of allocated) {
+        expect(port).toBeGreaterThanOrEqual(1024);
+        expect(port).toBeLessThanOrEqual(65535);
+      }
+    } finally {
+      releasePorts(allocated);
+    }
   });
 
   it('round-trips bundled RoaringBitmap, LZ4Block, ZSTDBlock, and Prometheus codecs', () => {

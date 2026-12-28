@@ -447,9 +447,9 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
     },
   },
   {
-    id: 'lifecycle-heartbeat-reregister-and-events',
+    id: 'lifecycle-heartbeat-reregister',
     suite: 'core',
-    tags: ['lifecycle', 'events', 'http'],
+    tags: ['lifecycle', 'heartbeat', 'http'],
     async run(ctx) {
       assert(ctx.masters, 'Mock masters required');
       await using cluster = createClusterHarness(ctx);
@@ -492,7 +492,24 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
           : false;
       assert(badExit.status >= 400 || !badSuccess, `Expected invalid /api/v1/workers/exit type to fail, got status=${badExit.status} body=${badExit.body}`);
       assert(!w1.exited, 'Worker exited on invalid /api/v1/workers/exit type');
+      assertNoMasterValidationErrors(ctx);
+      return 'Heartbeat registered=false re-registration and invalid exit type rejection verified';
+    },
+  },
+  {
+    id: 'lifecycle-worker-events-graceful-and-immediately',
+    suite: 'core',
+    tags: ['lifecycle', 'events'],
+    async run(ctx) {
+      assert(ctx.masters, 'Mock masters required');
+      await using cluster = createClusterHarness(ctx);
+      const fastHb = {
+        'celeborn.worker.heartbeat.timeout': '2000',
+        'celeborn.worker.decommission.checkInterval': '100ms',
+        'celeborn.worker.decommission.forceExitTimeout': '15s',
+      };
 
+      const w1 = await cluster.startWorker({ id: 'worker-ev-graceful', prefix: 'worker', extraProps: fastHb });
       ctx.masters.setWorkerEvent(WorkerEventType.Graceful);
       assert(await waitForExitOrTimeout(w1.child, Math.min(ctx.timeoutMs, 15000)), 'Worker did not exit on WorkerEventType.Graceful');
       assert(w1.exit?.code === 0, `WorkerEventType.Graceful exited with code=${w1.exit?.code}; expected 0`);
@@ -506,12 +523,27 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
         ctx.masters.workerLostReports().some(r => r.rpcPort === w2.ports.rpc),
         'Expected WorkerLost report on WorkerEventType.Immediately',
       );
+      assertNoMasterValidationErrors(ctx);
+      return 'WorkerEventType.Graceful and WorkerEventType.Immediately (with WorkerLost) verified';
+    },
+  },
+  {
+    id: 'lifecycle-http-decommission-and-legacy-exit',
+    suite: 'core',
+    tags: ['lifecycle', 'http'],
+    async run(ctx) {
+      assert(ctx.masters, 'Mock masters required');
+      await using cluster = createClusterHarness(ctx);
+      const fastHb = {
+        'celeborn.worker.heartbeat.timeout': '2000',
+        'celeborn.worker.decommission.checkInterval': '100ms',
+        'celeborn.worker.decommission.forceExitTimeout': '15s',
+      };
 
-      ctx.masters.reset();
-      const w3 = await cluster.startWorker({ id: 'worker-http-decomm', prefix: 'worker', extraProps: fastHb });
+      const w1 = await cluster.startWorker({ id: 'worker-http-decomm', prefix: 'worker', extraProps: fastHb });
       const decommResp = parseApiJson(
         await httpRequest(
-          w3.ports.http,
+          w1.ports.http,
           { method: 'POST', path: '/api/v1/workers/exit', body: JSON.stringify({ type: 'DECOMMISSION' }), contentType: 'application/json' },
           ctx.timeoutMs,
         ),
@@ -519,61 +551,40 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
         'POST /api/v1/workers/exit DECOMMISSION',
       );
       assert(decommResp.success, 'POST /api/v1/workers/exit DECOMMISSION returned success=false');
-      assert(await waitForExitOrTimeout(w3.child, Math.min(ctx.timeoutMs, 15000)), 'Worker did not exit on HTTP DECOMMISSION');
-      assert(w3.exit?.code === 0, `HTTP DECOMMISSION exited with code=${w3.exit?.code}; expected 0`);
+      assert(await waitForExitOrTimeout(w1.child, Math.min(ctx.timeoutMs, 15000)), 'Worker did not exit on HTTP DECOMMISSION');
+      assert(w1.exit?.code === 0, `HTTP DECOMMISSION exited with code=${w1.exit?.code}; expected 0`);
 
       ctx.masters.reset();
-      const w4 = await cluster.startWorker({ id: 'worker-legacy-exit', prefix: 'worker', extraProps: fastHb });
+      const w2 = await cluster.startWorker({ id: 'worker-legacy-exit', prefix: 'worker', extraProps: fastHb });
       const legacyExit = await httpRequest(
-        w4.ports.http,
+        w2.ports.http,
         { method: 'POST', path: '/exit', body: 'type=IMMEDIATELY', contentType: 'application/x-www-form-urlencoded' },
         ctx.timeoutMs,
       );
       assert(legacyExit.status === 200, `Legacy POST /exit failed with ${legacyExit.status}: ${legacyExit.body}`);
-      assert(await waitForExitOrTimeout(w4.child, Math.min(ctx.timeoutMs, 15000)), 'Worker did not exit on legacy POST /exit');
-      assert(w4.exit?.code === 0, `Legacy POST /exit exited with code=${w4.exit?.code}; expected 0`);
+      assert(await waitForExitOrTimeout(w2.child, Math.min(ctx.timeoutMs, 15000)), 'Worker did not exit on legacy POST /exit');
+      assert(w2.exit?.code === 0, `Legacy POST /exit exited with code=${w2.exit?.code}; expected 0`);
       assertNoMasterValidationErrors(ctx);
-      return 'Heartbeat registered=false re-registration, invalid exit rejection, Graceful/Immediately events, HTTP DECOMMISSION, and legacy POST /exit verified';
+      return 'HTTP DECOMMISSION and legacy POST /exit verified';
     },
   },
   {
-    id: 'fault-injection-rst-commit-race-and-sigkill',
+    id: 'fault-injection-tcp-rst',
     suite: 'core',
-    tags: ['lifecycle', 'fault', 'recovery'],
+    tags: ['lifecycle', 'fault', 'transport'],
     async run(ctx) {
       assert(ctx.masters, 'Mock masters required');
       await using cluster = createClusterHarness(ctx);
-      const baseDir = await cluster.ensureWorkDir();
-      const storageDir = join(baseDir, 'fault-storage');
-      const recoveryDir = join(baseDir, 'fault-recovery');
-      await mkdir(storageDir, { recursive: true });
-      await mkdir(recoveryDir, { recursive: true });
-
-      const recoveryProps = {
-        'celeborn.worker.graceful.shutdown.enabled': 'true',
-        'celeborn.worker.graceful.shutdown.recoverPath': recoveryDir,
-        'celeborn.worker.graceful.shutdown.saveCommittedFileInfo.interval': '50ms',
-        'celeborn.worker.graceful.shutdown.saveCommittedFileInfo.sync': 'true',
-      };
-      const w1 = await cluster.startWorker({
-        id: 'worker-fault-1',
-        prefix: 'worker',
-        storageDir,
-        recoveryDir,
-        extraProps: recoveryProps,
-      });
-
-      const appId = 'oracle-fault';
+      const w1 = await cluster.startWorker({ id: 'worker-rst', prefix: 'worker' });
+      const appId = 'oracle-fault-rst';
       const durableKey = `${appId}-40`;
       const rstPushKey = `${appId}-41`;
-      const raceKey = `${appId}-42`;
-      const tornKey = `${appId}-43`;
 
-      for (const sid of [40, 41, 42, 43]) {
+      for (const sid of [40, 41]) {
         assertStatus(
           (await reserveSlots(w1.ports.rpc, { applicationId: appId, shuffleId: sid, primaryLocations: [makePartitionLocation(w1)] })).status,
           STATUS_CODE.SUCCESS,
-          `ReserveSlots(fault shuffle ${sid})`,
+          `ReserveSlots(rst shuffle ${sid})`,
         );
       }
 
@@ -641,6 +652,26 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
         const opened = requireOpenStream(await openStream(fc, { shuffleKey: durableKey, fileName: '0-0-0' }, ctx.timeoutMs), 'OpenStream(after fetch RST) failed');
         assertBytesEqual(durableBatch, await readAllChunks(fc, opened, ctx.timeoutMs), 'durable partition after fetch RST');
       }
+      assertNoMasterValidationErrors(ctx);
+      return 'mid-flight push and fetch TCP RST resilience verified';
+    },
+  },
+  {
+    id: 'fault-injection-commit-push-race',
+    suite: 'core',
+    tags: ['lifecycle', 'fault', 'reduce'],
+    async run(ctx) {
+      assert(ctx.masters, 'Mock masters required');
+      await using cluster = createClusterHarness(ctx);
+      const w1 = await cluster.startWorker({ id: 'worker-race', prefix: 'worker' });
+      const appId = 'oracle-fault-race';
+      const raceKey = `${appId}-42`;
+
+      assertStatus(
+        (await reserveSlots(w1.ports.rpc, { applicationId: appId, shuffleId: 42, primaryLocations: [makePartitionLocation(w1)] })).status,
+        STATUS_CODE.SUCCESS,
+        'ReserveSlots(race)',
+      );
 
       const raceBatches = Array.from({ length: 6 }, (_, i) =>
         buildBatch(0, 0, i, deterministicPayload(`race-${i}`, 4096)),
@@ -682,7 +713,59 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
           `Raced partition contained corrupted batch headers (count=${parsed.length})`,
         );
       }
+      assertNoMasterValidationErrors(ctx);
+      return 'concurrent PushData/CommitFiles race integrity verified';
+    },
+  },
+  {
+    id: 'fault-injection-sigkill-active-write',
+    suite: 'core',
+    tags: ['lifecycle', 'fault', 'recovery'],
+    async run(ctx) {
+      assert(ctx.masters, 'Mock masters required');
+      await using cluster = createClusterHarness(ctx);
+      const baseDir = await cluster.ensureWorkDir();
+      const storageDir = join(baseDir, 'fault-storage');
+      const recoveryDir = join(baseDir, 'fault-recovery');
+      await mkdir(storageDir, { recursive: true });
+      await mkdir(recoveryDir, { recursive: true });
 
+      const recoveryProps = {
+        'celeborn.worker.graceful.shutdown.enabled': 'true',
+        'celeborn.worker.graceful.shutdown.recoverPath': recoveryDir,
+        'celeborn.worker.graceful.shutdown.saveCommittedFileInfo.interval': '50ms',
+        'celeborn.worker.graceful.shutdown.saveCommittedFileInfo.sync': 'true',
+      };
+      const w1 = await cluster.startWorker({
+        id: 'worker-sigkill-1',
+        prefix: 'worker',
+        storageDir,
+        recoveryDir,
+        extraProps: recoveryProps,
+      });
+
+      const appId = 'oracle-fault-sigkill';
+      const durableKey = `${appId}-40`;
+      const tornKey = `${appId}-43`;
+
+      for (const sid of [40, 43]) {
+        assertStatus(
+          (await reserveSlots(w1.ports.rpc, { applicationId: appId, shuffleId: sid, primaryLocations: [makePartitionLocation(w1)] })).status,
+          STATUS_CODE.SUCCESS,
+          `ReserveSlots(sigkill shuffle ${sid})`,
+        );
+      }
+
+      const durableBatch = buildBatch(0, 0, 0, deterministicPayload('fault-durable', 8192));
+      {
+        using pc = await openSession(w1.ports.push, { timeoutMs: ctx.timeoutMs });
+        assertStatus((await pushData(pc, { shuffleKey: durableKey, partitionUniqueId: '0-0', body: durableBatch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(durable)');
+      }
+      assertStatus(
+        (await commitFiles(w1.ports.rpc, { applicationId: appId, shuffleId: 40, primaryIds: ['0-0'], mapAttempts: [0], epoch: 1 })).status,
+        STATUS_CODE.SUCCESS,
+        'CommitFiles(durable)',
+      );
       await delay(250);
 
       const tornPc = await openSession(w1.ports.push, { timeoutMs: ctx.timeoutMs });
@@ -704,7 +787,7 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
 
       ctx.masters.reset();
       const w2 = await cluster.startWorker({
-        id: 'worker-fault-2',
+        id: 'worker-sigkill-2',
         prefix: 'worker',
         storageDir,
         recoveryDir,
@@ -718,7 +801,7 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
         assert(!(await openStream(fc, { shuffleKey: tornKey, fileName: '0-0-0' }, ctx.timeoutMs)).ok, 'Uncommitted torn partition must be rejected after SIGKILL recovery');
       }
       assertNoMasterValidationErrors(ctx);
-      return 'mid-flight push/fetch TCP RST, concurrent PushData/CommitFiles race, and SIGKILL during active writes recovery verified';
+      return 'SIGKILL during active writes preserved committed partition and rejected uncommitted torn data';
     },
   },
 ];

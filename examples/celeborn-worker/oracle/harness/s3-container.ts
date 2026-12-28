@@ -13,7 +13,7 @@ import {
   startDetachedContainer,
   waitForContainerCondition,
 } from './container-runtime.ts';
-import { allocateFreePort } from './listeners.ts';
+import { allocateFreePorts, releasePorts } from './listeners.ts';
 import { parseXmlTagValues } from './xml.ts';
 
 export const DEFAULT_GARAGE_IMAGE = 'dxflrs/garage:v1.1.0';
@@ -266,11 +266,7 @@ export async function startGarageBackend({
     undefined,
     'or pass `--s3-endpoint http://127.0.0.1:<port> --s3-access-key <key> --s3-secret-key <secret>` to target an existing Garage/S3 endpoint.',
   );
-  const [s3Port, rpcPort, adminPort] = await Promise.all([
-    allocateFreePort(),
-    allocateFreePort(),
-    allocateFreePort(),
-  ]);
+  const [s3Port, rpcPort, adminPort] = await allocateFreePorts(3);
   const rpcSecret = randomBytes(32).toString('hex');
   const adminToken = randomBytes(24).toString('hex');
   const configDir = await mkdtemp(join(tmpdir(), 'celeborn-garage-'));
@@ -282,6 +278,7 @@ export async function startGarageBackend({
 
   const cleanup = async (): Promise<void> => {
     removeContainer(runtime, containerName);
+    releasePorts([s3Port, rpcPort, adminPort]);
     await rm(configDir, { recursive: true, force: true });
   };
 

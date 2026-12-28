@@ -676,9 +676,9 @@ export const REDUCE_SCENARIOS: readonly Scenario[] = [
     },
   },
   {
-    id: 'reduce-multi-attempt-and-partial-commit',
+    id: 'reduce-multi-attempt-preservation',
     suite: 'core',
-    tags: ['reduce', 'attempts', 'commit'],
+    tags: ['reduce', 'attempts'],
     async run(ctx) {
       await using cluster = createClusterHarness(ctx);
       const worker = await cluster.startWorker({
@@ -695,7 +695,7 @@ export const REDUCE_SCENARIOS: readonly Scenario[] = [
           await reserveSlots(worker.ports.rpc, {
             applicationId: appId,
             shuffleId,
-            primaryLocations: [makePartitionLocation(worker, { id: 0, epoch: 0 }), makePartitionLocation(worker, { id: 1, epoch: 0 })],
+            primaryLocations: [makePartitionLocation(worker, { id: 0, epoch: 0 })],
             partitionType: PARTITION_TYPE.REDUCE,
             rangeReadFilter: true,
           })
@@ -707,11 +707,65 @@ export const REDUCE_SCENARIOS: readonly Scenario[] = [
       const m0a0 = buildBatch(0, 0, 0, deterministicPayload('m0-a0', 2048));
       const m0a1 = buildBatch(0, 1, 0, deterministicPayload('m0-a1', 2048));
       const m1a0 = buildBatch(1, 0, 0, deterministicPayload('m1-a0', 2048));
-      const m2a0 = buildBatch(2, 0, 0, deterministicPayload('m2-a0', 2048));
       {
         using pc = await openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs });
-        for (const body of [m0a0, m0a1, m1a0, m2a0]) {
+        for (const body of [m0a0, m0a1, m1a0]) {
           assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(multi-attempt)');
+        }
+      }
+      assertStatus(
+        (await commitFiles(worker.ports.rpc, { applicationId: appId, shuffleId, primaryIds: ['0-0'], mapAttempts: [1, 0], epoch: 1 })).status,
+        STATUS_CODE.SUCCESS,
+        'CommitFiles(multi-attempt)',
+      );
+
+      {
+        using fc = await openSession(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
+        const opened = requireOpenStream(await openStream(fc, { shuffleKey, fileName: '0-0-0', startIndex: 0, endIndex: 1 }, ctx.timeoutMs), 'OpenStream(map 0 attempts) failed');
+        const batches = parseBatches(await readAllChunks(fc, opened, ctx.timeoutMs));
+        const attempts = batches.map(b => b.attemptId).sort((a, b) => a - b);
+        assert(JSON.stringify(attempts) === JSON.stringify([0, 1]), `Expected preserved attemptIds [0,1] for map 0, got [${attempts.join(',')}]`);
+      }
+      assertNoMasterValidationErrors(ctx);
+      return 'multi-attempt attemptId [0,1] preservation under sorted range read verified';
+    },
+  },
+  {
+    id: 'reduce-partial-commit-and-mock-failure',
+    suite: 'core',
+    tags: ['reduce', 'commit'],
+    async run(ctx) {
+      await using cluster = createClusterHarness(ctx);
+      const worker = await cluster.startWorker({
+        id: 'worker',
+        prefix: 'worker',
+        extraProps: { 'celeborn.shuffle.minPartitionSizeToEstimate': '1b' },
+      });
+      const appId = 'oracle-partial-commit';
+      const shuffleId = 31;
+      const shuffleKey = `${appId}-${shuffleId}`;
+
+      assertStatus(
+        (
+          await reserveSlots(worker.ports.rpc, {
+            applicationId: appId,
+            shuffleId,
+            primaryLocations: [makePartitionLocation(worker, { id: 0, epoch: 0 }), makePartitionLocation(worker, { id: 1, epoch: 0 })],
+            partitionType: PARTITION_TYPE.REDUCE,
+            rangeReadFilter: true,
+          })
+        ).status,
+        STATUS_CODE.SUCCESS,
+        'ReserveSlots(partial-commit)',
+      );
+
+      const m0a0 = buildBatch(0, 0, 0, deterministicPayload('pc-m0', 2048));
+      const m1a0 = buildBatch(1, 0, 0, deterministicPayload('pc-m1', 2048));
+      const m2a0 = buildBatch(2, 0, 0, deterministicPayload('pc-m2', 2048));
+      {
+        using pc = await openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs });
+        for (const body of [m0a0, m1a0, m2a0]) {
+          assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(partial-commit)');
         }
       }
 
@@ -763,16 +817,8 @@ export const REDUCE_SCENARIOS: readonly Scenario[] = [
           'Late push for mapId=1 after epoch 2 commit',
         );
       }
-
-      {
-        using fc = await openSession(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
-        const opened = requireOpenStream(await openStream(fc, { shuffleKey, fileName: '0-0-0', startIndex: 0, endIndex: 1 }, ctx.timeoutMs), 'OpenStream(map 0 attempts) failed');
-        const batches = parseBatches(await readAllChunks(fc, opened, ctx.timeoutMs));
-        const attempts = batches.map(b => b.attemptId).sort((a, b) => a - b);
-        assert(JSON.stringify(attempts) === JSON.stringify([0, 1]), `Expected preserved attemptIds [0,1] for map 0, got [${attempts.join(',')}]`);
-      }
       assertNoMasterValidationErrors(ctx);
-      return 'multi-attempt preservation, CommitFiles mockFailure, PARTIAL_SUCCESS, and incremental mapAttempts MAP_ENDED vs HARD_SPLIT verified';
+      return 'CommitFiles mockFailure, PARTIAL_SUCCESS, and incremental mapAttempts MAP_ENDED vs HARD_SPLIT verified';
     },
   },
   {

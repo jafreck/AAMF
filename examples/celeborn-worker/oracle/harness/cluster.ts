@@ -18,7 +18,7 @@ import { STORAGE_MASK, STORAGE_TYPE } from '../wire/frame.ts';
 import type { PartitionLocationInit } from '../wire/transport.ts';
 import { buildPropertiesText, tailLog, waitFor } from './assert.ts';
 import type { HdfsBackend } from './hdfs-container.ts';
-import { allocateFreePort } from './listeners.ts';
+import { allocateFreePort, releasePorts } from './listeners.ts';
 import type { MockMastersHandle } from './mock-master.ts';
 import type { MockS3Handle } from './mock-s3.ts';
 import type { S3Backend } from './s3-container.ts';
@@ -378,6 +378,7 @@ export function makePartitionLocation(
 export function createClusterHarness(ctx: OracleContext): ClusterHarness {
   const processes: ManagedProcess[] = [];
   const workers: WorkerNode[] = [];
+  const ownedPorts: number[] = [];
   let workDir: string | null = null;
 
   async function ensureWorkDir(): Promise<string> {
@@ -395,6 +396,7 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
     const rpc = await allocateFreePort();
     const http = await allocateFreePort();
     const internal = internalPort ? await allocateFreePort() : 0;
+    ownedPorts.push(rpc, http, ...(internalPort ? [internal] : []));
     const confPath = join(dir, `master-${rpc}.conf`);
     const props: Record<string, string> = {
       'celeborn.master.host': '127.0.0.1',
@@ -521,6 +523,9 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
       http: await allocateFreePort(),
       ...(includeInternal ? { internal: await allocateFreePort() } : {}),
     };
+    if (!fixedPorts) {
+      ownedPorts.push(ports.rpc, ports.push, ports.fetch, ports.replicate, ports.http, ...(ports.internal ? [ports.internal] : []));
+    }
     let masterEndpoints: string;
     let internalEndpoints: string;
     let primaryMasterPort: number;
@@ -664,6 +669,8 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
 
   async function cleanup(): Promise<void> {
     await Promise.all(processes.map(proc => stopProcessGroup(proc.child)));
+    releasePorts(ownedPorts);
+    ownedPorts.length = 0;
     if (processes.length > 0) {
       ctx.recordProcessLogs?.(processes.map(proc => ({ label: proc.label, output: proc.output })));
     }
