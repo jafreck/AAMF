@@ -6,14 +6,19 @@ import type { SourceRule, ToolJob } from '../../src/languages/model.ts';
 
 const rules: SourceRule[] = ['stub', 'ffi', 'lint-suppression'];
 
-async function analyze(source: string, path = 'src/lib.rs', prohibitedDependencies = ['nix']) {
+async function analyze(
+  source: string,
+  path = 'src/lib.rs',
+  prohibitedDependencies = ['nix'],
+  ffi: 'forbid' | 'allow-internal' | 'allow' = 'forbid',
+) {
   const cwd = await mkdtemp(resolve('.source-checks-'));
   onTestFinished(() => rm(cwd, { recursive: true, force: true }));
   await mkdir(dirname(join(cwd, path)), { recursive: true });
   await writeFile(join(cwd, path), source);
   const job: ToolJob = { cwd, root: cwd, paths: [path], run: async () => ({ stdout: '', exitCode: 0 }) };
   const report = await rustSourceChecks.analyze(job, {
-    paths: [path], rules, profiles: [{ id: 'default', defines: [] }], ffi: 'forbid', prohibitedDependencies,
+    paths: [path], rules, profiles: [{ id: 'default', defines: [] }], ffi, prohibitedDependencies,
   });
   return new Map(report.results.map(result => [result.rule, result]));
 }
@@ -88,4 +93,20 @@ it('rejects unsafe_code attributes that are not crate-level forbids', async () =
     const ffi = (await analyze(source)).get('ffi')!;
     expect(ffi.findings.map(finding => finding.message), source).toContain(rejection);
   }
+});
+
+it('permits internal unsafe and FFI under allow-internal while still enforcing prohibited dependencies', async () => {
+  const allowed = await analyze(`unsafe fn syscall_wrapper() {}
+#[link(name = "c")]
+extern "C" { fn chflags(path: *const i8, flags: u32) -> i32; }
+pub fn set_flags() { unsafe { let _ = chflags(core::ptr::null(), 0); } }
+`, 'crates/pal/src/lib.rs', ['nix'], 'allow-internal');
+  expect(allowed.get('ffi')!.findings).toEqual([]);
+  expect(allowed.get('stub')!.findings).toEqual([]);
+  expect(allowed.get('lint-suppression')!.findings).toEqual([]);
+
+  const prohibited = await analyze(`extern crate nix;
+pub fn bad() { let _ = nix::unistd::getpid(); }
+`, 'crates/pal/src/lib.rs', ['nix'], 'allow-internal');
+  expect(prohibited.get('ffi')!.findings.map(finding => finding.message)).toContain('Prohibited native crate referenced: nix');
 });
