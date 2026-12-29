@@ -57,6 +57,7 @@ export const STATUS_CODE = Object.freeze({
   PUSH_DATA_CREATE_CONNECTION_FAIL_REPLICA: 39,
   PUSH_DATA_CONNECTION_EXCEPTION_REPLICA: 41,
   PUSH_DATA_TIMEOUT_REPLICA: 43,
+  PUSH_DATA_FAIL_NON_CRITICAL_CAUSE_REPLICA: 47,
   COMMIT_FILES_MOCK_FAILURE: 49,
   OPEN_STREAM_FAILED: 51,
   NO_SPLIT: 54,
@@ -326,10 +327,6 @@ export function decodeRpcRequestFrame(frameBytes: Buffer): DecodedRpcFrame {
   };
 }
 
-export function encodeRpcResponseFrame(requestId: bigint | number, body: Buffer): Buffer {
-  return encodeFrame(FRAME_TYPE.RPC_RESPONSE, encodeRpcHeader(requestId, body.length), body);
-}
-
 export function decodeRpcResponseFrame(frameBytes: Buffer): DecodedRpcFrame {
   const decoded = decodeFrame(frameBytes);
   if (decoded.frameType !== FRAME_TYPE.RPC_RESPONSE) {
@@ -340,12 +337,6 @@ export function decodeRpcResponseFrame(frameBytes: Buffer): DecodedRpcFrame {
     bodyLen: decoded.message.readInt32BE(8),
     body: decoded.body,
   };
-}
-
-export function encodeRpcFailureFrame(requestId: bigint | number, errorString: string): Buffer {
-  const idBuf = Buffer.alloc(8);
-  idBuf.writeBigInt64BE(BigInt(requestId), 0);
-  return encodeFrame(FRAME_TYPE.RPC_FAILURE, Buffer.concat([idBuf, encodeLengthPrefixedString(errorString)]));
 }
 
 export function decodeRpcFailureFrame(frameBytes: Buffer): DecodedRpcFailureFrame {

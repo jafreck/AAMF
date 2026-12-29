@@ -1,124 +1,58 @@
 import { createServer } from 'node:net';
 import { SetupError } from '../client/session.ts';
 
-export const ALL_LISTENER_NAMES: readonly string[] = Object.freeze([
-  'master-rpc',
-  'master-internal-rpc',
-  'master1-rpc',
-  'master2-rpc',
-  'remote-storage',
-  'worker-rpc',
-  'worker-push',
-  'worker-fetch',
-  'worker-replicate',
-  'worker-http',
-  'worker-internal',
-  'worker1-rpc',
-  'worker1-push',
-  'worker1-fetch',
-  'worker1-replicate',
-  'worker1-http',
-  'worker2-rpc',
-  'worker2-push',
-  'worker2-fetch',
-  'worker2-replicate',
-  'worker2-http',
-]);
+const PORT_RANGE_START = 20000;
+const PORT_RANGE_END = 32767;
+const PORT_RANGE_SPAN = PORT_RANGE_END - PORT_RANGE_START + 1;
 
-export const HDFS_LISTENER_NAMES: readonly string[] = Object.freeze([
-  'master-rpc',
-  'master-internal-rpc',
-  'worker-rpc',
-  'worker-push',
-  'worker-fetch',
-  'worker-replicate',
-  'worker-http',
-]);
+const leasedPorts = new Set<number>();
+let nextPortCursor = PORT_RANGE_START + ((process.pid * 7919) % PORT_RANGE_SPAN);
 
-export interface InheritedListeners {
-  count: number;
-  names: string[];
-  ports: Record<string, number>;
-}
-
-export interface MasterListenerSpec {
-  name: string;
-  masterId: string;
-  fd?: number;
-  port: number;
+function tryProbePort(port: number): Promise<number | null> {
+  return new Promise(resolveProbe => {
+    const srv = createServer();
+    srv.unref();
+    srv.once('error', () => {
+      resolveProbe(null);
+    });
+    srv.listen({ port, host: '127.0.0.1', exclusive: true }, () => {
+      const address = srv.address();
+      const bound = address && typeof address !== 'string' ? address.port : null;
+      srv.close(() => resolveProbe(bound));
+    });
+  });
 }
 
 export async function allocateFreePort(): Promise<number> {
-  const srv = createServer();
-  await new Promise<void>((resolveListen, rejectListen) => {
-    srv.once('error', rejectListen);
-    srv.listen(0, '127.0.0.1', () => resolveListen());
-  });
-  const address = srv.address();
-  await new Promise<void>(resolveClose => srv.close(() => resolveClose()));
-  if (!address || typeof address === 'string') {
-    throw new SetupError('Failed to allocate free loopback port');
+  for (let attempts = 0; attempts < 512; attempts += 1) {
+    const candidate = nextPortCursor;
+    nextPortCursor = candidate >= PORT_RANGE_END ? PORT_RANGE_START : candidate + 1;
+    if (leasedPorts.has(candidate)) continue;
+    leasedPorts.add(candidate);
+    const bound = await tryProbePort(candidate);
+    if (bound !== null) return bound;
+    leasedPorts.delete(candidate);
   }
-  return address.port;
-}
-
-export async function allocateListenerSet(names: readonly string[]): Promise<InheritedListeners> {
-  const ports: Record<string, number> = {};
-  for (const name of names) ports[name] = await allocateFreePort();
-  return { count: names.length, names: [...names], ports };
-}
-
-export function readInheritedListeners(): InheritedListeners {
-  const count = Number(process.env.LISTEN_FDS ?? 0);
-  const names = (process.env.LISTEN_FDNAMES ?? '').split(':').filter(Boolean);
-  if (!Number.isInteger(count) || count < 1 || names.length !== count) {
-    throw new SetupError('Oracle requires inherited loopback listeners via LISTEN_FDS and LISTEN_FDNAMES');
-  }
-  let rawPorts: unknown;
-  try {
-    rawPorts = JSON.parse(process.env.CADRE_LOOPBACK_PORTS ?? '');
-  } catch {
-    throw new SetupError('Missing or invalid CADRE_LOOPBACK_PORTS');
-  }
-  if (!rawPorts || typeof rawPorts !== 'object' || Array.isArray(rawPorts)) {
-    throw new SetupError('Invalid CADRE_LOOPBACK_PORTS object');
-  }
-  const portEntries = new Map<string, unknown>(Object.entries(rawPorts));
-  const ports: Record<string, number> = {};
-  for (const name of names) {
-    const port = portEntries.get(name);
-    if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) {
-      throw new SetupError(`Missing valid loopback port for listener ${name}`);
+  for (let attempts = 0; attempts < 64; attempts += 1) {
+    const bound = await tryProbePort(0);
+    if (bound !== null && !leasedPorts.has(bound)) {
+      leasedPorts.add(bound);
+      return bound;
     }
-    ports[name] = port;
   }
-  return { count, names, ports };
+  throw new SetupError('Failed to allocate free loopback port');
 }
 
-export function masterSpecsFromListeners(listeners: InheritedListeners, useFds = true): MasterListenerSpec[] {
-  const mapping: ReadonlyArray<readonly [string, string]> = [
-    ['master-rpc', 'master'],
-    ['master-internal-rpc', 'master'],
-    ['master1-rpc', 'master1'],
-    ['master2-rpc', 'master2'],
-  ];
-  const specs: MasterListenerSpec[] = [];
-  for (const [name, masterId] of mapping) {
-    const index = listeners.names.indexOf(name);
-    if (index < 0) continue;
-    const port = listeners.ports[name];
-    if (port === undefined) continue;
-    specs.push(useFds ? { name, masterId, fd: 3 + index, port } : { name, masterId, port });
+export async function allocateFreePorts(count: number): Promise<number[]> {
+  const ports: number[] = [];
+  for (let i = 0; i < count; i += 1) {
+    ports.push(await allocateFreePort());
   }
-  if (specs.length === 0) throw new SetupError('Oracle requires at least one master loopback listener');
-  return specs;
+  return ports;
 }
 
-export function stripInheritedListenerEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const cleaned: NodeJS.ProcessEnv = { ...env };
-  delete cleaned.LISTEN_FDS;
-  delete cleaned.LISTEN_FDNAMES;
-  delete cleaned.LISTEN_PID;
-  delete cleaned.CADRE_LOOPBACK_PORTS;
-  return cleaned;
+export function releasePorts(ports: Iterable<number | undefined>): void {
+  for (const port of ports) {
+    if (typeof port === 'number') leasedPorts.delete(port);
+  }
 }

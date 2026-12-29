@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { RPC_ENDPOINT } from '../wire/frame.ts';
 import { decodeRpcContent } from '../wire/rpc-envelope.ts';
 import {
@@ -19,7 +20,7 @@ import {
   decodeRequestSlotsResponse,
   encodeProto,
 } from '../wire/transport.ts';
-import { MismatchError, type TransportSession, openSession } from './session.ts';
+import { MismatchError, type TlsConnectionOptions, type TransportSession, openSession } from './session.ts';
 import { type EndpointRpcOptions, sendDirectTransportRpc, sendEndpointRpc } from './worker-client.ts';
 
 export interface RequestSlotsInput {
@@ -37,6 +38,14 @@ export interface RequestSlotsInput {
   tagsExpr?: string;
 }
 
+const MASTER_CLIENT_UUID = randomUUID();
+let masterCallId = 0;
+
+function nextMasterRequestId(): string {
+  masterCallId += 1;
+  return `${MASTER_CLIENT_UUID}#${masterCallId}`;
+}
+
 export async function requestSlots(
   port: number,
   params: RequestSlotsInput,
@@ -48,7 +57,7 @@ export async function requestSlots(
     partitionIdList: params.partitionIdList ?? [0],
     hostname: params.hostname ?? '127.0.0.1',
     shouldReplicate: Boolean(params.shouldReplicate),
-    requestId: params.requestId ?? `req-${Date.now()}`,
+    requestId: params.requestId ?? nextMasterRequestId(),
     storageType: params.storageType ?? 1,
     userIdentifier: { tenantId: 'default', name: 'oracle' },
     shouldRackAware: Boolean(params.shouldRackAware),
@@ -69,7 +78,7 @@ export async function requestSlots(
 
 export async function unregisterShuffle(
   port: number,
-  { appId, shuffleId, requestId = `unreg-${Date.now()}` }: { appId: string; shuffleId: number; requestId?: string },
+  { appId, shuffleId, requestId = nextMasterRequestId() }: { appId: string; shuffleId: number; requestId?: string },
   options: EndpointRpcOptions = {},
 ): Promise<PbUnregisterShuffleResponse> {
   const reply = await sendEndpointRpc(
@@ -86,7 +95,7 @@ export async function unregisterShuffle(
 
 export async function applicationLost(
   port: number,
-  { appId, requestId = `lost-${Date.now()}` }: { appId: string; requestId?: string },
+  { appId, requestId = nextMasterRequestId() }: { appId: string; requestId?: string },
   options: EndpointRpcOptions = {},
 ): Promise<PbApplicationLostResponse> {
   const reply = await sendEndpointRpc(
@@ -105,8 +114,9 @@ export async function registerApplication(
   port: number,
   { appId, secret }: { appId: string; secret: string },
   timeoutMs = 15000,
+  tls?: TlsConnectionOptions,
 ): Promise<TransportSession> {
-  const session = await openSession(port, { timeoutMs });
+  const session = await openSession(port, { tls, timeoutMs });
   try {
     const initRes = await sendDirectTransportRpc(
       session,

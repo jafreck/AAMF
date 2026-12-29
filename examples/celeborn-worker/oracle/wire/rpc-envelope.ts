@@ -1,4 +1,4 @@
-import { MessageType } from '../generated/transport-messages.mjs';
+import { MessageType } from '../generated/TransportMessages_pb.js';
 
 export interface DecodedTransportMessage {
   messageType: number;
@@ -25,18 +25,9 @@ export interface NettyRpcRequestParams {
   content: Buffer;
 }
 
-export interface DecodedNettyRpcRequest {
-  senderHost: string | null;
-  senderPort: number | null;
-  receiverHost: string | null;
-  receiverPort: number | null;
-  endpoint: string;
-  contentBytes: Buffer;
-  content: RpcContent;
-}
-
 interface JavaClassDesc {
   name: string;
+  serialVersionUID: bigint;
   flags: number;
   fields: Array<{ typeCode: string; fieldName: string }>;
   superDesc: JavaClassDesc | null;
@@ -59,6 +50,14 @@ const TRANSPORT_MESSAGE_SUID = -3259000920699629773n;
 const BYTE_ARRAY_SUID = -5984413125824719648n;
 const CHECK_EXISTENCE_SUID = 492543523453n;
 const JAVA_BOOLEAN_SUID = -3665804199014368530n;
+const SC_SERIALIZABLE = 0x02;
+
+const EXPECTED_JAVA_CLASS_SPECS: ReadonlyMap<string, { suid: bigint; flags: number }> = new Map([
+  ['org.apache.celeborn.common.network.protocol.TransportMessage', { suid: TRANSPORT_MESSAGE_SUID, flags: SC_SERIALIZABLE }],
+  ['org.apache.celeborn.common.rpc.netty.RpcEndpointVerifier$CheckExistence', { suid: CHECK_EXISTENCE_SUID, flags: SC_SERIALIZABLE }],
+  ['java.lang.Boolean', { suid: JAVA_BOOLEAN_SUID, flags: SC_SERIALIZABLE }],
+  ['[B', { suid: BYTE_ARRAY_SUID, flags: SC_SERIALIZABLE }],
+]);
 
 export function messageTypeName(messageType: number): string {
   return MessageType[messageType] ?? `UNKNOWN(${messageType})`;
@@ -92,12 +91,6 @@ function writeJavaUtf(text: string): Buffer {
   out.writeUInt16BE(bytes.length, 0);
   bytes.copy(out, 2);
   return out;
-}
-
-function readJavaUtf(buffer: Buffer, offset: number): { value: string; next: number } {
-  const length = buffer.readUInt16BE(offset);
-  const start = offset + 2;
-  return { value: buffer.toString('utf8', start, start + length), next: start + length };
 }
 
 function writeI64(value: bigint): Buffer {
@@ -180,27 +173,6 @@ export function encodeJavaCheckExistence(endpointName: string): Buffer {
   ]);
 }
 
-export function encodeJavaBoolean(value: boolean): Buffer {
-  return Buffer.concat([
-    JAVA_STREAM_HEADER,
-    Buffer.from([0x73, 0x72]),
-    writeJavaUtf('java.lang.Boolean'),
-    writeI64(JAVA_BOOLEAN_SUID),
-    Buffer.from([0x02]),
-    writeU16(1),
-    Buffer.from([0x5a]),
-    writeJavaUtf('value'),
-    Buffer.from([0x78, 0x70]),
-    Buffer.from([value ? 1 : 0]),
-  ]);
-}
-
-export function wrapRpcReply(serdeVersion: string, messageType: number, payload: Uint8Array): Buffer {
-  return serdeVersion === 'V2'
-    ? encodeV2TransportMessage(messageType, payload)
-    : encodeJavaTransportMessage(messageType, payload);
-}
-
 class JavaObjectReader {
   private readonly buffer: Buffer;
   private offset = 4;
@@ -262,10 +234,21 @@ class JavaObjectReader {
     if (tc === 0x71) return this.handles[this.i32() - 0x7e0000] as JavaClassDesc;
     if (tc !== 0x72) throw new Error(`Unsupported Java classDesc tc=0x${tc.toString(16)}`);
     const name = this.utf();
-    this.i64();
+    const serialVersionUID = this.i64();
     const flags = this.u8();
+    const expected = EXPECTED_JAVA_CLASS_SPECS.get(name);
+    if (expected) {
+      if (serialVersionUID !== expected.suid) {
+        throw new Error(`Invalid serialVersionUID for ${name}: expected ${expected.suid}, got ${serialVersionUID}`);
+      }
+      if (flags !== expected.flags) {
+        throw new Error(
+          `Invalid serialization flags for ${name}: expected 0x${expected.flags.toString(16)}, got 0x${flags.toString(16)}`,
+        );
+      }
+    }
     const fieldCount = this.u16();
-    const desc: JavaClassDesc = { name, flags, fields: [], superDesc: null };
+    const desc: JavaClassDesc = { name, serialVersionUID, flags, fields: [], superDesc: null };
     this.handles.push(desc);
     for (let i = 0; i < fieldCount; i += 1) {
       const typeCode = String.fromCharCode(this.u8());
@@ -422,35 +405,4 @@ export function encodeNettyRpcRequest({
   else parts.push(Buffer.from([1]), writeJavaUtf(receiverHost), writeI32(receiverPort));
   parts.push(writeJavaUtf(endpoint), content);
   return Buffer.concat(parts);
-}
-
-export function decodeNettyRpcRequest(body: Buffer): DecodedNettyRpcRequest {
-  let offset = 0;
-  let senderHost: string | null = null;
-  let senderPort: number | null = null;
-  if (body[offset++] === 1) {
-    const host = readJavaUtf(body, offset);
-    senderHost = host.value;
-    senderPort = body.readInt32BE(host.next);
-    offset = host.next + 4;
-  }
-  let receiverHost: string | null = null;
-  let receiverPort: number | null = null;
-  if (body[offset++] === 1) {
-    const host = readJavaUtf(body, offset);
-    receiverHost = host.value;
-    receiverPort = body.readInt32BE(host.next);
-    offset = host.next + 4;
-  }
-  const endpoint = readJavaUtf(body, offset);
-  const contentBytes = body.subarray(endpoint.next);
-  return {
-    senderHost,
-    senderPort,
-    receiverHost,
-    receiverPort,
-    endpoint: endpoint.value,
-    contentBytes,
-    content: decodeRpcContent(contentBytes),
-  };
 }

@@ -1,4 +1,4 @@
-name: Celeborn HDFS Qualification
+name: Celeborn Oracle Certification
 
 on:
   pull_request:
@@ -13,25 +13,41 @@ on:
       - '.github/workflows/celeborn-hdfs-qualify.yml'
   schedule:
     - cron: '0 6 * * 1'
+  workflow_call:
+    inputs:
+      case:
+        description: Optional oracle scenario id to run
+        required: false
+        type: string
+        default: ''
+      client:
+        description: Client mode (jvm, wire, or both)
+        required: false
+        type: string
+        default: 'jvm'
   workflow_dispatch:
     inputs:
       case:
-        description: Optional HDFS oracle scenario id to run
+        description: Optional oracle scenario id to run
+        required: false
+        default: ''
+      client:
+        description: Optional client mode override (jvm, wire, or both)
         required: false
         default: ''
 
 concurrency:
-  group: celeborn-hdfs-${{ github.ref }}
+  group: celeborn-oracle-${{ inputs.client || 'jvm' }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
-  qualify-hdfs-jvm:
-    name: qualify-hdfs (Celeborn 0.7.0 JVM + Hadoop 3.3.6)
+  certify-core:
+    name: certify-jvm (core, Celeborn 0.7.0 JVM)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
         with:
@@ -48,11 +64,10 @@ jobs:
       - uses: actions/cache@v6
         with:
           path: ~/.m2/repository
-          key: ${{ runner.os }}-maven-celeborn-0.7.0-90d79ff96ed26d3ce9ccac0b0d4f653601d73c23
+          key: ${{ runner.os }}-maven-celeborn-0.7.0-full-90d79ff96ed26d3ce9ccac0b0d4f653601d73c23
           restore-keys: |
+            ${{ runner.os }}-maven-celeborn-0.7.0-full-
             ${{ runner.os }}-maven-celeborn-0.7.0-
-      - name: Pull pinned Hadoop 3.3.6 image
-        run: docker pull apache/hadoop:3.3.6
       - name: Checkout pinned Apache Celeborn 0.7.0
         shell: bash
         run: |
@@ -62,9 +77,66 @@ jobs:
           git -C "${CELEBORN_DIR}" remote add origin https://github.com/apache/celeborn.git
           git -C "${CELEBORN_DIR}" fetch --depth 1 origin 90d79ff96ed26d3ce9ccac0b0d4f653601d73c23
           git -C "${CELEBORN_DIR}" checkout --detach FETCH_HEAD
-      - name: Build Celeborn 0.7.0 JVM Worker
+      - name: Build Celeborn 0.7.0 JVM Worker, Master, Client, and S3 Uploader
         working-directory: ${{ runner.temp }}/celeborn-0.7.0
-        run: mvn -q -DskipTests -pl worker,master -am package
+        run: mvn -q -DskipTests -Paws -pl worker,master,client,multipart-uploader/multipart-uploader-s3 -am package dependency:copy-dependencies -DincludeScope=runtime -DoutputDirectory=target/jars
+      - name: Install dependencies and build Celeborn protobuf bundle
+        run: npm ci && npm run build:celeborn-proto
+      - name: Certify core oracle scenarios against Celeborn 0.7.0 JVM Master & Worker
+        shell: bash
+        run: |
+          CASE_ARGS=()
+          if [[ -n "${{ inputs.case }}" ]]; then
+            CASE_ARGS=(--case "${{ inputs.case }}")
+          fi
+          node examples/celeborn-worker/oracle/oracle.ts certify-jvm \
+            --source "${RUNNER_TEMP}/celeborn-0.7.0" \
+            --suite core \
+            --client "${{ inputs.client || 'jvm' }}" \
+            --skip-build \
+            --timeout 60000 \
+            "${CASE_ARGS[@]}"
+
+  certify-hdfs-and-s3:
+    name: certify-jvm (hdfs & s3, Celeborn 0.7.0 JVM + Hadoop 3.3.6 + Garage 1.1.0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26.13.0'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/cache@v6
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-maven-celeborn-0.7.0-full-90d79ff96ed26d3ce9ccac0b0d4f653601d73c23
+          restore-keys: |
+            ${{ runner.os }}-maven-celeborn-0.7.0-full-
+            ${{ runner.os }}-maven-celeborn-0.7.0-
+      - name: Pull pinned Hadoop 3.3.6 and Garage 1.1.0 images
+        run: |
+          docker pull apache/hadoop:3.3.6
+          docker pull dxflrs/garage:v1.1.0
+      - name: Checkout pinned Apache Celeborn 0.7.0
+        shell: bash
+        run: |
+          CELEBORN_DIR="${RUNNER_TEMP}/celeborn-0.7.0"
+          rm -rf "${CELEBORN_DIR}"
+          git init "${CELEBORN_DIR}"
+          git -C "${CELEBORN_DIR}" remote add origin https://github.com/apache/celeborn.git
+          git -C "${CELEBORN_DIR}" fetch --depth 1 origin 90d79ff96ed26d3ce9ccac0b0d4f653601d73c23
+          git -C "${CELEBORN_DIR}" checkout --detach FETCH_HEAD
+      - name: Build Celeborn 0.7.0 JVM Worker, Master, Client, and S3 Uploader
+        working-directory: ${{ runner.temp }}/celeborn-0.7.0
+        run: mvn -q -DskipTests -Paws -pl worker,master,client,multipart-uploader/multipart-uploader-s3 -am package dependency:copy-dependencies -DincludeScope=runtime -DoutputDirectory=target/jars
       - name: Install dependencies and build Celeborn protobuf bundle
         run: npm ci && npm run build:celeborn-proto
       - name: Certify HDFS oracle scenarios against Celeborn 0.7.0 JVM Worker
@@ -74,9 +146,25 @@ jobs:
           if [[ -n "${{ inputs.case }}" ]]; then
             CASE_ARGS=(--case "${{ inputs.case }}")
           fi
-          node examples/celeborn-worker/oracle/oracle.ts qualify-hdfs \
-            --certify-jvm \
+          node examples/celeborn-worker/oracle/oracle.ts certify-jvm \
             --source "${RUNNER_TEMP}/celeborn-0.7.0" \
+            --suite hdfs \
+            --client "${{ inputs.client || 'jvm' }}" \
+            --skip-build \
+            --container-runtime docker \
+            --timeout 60000 \
+            "${CASE_ARGS[@]}"
+      - name: Certify Garage S3 oracle scenarios against Celeborn 0.7.0 JVM
+        shell: bash
+        run: |
+          CASE_ARGS=()
+          if [[ -n "${{ inputs.case }}" ]]; then
+            CASE_ARGS=(--case "${{ inputs.case }}")
+          fi
+          node examples/celeborn-worker/oracle/oracle.ts certify-jvm \
+            --source "${RUNNER_TEMP}/celeborn-0.7.0" \
+            --suite s3 \
+            --client "${{ inputs.client || 'jvm' }}" \
             --skip-build \
             --container-runtime docker \
             --timeout 60000 \

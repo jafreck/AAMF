@@ -1,6 +1,9 @@
+import { readFileSync } from 'node:fs';
 import { type IncomingHttpHeaders, request as nodeHttpRequest } from 'node:http';
 import { connect as netConnect } from 'node:net';
 import { type SecureVersion, connect as tlsConnect } from 'node:tls';
+import { z } from 'zod';
+import type { MasterApiResponses, WorkerApiResponses } from '../generated/openapi.d.mts';
 import {
   FRAME_TYPE,
   type TransportSocket,
@@ -138,7 +141,7 @@ export class TransportSession implements Disposable {
     this.socket.write(buffer);
   }
 
-  sendRpc(requestId: bigint, frame: Buffer, timeoutMs: number): Promise<Buffer> {
+  expectRpc(requestId: bigint, timeoutMs: number): Promise<Buffer> {
     if (this.ended) return Promise.reject(this.ended);
     return new Promise<Buffer>((resolveFrame, rejectFrame) => {
       const timer = setTimeout(() => {
@@ -146,19 +149,49 @@ export class TransportSession implements Disposable {
         rejectFrame(new MismatchError(`Timed out after ${timeoutMs}ms waiting for RPC reply ${requestId}`));
       }, timeoutMs);
       this.rpcWaiters.set(requestId, { resolve: resolveFrame, reject: rejectFrame, timer });
-      this.socket.write(frame);
     });
   }
 
-  sendChunkFetch(streamId: bigint, chunkIndex: number, frame: Buffer, timeoutMs: number): Promise<Buffer> {
+  sendRpc(requestId: bigint, frame: Buffer, timeoutMs: number): Promise<Buffer> {
+    const reply = this.expectRpc(requestId, timeoutMs);
+    if (!this.ended) this.socket.write(frame);
+    return reply;
+  }
+
+  sendChunkFetch(
+    streamId: bigint,
+    chunkIndex: number,
+    frame: Buffer,
+    timeoutMs: number,
+    requestId?: bigint,
+  ): Promise<Buffer> {
     if (this.ended) return Promise.reject(this.ended);
     const key = `${streamId}:${chunkIndex}`;
     return new Promise<Buffer>((resolveFrame, rejectFrame) => {
-      const timer = setTimeout(() => {
+      let settled = false;
+      const cleanup = (): void => {
+        clearTimeout(timer);
         this.chunkWaiters.delete(key);
-        rejectFrame(new MismatchError(`Timed out after ${timeoutMs}ms waiting for chunk ${key}`));
+        if (requestId !== undefined) this.rpcWaiters.delete(requestId);
+      };
+      const settleResolve = (reply: Buffer): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolveFrame(reply);
+      };
+      const settleReject = (error: Error): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        rejectFrame(error);
+      };
+      const timer = setTimeout(() => {
+        settleReject(new MismatchError(`Timed out after ${timeoutMs}ms waiting for chunk ${key}`));
       }, timeoutMs);
-      this.chunkWaiters.set(key, { resolve: resolveFrame, reject: rejectFrame, timer });
+      const waiter: PendingWaiter = { resolve: settleResolve, reject: settleReject, timer };
+      this.chunkWaiters.set(key, waiter);
+      if (requestId !== undefined) this.rpcWaiters.set(requestId, waiter);
       this.socket.write(frame);
     });
   }
@@ -443,6 +476,109 @@ export function httpRequest(port: number, options: HttpRequestOptions = {}, time
     req.on('error', error => rejectHttp(new MismatchError(`HTTP ${method} ${path} failed: ${error.message}`)));
     req.end(payload ?? undefined);
   });
+}
+
+interface CompiledOpenApiSpec {
+  readonly defs: Record<string, unknown>;
+  readonly operations: Record<string, Record<string, unknown>>;
+}
+
+interface CompiledOpenApiBundle {
+  readonly worker: CompiledOpenApiSpec;
+  readonly master: CompiledOpenApiSpec;
+}
+
+type OpenApiValidationResult<T> = { ok: true; data: T } | { ok: false; error: string };
+
+let cachedOpenApiBundle: CompiledOpenApiBundle | null = null;
+const workerSchemaCache = new Map<string, ReturnType<typeof z.fromJSONSchema>>();
+const masterSchemaCache = new Map<string, ReturnType<typeof z.fromJSONSchema>>();
+
+function loadOpenApiBundle(): CompiledOpenApiBundle {
+  if (!cachedOpenApiBundle) {
+    cachedOpenApiBundle = JSON.parse(
+      readFileSync(new URL('../generated/openapi-specs.json', import.meta.url), 'utf8'),
+    ) as CompiledOpenApiBundle;
+  }
+  return cachedOpenApiBundle;
+}
+
+function validateAgainstOpenApi<T>(
+  spec: CompiledOpenApiSpec,
+  cache: Map<string, ReturnType<typeof z.fromJSONSchema>>,
+  specName: string,
+  endpoint: string,
+  value: unknown,
+): OpenApiValidationResult<T> {
+  let schema = cache.get(endpoint);
+  if (!schema) {
+    const op = spec.operations[endpoint];
+    if (!op) return { ok: false, error: `Unknown OpenAPI endpoint in ${specName}: ${endpoint}` };
+    schema = z.fromJSONSchema({ ...op, $defs: spec.defs } as Parameters<typeof z.fromJSONSchema>[0]);
+    cache.set(endpoint, schema);
+  }
+  const parsed = schema.safeParse(value);
+  return parsed.success
+    ? { ok: true, data: parsed.data as T }
+    : { ok: false, error: parsed.error.message };
+}
+
+export function validateWorkerApi<K extends keyof WorkerApiResponses>(
+  endpoint: K,
+  value: unknown,
+): OpenApiValidationResult<WorkerApiResponses[K]> {
+  return validateAgainstOpenApi(
+    loadOpenApiBundle().worker,
+    workerSchemaCache,
+    'worker_rest_v1.yaml',
+    endpoint,
+    value,
+  );
+}
+
+export function validateMasterApi<K extends keyof MasterApiResponses>(
+  endpoint: K,
+  value: unknown,
+): OpenApiValidationResult<MasterApiResponses[K]> {
+  return validateAgainstOpenApi(
+    loadOpenApiBundle().master,
+    masterSchemaCache,
+    'master_rest_v1.yaml',
+    endpoint,
+    value,
+  );
+}
+
+export function parseWorkerApi<K extends keyof WorkerApiResponses>(
+  res: HttpResult,
+  endpoint: K,
+  label: string = endpoint,
+): WorkerApiResponses[K] {
+  if (res.status !== 200) throw new MismatchError(`${label} expected HTTP 200, got ${res.status}: ${res.body}`);
+  if (res.contentType !== 'application/json') {
+    throw new MismatchError(`${label} expected application/json, got ${res.contentType}: ${res.body}`);
+  }
+  const checked = validateWorkerApi(endpoint, res.json);
+  if (!checked.ok) {
+    throw new MismatchError(`${label} OpenAPI (worker_rest_v1.yaml) schema mismatch: ${checked.error}\nBody: ${res.body}`);
+  }
+  return checked.data;
+}
+
+export function parseMasterApi<K extends keyof MasterApiResponses>(
+  res: HttpResult,
+  endpoint: K,
+  label: string = endpoint,
+): MasterApiResponses[K] {
+  if (res.status !== 200) throw new MismatchError(`${label} expected HTTP 200, got ${res.status}: ${res.body}`);
+  if (res.contentType !== 'application/json') {
+    throw new MismatchError(`${label} expected application/json, got ${res.contentType}: ${res.body}`);
+  }
+  const checked = validateMasterApi(endpoint, res.json);
+  if (!checked.ok) {
+    throw new MismatchError(`${label} OpenAPI (master_rest_v1.yaml) schema mismatch: ${checked.error}\nBody: ${res.body}`);
+  }
+  return checked.data;
 }
 
 export { decodeChunkFetchFailureFrame, decodeChunkFetchSuccessFrame };

@@ -1,30 +1,29 @@
 #!/usr/bin/env node
-import { resolve } from 'node:path';
+import { mkdir, readdir, rm, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { MismatchError, SetupError } from './client/session.ts';
+import { tailLog } from './harness/assert.ts';
 import {
+  type ClientKind,
+  type ClientMode,
   type OracleContext,
+  type ProcessLogSnapshot,
+  type SubjectKind,
+  VALID_CLIENT_MODES,
   buildCelebornJvmClasspath,
+  createClusterHarness,
   createDirectBinaryLauncher,
   createJvmWorkerLauncher,
   resolveCandidateBinary,
   verifyPinnedCelebornSource,
 } from './harness/cluster.ts';
 import { type HdfsBackend, startHdfsBackend } from './harness/hdfs-container.ts';
+import { type S3Backend, startGarageBackend } from './harness/s3-container.ts';
 import {
-  ALL_LISTENER_NAMES,
-  HDFS_LISTENER_NAMES,
-  allocateListenerSet,
-  masterSpecsFromListeners,
-  readInheritedListeners,
-} from './harness/listeners.ts';
-import { type MockMastersHandle, startMockMasters } from './harness/mock-master.ts';
-import { type MockS3Handle, startMockS3 } from './harness/mock-s3.ts';
-import {
-  CORE_SCENARIO_IDS,
-  HDFS_SCENARIO_IDS,
-  LIVE_SCENARIO_IDS,
   type Scenario,
+  type ScenarioSuite,
+  VALID_SUITES,
   selectScenarios,
 } from './scenarios/index.ts';
 
@@ -33,17 +32,24 @@ const FLAGS = {
   source: { type: 'string' },
   binary: { type: 'string' },
   profile: { type: 'string', default: 'debug' },
+  suite: { type: 'string' },
   case: { type: 'string' },
   tag: { type: 'string' },
+  client: { type: 'string', default: 'jvm' },
   timeout: { type: 'string', default: '30000' },
+  concurrency: { type: 'string' },
+  'log-dir': { type: 'string' },
   'skip-build': { type: 'boolean', default: false },
-  'certify-jvm': { type: 'boolean', default: false },
   'hdfs-uri': { type: 'string' },
   'webhdfs-uri': { type: 'string' },
   'hdfs-image': { type: 'string' },
+  's3-endpoint': { type: 'string' },
+  's3-bucket': { type: 'string' },
+  's3-region': { type: 'string' },
+  's3-access-key': { type: 'string' },
+  's3-secret-key': { type: 'string' },
+  'garage-image': { type: 'string' },
   'container-runtime': { type: 'string' },
-  hdfs: { type: 'boolean', default: false },
-  live: { type: 'boolean', default: false },
   help: { type: 'boolean', default: false },
 } as const;
 
@@ -52,25 +58,61 @@ interface CliOptions {
   source?: string;
   binary?: string;
   profile?: string;
+  suite?: string;
   case?: string;
   tag?: string;
+  client?: string;
   timeout?: string;
+  concurrency?: string;
+  'log-dir'?: string;
   'skip-build'?: boolean;
-  'certify-jvm'?: boolean;
   'hdfs-uri'?: string;
   'webhdfs-uri'?: string;
   'hdfs-image'?: string;
+  's3-endpoint'?: string;
+  's3-bucket'?: string;
+  's3-region'?: string;
+  's3-access-key'?: string;
+  's3-secret-key'?: string;
+  'garage-image'?: string;
   'container-runtime'?: string;
+}
+
+interface ScenarioRunItem {
+  readonly scenario: Scenario;
+  readonly runId: string;
+  readonly clientKind: ClientKind;
+}
+
+interface ScenarioOutcome {
+  id: string;
+  suite: ScenarioSuite;
+  client?: ClientKind;
+  tags: readonly string[];
+  ok: boolean;
+  elapsedMs: number;
+  detail?: string;
+  message?: string;
+  logDir?: string;
+  setup?: boolean;
+}
+
+class ReportedSuiteError extends Error {
+  readonly exitCode: number;
+
+  constructor(message: string, exitCode: number) {
+    super(message);
+    this.name = 'ReportedSuiteError';
+    this.exitCode = exitCode;
+  }
 }
 
 function usage(): string {
   return [
-    'oracle.ts <verify|certify-jvm|qualify-live|qualify-hdfs|list> [options]',
-    '  verify --target <dir> [--case <id>] [--tag <tag>] [--binary <path>] [--profile <debug|release>] [--timeout <ms>]',
-    '  certify-jvm --source <celeborn-0.7.0-dir> [--case <id>] [--tag <tag>] [--skip-build] [--timeout <ms>]',
-    '  qualify-live --source <celeborn-0.7.0-dir> [--certify-jvm] [--target <rust-dir>] [--binary <path>] [--profile <debug|release>] [--case <id>] [--tag <tag>] [--skip-build] [--timeout <ms>]',
-    '  qualify-hdfs [--certify-jvm --source <celeborn-0.7.0-dir>] [--target <rust-dir>] [--binary <path>] [--profile <debug|release>] [--case <id>] [--tag <tag>] [--container-runtime <docker|podman|nerdctl|colima>] [--hdfs-image <image>] [--hdfs-uri <uri>] [--webhdfs-uri <uri>] [--skip-build] [--timeout <ms>]',
-    '  list [--hdfs | --live]',
+    'oracle.ts <verify|certify-jvm|list> [options]',
+    '  verify [--target <rust-dir>] --source <celeborn-0.7.0-dir> [--suite <core|hdfs|s3>] [--case <id>] [--tag <tag>] [--client <jvm|wire|both>] [--binary <path>] [--profile <debug|release>] [--concurrency <n>] [--log-dir <dir>] [--skip-build] [--container-runtime <docker|podman|nerdctl|colima>] [--hdfs-image <image>] [--hdfs-uri <uri>] [--webhdfs-uri <uri>] [--garage-image <image>] [--s3-endpoint <url>] [--s3-bucket <name>] [--s3-region <region>] [--s3-access-key <key>] [--s3-secret-key <secret>] [--timeout <ms>]',
+    '  certify-jvm --source <celeborn-0.7.0-dir> [--suite <core|hdfs|s3>] [--case <id>] [--tag <tag>] [--client <jvm|wire|both>] [--concurrency <n>] [--log-dir <dir>] [--skip-build] [--container-runtime <docker|podman|nerdctl|colima>] [--hdfs-image <image>] [--hdfs-uri <uri>] [--webhdfs-uri <uri>] [--garage-image <image>] [--s3-endpoint <url>] [--s3-bucket <name>] [--s3-region <region>] [--s3-access-key <key>] [--s3-secret-key <secret>] [--timeout <ms>]',
+    '  list [--suite <core|hdfs|s3>] [--tag <tag>]',
   ].join('\n');
 }
 
@@ -85,6 +127,15 @@ function parseTimeout(raw: string | undefined): number {
   return timeoutMs;
 }
 
+function parseConcurrency(raw: string | undefined, fallback: number): number {
+  if (raw === undefined) return fallback;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 1) {
+    throw new SetupError(`Invalid --concurrency: ${raw} (expected positive integer)`);
+  }
+  return parsed;
+}
+
 function parseProfile(raw: string | undefined, fallback: 'debug' | 'release'): 'debug' | 'release' {
   const profile = raw ?? fallback;
   if (profile !== 'debug' && profile !== 'release') {
@@ -93,186 +144,316 @@ function parseProfile(raw: string | undefined, fallback: 'debug' | 'release'): '
   return profile;
 }
 
-async function runSuite(scenarios: readonly Scenario[], ctx: OracleContext): Promise<void> {
-  const passed: Array<{ id: string; detail: string; elapsed: number }> = [];
-  const failed: Array<{ id: string; message: string; elapsed: number; setup: boolean }> = [];
+function parseSuite(raw: string | undefined): ScenarioSuite | undefined {
+  if (raw === undefined) return undefined;
+  if ((VALID_SUITES as readonly string[]).includes(raw)) return raw as ScenarioSuite;
+  throw new SetupError(`Invalid --suite: ${raw} (expected one of: ${VALID_SUITES.join(', ')})`);
+}
+
+function parseClientMode(raw: string | undefined): ClientMode {
+  const mode = raw ?? 'jvm';
+  if ((VALID_CLIENT_MODES as readonly string[]).includes(mode)) return mode as ClientMode;
+  throw new SetupError(`Invalid --client: ${mode} (expected one of: ${VALID_CLIENT_MODES.join(', ')})`);
+}
+
+function expandScenarioRuns(scenarios: readonly Scenario[], clientMode: ClientMode): ScenarioRunItem[] {
+  const items: ScenarioRunItem[] = [];
   for (const scenario of scenarios) {
-    ctx.masters?.reset();
-    ctx.mockS3?.reset();
-    const start = Date.now();
-    try {
-      const detail = await scenario.run(ctx);
-      const elapsed = Date.now() - start;
-      passed.push({ id: scenario.id, detail, elapsed });
-      console.log(`PASS [${scenario.id}] (${elapsed}ms): ${detail}`);
-    } catch (error) {
-      const elapsed = Date.now() - start;
-      const message = error instanceof Error ? error.message : String(error);
-      failed.push({ id: scenario.id, message, elapsed, setup: error instanceof SetupError });
-      console.error(`FAIL [${scenario.id}] (${elapsed}ms): ${message}`);
-      if (scenario.gate && scenarios.length > 1) {
-        console.error(
-          `Gate scenario [${scenario.id}] failed; skipping remaining ${scenarios.length - 1} scenarios until inherited listener handoff succeeds.`,
-        );
-        break;
-      }
+    if (!scenario.dualClient) {
+      items.push({ scenario, runId: scenario.id, clientKind: 'wire' });
+      continue;
+    }
+    const kinds: readonly ClientKind[] = clientMode === 'both' ? ['jvm', 'wire'] : [clientMode];
+    for (const clientKind of kinds) {
+      const runId = clientMode === 'both' ? `${scenario.id}:${clientKind}` : scenario.id;
+      items.push({ scenario, runId, clientKind });
     }
   }
-  console.log(`\nOracle summary: ${passed.length} passed, ${failed.length} failed (of ${scenarios.length} selected)`);
-  if (failed.length > 0) {
-    const anySetup = failed.some(item => item.setup);
-    const summary = failed.map(item => `[${item.id}] ${item.message}`).join('\n\n');
-    if (anySetup) throw new SetupError(summary);
-    throw new MismatchError(summary);
-  }
+  return items;
 }
 
-async function runVerify(options: CliOptions): Promise<void> {
-  const target = resolve(requireOption(options.target, 'target'));
-  const timeoutMs = parseTimeout(options.timeout);
-  const profile = parseProfile(options.profile, 'debug');
-  const listeners = readInheritedListeners();
-  const binary = await resolveCandidateBinary(target, options.binary, profile);
-  const selected = selectScenarios('core', { caseId: options.case, tag: options.tag });
+function resolveLogDir(raw: string | undefined): string | undefined {
+  const value = raw ?? process.env.RAA_ORACLE_LOG_DIR;
+  return value ? resolve(value) : undefined;
+}
 
-  let masters: MockMastersHandle | null = null;
-  let mockS3: MockS3Handle | null = null;
+function sanitizeLogName(raw: string, fallback: string): string {
+  return raw.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || fallback;
+}
+
+function parseCaseFilter(raw: string | undefined): { readonly caseId?: string; readonly clientOverride?: ClientKind } {
+  if (raw === undefined) return {};
+  if (raw.endsWith(':jvm')) return { caseId: raw.slice(0, -4), clientOverride: 'jvm' };
+  if (raw.endsWith(':wire')) return { caseId: raw.slice(0, -5), clientOverride: 'wire' };
+  return { caseId: raw };
+}
+
+async function persistProcessLogs(
+  logDir: string,
+  scenarioId: string,
+  logs: readonly ProcessLogSnapshot[],
+): Promise<string | null> {
+  const nonEmpty = logs.filter(entry => entry.output.trim().length > 0);
+  if (nonEmpty.length === 0) return null;
+  const scenarioDir = join(logDir, sanitizeLogName(scenarioId, 'scenario'));
+  await mkdir(scenarioDir, { recursive: true });
+  const counts = new Map<string, number>();
+  for (const entry of nonEmpty) {
+    const safe = sanitizeLogName(entry.label, 'process');
+    const seen = (counts.get(safe) ?? 0) + 1;
+    counts.set(safe, seen);
+    const fileName = seen === 1 ? `${safe}.log` : `${safe}-${seen}.log`;
+    await writeFile(join(scenarioDir, fileName), entry.output, 'utf8');
+  }
+  return scenarioDir;
+}
+
+function formatLogSnippet(logs: readonly ProcessLogSnapshot[], existingMessage: string): string {
+  const snippets: string[] = [];
+  for (const entry of logs) {
+    const tail = tailLog(entry.output, 12, 800);
+    if (!tail || existingMessage.includes(tail)) continue;
+    snippets.push(`--- ${entry.label} ---\n${tail}`);
+  }
+  return snippets.join('\n');
+}
+
+async function runSingleScenario(
+  item: ScenarioRunItem,
+  baseCtx: OracleContext,
+  logDir: string | undefined,
+): Promise<ScenarioOutcome> {
+  const { scenario, runId, clientKind } = item;
+  const scenarioDirName = sanitizeLogName(runId, 'scenario');
+  const scenarioLogDir = logDir ? join(logDir, scenarioDirName) : undefined;
+  const capturedLogs: ProcessLogSnapshot[] = [];
+  const start = Date.now();
   try {
-    masters = await startMockMasters(masterSpecsFromListeners(listeners, true));
-    const s3Index = listeners.names.indexOf('remote-storage');
-    mockS3 = s3Index >= 0 ? await startMockS3({ fd: 3 + s3Index, port: listeners.ports['remote-storage'] }) : null;
-    await runSuite(selected, { subjectKind: 'rust', target, binary, listeners, masters, mockS3, timeoutMs });
-  } finally {
-    if (mockS3) await mockS3.close();
-    if (masters) await masters.close();
+    const workerLauncher =
+      scenario.suite === 'hdfs'
+        ? baseCtx.subjectKind === 'jvm'
+          ? createJvmWorkerLauncher(baseCtx.classpath!, { HADOOP_USER_NAME: 'celeborn' })
+          : createDirectBinaryLauncher(baseCtx.binary, { HADOOP_USER_NAME: 'celeborn' })
+        : baseCtx.workerLauncher;
+    const scenarioCtx: OracleContext = {
+      ...baseCtx,
+      clientKind,
+      workerLauncher,
+      scenarioLogDir,
+      recordProcessLogs: logs => {
+        capturedLogs.push(...logs);
+      },
+    };
+    const detail = await scenario.run(scenarioCtx);
+    if (scenarioLogDir) {
+      await rm(scenarioLogDir, { recursive: true, force: true });
+    }
+    const elapsedMs = Date.now() - start;
+    console.log(`PASS [${runId}] (${elapsedMs}ms): ${detail}`);
+    return { id: runId, suite: scenario.suite, client: clientKind, tags: scenario.tags, ok: true, detail, elapsedMs };
+  } catch (error) {
+    const elapsedMs = Date.now() - start;
+    const rawMessage = error instanceof Error ? error.message : String(error);
+    let savedDir: string | undefined;
+    let displayMessage = rawMessage;
+    if (scenarioLogDir) {
+      const streamedFiles = await readdir(scenarioLogDir).catch(() => [] as string[]);
+      if (streamedFiles.length > 0) {
+        savedDir = scenarioLogDir;
+      } else if (capturedLogs.length > 0) {
+        savedDir = (await persistProcessLogs(logDir!, scenarioDirName, capturedLogs)) ?? undefined;
+      }
+      if (savedDir) displayMessage = `${rawMessage}\nProcess logs: ${savedDir}`;
+    } else if (capturedLogs.length > 0) {
+      const snippet = formatLogSnippet(capturedLogs, rawMessage);
+      if (snippet) displayMessage = `${rawMessage}\n${snippet}`;
+    }
+    console.error(`FAIL [${runId}] (${elapsedMs}ms): ${displayMessage}`);
+    return {
+      id: runId,
+      suite: scenario.suite,
+      client: clientKind,
+      tags: scenario.tags,
+      ok: false,
+      message: rawMessage,
+      logDir: savedDir,
+      elapsedMs,
+      setup: error instanceof SetupError,
+    };
   }
 }
 
-async function runCertifyJvm(options: CliOptions): Promise<void> {
-  const source = resolve(requireOption(options.source, 'source'));
+async function runBatch(
+  items: readonly ScenarioRunItem[],
+  baseCtx: OracleContext,
+  concurrency: number,
+  logDir: string | undefined,
+  outcomes: ScenarioOutcome[],
+): Promise<void> {
+  if (items.length === 0) return;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  let cursor = 0;
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (cursor < items.length) {
+        const item = items[cursor++];
+        outcomes.push(await runSingleScenario(item, baseCtx, logDir));
+      }
+    }),
+  );
+}
+
+async function persistReport(logDir: string, outcomes: readonly ScenarioOutcome[], selectedCount: number): Promise<string> {
+  await mkdir(logDir, { recursive: true });
+  const reportPath = join(logDir, 'report.json');
+  const passed = outcomes.filter(item => item.ok).length;
+  const failed = outcomes.filter(item => !item.ok).length;
+  await writeFile(
+    reportPath,
+    JSON.stringify(
+      {
+        summary: { selected: selectedCount, executed: outcomes.length, passed, failed },
+        scenarios: outcomes,
+      },
+      null,
+      2,
+    ),
+    'utf8',
+  );
+  return reportPath;
+}
+
+function resolveFilterSelection(
+  suiteRaw: string | undefined,
+  caseRaw: string | undefined,
+): { readonly suite?: ScenarioSuite; readonly caseId?: string; readonly clientOverride?: ClientKind } {
+  const explicitSuite = parseSuite(suiteRaw);
+  if (explicitSuite !== undefined || caseRaw !== undefined) {
+    return { suite: explicitSuite, ...parseCaseFilter(caseRaw) };
+  }
+  const envFilter = process.env.RAA_ORACLE_FILTER?.trim();
+  if (!envFilter) return {};
+  if ((VALID_SUITES as readonly string[]).includes(envFilter)) {
+    return { suite: envFilter as ScenarioSuite };
+  }
+  return parseCaseFilter(envFilter);
+}
+
+async function executeOracle(subjectKind: SubjectKind, options: CliOptions): Promise<void> {
   const timeoutMs = parseTimeout(options.timeout);
+  const parsedClientMode = parseClientMode(options.client);
+  const { suite, caseId, clientOverride } = resolveFilterSelection(options.suite, options.case);
+  const clientMode = clientOverride ?? parsedClientMode;
+  const logDir = resolveLogDir(options['log-dir']);
+  const selected = selectScenarios({
+    suite,
+    caseId,
+    tag: options.tag,
+    includeMixedOnly: subjectKind === 'rust',
+  });
+
+  const needsHdfs = selected.some(s => s.suite === 'hdfs');
+  const needsS3 = selected.some(s => s.suite === 's3');
+
+  let target: string;
+  let binary: string;
+  if (subjectKind === 'rust') {
+    target = resolve(requireOption(options.target ?? process.env.RAA_TARGET_PATH, 'target'));
+    const profile = parseProfile(options.profile, 'debug');
+    binary = await resolveCandidateBinary(target, options.binary, profile);
+  } else {
+    target = resolve(requireOption(options.source ?? process.env.RAA_SOURCE_PATH, 'source'));
+    binary = 'java';
+  }
+
+  const source = resolve(requireOption(options.source ?? process.env.RAA_SOURCE_PATH, 'source'));
   verifyPinnedCelebornSource(source);
   const classpath = buildCelebornJvmClasspath(source, options['skip-build']);
-  const listeners = await allocateListenerSet(ALL_LISTENER_NAMES);
-  const selected = selectScenarios('core', { caseId: options.case, tag: options.tag, includeRustOnly: false });
 
-  let masters: MockMastersHandle | null = null;
-  let mockS3: MockS3Handle | null = null;
+  const concurrency = parseConcurrency(options.concurrency, 4);
+  let hdfs: HdfsBackend | null = null;
+  let s3: S3Backend | null = null;
+  const sharedCluster = createClusterHarness({
+    subjectKind,
+    target,
+    binary,
+    source,
+    classpath,
+    timeoutMs,
+  });
   try {
-    masters = await startMockMasters(masterSpecsFromListeners(listeners, false));
-    mockS3 = await startMockS3({ port: listeners.ports['remote-storage'] });
-    await runSuite(selected, {
-      subjectKind: 'jvm',
-      target: source,
-      binary: 'java',
+    if (needsHdfs) {
+      hdfs = await startHdfsBackend({
+        preferredRuntime: options['container-runtime'],
+        image: options['hdfs-image'],
+        hdfsUri: options['hdfs-uri'] ?? process.env.RAA_HDFS_URI,
+        webHdfsUri: options['webhdfs-uri'] ?? process.env.RAA_WEBHDFS_URI,
+        timeoutMs: Math.max(timeoutMs, 90000),
+      });
+    }
+    if (needsS3) {
+      s3 = await startGarageBackend({
+        preferredRuntime: options['container-runtime'],
+        image: options['garage-image'],
+        s3Endpoint: options['s3-endpoint'] ?? process.env.RAA_S3_ENDPOINT,
+        bucket: options['s3-bucket'] ?? process.env.RAA_S3_BUCKET,
+        region: options['s3-region'] ?? process.env.RAA_S3_REGION,
+        accessKey: options['s3-access-key'] ?? process.env.RAA_S3_ACCESS_KEY,
+        secretKey: options['s3-secret-key'] ?? process.env.RAA_S3_SECRET_KEY,
+        timeoutMs: Math.max(timeoutMs, 60000),
+      });
+    }
+
+    const sharedMaster = await sharedCluster.startMaster();
+
+    const baseCtx: OracleContext = {
+      subjectKind,
+      target,
+      binary,
+      master: sharedMaster,
       source,
       classpath,
-      listeners,
-      masters,
-      mockS3,
+      hdfs: hdfs ?? undefined,
+      s3: s3 ?? undefined,
       timeoutMs,
-      workerLauncher: createJvmWorkerLauncher(classpath),
-    });
-  } finally {
-    if (mockS3) await mockS3.close();
-    if (masters) await masters.close();
-  }
-}
+      workerLauncher: subjectKind === 'jvm' ? createJvmWorkerLauncher(classpath) : undefined,
+    };
 
-async function runQualifyLive(options: CliOptions): Promise<void> {
-  const source = resolve(requireOption(options.source, 'source'));
-  const certifyJvm = Boolean(options['certify-jvm']);
-  const hasTarget = Boolean(options.target || options.binary);
-  if (!certifyJvm && !hasTarget) {
-    throw new SetupError('qualify-live requires --certify-jvm and/or --target <rust-dir>');
-  }
-  const timeoutMs = parseTimeout(options.timeout);
-  const profile = parseProfile(options.profile, 'release');
-  verifyPinnedCelebornSource(source);
-  const classpath = buildCelebornJvmClasspath(source, options['skip-build']);
-
-  const target = hasTarget ? resolve(requireOption(options.target, 'target')) : null;
-  const rustBinary = target ? await resolveCandidateBinary(target, options.binary, profile) : null;
-
-  if (certifyJvm) {
-    const selected = selectScenarios('live', { caseId: options.case, tag: options.tag, includeMixedOnly: false });
-    console.log(`Certifying live Master<->Worker oracle (${selected.length} scenarios) against Celeborn 0.7.0 JVM...`);
-    await runSuite(selected, { subjectKind: 'jvm', target: source, binary: 'java', source, classpath, timeoutMs });
-  }
-
-  if (target && rustBinary) {
-    const selected = selectScenarios('live', { caseId: options.case, tag: options.tag, includeMixedOnly: true });
-    console.log(`Qualifying Rust Worker (${rustBinary}) against live Celeborn 0.7.0 JVM Master/Worker (${selected.length} scenarios)...`);
-    await runSuite(selected, { subjectKind: 'rust', target, binary: rustBinary, source, classpath, timeoutMs });
-  }
-}
-
-async function runQualifyHdfs(options: CliOptions): Promise<void> {
-  const certifyJvm = Boolean(options['certify-jvm']);
-  const hasTarget = Boolean(options.target || options.binary);
-  if (!certifyJvm && !hasTarget) {
-    throw new SetupError('qualify-hdfs requires --certify-jvm --source <celeborn-0.7.0-dir> and/or --target <rust-dir>');
-  }
-  const timeoutMs = parseTimeout(options.timeout);
-  const profile = parseProfile(options.profile, 'release');
-  const selected = selectScenarios('hdfs', { caseId: options.case, tag: options.tag });
-
-  let source: string | null = null;
-  let classpath: string | null = null;
-  if (certifyJvm) {
-    source = resolve(requireOption(options.source, 'source'));
-    verifyPinnedCelebornSource(source);
-    classpath = buildCelebornJvmClasspath(source, options['skip-build']);
-  }
-
-  const target = hasTarget ? resolve(requireOption(options.target, 'target')) : null;
-  const rustBinary = target ? await resolveCandidateBinary(target, options.binary, profile) : null;
-  const listeners = await allocateListenerSet(HDFS_LISTENER_NAMES);
-
-  let masters: MockMastersHandle | null = null;
-  let hdfs: HdfsBackend | null = null;
-  try {
-    masters = await startMockMasters(masterSpecsFromListeners(listeners, false));
-    hdfs = await startHdfsBackend({
-      preferredRuntime: options['container-runtime'],
-      image: options['hdfs-image'],
-      hdfsUri: options['hdfs-uri'],
-      webHdfsUri: options['webhdfs-uri'],
-      timeoutMs: Math.max(timeoutMs, 90000),
-    });
-
-    if (source && classpath) {
-      console.log(`Certifying HDFS oracle (${selected.length} scenarios) against Celeborn 0.7.0 JVM Worker (${hdfs.baseDir})...`);
-      await runSuite(selected, {
-        subjectKind: 'jvm',
-        target: source,
-        binary: 'java',
-        source,
-        classpath,
-        listeners,
-        masters,
-        hdfs,
-        timeoutMs,
-        workerLauncher: createJvmWorkerLauncher(classpath, { HADOOP_USER_NAME: 'celeborn' }),
-      });
+    const outcomes: ScenarioOutcome[] = [];
+    let rest = expandScenarioRuns(selected, clientMode);
+    const totalRuns = rest.length;
+    if (rest.length > 0 && rest[0].scenario.gate) {
+      const gateResult = await runSingleScenario(rest[0], baseCtx, logDir);
+      outcomes.push(gateResult);
+      rest = rest.slice(1);
+      if (!gateResult.ok && rest.length > 0) {
+        console.error(
+          `Gate scenario [${selected[0].id}] failed; skipping remaining ${rest.length} run(s) until startup and registration succeeds.`,
+        );
+        rest = [];
+      }
     }
 
-    if (target && rustBinary) {
-      console.log(`Qualifying Rust Worker (${rustBinary}) against HDFS (${hdfs.baseDir})...`);
-      await runSuite(selected, {
-        subjectKind: 'rust',
-        target,
-        binary: rustBinary,
-        listeners,
-        masters,
-        hdfs,
-        timeoutMs,
-        workerLauncher: createDirectBinaryLauncher(rustBinary, { HADOOP_USER_NAME: 'celeborn' }),
-      });
+    const parallelScenarios = rest.filter(item => item.scenario.suite === 'core' && !item.scenario.serialized);
+    const serializedScenarios = rest.filter(item => item.scenario.suite !== 'core' || item.scenario.serialized);
+    await runBatch(parallelScenarios, baseCtx, concurrency, logDir, outcomes);
+    await runBatch(serializedScenarios, baseCtx, 1, logDir, outcomes);
+
+    const passedCount = outcomes.filter(item => item.ok).length;
+    const failed = outcomes.filter(item => !item.ok);
+    if (logDir) {
+      const reportPath = await persistReport(logDir, outcomes, totalRuns);
+      console.log(`Oracle report: ${reportPath}`);
+    }
+    console.log(`\nOracle summary: ${passedCount} passed, ${failed.length} failed (of ${totalRuns} runs)`);
+    if (failed.length > 0) {
+      const anySetup = failed.some(item => item.setup);
+      throw new ReportedSuiteError(`${failed.length} scenario(s) failed`, anySetup ? 2 : 1);
     }
   } finally {
+    await sharedCluster.cleanup();
+    if (s3) await s3.close();
     if (hdfs) await hdfs.close();
-    if (masters) await masters.close();
   }
 }
 
@@ -289,20 +470,29 @@ async function main(): Promise<void> {
     return;
   }
   if (command === 'list') {
-    console.log((values.hdfs ? HDFS_SCENARIO_IDS : values.live ? LIVE_SCENARIO_IDS : CORE_SCENARIO_IDS).join('\n'));
+    const { suite, caseId } = resolveFilterSelection(values.suite, values.case);
+    const scenarios = selectScenarios({
+      suite,
+      caseId,
+      tag: values.tag,
+      includeMixedOnly: true,
+    });
+    console.log(scenarios.map(s => s.id).join('\n'));
     return;
   }
-  if (command === 'verify') return runVerify(values);
-  if (command === 'certify-jvm') return runCertifyJvm(values);
-  if (command === 'qualify-live') return runQualifyLive(values);
-  if (command === 'qualify-hdfs') return runQualifyHdfs(values);
+  if (command === 'verify') return executeOracle('rust', values);
+  if (command === 'certify-jvm') return executeOracle('jvm', values);
   throw new SetupError(`Unknown oracle command: ${command}\n${usage()}`);
 }
 
 try {
   await main();
 } catch (error) {
-  console.error(error instanceof Error ? error.message : String(error));
+  if (!(error instanceof ReportedSuiteError)) {
+    console.error(error instanceof Error ? error.message : String(error));
+  }
   process.exitCode =
-    error instanceof Error && 'exitCode' in error && typeof error.exitCode === 'number' ? error.exitCode : 2;
+    error instanceof ReportedSuiteError || error instanceof MismatchError || error instanceof SetupError
+      ? error.exitCode
+      : 2;
 }

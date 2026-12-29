@@ -1,29 +1,24 @@
 import { type ChildProcess, type StdioOptions, spawn, spawnSync } from 'node:child_process';
-import { constants } from 'node:fs';
+import { type WriteStream, constants, createWriteStream, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import {
-  HandleResponseSchema,
-  MasterWorkersResponseSchema,
-  ShufflesResponseSchema,
-  type MasterWorkersResponse,
-  type WorkerData,
-  parseApiJson,
-} from '../client/openapi.ts';
-import { MismatchError, SetupError, httpRequest } from '../client/session.ts';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { MismatchError, SetupError, httpRequest, parseMasterApi, validateMasterApi } from '../client/session.ts';
+import type { MasterSchemas } from '../generated/openapi.d.mts';
+import { sha256 } from '../wire/batch.ts';
 import { STORAGE_MASK, STORAGE_TYPE } from '../wire/frame.ts';
 import type { PartitionLocationInit } from '../wire/transport.ts';
 import { buildPropertiesText, tailLog, waitFor } from './assert.ts';
 import type { HdfsBackend } from './hdfs-container.ts';
-import { type InheritedListeners, allocateFreePort, stripInheritedListenerEnv } from './listeners.ts';
-import type { MockMastersHandle } from './mock-master.ts';
-import type { MockS3Handle } from './mock-s3.ts';
+import { allocateFreePort, releasePorts } from './listeners.ts';
+import type { S3Backend } from './s3-container.ts';
 
 export const PINNED_COMMIT = '90d79ff96ed26d3ce9ccac0b0d4f653601d73c23';
 
 export const JVM_FLAGS: readonly string[] = Object.freeze([
   '-Xmx2g',
+  '-Djava.net.preferIPv4Stack=true',
   '--add-opens=java.base/java.nio=ALL-UNNAMED',
   '--add-opens=java.base/java.lang=ALL-UNNAMED',
   '--add-opens=java.base/java.util=ALL-UNNAMED',
@@ -34,6 +29,9 @@ export const JVM_FLAGS: readonly string[] = Object.freeze([
 ]);
 
 export type SubjectKind = 'rust' | 'jvm';
+export type ClientKind = 'jvm' | 'wire';
+export type ClientMode = 'both' | 'jvm' | 'wire';
+export const VALID_CLIENT_MODES: readonly ClientMode[] = ['jvm', 'wire', 'both'];
 export type WorkerPortRole = 'rpc' | 'push' | 'fetch' | 'replicate' | 'http';
 
 export interface WorkerPorts {
@@ -57,30 +55,40 @@ export interface WorkerLaunchSpec {
   stdio: StdioOptions;
 }
 
-export type WorkerLauncher = (workerArgs: string[], env: NodeJS.ProcessEnv, fds: number[]) => WorkerLaunchSpec;
+export type WorkerLauncher = (workerArgs: string[], env: NodeJS.ProcessEnv) => WorkerLaunchSpec;
+
+export interface ProcessLogSnapshot {
+  label: string;
+  output: string;
+}
 
 export interface OracleContext {
   subjectKind: SubjectKind;
   target: string;
   binary: string;
-  listeners?: InheritedListeners;
-  masters?: MockMastersHandle;
-  mockS3?: MockS3Handle | null;
+  master?: LiveMasterNode;
   hdfs?: HdfsBackend;
+  s3?: S3Backend;
   source?: string;
   classpath?: string;
+  clientKind?: ClientKind;
   timeoutMs: number;
   workerLauncher?: WorkerLauncher;
+  scenarioLogDir?: string;
+  recordProcessLogs?: (logs: readonly ProcessLogSnapshot[]) => void;
 }
 
 export interface ManagedProcess {
   label: string;
   child: ChildProcess;
   output: string;
+  logFile?: string;
+  logStream?: WriteStream;
   exited: boolean;
   exit: ProcessExitInfo | null;
   error: Error | null;
   exitPromise: Promise<ProcessExitInfo>;
+  closePromise: Promise<void>;
 }
 
 export interface WorkerNode extends ManagedProcess {
@@ -94,11 +102,29 @@ export interface WorkerNode extends ManagedProcess {
   mountPoint: string | null;
 }
 
+export interface MasterPorts {
+  rpc: number;
+  http: number;
+  internal?: number;
+  ratis?: number;
+}
+
 export interface LiveMasterNode extends ManagedProcess {
-  ports: { rpc: number; http: number; internal?: number };
-  getWorkers(): Promise<MasterWorkersResponse>;
+  nodeId?: string;
+  ports: MasterPorts;
+  getWorkers(): Promise<MasterSchemas['WorkersResponse']>;
   getShuffles(): Promise<string[]>;
+  getGroupInfo(): Promise<MasterSchemas['MasterInfoResponse']>;
   sendWorkerEvent(eventType: string, workers: WorkerNode[]): Promise<void>;
+}
+
+export interface StartMasterOptions {
+  nodeId?: string;
+  extraProps?: Record<string, string>;
+  extraEnv?: NodeJS.ProcessEnv;
+  internalPort?: boolean;
+  ports?: MasterPorts;
+  waitForReady?: boolean;
 }
 
 export interface StartWorkerOptions {
@@ -106,27 +132,26 @@ export interface StartWorkerOptions {
   kind?: SubjectKind;
   prefix?: string;
   master?: LiveMasterNode;
-  masterListeners?: string[];
-  internalMasterListeners?: string[];
+  masters?: readonly LiveMasterNode[];
   includeInternal?: boolean;
   extraProps?: Record<string, string>;
+  extraEnv?: NodeJS.ProcessEnv;
   storageDir?: string;
   recoveryDir?: string;
   ports?: WorkerPorts;
   waitForRegister?: boolean;
-  masterId?: string | null;
   cliArgs?: (context: { confPath: string; ports: WorkerPorts }) => string[];
 }
 
 export interface ClusterHarness extends AsyncDisposable {
   readonly workers: WorkerNode[];
   ensureWorkDir(): Promise<string>;
-  startMaster(options?: { extraProps?: Record<string, string>; internalPort?: boolean }): Promise<LiveMasterNode>;
+  startMaster(options?: StartMasterOptions): Promise<LiveMasterNode>;
+  startHaMasterCluster(options?: { nodeCount?: number; extraProps?: Record<string, string> }): Promise<LiveMasterNode[]>;
   startWorker(options?: StartWorkerOptions): Promise<WorkerNode>;
   cleanup(): Promise<void>;
 }
 
-const WORKER_ROLES: readonly WorkerPortRole[] = ['rpc', 'push', 'fetch', 'replicate', 'http'];
 const MAX_CAPTURED_LOG_BYTES = 32768;
 
 export function verifyPinnedCelebornSource(source: string): void {
@@ -138,19 +163,45 @@ export function verifyPinnedCelebornSource(source: string): void {
   if (status.status !== 0 || status.stdout.trim() !== '') {
     throw new SetupError(`Celeborn source at ${source} has tracked modifications`);
   }
+  const oracleDir = join(dirname(fileURLToPath(import.meta.url)), '..');
+  for (const [oracleRel, sourceRel] of [
+    ['TransportMessages.proto', 'common/src/main/proto/TransportMessages.proto'],
+    ['worker_rest_v1.yaml', 'openapi/openapi-client/src/main/openapi3/worker_rest_v1.yaml'],
+    ['master_rest_v1.yaml', 'openapi/openapi-client/src/main/openapi3/master_rest_v1.yaml'],
+  ] as const) {
+    const oracleSpec = join(oracleDir, oracleRel);
+    const sourceSpec = join(source, sourceRel);
+    if (sha256(readFileSync(oracleSpec)) !== sha256(readFileSync(sourceSpec))) {
+      throw new SetupError(`Oracle ${oracleRel} drifted from pinned Celeborn source at ${sourceSpec}`);
+    }
+  }
 }
 
 export function buildCelebornJvmClasspath(source: string, skipBuild: boolean | undefined): string {
-  if (!skipBuild) {
+  const requiredOutputs = [
+    join(source, 'worker/target/classes'),
+    join(source, 'master/target/classes'),
+    join(source, 'client/target/classes'),
+    join(source, 'common/target/classes'),
+    join(source, 'worker/target/scala-2.12/jars'),
+    join(source, 'master/target/scala-2.12/jars'),
+    join(source, 'client/target/jars'),
+  ];
+  const alreadyBuilt = requiredOutputs.every(path => existsSync(path));
+  if (!skipBuild && !alreadyBuilt) {
     const build = spawnSync(
       'mvn',
       [
         '-q',
         '-DskipTests',
+        '-Paws',
         '-pl',
-        'worker,master,multipart-uploader/multipart-uploader-s3,multipart-uploader/multipart-uploader-oss',
+        'worker,master,client,multipart-uploader/multipart-uploader-s3',
         '-am',
         'package',
+        'dependency:copy-dependencies',
+        '-DincludeScope=runtime',
+        '-DoutputDirectory=target/jars',
       ],
       { cwd: source, stdio: 'inherit' },
     );
@@ -159,12 +210,14 @@ export function buildCelebornJvmClasspath(source: string, skipBuild: boolean | u
   return [
     join(source, 'worker/target/classes'),
     join(source, 'master/target/classes'),
+    join(source, 'client/target/classes'),
     join(source, 'common/target/classes'),
     join(source, 'service/target/classes'),
     join(source, 'spi/target/classes'),
     join(source, 'multipart-uploader/multipart-uploader-s3/target/classes'),
-    join(source, 'multipart-uploader/multipart-uploader-oss/target/classes'),
     join(source, 'worker/target/scala-2.12/jars/*'),
+    join(source, 'master/target/scala-2.12/jars/*'),
+    join(source, 'client/target/jars/*'),
   ].join(':');
 }
 
@@ -198,7 +251,7 @@ export function createJvmWorkerLauncher(classpath: string, extraEnv: NodeJS.Proc
   return (workerArgs, env) => ({
     command: 'java',
     args: [...JVM_FLAGS, '-cp', classpath, 'org.apache.celeborn.service.deploy.worker.Worker', ...workerArgs],
-    env: { ...stripInheritedListenerEnv(env), CELEBORN_LOCAL_HOSTNAME: '127.0.0.1', ...extraEnv },
+    env: { ...env, CELEBORN_LOCAL_HOSTNAME: '127.0.0.1', ...extraEnv },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 }
@@ -207,7 +260,7 @@ export function createDirectBinaryLauncher(binary: string, extraEnv: NodeJS.Proc
   return (workerArgs, env) => ({
     command: binary,
     args: workerArgs,
-    env: { ...stripInheritedListenerEnv(env), ...extraEnv },
+    env: { ...env, ...extraEnv },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 }
@@ -260,12 +313,23 @@ export function sendSignal(proc: ManagedProcess, signal: NodeJS.Signals): void {
   }
 }
 
+function sanitizeLogLabel(label: string): string {
+  return label.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'process';
+}
+
 function attachManagedProcess<T extends object>(
   label: string,
   spec: WorkerLaunchSpec,
   cwd: string,
   extra: T,
+  logFile?: string,
 ): ManagedProcess & T {
+  let logStream: WriteStream | undefined;
+  if (logFile) {
+    mkdirSync(dirname(logFile), { recursive: true });
+    logStream = createWriteStream(logFile, { flags: 'a' });
+    logStream.on('error', () => undefined);
+  }
   const child = spawn(spec.command, spec.args, {
     cwd,
     env: spec.env,
@@ -276,15 +340,22 @@ function attachManagedProcess<T extends object>(
   const exitPromise = new Promise<ProcessExitInfo>(r => {
     resolveExit = r;
   });
+  let resolveClose!: () => void;
+  const closePromise = new Promise<void>(r => {
+    resolveClose = r;
+  });
   const managed: ManagedProcess & T = Object.assign(
     {
       label,
       child,
       output: '',
+      logFile,
+      logStream,
       exited: false,
       exit: null,
       error: null,
       exitPromise,
+      closePromise,
     } satisfies ManagedProcess,
     extra,
   );
@@ -293,11 +364,18 @@ function attachManagedProcess<T extends object>(
     managed.exit = { code, signal };
     resolveExit(managed.exit);
   });
+  child.once('close', () => {
+    resolveClose();
+  });
   child.once('error', error => {
     managed.error = error;
     managed.exited = true;
+    resolveClose();
   });
   const collect = (chunk: Uint8Array | string): void => {
+    if (logStream && !logStream.destroyed && !logStream.writableEnded) {
+      logStream.write(chunk);
+    }
     const text = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
     managed.output = `${managed.output}${text}`.slice(-MAX_CAPTURED_LOG_BYTES);
   };
@@ -315,14 +393,7 @@ export function assertProcessAlive(proc: ManagedProcess): void {
   }
 }
 
-export function assertNoMasterValidationErrors(ctx: OracleContext): void {
-  const errors = ctx.masters?.validationErrors() ?? [];
-  if (errors.length > 0) {
-    throw new MismatchError(`Mock master protocol validation errors:\n  - ${errors.join('\n  - ')}`);
-  }
-}
-
-export function matchWorkerEntry(entry: WorkerData | undefined, worker: WorkerNode): boolean {
+export function matchWorkerEntry(entry: MasterSchemas['WorkerData'] | undefined, worker: WorkerNode): boolean {
   return Boolean(entry && entry.rpcPort === worker.ports.rpc && entry.pushPort === worker.ports.push);
 }
 
@@ -359,7 +430,17 @@ export function makePartitionLocation(
 export function createClusterHarness(ctx: OracleContext): ClusterHarness {
   const processes: ManagedProcess[] = [];
   const workers: WorkerNode[] = [];
+  const ownedPorts: number[] = [];
+  const logLabelCounts = new Map<string, number>();
   let workDir: string | null = null;
+
+  function allocateLogFile(label: string): string | undefined {
+    if (!ctx.scenarioLogDir) return undefined;
+    const safe = sanitizeLogLabel(label);
+    const seen = (logLabelCounts.get(safe) ?? 0) + 1;
+    logLabelCounts.set(safe, seen);
+    return join(ctx.scenarioLogDir, seen === 1 ? `${safe}.log` : `${safe}-${seen}.log`);
+  }
 
   async function ensureWorkDir(): Promise<string> {
     if (!workDir) workDir = await mkdtemp(join(tmpdir(), 'celeborn-oracle-'));
@@ -367,16 +448,20 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
   }
 
   async function startMaster(
-    { extraProps = {}, internalPort = false }: { extraProps?: Record<string, string>; internalPort?: boolean } = {},
+    { nodeId, extraProps = {}, extraEnv = {}, internalPort = false, ports: fixedPorts, waitForReady = true }: StartMasterOptions = {},
   ): Promise<LiveMasterNode> {
     if (!ctx.source || !ctx.classpath) {
       throw new SetupError('Live JVM Master requires --source and compiled classpath');
     }
     const dir = await ensureWorkDir();
-    const rpc = await allocateFreePort();
-    const http = await allocateFreePort();
-    const internal = internalPort ? await allocateFreePort() : 0;
-    const confPath = join(dir, `master-${rpc}.conf`);
+    const rpc = fixedPorts?.rpc ?? (await allocateFreePort());
+    const http = fixedPorts?.http ?? (await allocateFreePort());
+    const internal = internalPort ? (fixedPorts?.internal ?? (await allocateFreePort())) : undefined;
+    const ratis = fixedPorts?.ratis;
+    if (!fixedPorts) {
+      ownedPorts.push(rpc, http, ...(internal !== undefined ? [internal] : []));
+    }
+    const confPath = join(dir, `master-${nodeId ?? rpc}-${Date.now()}-${Math.random().toString(16).slice(2, 6)}.conf`);
     const props: Record<string, string> = {
       'celeborn.master.host': '127.0.0.1',
       'celeborn.master.port': String(rpc),
@@ -384,10 +469,10 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
       'celeborn.master.http.host': '127.0.0.1',
       'celeborn.master.http.port': String(http),
       'celeborn.metrics.enabled': 'false',
-      'celeborn.master.heartbeat.worker.timeout': '6000',
+      'celeborn.master.heartbeat.worker.timeout': '60000',
       'celeborn.master.heartbeat.application.timeout': '60000',
       'celeborn.port.maxRetry': '0',
-      ...(internalPort
+      ...(internal !== undefined
         ? {
             'celeborn.internal.port.enabled': 'true',
             'celeborn.master.internal.port': String(internal),
@@ -397,8 +482,9 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
       ...extraProps,
     };
     await writeFile(confPath, buildPropertiesText(props), 'utf8');
+    const masterLabel = nodeId ? `JVM Master (${nodeId})` : 'JVM Master';
     const master: LiveMasterNode = attachManagedProcess(
-      'JVM Master',
+      masterLabel,
       {
         command: 'java',
         args: [
@@ -411,19 +497,29 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
           '--properties-file',
           confPath,
         ],
-        env: { ...stripInheritedListenerEnv(process.env), CELEBORN_LOCAL_HOSTNAME: '127.0.0.1' },
+        env: { ...process.env, CELEBORN_LOCAL_HOSTNAME: '127.0.0.1', ...extraEnv },
         stdio: ['ignore', 'pipe', 'pipe'],
       },
       ctx.source,
       {
-        ports: { rpc, http, ...(internalPort ? { internal } : {}) },
+        nodeId,
+        ports: {
+          rpc,
+          http,
+          ...(internal !== undefined ? { internal } : {}),
+          ...(ratis !== undefined ? { ratis } : {}),
+        },
         async getWorkers() {
           const res = await httpRequest(http, { path: '/api/v1/workers' }, Math.min(ctx.timeoutMs, 5000));
-          return parseApiJson(res, MasterWorkersResponseSchema, 'Master GET /api/v1/workers');
+          return parseMasterApi(res, 'GET /api/v1/workers', 'Master GET /api/v1/workers');
         },
         async getShuffles() {
           const res = await httpRequest(http, { path: '/api/v1/shuffles' }, Math.min(ctx.timeoutMs, 5000));
-          return parseApiJson(res, ShufflesResponseSchema, 'Master GET /api/v1/shuffles').shuffleIds;
+          return parseMasterApi(res, 'GET /api/v1/shuffles', 'Master GET /api/v1/shuffles').shuffleIds ?? [];
+        },
+        async getGroupInfo() {
+          const res = await httpRequest(http, { path: '/api/v1/masters' }, Math.min(ctx.timeoutMs, 5000));
+          return parseMasterApi(res, 'GET /api/v1/masters', 'Master GET /api/v1/masters');
         },
         async sendWorkerEvent(eventType: string, targetWorkers: WorkerNode[]) {
           const res = await httpRequest(
@@ -445,7 +541,7 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
             },
             Math.min(ctx.timeoutMs, 5000),
           );
-          const parsed = parseApiJson(res, HandleResponseSchema, `Master POST /api/v1/workers/events (${eventType})`);
+          const parsed = parseMasterApi(res, 'POST /api/v1/workers/events', `Master POST /api/v1/workers/events (${eventType})`);
           if (!parsed.success) {
             throw new MismatchError(
               `Master POST /api/v1/workers/events (${eventType}) returned success=false: ${res.body}`,
@@ -453,23 +549,103 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
           }
         },
       },
+      allocateLogFile(masterLabel),
     );
     processes.push(master);
 
+    if (waitForReady) {
+      await waitFor(
+        async () => {
+          const res = await httpRequest(http, { path: '/api/v1/workers' }, 2000);
+          return res.status === 200 && validateMasterApi('GET /api/v1/workers', res.json).ok;
+        },
+        {
+          timeoutMs: ctx.timeoutMs,
+          intervalMs: 150,
+          description: `${masterLabel} HTTP /api/v1/workers readiness`,
+          checkAlive: () => assertProcessAlive(master),
+          diagnostics: () => tailLog(master.output),
+        },
+      );
+    }
+    return master;
+  }
+
+  async function startHaMasterCluster(
+    { nodeCount = 3, extraProps = {} }: { nodeCount?: number; extraProps?: Record<string, string> } = {},
+  ): Promise<LiveMasterNode[]> {
+    const dir = await ensureWorkDir();
+    const nodes: Array<{ id: string; rpc: number; http: number; ratis: number; storageDir: string }> = [];
+    for (let i = 1; i <= nodeCount; i += 1) {
+      const rpc = await allocateFreePort();
+      const http = await allocateFreePort();
+      const ratis = await allocateFreePort();
+      ownedPorts.push(rpc, http, ratis);
+      const storageDir = join(dir, `ratis-${i}`);
+      await mkdir(storageDir, { recursive: true });
+      nodes.push({ id: String(i), rpc, http, ratis, storageDir });
+    }
+    const endpoints = nodes.map(n => `127.0.0.1:${n.rpc}`).join(',');
+    const sharedHaProps: Record<string, string> = {
+      'celeborn.master.ha.enabled': 'true',
+      'celeborn.master.endpoints': endpoints,
+      'celeborn.master.ha.ratis.raft.rpc.type': 'NETTY',
+      'celeborn.master.ha.ratis.raft.server.rpc.timeout.min': '1s',
+      'celeborn.master.ha.ratis.raft.server.rpc.timeout.max': '2s',
+      'celeborn.master.ha.ratis.first.election.timeout.min': '1s',
+      'celeborn.master.ha.ratis.first.election.timeout.max': '2s',
+      'celeborn.master.ha.ratis.raft.server.notification.no-leader.timeout': '3s',
+      'celeborn.master.ha.ratis.raft.server.role.check.interval': '200ms',
+      ...extraProps,
+    };
+    for (const node of nodes) {
+      sharedHaProps[`celeborn.master.ha.node.${node.id}.host`] = '127.0.0.1';
+      sharedHaProps[`celeborn.master.ha.node.${node.id}.port`] = String(node.rpc);
+      sharedHaProps[`celeborn.master.ha.node.${node.id}.ratis.host`] = '127.0.0.1';
+      sharedHaProps[`celeborn.master.ha.node.${node.id}.ratis.port`] = String(node.ratis);
+    }
+
+    const masters = await Promise.all(
+      nodes.map(node =>
+        startMaster({
+          nodeId: node.id,
+          ports: { rpc: node.rpc, http: node.http, ratis: node.ratis },
+          waitForReady: false,
+          extraProps: {
+            ...sharedHaProps,
+            'celeborn.master.ha.node.id': node.id,
+            'celeborn.master.ha.ratis.raft.server.storage.dir': node.storageDir,
+          },
+        }),
+      ),
+    );
+
+    let lastGroupError = '';
     await waitFor(
       async () => {
-        const res = await httpRequest(http, { path: '/api/v1/workers' }, 2000);
-        return res.status === 200 && MasterWorkersResponseSchema.safeParse(res.json).success;
+        for (const m of masters) {
+          try {
+            const group = await m.getGroupInfo();
+            if (group.leader?.id) return true;
+            lastGroupError = `${m.label}: ${JSON.stringify(group)}`;
+          } catch (error) {
+            lastGroupError = `${m.label}: ${error instanceof Error ? error.message : String(error)}`;
+          }
+        }
+        return false;
       },
       {
-        timeoutMs: ctx.timeoutMs,
-        intervalMs: 150,
-        description: 'JVM Master HTTP /api/v1/workers readiness',
-        checkAlive: () => assertProcessAlive(master),
-        diagnostics: () => tailLog(master.output),
+        timeoutMs: Math.max(ctx.timeoutMs, 30000),
+        intervalMs: 200,
+        description: 'Ratis HA Master cluster leader election',
+        checkAlive: () => {
+          for (const m of masters) assertProcessAlive(m);
+        },
+        diagnostics: () =>
+          `Last /api/v1/masters probe: ${lastGroupError}\n${masters.map(m => `--- ${m.label} ---\n${tailLog(m.output)}`).join('\n')}`,
       },
     );
-    return master;
+    return masters;
   }
 
   async function startWorker({
@@ -477,15 +653,14 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
     kind = ctx.subjectKind,
     prefix = 'worker',
     master,
-    masterListeners = ['master-rpc'],
-    internalMasterListeners,
+    masters,
     includeInternal = false,
     extraProps = {},
+    extraEnv = {},
     storageDir,
     recoveryDir,
     ports: fixedPorts,
     waitForRegister = true,
-    masterId = 'master',
     cliArgs,
   }: StartWorkerOptions = {}): Promise<WorkerNode> {
     const dir = await ensureWorkDir();
@@ -494,57 +669,30 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
     await mkdir(storage, { recursive: true });
     await mkdir(recovery, { recursive: true });
 
-    let ports: WorkerPorts;
-    let fds: number[] = [];
-    let listenerEnv: NodeJS.ProcessEnv = stripInheritedListenerEnv(process.env);
-    let masterEndpoints: string;
-    let internalEndpoints: string;
-    let primaryMasterPort: number;
-
-    if (master) {
-      ports = fixedPorts ?? {
-        rpc: await allocateFreePort(),
-        push: await allocateFreePort(),
-        fetch: await allocateFreePort(),
-        replicate: await allocateFreePort(),
-        http: await allocateFreePort(),
-        ...(includeInternal ? { internal: await allocateFreePort() } : {}),
-      };
-      masterEndpoints = `127.0.0.1:${master.ports.rpc}`;
-      internalEndpoints = `127.0.0.1:${master.ports.internal ?? master.ports.rpc}`;
-      primaryMasterPort = master.ports.rpc;
-    } else {
-      const listeners = ctx.listeners;
-      if (!listeners) throw new SetupError('startWorker requires either a live master or inherited listeners');
-      const roleNames = [...WORKER_ROLES.map(role => `${prefix}-${role}`), ...(includeInternal ? [`${prefix}-internal`] : [])];
-      const listenerPortMap: Record<string, number> = {};
-      fds = [];
-      for (const name of roleNames) {
-        const idx = listeners.names.indexOf(name);
-        if (idx < 0) throw new SetupError(`Required listener ${name} not provided by harness`);
-        listenerPortMap[name] = listeners.ports[name];
-        fds.push(3 + idx);
-      }
-      ports = {
-        rpc: listeners.ports[`${prefix}-rpc`],
-        push: listeners.ports[`${prefix}-push`],
-        fetch: listeners.ports[`${prefix}-fetch`],
-        replicate: listeners.ports[`${prefix}-replicate`],
-        http: listeners.ports[`${prefix}-http`],
-        ...(includeInternal ? { internal: listeners.ports[`${prefix}-internal`] } : {}),
-      };
-      listenerEnv = {
-        ...process.env,
-        LISTEN_FDS: String(roleNames.length),
-        LISTEN_FDNAMES: roleNames.join(':'),
-        CADRE_LOOPBACK_PORTS: JSON.stringify(listenerPortMap),
-      };
-      masterEndpoints = masterListeners.map(name => `127.0.0.1:${listeners.ports[name]}`).join(',');
-      internalEndpoints = (internalMasterListeners ?? masterListeners)
-        .map(name => `127.0.0.1:${listeners.ports[name]}`)
-        .join(',');
-      primaryMasterPort = listeners.ports[masterListeners[0]];
+    const ports: WorkerPorts = fixedPorts ?? {
+      rpc: await allocateFreePort(),
+      push: await allocateFreePort(),
+      fetch: await allocateFreePort(),
+      replicate: await allocateFreePort(),
+      http: await allocateFreePort(),
+      ...(includeInternal ? { internal: await allocateFreePort() } : {}),
+    };
+    if (!fixedPorts) {
+      ownedPorts.push(ports.rpc, ports.push, ports.fetch, ports.replicate, ports.http, ...(ports.internal ? [ports.internal] : []));
     }
+
+    const targetMasters = masters && masters.length > 0 ? masters : master ? [master] : ctx.master ? [ctx.master] : [];
+    const hasExplicitEndpoints = Boolean(extraProps['celeborn.master.endpoints']);
+    if (targetMasters.length === 0 && (waitForRegister || !hasExplicitEndpoints)) {
+      throw new SetupError('startWorker requires a live JVM Master (pass master/masters or configure ctx.master)');
+    }
+    const masterEndpoints = targetMasters.length > 0
+      ? targetMasters.map(m => `127.0.0.1:${m.ports.rpc}`).join(',')
+      : extraProps['celeborn.master.endpoints'];
+    const internalEndpoints = targetMasters.length > 0
+      ? targetMasters.map(m => `127.0.0.1:${m.ports.internal ?? m.ports.rpc}`).join(',')
+      : (extraProps['celeborn.master.internal.endpoints'] ?? masterEndpoints);
+    const primaryMasterPort = targetMasters[0]?.ports.rpc ?? 9097;
 
     const props: Record<string, string> = {
       'celeborn.master.endpoints': masterEndpoints,
@@ -558,11 +706,11 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
       'celeborn.worker.http.port': String(ports.http),
       'celeborn.worker.http.host': '127.0.0.1',
       'celeborn.worker.storage.dirs': storage,
-      'celeborn.worker.disk.monitor.enabled': 'false',
+      'celeborn.worker.monitor.disk.enabled': 'false',
       'celeborn.metrics.enabled': 'false',
       'celeborn.port.maxRetry': '0',
       'celeborn.worker.register.timeout': '60s',
-      'celeborn.worker.heartbeat.timeout': master ? '2000' : '3600000',
+      'celeborn.worker.heartbeat.timeout': '3600000',
       'celeborn.internal.port.enabled': includeInternal ? 'true' : 'false',
       ...(includeInternal && ports.internal !== undefined ? { 'celeborn.worker.internal.port': String(ports.internal) } : {}),
       ...extraProps,
@@ -574,106 +722,115 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
     const workerArgs = cliArgs ? cliArgs({ confPath, ports }) : ['--host', '127.0.0.1', '--properties-file', confPath];
     let spawnSpec: WorkerLaunchSpec;
     let cwd: string;
-    if (master) {
-      if (kind === 'jvm') {
-        if (!ctx.source || !ctx.classpath) throw new SetupError(`${id} requires JVM source and classpath`);
-        spawnSpec = createJvmWorkerLauncher(ctx.classpath)(workerArgs, listenerEnv, []);
-        cwd = ctx.source;
-      } else {
-        spawnSpec = createDirectBinaryLauncher(ctx.binary)(workerArgs, listenerEnv, []);
-        cwd = ctx.target;
-      }
-    } else if (ctx.workerLauncher) {
-      spawnSpec = ctx.workerLauncher(workerArgs, listenerEnv, fds);
+    const workerEnv: NodeJS.ProcessEnv = { ...process.env, ...extraEnv };
+    if (kind === ctx.subjectKind && ctx.workerLauncher) {
+      spawnSpec = ctx.workerLauncher(workerArgs, workerEnv);
       cwd = ctx.target;
+    } else if (kind === 'jvm') {
+      if (!ctx.source || !ctx.classpath) throw new SetupError(`${id} requires JVM source and classpath`);
+      spawnSpec = createJvmWorkerLauncher(ctx.classpath)(workerArgs, workerEnv);
+      cwd = ctx.source;
     } else {
-      spawnSpec = {
-        command: process.platform === 'win32' ? ctx.binary : '/bin/sh',
-        args:
-          process.platform === 'win32'
-            ? workerArgs
-            : ['-c', 'LISTEN_PID="$$" exec "$@"', 'sh', ctx.binary, ...workerArgs],
-        env: listenerEnv,
-        stdio: ['ignore', 'pipe', 'pipe', ...fds],
-      };
+      spawnSpec = createDirectBinaryLauncher(ctx.binary)(workerArgs, workerEnv);
       cwd = ctx.target;
     }
 
-    const worker: WorkerNode = attachManagedProcess(id, spawnSpec, cwd, {
+    const worker: WorkerNode = attachManagedProcess(
       id,
-      kind,
-      prefix,
-      ports,
-      storage,
-      recovery,
-      confPath,
-      mountPoint: null as string | null,
-    });
+      spawnSpec,
+      cwd,
+      {
+        id,
+        kind,
+        prefix,
+        ports,
+        storage,
+        recovery,
+        confPath,
+        mountPoint: null as string | null,
+      },
+      allocateLogFile(id),
+    );
     processes.push(worker);
     workers.push(worker);
 
     if (waitForRegister) {
-      if (master) {
-        await waitFor(
-          async () => {
-            const res = await httpRequest(ports.http, { path: '/isRegistered' }, 2000);
-            return res.status === 200 && res.body.toLowerCase().includes('true');
-          },
-          {
-            timeoutMs: ctx.timeoutMs,
-            intervalMs: 150,
-            description: `${id} /isRegistered=true`,
-            checkAlive: () => {
-              assertProcessAlive(master);
-              assertProcessAlive(worker);
-            },
-            diagnostics: () => `--- ${id} ---\n${tailLog(worker.output)}\n--- Master ---\n${tailLog(master.output)}`,
-          },
-        );
-        await waitFor(
-          async () => {
-            const info = await master.getWorkers();
-            return info.workers.some(entry => matchWorkerEntry(entry, worker));
-          },
-          {
-            timeoutMs: ctx.timeoutMs,
-            intervalMs: 150,
-            description: `${id} appearing in Master /api/v1/workers`,
-            checkAlive: () => {
-              assertProcessAlive(master);
-              assertProcessAlive(worker);
-            },
-            diagnostics: () => `--- ${id} ---\n${tailLog(worker.output)}`,
-          },
-        );
-      } else {
-        await waitFor(
-          () => {
-            assertNoMasterValidationErrors(ctx);
-            const regs = masterId ? ctx.masters?.registrationsFor(masterId) : ctx.masters?.allRegistrations();
-            const found = regs?.find(reg => reg.rpcPort === ports.rpc);
-            if (found) {
-              worker.mountPoint = found.disks[0]?.mountPoint || null;
-              return true;
+      const checkMastersAlive = () => {
+        assertProcessAlive(worker);
+        if (targetMasters.length === 1) assertProcessAlive(targetMasters[0]);
+      };
+      const masterDiagnostics = () =>
+        `--- ${id} ---\n${tailLog(worker.output)}\n${targetMasters.map(m => `--- ${m.label} ---\n${tailLog(m.output)}`).join('\n')}`;
+
+      await waitFor(
+        async () => {
+          const res = await httpRequest(ports.http, { path: '/isRegistered' }, 2000);
+          return res.status === 200 && res.body.toLowerCase().includes('true');
+        },
+        {
+          timeoutMs: ctx.timeoutMs,
+          intervalMs: 150,
+          description: `${id} /isRegistered=true`,
+          checkAlive: checkMastersAlive,
+          diagnostics: masterDiagnostics,
+        },
+      );
+      await waitFor(
+        async () => {
+          for (const m of targetMasters) {
+            try {
+              const info = await m.getWorkers();
+              const entry = info.workers.find(item => matchWorkerEntry(item, worker));
+              if (entry) {
+                const mount = entry.diskInfos ? Object.keys(entry.diskInfos)[0] : undefined;
+                if (mount) worker.mountPoint = mount;
+                return true;
+              }
+            } catch {
+              continue;
             }
-            return false;
-          },
-          {
-            timeoutMs: ctx.timeoutMs,
-            intervalMs: 40,
-            description: `${id} sending valid PbRegisterWorker`,
-            checkAlive: () => assertProcessAlive(worker),
-            diagnostics: () => tailLog(worker.output),
-          },
-        );
-      }
+          }
+          return false;
+        },
+        {
+          timeoutMs: ctx.timeoutMs,
+          intervalMs: 150,
+          description: `${id} appearing in Master /api/v1/workers`,
+          checkAlive: checkMastersAlive,
+          diagnostics: masterDiagnostics,
+        },
+      );
     }
 
     return worker;
   }
 
   async function cleanup(): Promise<void> {
-    await Promise.all(processes.map(proc => stopProcessGroup(proc.child)));
+    await Promise.all(
+      processes.map(async proc => {
+        await stopProcessGroup(proc.child);
+        await proc.closePromise;
+      }),
+    );
+    await Promise.all(
+      processes.map(
+        proc =>
+          new Promise<void>(resolveStream => {
+            if (!proc.logStream || proc.logStream.closed) {
+              resolveStream();
+              return;
+            }
+            proc.logStream.once('close', () => resolveStream());
+            proc.logStream.once('error', () => resolveStream());
+            proc.logStream.end();
+          }),
+      ),
+    );
+    releasePorts(ownedPorts);
+    ownedPorts.length = 0;
+    if (!ctx.scenarioLogDir && processes.length > 0) {
+      ctx.recordProcessLogs?.(processes.map(proc => ({ label: proc.label, output: proc.output })));
+    }
     processes.length = 0;
     workers.length = 0;
     if (workDir) {
@@ -686,6 +843,7 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
     workers,
     ensureWorkDir,
     startMaster,
+    startHaMasterCluster,
     startWorker,
     cleanup,
     [Symbol.asyncDispose]: cleanup,

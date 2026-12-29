@@ -53,8 +53,10 @@
     "pretest:celeborn": "npm run build:celeborn-proto",
     "test:celeborn": "vitest run --config vitest.celeborn.config.ts",
     "build:celeborn-proto": "node examples/celeborn-worker/oracle/build-proto.ts",
-    "prequalify:celeborn:hdfs": "npm run build:celeborn-proto",
-    "qualify:celeborn:hdfs": "node examples/celeborn-worker/oracle/oracle.ts qualify-hdfs",
+    "preverify:celeborn": "npm run build:celeborn-proto",
+    "verify:celeborn": "node examples/celeborn-worker/oracle/oracle.ts verify",
+    "precertify:celeborn:jvm": "npm run build:celeborn-proto",
+    "certify:celeborn:jvm": "node examples/celeborn-worker/oracle/oracle.ts certify-jvm",
     "predev": "npm run sql && npm run client",
     "dev": "node src/index.ts",
     "previsualize:demo": "npm run sql && npm run client",
@@ -91,6 +93,7 @@
     "roaring-wasm": "^1.1.0",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
     "vitest": "5.1.2",
-    "xxhash-wasm": "^1.1.0"
+    "xxhash-wasm": "^1.1.0",
+    "yaml": "^2.9.1"
   }
 }
