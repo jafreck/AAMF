@@ -15,7 +15,7 @@ export const DEFAULT_MASTER_SPECS: readonly MasterListenerSpec[] = Object.freeze
 ]);
 
 const PORT_RANGE_START = 20000;
-const PORT_RANGE_END = 59999;
+const PORT_RANGE_END = 32767;
 const PORT_RANGE_SPAN = PORT_RANGE_END - PORT_RANGE_START + 1;
 
 const leasedPorts = new Set<number>();

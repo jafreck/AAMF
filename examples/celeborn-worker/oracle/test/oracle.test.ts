@@ -129,8 +129,8 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     try {
       expect(new Set(allocated).size).toBe(64);
       for (const port of allocated) {
-        expect(port).toBeGreaterThanOrEqual(1024);
-        expect(port).toBeLessThanOrEqual(65535);
+        expect(port).toBeGreaterThanOrEqual(20000);
+        expect(port).toBeLessThanOrEqual(32767);
       }
     } finally {
       releasePorts(allocated);
