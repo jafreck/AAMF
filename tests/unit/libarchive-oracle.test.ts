@@ -9,6 +9,7 @@ import { checkCapabilities } from '../../src/languages/index.ts';
 import {
   Mismatch,
   SetupError,
+  auditCandidateWorkspace,
   decodeUuencode,
   encodeUuencode,
   formatMismatchEnvelope,
@@ -193,7 +194,7 @@ function buildValidMethodZip(method: number) {
   return Buffer.concat([lh, name, raw, cd, eocd]);
 }
 
-function buildAesZip() {
+function buildAesZip(strength = 3) {
   const name = Buffer.from('secret.txt', 'utf8');
   const raw = Buffer.from('encrypted-bytes', 'utf8');
   const aesExtra = Buffer.alloc(11);
@@ -201,7 +202,7 @@ function buildAesZip() {
   aesExtra.writeUInt16LE(7, 2);
   aesExtra.writeUInt16LE(2, 4);
   aesExtra.write('AE', 6, 'ascii');
-  aesExtra[8] = 3;
+  aesExtra[8] = strength;
   aesExtra.writeUInt16LE(0, 9);
   const lh = Buffer.alloc(30);
   lh.writeUInt32LE(0x04034b50, 0);
@@ -239,10 +240,12 @@ interface FakeExecOptions {
   mutateWarning?: boolean;
   ignoreModeFlag?: boolean;
   acceptZipBomb?: boolean;
+  acceptGzipBomb?: boolean;
   acceptUnzipTraversal?: boolean;
   acceptDynamicAbsTraversal?: boolean;
   failRefRead?: boolean;
   failRefReadMatching?: string;
+  failCandReadRef?: boolean;
   crashOn?: string;
   noopExitZero?: boolean;
 }
@@ -256,7 +259,8 @@ function makeFakeExec(options: FakeExecOptions = {}): ExecFn {
   const sampleGnuTar = buildValidGnuTar();
   const sampleZip = fixtures['zip-sfx-prepended.zip'];
   const sampleZip64 = fixtures['zip-zip64.zip'];
-  const sampleAesZip = buildAesZip();
+  const sampleAes128Zip = buildAesZip(1);
+  const sampleAes256Zip = buildAesZip(3);
   const sampleCpio = fixtures['cpio-newc-hardlinks.cpio'];
   const sampleXz = buildValidXzStream();
   const sampleBzip2 = buildValidBzip2Stream();
@@ -285,7 +289,8 @@ function makeFakeExec(options: FakeExecOptions = {}): ExecFn {
     if (outer === 'lz4') return Buffer.from([0x04, 0x22, 0x4d, 0x18, 0x64, 0x40, 0xa7, 0x00, 0x00, 0x00, 0x00]);
     if (outer === 'compress') return Buffer.from([0x1f, 0x9d, 0x90, 0x00, 0x00]);
     if (format === 'zip') {
-      if (opts.some(o => o.includes('aes128') || o.includes('aes256'))) return sampleAesZip;
+      if (opts.some(o => o.includes('aes128'))) return sampleAes128Zip;
+      if (opts.some(o => o.includes('aes256'))) return sampleAes256Zip;
       if (opts.some(o => o.includes('zip64'))) return sampleZip64;
       if (opts.some(o => o.includes('compression=bzip2'))) return buildValidMethodZip(12);
       if (opts.some(o => o.includes('compression=lzma'))) return buildValidMethodZip(14);
@@ -311,6 +316,7 @@ function makeFakeExec(options: FakeExecOptions = {}): ExecFn {
       buf.write('CD001', 16 * 2048 + 1, 'ascii');
       buf[17 * 2048] = 2;
       buf.write('CD001', 17 * 2048 + 1, 'ascii');
+      buf.write('%/E', 17 * 2048 + 88, 'ascii');
       buf[18 * 2048] = 255;
       buf.write('CD001', 18 * 2048 + 1, 'ascii');
       return buf;
@@ -405,11 +411,20 @@ function makeFakeExec(options: FakeExecOptions = {}): ExecFn {
           }
           return { status: 1, signal: null, stdout: JSON.stringify({ status: 'error', warning_count: 0, warnings: [], error: 'expand cap exceeded', entries: [] }), stderr: '' };
         }
+        if (file.includes('malformed-gzip-bomb-high-ratio') && hasCap) {
+          if (options.acceptGzipBomb && !isRef) {
+            return { status: 0, signal: null, stdout: JSON.stringify({ status: 'ok', format: 'POSIX pax interchange format', filters: ['gzip'], warning_count: 0, warnings: [], entries: [] }), stderr: '' };
+          }
+          return { status: 1, signal: null, stdout: JSON.stringify({ status: 'error', warning_count: 0, warnings: [], error: 'gzip expand cap exceeded', entries: [] }), stderr: '' };
+        }
         if (file.includes('malformed-')) {
           return { status: 1, signal: null, stdout: JSON.stringify({ status: 'error', warning_count: 0, warnings: [], error: 'malformed archive', entries: [] }), stderr: '' };
         }
         if (isRef && (options.failRefRead || (options.failRefReadMatching && file.includes(options.failRefReadMatching)))) {
           return { status: 1, signal: null, stdout: JSON.stringify({ status: 'error', warning_count: 0, warnings: [], error: 'interop mismatch', entries: [] }), stderr: '' };
+        }
+        if (!isRef && options.failCandReadRef && file.includes('ref-created-')) {
+          return { status: 1, signal: null, stdout: JSON.stringify({ status: 'error', warning_count: 0, warnings: [], error: 'c-to-rust mismatch', entries: [] }), stderr: '' };
         }
         if (file.endsWith('mode.tar')) {
           const fileMode = options.ignoreModeFlag && !isRef ? 0o600 : 0o644;
@@ -514,6 +529,10 @@ function makeFakeExec(options: FakeExecOptions = {}): ExecFn {
         const dest = args[args.indexOf('--dest') + 1];
         const flags = args.includes('--flags') ? args[args.indexOf('--flags') + 1] : '';
         if (input.includes('extract-normal-rich.tar')) {
+          if (flags.includes('no_overwrite_newer')) {
+            writeFileSync(join(dest, 'empty.bin'), Buffer.alloc(0));
+            return { status: 0, signal: null, stdout: JSON.stringify({ status: 'ok', extracted: 1, warning_count: 0, warnings: [], errors: [] }), stderr: '' };
+          }
           if (flags.includes('no_overwrite')) {
             return { status: 0, signal: null, stdout: JSON.stringify({ status: 'ok', extracted: 0, warning_count: 0, warnings: [], errors: [] }), stderr: '' };
           }
@@ -521,6 +540,7 @@ function makeFakeExec(options: FakeExecOptions = {}): ExecFn {
           writeFileSync(join(dest, 'ro-dir', 'nested.txt'), 'inside-readonly-dir\n');
           chmodSync(join(dest, 'ro-dir', 'nested.txt'), 0o640);
           utimesSync(join(dest, 'ro-dir', 'nested.txt'), 1700000500, 1700000500);
+          utimesSync(join(dest, 'ro-dir'), 1700000400, 1700000400);
           chmodSync(join(dest, 'ro-dir'), 0o555);
           writeFileSync(join(dest, 'exec.sh'), '#!/bin/sh\necho ok\n');
           chmodSync(join(dest, 'exec.sh'), 0o755);
@@ -585,7 +605,7 @@ function makeFakeExec(options: FakeExecOptions = {}): ExecFn {
         return { status: 0, signal: null, stdout: '', stderr: '' };
       }
       if (args[0] === '-xf') {
-        if (args[1].includes('traversal-')) return { status: 1, signal: null, stdout: '', stderr: 'Path contains ..' };
+        if (args[1].includes('traversal-') || args[1].includes('malformed-')) return { status: 1, signal: null, stdout: '', stderr: 'Path contains ..' };
         const dest = args[args.indexOf('-C') + 1];
         if (args.includes('--strip-components')) {
           writeFileSync(join(dest, 'keep.txt'), 'bsdtar-keep-content\n');
@@ -597,6 +617,7 @@ function makeFakeExec(options: FakeExecOptions = {}): ExecFn {
         return { status: 0, signal: null, stdout: '', stderr: '' };
       }
       if (args[0] === '-xOf') {
+        if (args[2] === 'sub/keep.txt') return { status: 0, signal: null, stdout: 'bsdtar-keep-content\n', stderr: '' };
         return { status: 0, signal: null, stdout: 'bsdtar-root-content\n', stderr: '' };
       }
     }
@@ -612,8 +633,11 @@ function makeFakeExec(options: FakeExecOptions = {}): ExecFn {
         return { status: 0, signal: null, stdout: 'a.txt\nnested/b.txt\nsym.txt\n', stderr: '' };
       }
       if (args[0] === '-id') {
-        if (Buffer.isBuffer(runOpts.input) && runOpts.input.includes(Buffer.from('../cpio-slip.txt'))) {
-          return { status: 1, signal: null, stdout: '', stderr: 'Path contains ..' };
+        if (
+          Buffer.isBuffer(runOpts.input)
+          && (runOpts.input.includes(Buffer.from('../cpio-slip.txt')) || runOpts.input.includes(Buffer.from('cpio_sym')))
+        ) {
+          return { status: 1, signal: null, stdout: '', stderr: 'Path escape rejected' };
         }
         const dest = runOpts.cwd!;
         writeFileSync(join(dest, 'a.txt'), 'cpio-alpha\n');
@@ -659,6 +683,10 @@ function makeFakeExec(options: FakeExecOptions = {}): ExecFn {
       if (args.includes('-d')) {
         if (args.includes('-n')) return { status: 0, signal: null, stdout: '', stderr: '' };
         const dest = args[args.indexOf('-d') + 1];
+        if (args.some(a => a.includes('traversal-zip-absolute'))) {
+          writeFileSync(join(dest, 'safe-zip-abs.txt'), 'ok\n');
+          return { status: 0, signal: null, stdout: '', stderr: '' };
+        }
         if (args.some(a => a.includes('traversal-'))) {
           writeFileSync(join(dest, 'safe-zip.txt'), 'ok\n');
           return { status: options.acceptUnzipTraversal && !isRef ? 0 : 1, signal: null, stdout: '', stderr: 'skipped ..' };
@@ -676,7 +704,7 @@ function makeFakeExec(options: FakeExecOptions = {}): ExecFn {
   };
 }
 
-it('loads examples/libarchive/migration.config.json cleanly with Option B PAL guidance and prohibited archive crates', () => {
+it('loads examples/libarchive/migration.config.json cleanly with strict safe Rust, gemini-4-neon-high, ample timeouts, and repair budgets', () => {
   const spec = load(join(exampleDir, 'migration.config.json'));
   expect(spec.name).toBe('libarchive-rs');
   expect(spec.source.languages).toEqual(['c']);
@@ -687,15 +715,29 @@ it('loads examples/libarchive/migration.config.json cleanly with Option B PAL gu
   for (const ep of spec.source.entryPoints) expect(assetPaths.has(ep)).toBe(false);
   expect(assetPaths.has('libarchive/test/list.h')).toBe(false);
   const lintCmd = spec.target.commands.lint;
-  expect(lintCmd && typeof lintCmd === 'object' ? lintCmd.workspace : '').not.toContain('unsafe_code');
-  expect(spec.guidance.join('\n')).toContain('libarchive-pal');
+  expect(lintCmd && typeof lintCmd === 'object' ? lintCmd.workspace : '').toContain('-F unsafe_code');
+  expect(lintCmd && typeof lintCmd === 'object' ? lintCmd.unit : '').toContain('-F unsafe_code');
   expect(spec.guidance.join('\n')).toContain('#![forbid(unsafe_code)]');
-  expect(spec.policy.prohibitedDependencies).not.toContain('libc');
-  for (const dep of ['libarchive3-sys', 'unrar_sys', 'tar', 'zip', 'sevenz-rust', 'cpio', 'ar', 'zstd', 'lz4']) {
+  expect(spec.guidance.join('\n')).toContain('rustix');
+  expect(spec.guidance.join('\n')).not.toContain('libarchive-pal');
+  for (const dep of ['libc', 'bzip2', 'delharc', 'cab', 'rpm', 'warc', 'iso9660', 'libarchive3-sys', 'unrar_sys', 'tar', 'zip', 'sevenz-rust', 'cpio', 'ar', 'zstd', 'lz4']) {
     expect(spec.policy.prohibitedDependencies).toContain(dep);
   }
-  expect(spec.checks.offline).toBe(true);
+  expect(spec.checks.offline).toBe(false);
+  expect(spec.checks.timeoutMs).toBeGreaterThanOrEqual(2_400_000);
   expect(spec.target.oracle?.command).toContain('$RAA_ORACLE_ASSETS/oracle.mjs');
+  expect(spec.target.oracle?.timeoutMs).toBeGreaterThanOrEqual(3_600_000);
+  expect(spec.budgets.maxRepairAttempts).toBeGreaterThanOrEqual(15);
+  expect(spec.budgets.maxReviewRounds).toBeGreaterThanOrEqual(5);
+  expect(spec.budgets.maxReplans).toBeGreaterThanOrEqual(10);
+  expect(spec.agents.timeoutMs).toBeGreaterThanOrEqual(3_600_000);
+  expect(spec.agents.inactivityTimeoutMs).toBeGreaterThanOrEqual(900_000);
+  expect(spec.agents.progressTimeoutMs).toBeGreaterThanOrEqual(1_800_000);
+  expect(spec.agents.transportRetries).toBeGreaterThanOrEqual(5);
+  expect(spec.agents.schemaRetries).toBeGreaterThanOrEqual(4);
+  for (const role of ['default', 'planner', 'worker', 'reviewer'] as const) {
+    expect(spec.agents.models[role]).toEqual({ model: 'gemini-4-neon-high', effort: 'high' });
+  }
   expect(() => checkCapabilities(spec)).not.toThrow();
 });
 
@@ -708,6 +750,9 @@ it('validates synthetic fixtures, hardened binary validators, and curated upstre
   expect(fixtures['streaming-large-multi-mb.tar.gz'].length).toBeGreaterThan(2048);
   expect(fixtures['extract-normal-rich.tar'].length).toBeGreaterThan(4096);
   expect(fixtures['malformed-zip-bomb-high-ratio.zip'].length).toBeLessThan(16384);
+  expect(fixtures['malformed-gzip-bomb-high-ratio.tar.gz'].length).toBeLessThan(16384);
+  expect(fixtures['traversal-cpio-symlink.cpio'].length).toBeGreaterThan(100);
+  expect(fixtures['traversal-zip-absolute.zip'].length).toBeGreaterThan(100);
 
   expect(validateTar(fixtures['sample-base.tar'], 'ustar').entries).toBe(3);
   expect(validateTar(fixtures['tar-pax-global.tar'], 'pax', { requirePax: true }).sawGlobalPax).toBe(true);
@@ -715,7 +760,9 @@ it('validates synthetic fixtures, hardened binary validators, and curated upstre
   expect(() => validateTar(fixtures['sample-base.tar'], 'v7tar')).toThrow(/all-zero magic/i);
   expect(validateZip(fixtures['zip-zip64.zip'], { requireZip64: true }).zip64).toBe(true);
   expect(validateZip(fixtures['zip-data-descriptor.zip'], { requireDataDescriptor: true }).sawDataDescriptor).toBe(true);
-  expect(validateZip(buildAesZip(), { requireAes: true }).sawAes).toBe(true);
+  expect(validateZip(buildAesZip(3), { requireAes: true, expectedAesStrength: 3 }).sawAes).toBe(true);
+  expect(validateZip(buildAesZip(1), { requireAes: true, expectedAesStrength: 1 }).sawAes).toBe(true);
+  expect(() => validateZip(buildAesZip(1), { requireAes: true, expectedAesStrength: 3 })).toThrow(/AES strength 3/);
   expect(validateZip(buildValidMethodZip(93), { expectedMethod: 93 }).entries).toBe(1);
   expect(() => validateZip(buildValidMethodZip(12), { expectedMethod: 93 })).toThrow(/compression method 93/);
   expect(() => validateZip(Buffer.concat([fixtures['zip-zip64.zip'], Buffer.from('trailing')]))).toThrow(/End of Central Directory/);
@@ -753,6 +800,8 @@ it('validates synthetic fixtures, hardened binary validators, and curated upstre
   isoBuf.write('CD001', 17 * 2048 + 1, 'ascii');
   isoBuf[18 * 2048] = 255;
   isoBuf.write('CD001', 18 * 2048 + 1, 'ascii');
+  expect(() => validateIso9660(isoBuf, { requireJoliet: true })).toThrow(/Joliet/);
+  isoBuf.write('%/E', 17 * 2048 + 88, 'ascii');
   expect(validateIso9660(isoBuf, { requireJoliet: true }).sawJoliet).toBe(true);
 
   const bad7z = Buffer.alloc(34);
@@ -790,6 +839,7 @@ it('enforces reference identity/capabilities and caches compiled C reference bin
   const okDetails = 'libarchive 3.8.12 zlib/1.3.1 liblzma/5.6.2 bz2lib/1.0.8 liblz4/1.10.0 libzstd/1.5.6';
   const noopGit: ExecFn = () => ({ status: 1, signal: null, stdout: '', stderr: '' });
   expect(() => verifyReferenceIdentity({ version: 'libarchive 3.8.12', details: okDetails }, null, noopGit)).not.toThrow();
+  expect(() => verifyReferenceIdentity({ version: 'libarchive 3.8.12', details: null }, null, noopGit)).toThrow(/did not report version details/i);
   expect(() => verifyReferenceIdentity({ version: 'libarchive 3.8.6', details: okDetails }, null, noopGit)).toThrow(/version mismatch/i);
   expect(() => verifyReferenceIdentity({ version: 'libarchive 3.8.12', details: 'libarchive 3.8.12 zlib/1.3.1' }, null, noopGit)).toThrow(/missing required native libraries/i);
   const wrongCommitGit: ExecFn = () => ({ status: 0, signal: null, stdout: 'deadbeef\n', stderr: '' });
@@ -877,7 +927,11 @@ it('captures deterministic baseline, verifies all scenarios, supports RAA_ORACLE
 
   await expect(
     verify({ target: targetDir, baseline: baselineDir, case: 'streaming-large-and-bomb-bounds' }, { exec: makeFakeExec({ acceptZipBomb: true }), candidateBinaries: candBins }),
-  ).rejects.toThrow(/zip bomb exceeded maxExpandBytes/);
+  ).rejects.toThrow(/decompression bomb malformed-zip-bomb-high-ratio\.zip exceeded maxExpandBytes/);
+
+  await expect(
+    verify({ target: targetDir, baseline: baselineDir, case: 'streaming-large-and-bomb-bounds' }, { exec: makeFakeExec({ acceptGzipBomb: true }), candidateBinaries: candBins }),
+  ).rejects.toThrow(/decompression bomb malformed-gzip-bomb-high-ratio\.tar\.gz exceeded maxExpandBytes/);
 
   await expect(
     verify({ target: targetDir, baseline: baselineDir, case: 'bsdunzip-cli-full-workflow' }, { exec: makeFakeExec({ acceptUnzipTraversal: true }), candidateBinaries: candBins }),
@@ -890,6 +944,7 @@ it('captures deterministic baseline, verifies all scenarios, supports RAA_ORACLE
   for (const [diffCase, matchPath] of [
     ['bsdtar-cli-full-workflow', 'mode.tar'],
     ['bsdtar-cli-full-workflow', 'auto.tar.zst'],
+    ['bsdtar-cli-full-workflow', 'append.tar'],
     ['bsdcpio-cli-full-workflow', 'out.odc.gz'],
     ['bsdunzip-cli-full-workflow', 'enc.zip'],
   ] as const) {
@@ -900,6 +955,13 @@ it('captures deterministic baseline, verifies all scenarios, supports RAA_ORACLE
       ),
     ).rejects.toBeInstanceOf(Mismatch);
   }
+
+  await expect(
+    differential(
+      { target: targetDir, baseline: baselineDir, case: 'tar-pax-full' },
+      { exec: makeFakeExec({ failCandReadRef: true }), candidateBinaries: candBins, referenceBinaries: refBins },
+    ),
+  ).rejects.toThrow(/Rust reader rejected C-written/);
 
   const noopExec = makeFakeExec({ noopExitZero: true });
   await expect(
@@ -969,4 +1031,54 @@ it('mutates Rust binary entrypoints cleanly without lint suppressions and fails 
   const empty = await makeTempDir('libarchive-mutate-empty-');
   await writeFile(join(empty, 'Cargo.toml'), '[package]\nname = "lib"\nversion = "0.1.0"\nedition = "2021"\n');
   await expect(mutateTarget(empty)).rejects.toThrow(/no Rust binary entrypoint/);
+});
+
+it('audits candidate workspace for #![forbid(unsafe_code)], zero unsafe/FFI, no shell-outs, and no transitive prohibited crates', async () => {
+  const clean = await makeTempDir('libarchive-audit-clean-');
+  await createFakeCargoWorkspace(clean);
+  await mkdir(join(clean, 'crates', 'libarchive-cli', 'tests'), { recursive: true });
+  await writeFile(
+    join(clean, 'crates', 'libarchive-cli', 'tests', 'cli.rs'),
+    'use std::process::Command;\nfn check() { let _ = Command::new(env!("CARGO_BIN_EXE_bsdtar")); let _ = "unsafe extern"; }\n',
+  );
+  const summary = await auditCandidateWorkspace(clean);
+  expect(summary.crateRoots).toBe(1);
+  expect(summary.rustFiles).toBe(2);
+
+  const noForbid = await makeTempDir('libarchive-audit-noforbid-');
+  await createFakeCargoWorkspace(noForbid);
+  await writeFile(join(noForbid, 'crates', 'libarchive-cli', 'src', 'main.rs'), 'fn main() {}\n');
+  await expect(auditCandidateWorkspace(noForbid)).rejects.toThrow(/missing #!\[forbid\(unsafe_code\)\]/);
+
+  const hasUnsafe = await makeTempDir('libarchive-audit-unsafe-');
+  await createFakeCargoWorkspace(hasUnsafe);
+  await writeFile(
+    join(hasUnsafe, 'crates', 'libarchive-cli', 'src', 'helper.rs'),
+    'pub fn bad() { unsafe { std::hint::unreachable_unchecked(); } }\n',
+  );
+  await expect(auditCandidateWorkspace(hasUnsafe)).rejects.toThrow(/forbidden unsafe code/);
+
+  const hasFfi = await makeTempDir('libarchive-audit-ffi-');
+  await createFakeCargoWorkspace(hasFfi);
+  await writeFile(
+    join(hasFfi, 'crates', 'libarchive-cli', 'src', 'ffi.rs'),
+    'extern "C" { fn abort(); }\n',
+  );
+  await expect(auditCandidateWorkspace(hasFfi)).rejects.toThrow(/forbidden extern FFI/);
+
+  const hasShellout = await makeTempDir('libarchive-audit-shellout-');
+  await createFakeCargoWorkspace(hasShellout);
+  await writeFile(
+    join(hasShellout, 'crates', 'libarchive-cli', 'src', 'cheat.rs'),
+    'use std::process::Command;\npub fn run() { let _ = Command::new("/usr/bin/bsdtar").status(); }\n',
+  );
+  await expect(auditCandidateWorkspace(hasShellout)).rejects.toThrow(/shells out to forbidden external binary/);
+
+  const hasProhibitedLock = await makeTempDir('libarchive-audit-lock-');
+  await createFakeCargoWorkspace(hasProhibitedLock);
+  await writeFile(
+    join(hasProhibitedLock, 'Cargo.lock'),
+    'version = 4\n\n[[package]]\nname = "libarchive-cli"\nversion = "0.1.0"\n\n[[package]]\nname = "libz-sys"\nversion = "1.1.0"\n',
+  );
+  await expect(auditCandidateWorkspace(hasProhibitedLock)).rejects.toThrow(/Cargo\.lock contains prohibited crate libz-sys/);
 });
