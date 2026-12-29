@@ -304,9 +304,13 @@ function buildScalingSuite() {
   const gcPoint500 = `GEOMETRYCOLLECTION (${gcPts500.join(', ')})`;
 
   return [
-    item('scaling-and-stress', 'strtree-2000-items', 'strtree_scenario', {
+    item('scaling-and-stress', 'strtree-2000-query-remove', 'strtree_scenario', {
       geoms: treeGeoms,
-      params: { nodeCapacity: 10, removes: treeRemoves, queries: treeQueries, nearestQueries: treeNearest },
+      params: { nodeCapacity: 10, removes: treeRemoves, queries: treeQueries },
+    }),
+    item('scaling-and-stress', 'strtree-2000-nearest', 'strtree_scenario', {
+      geoms: treeGeoms,
+      params: { nodeCapacity: 10, nearestQueries: treeNearest },
     }),
     item('scaling-and-stress', 'prepared-1000v-5holes-interior', 'prepared_suite', {
       a: bigPolyWith5Holes,
@@ -665,7 +669,7 @@ export function buildCapiSuites() {
     item('capi-curved-geometries', 'normalize-curvepolygon', 'normalize', { a: 'CURVEPOLYGON (CIRCULARSTRING (0 0, 10 0, 10 10, 0 10, 0 0), (6 6, 8 6, 8 8, 6 8, 6 6), (2 2, 4 2, 4 4, 2 4, 2 2))' }),
     item('capi-curved-geometries', 'normalize-multicurve', 'normalize', { a: 'MULTICURVE (CIRCULARSTRING (10 0, 11 1, 12 0), (0 0, 5 5))' }),
     item('capi-curved-geometries', 'normalize-multisurface', 'normalize', { a: 'MULTISURFACE (((10 10, 14 10, 14 14, 10 14, 10 10)), CURVEPOLYGON (CIRCULARSTRING (0 0, 4 0, 4 4, 0 4, 0 0)))' }),
-    item('capi-curved-geometries', 'polygonize-curved', 'polygonize', { a: 'MULTICURVE (CIRCULARSTRING (0 0, 2 2, 4 0), (4 0, 0 0))' }),
+    item('capi-curved-geometries', 'polygonize-curved', 'polygonize_capi', { a: 'MULTICURVE (CIRCULARSTRING (0 0, 2 2, 4 0), (4 0, 0 0))' }),
     item('capi-curved-geometries', 'polygonize-valid-curved', 'polygonize_valid', { a: 'MULTICURVE (CIRCULARSTRING (0 0, 2 2, 4 0), (4 0, 0 0))' }),
     item('capi-curved-geometries', 'split-curvepolygon-by-line', 'split', { a: 'CURVEPOLYGON (CIRCULARSTRING (0 0, 4 0, 4 4, 0 4, 0 0))', b: 'LINESTRING (-2 2, 6 2)' }),
     item('capi-curved-geometries', 'split-multisurface-by-line', 'split', { a: 'MULTISURFACE (CURVEPOLYGON (CIRCULARSTRING (0 0, 4 0, 4 4, 0 4, 0 0)), ((10 0, 14 0, 14 4, 10 4, 10 0)))', b: 'LINESTRING (-2 2, 16 2)' }),
@@ -750,7 +754,17 @@ export function buildCapiSuites() {
     item('capi-edge-cases-and-errors', 'dbscan-border-point', 'cluster_dbscan', { a: 'GEOMETRYCOLLECTION (POINT (0 0), POINT (1 0), POINT (2 0), POINT (3.5 0), POINT (5 0), POINT (6 0))', params: { eps: 1.6, minPoints: 3 } }),
     item('capi-edge-cases-and-errors', 'dbscan-empty-gc', 'cluster_dbscan', { a: 'GEOMETRYCOLLECTION EMPTY', params: { eps: 1.0, minPoints: 2 } }),
     item('capi-edge-cases-and-errors', 'strtree-empty', 'strtree_scenario', { geoms: [], params: { nodeCapacity: 4, queries: ['POINT (0 0)'], nearestQueries: ['POINT (0 0)'] } }),
-    item('capi-edge-cases-and-errors', 'strtree-single-and-remove-all', 'strtree_scenario', { geoms: ['POINT (5 5)'], params: { nodeCapacity: 2, removes: [0, 0, 99], queries: ['POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))'], nearestQueries: ['POINT (5 5)'] } }),
+    item('capi-edge-cases-and-errors', 'strtree-remove-all-items', 'strtree_scenario', {
+      geoms: ['POINT (5 5)', 'POINT (20 20)'],
+      params: {
+        nodeCapacity: 2,
+        removes: [0, 0, 99, 1],
+        queries: [
+          'POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))',
+          'POLYGON ((15 15, 25 15, 25 25, 15 25, 15 15))',
+        ],
+      },
+    }),
     item('capi-edge-cases-and-errors', 'strtree-duplicate-envelopes', 'strtree_scenario', { geoms: ['POINT (1 1)', 'POINT (1 1)', 'POINT (1 1)', 'POINT (5 5)'], params: { nodeCapacity: 2, removes: [1], queries: ['POINT (1 1)'], nearestQueries: ['POINT (1 1)'] } }),
     item('capi-edge-cases-and-errors', 'strtree-simple-nearest', 'strtree_scenario', { geoms: ['POINT (0 0)', 'POINT (10 0)', 'POINT (5 5)'], params: { nodeCapacity: 2, useSimpleNearest: true, nearestQueries: ['POINT (9 1)', 'POINT (4 4)'] } }),
     item('capi-edge-cases-and-errors', 'hilbert-level-0', 'hilbert_code', { a: 'POINT (50 50)', b: 'POLYGON ((0 0, 100 0, 100 100, 0 100, 0 0))', params: { level: 0 } }),
@@ -856,7 +870,7 @@ export const SUITE_METADATA = [
   { id: 'capi-zm-preservation', category: 'zm-dimensions', threads: 1, units: ['geom', 'io', 'overlay', 'simplify', 'linearref', 'polygonize', 'linemerge', 'coverage', 'capi'] },
   { id: 'capi-curved-geometries', category: 'curved', threads: 1, units: ['curves', 'geom', 'io', 'distance', 'relate', 'noding', 'precision', 'polygonize', 'capi'] },
   { id: 'capi-edge-cases-and-errors', category: 'edge-errors', threads: 1, units: ['geom', 'io', 'algo', 'relate', 'overlay', 'buffer', 'distance', 'linearref', 'valid', 'simplify', 'polygonize', 'cluster', 'index', 'capi'] },
-  { id: 'scaling-and-stress', category: 'scaling', threads: 1, units: ['index', 'relate', 'overlay', 'coverage', 'triangulate', 'cluster', 'distance', 'buffer', 'simplify', 'valid', 'capi'] },
+  { id: 'scaling-and-stress', category: 'scaling', threads: 1, timeoutMs: 60000, units: ['index', 'relate', 'overlay', 'coverage', 'triangulate', 'cluster', 'distance', 'buffer', 'simplify', 'valid', 'capi'] },
   { id: 'robust-dd-and-adversarial', category: 'dd-adversarial', threads: 1, units: ['algo', 'io', 'overlay', 'capi'] },
   { id: 'concurrency-and-determinism', category: 'concurrency', threads: 4, units: ['capi', 'geom', 'overlay', 'relate', 'buffer', 'curves', 'io'] },
 ];

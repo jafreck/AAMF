@@ -788,6 +788,22 @@ struct TreeItem {
     const GEOSGeometry* geom;
 };
 
+struct SimpleTreeCollect {
+    const std::vector<CGeomPtr>* geoms;
+    std::vector<std::size_t>* out;
+};
+
+void collectSimpleTreeQuery(void* item, void* userdata) {
+    auto* ctx = static_cast<SimpleTreeCollect*>(userdata);
+    const auto* geom = static_cast<const GEOSGeometry*>(item);
+    for (std::size_t k = 0; k < ctx->geoms->size(); ++k) {
+        if ((*ctx->geoms)[k].get() == geom) {
+            ctx->out->push_back(k);
+            break;
+        }
+    }
+}
+
 void collectTreeQuery(void* item, void* userdata) {
     auto* entry = static_cast<TreeItem*>(item);
     auto* out = static_cast<std::vector<std::size_t>*>(userdata);
@@ -873,8 +889,12 @@ json executeCapiOp(ContextState& ctx, const json& req) {
         if (params.contains("old3d")) GEOSWKTWriter_setOld3D_r(h, writer, params["old3d"].get<bool>() ? 1 : 0);
         if (params.contains("roundingPrecision")) GEOSWKTWriter_setRoundingPrecision_r(h, writer, params["roundingPrecision"].get<int>());
         if (params.contains("trim")) GEOSWKTWriter_setTrim_r(h, writer, params["trim"].get<bool>() ? 1 : 0);
-        std::string wkt = takeCString(h, GEOSWKTWriter_write_r(h, writer, g.get()));
+        char* rawWkt = GEOSWKTWriter_write_r(h, writer, g.get());
         GEOSWKTWriter_destroy_r(h, writer);
+        if (!rawWkt) {
+            return {{"id", id}, {"ok", false}, {"error", ctx.takeError("WKT write failed")}};
+        }
+        std::string wkt = takeCString(h, rawWkt);
         return {{"id", id}, {"ok", true}, {"kind", "string"}, {"value", wkt}};
     }
     if (op == "wkb_roundtrip") {
@@ -986,10 +1006,13 @@ json executeCapiOp(ContextState& ctx, const json& req) {
             for (const auto& q : params["queries"]) {
                 CGeomPtr qg = parseCGeom(ctx, q.get<std::string>(), "wkt", false);
                 std::vector<std::size_t> hits;
-                if (!simpleNearest) {
+                if (simpleNearest) {
+                    SimpleTreeCollect collector{&geoms, &hits};
+                    GEOSSTRtree_query_r(h, tree, qg.get(), &collectSimpleTreeQuery, &collector);
+                } else {
                     GEOSSTRtree_query_r(h, tree, qg.get(), &collectTreeQuery, &hits);
-                    std::sort(hits.begin(), hits.end());
                 }
+                std::sort(hits.begin(), hits.end());
                 queryResults.push_back(hits);
             }
         }
@@ -1021,10 +1044,13 @@ json executeCapiOp(ContextState& ctx, const json& req) {
             }
         }
         std::vector<std::size_t> remaining;
-        if (!simpleNearest) {
+        if (simpleNearest) {
+            SimpleTreeCollect collector{&geoms, &remaining};
+            GEOSSTRtree_iterate_r(h, tree, &collectSimpleTreeQuery, &collector);
+        } else {
             GEOSSTRtree_iterate_r(h, tree, &collectTreeQuery, &remaining);
-            std::sort(remaining.begin(), remaining.end());
         }
+        std::sort(remaining.begin(), remaining.end());
         GEOSSTRtree_destroy_r(h, tree);
         return {
             {"id", id},
@@ -1236,8 +1262,10 @@ json executeCapiOp(ContextState& ctx, const json& req) {
         if (!pg) {
             return {{"id", id}, {"ok", false}, {"error", ctx.takeError("Prepare failed")}};
         }
-        double dist = 0.0;
-        GEOSPreparedDistance_r(h, pg.get(), gB.get(), &dist);
+        double dist = std::numeric_limits<double>::infinity();
+        if (GEOSPreparedDistance_r(h, pg.get(), gB.get(), &dist) != 1) {
+            dist = std::numeric_limits<double>::infinity();
+        }
         double dWithinTol = params.value("distance", 1.0);
         std::string pattern = params.value("pattern", "T********");
         GEOSCoordSequence* np = GEOSPreparedNearestPoints_r(h, pg.get(), gB.get());

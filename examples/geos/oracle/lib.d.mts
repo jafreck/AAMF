@@ -38,6 +38,7 @@ export interface CompareGeometryOptions {
   expectedMeta?: { area?: number | string };
   allowMultiWrapperDiff?: boolean;
   allowEmptyTypeDiff?: boolean;
+  allowLengthDiff?: boolean;
 }
 
 export function sha256(data: string | Uint8Array): string;

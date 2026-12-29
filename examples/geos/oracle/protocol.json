@@ -1,6 +1,6 @@
 {
   "protocol": "geos-oracle-v1",
-  "binary": "target/debug/geos-oracle-runner",
+  "binary": "target/release/geos-oracle-runner",
   "cli": {
     "--version": "Prints 'geos-oracle-v1' on stdout and exits 0",
     "--threads <N>": "Executes NDJSON stdin requests across N OS threads and writes responses on stdout in exact input order"
@@ -144,7 +144,7 @@
     "wkt_roundtrip": { "inputs": ["a"], "params": { "fixStructure?": "bool", "outputDim?": "int", "old3d?": "bool", "roundingPrecision?": "int", "trim?": "bool" }, "kind": "string" },
     "wkb_roundtrip": { "inputs": ["a"], "params": { "fixStructure?": "bool", "srid?": "int", "byteOrder?": "0 (XDR) | 1 (NDR)", "flavor?": "1 (EXTENDED) | 2 (ISO)", "includeSrid?": "bool", "outputDim?": "int" }, "kind": "json", "value": "{ hexwkb, srid, hasZ, hasM, coordDim, wkt }" },
     "geojson_roundtrip": { "inputs": ["a"], "params": { "outputDim?": "int", "indent?": "int (default -1)" }, "kind": "json", "value": "{ geojson, wkt, raw? (when indent >= 0) }" },
-    "geom_info": { "inputs": ["a"], "params": { "sridA?": "int" }, "kind": "json", "value": "{ typeId, typeName, dim, coordDim, hasZ, hasM, isEmpty, numCoords, numGeometries, srid, area, length, extent, isClosed?, isRing?, isCcw?, numInteriorRings? }" },
+    "geom_info": { "inputs": ["a"], "params": { "sridA?": "int" }, "kind": "json", "value": "{ typeId (0..12 GEOSGeomTypes), typeName (GEOSGeomType_r), dim, coordDim, hasZ, hasM, isEmpty, numCoords, numGeometries, srid, area, length, extent: [xmin,ymin,xmax,ymax]|null, isClosed? (linear/curved line types), isRing? (LineString/LinearRing), isCcw? (closed LineString/LinearRing with >=4 coords), numInteriorRings? (Polygon/CurvePolygon) }" },
     "envelope": { "inputs": ["a"], "kind": "geometry", "normalized": true },
     "normalize": { "inputs": ["a"], "kind": "geometry", "normalized": false },
     "reverse": { "inputs": ["a"], "kind": "geometry", "normalized": false },
@@ -161,7 +161,7 @@
     "relate_matrix": { "inputs": ["a", "b"], "kind": "string" },
     "relate_boundary_node_rule": { "inputs": ["a", "b"], "params": { "rule?": "'ogc' | 'mod2' | 'endpoint' | 'multivalent_endpoint' | 'monovalent_endpoint'" }, "kind": "string" },
     "relate_pattern_match": { "inputs": [], "params": { "mat": "string", "pat": "string" }, "kind": "bool" },
-    "prepared_suite": { "inputs": ["a", "b"], "params": { "distance?": "number (default 1.0)", "pattern?": "string (default 'T********')", "x?": "number", "y?": "number" }, "kind": "json", "value": "{ contains, containsProperly, coveredBy, covers, crosses, disjoint, intersects, overlaps, touches, within, relate, relatePattern, distance, distanceWithin, nearestPoints: [x0,y0,x1,y1]|null, containsXY?, intersectsXY? }" },
+    "prepared_suite": { "inputs": ["a", "b"], "params": { "distance?": "number (default 1.0)", "pattern?": "string (default 'T********')", "x?": "number", "y?": "number" }, "kind": "json", "value": "{ contains, containsProperly, coveredBy, covers, crosses, disjoint, intersects, overlaps, touches, within, relate, relatePattern, distance ('Inf' if empty), distanceWithin, nearestPoints: [x0,y0,x1,y1]|null, containsXY?, intersectsXY? }" },
     "intersection_prec": { "inputs": ["a", "b"], "params": { "gridSize": "number" }, "kind": "geometry", "normalized": true },
     "union_prec": { "inputs": ["a", "b"], "params": { "gridSize": "number" }, "kind": "geometry", "normalized": true },
     "unary_union_prec": { "inputs": ["a"], "params": { "gridSize": "number" }, "kind": "geometry", "normalized": true },
@@ -227,7 +227,7 @@
     "cluster_geometry_distance": { "inputs": ["a"], "params": { "tolerance": "number" }, "kind": "json", "value": "{ numClusters, assignments: int[], clusters: uint[][] }" },
     "cluster_envelope_intersects": { "inputs": ["a"], "kind": "json", "value": "{ numClusters, assignments: int[], clusters: uint[][] }" },
     "cluster_envelope_distance": { "inputs": ["a"], "params": { "tolerance": "number" }, "kind": "json", "value": "{ numClusters, assignments: int[], clusters: uint[][] }" },
-    "strtree_scenario": { "inputs": ["geoms"], "params": { "nodeCapacity?": "uint (default 10)", "useSimpleNearest?": "bool (default false)", "removes?": "uint[]", "queries?": "string[]", "nearestQueries?": "string[]" }, "kind": "json", "value": "{ removed: bool[], queries: uint[][], nearest: (uint|null)[], remaining: uint[] }" },
+    "strtree_scenario": { "inputs": ["geoms"], "params": { "nodeCapacity?": "uint (default 10)", "useSimpleNearest?": "bool (default false)", "removes?": "uint[]", "queries?": "string[]", "nearestQueries?": "string[]" }, "kind": "json", "value": "{ removed: bool[], queries: uint[][], nearest: (uint|null)[], remaining: uint[] (sorted surviving indices) }" },
     "orientation_index": { "inputs": [], "params": { "ax": "number", "ay": "number", "bx": "number", "by": "number", "px": "number", "py": "number" }, "kind": "int (-1 | 0 | 1)" },
     "segment_intersection": { "inputs": [], "params": { "ax0": "number", "ay0": "number", "ax1": "number", "ay1": "number", "bx0": "number", "by0": "number", "bx1": "number", "by1": "number" }, "kind": "json", "value": "{ intersects: bool, x?: number, y?: number }" }
   }
