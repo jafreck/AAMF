@@ -9,5 +9,6 @@ export interface Scenario {
   readonly gate?: boolean;
   readonly mixedOnly?: boolean;
   readonly dualClient?: boolean;
+  readonly serialized?: boolean;
   run(ctx: OracleContext): Promise<string>;
 }

@@ -7,7 +7,7 @@ import { parseConfig } from '../../../../src/config.ts';
 import { runInSandbox } from '../../../../src/verification/sandbox.ts';
 import { createClusterHarness } from '../harness/cluster.ts';
 import { allocateFreePort, releasePorts } from '../harness/listeners.ts';
-import { countOpenFds } from '../scenarios/resource.ts';
+import { countOpenFds, countProcessRssBytes } from '../scenarios/resource.ts';
 import {
   ALL_SCENARIO_IDS,
   CORE_SCENARIO_IDS,
@@ -255,12 +255,16 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     expect(persisted).toContain('_TAIL_MARK');
   });
 
-  it('measures open file descriptors for the current process on supported POSIX hosts', async () => {
+  it('measures open file descriptors and RSS for the current process on supported POSIX hosts', async () => {
     const fds = await countOpenFds(process.pid);
+    const rss = await countProcessRssBytes(process.pid);
     if (process.platform === 'linux' || process.platform === 'darwin') {
       expect(fds).not.toBeNull();
       expect(fds!).toBeGreaterThan(0);
+      expect(rss).not.toBeNull();
+      expect(rss!).toBeGreaterThan(0);
     }
     expect(await countOpenFds(undefined)).toBeNull();
+    expect(await countProcessRssBytes(undefined)).toBeNull();
   });
 });
