@@ -2,7 +2,12 @@ import { applicationLost, requestSlots, unregisterShuffle } from '../client/mast
 import { MismatchError, type TlsConnectionOptions, openSession } from '../client/session.ts';
 import { createShuffleClient, verifyStandardShuffleReads, writeStandardShuffle } from '../client/shuffle-client.ts';
 import {
+  assertNoDataWhileBlocked,
   commitFiles,
+  drainCreditStream,
+  mapPartitionHandshake,
+  mapPartitionRegionFinish,
+  mapPartitionRegionStart,
   openStream,
   pushData,
   pushMergedData,
@@ -24,8 +29,8 @@ import {
   matchWorkerEntry,
 } from '../harness/cluster.ts';
 import { getSharedTlsFixtures, sslPropsFor } from '../harness/tls.ts';
-import { buildBatch, decodeRoaringBitmap, deterministicPayload, parseBatches } from '../wire/batch.ts';
-import { STATUS_CODE, STORAGE_MASK } from '../wire/frame.ts';
+import { buildBatch, buildMapRecord, decodeRoaringBitmap, deterministicPayload, parseBatches } from '../wire/batch.ts';
+import { PARTITION_TYPE, STATUS_CODE, STORAGE_MASK } from '../wire/frame.ts';
 import type { DecodedRequestSlotsResponse, PbPartitionLocation } from '../wire/transport.ts';
 import { verifyReplicaByteParity } from './storage-helpers.ts';
 import type { Scenario } from './types.ts';
@@ -177,6 +182,72 @@ export const INTEROP_SCENARIOS: readonly Scenario[] = [
       );
 
       return 'Master heartbeat advancement, RequestSlots allocation, mapIdBitmap, UnregisterShuffle, and ApplicationLost disk & stream cleanup verified';
+    },
+  },
+  {
+    id: 'map-partition-master-interop',
+    suite: 'core',
+    tags: ['interop', 'map', 'master'],
+    async run(ctx) {
+      await using cluster = createClusterHarness(ctx);
+      const master = await cluster.startMaster();
+      const worker = await cluster.startWorker({ kind: ctx.subjectKind, id: `${ctx.subjectKind}-map-live`, master });
+
+      const appId = 'live-map-app';
+      const shuffleId = 30;
+      const shuffleKey = `${appId}-${shuffleId}`;
+      const slotResp = await requestSlots(
+        master.ports.rpc,
+        { applicationId: appId, shuffleId, partitionIdList: [0], shouldReplicate: false, availableStorageTypes: STORAGE_MASK.LOCAL_DISK },
+        { timeoutMs: ctx.timeoutMs },
+      );
+      assertStatus(slotResp.status, STATUS_CODE.SUCCESS, 'Master RequestSlots(live map)');
+      const { primaries } = findMasterAllocatedLocations(slotResp, worker);
+      assert(primaries.length === 1, `Expected 1 allocated slot for live map, got ${primaries.length}`);
+      const pId = partitionUniqueId(primaries[0]);
+
+      assertStatus(
+        (
+          await reserveSlots(worker.ports.rpc, {
+            applicationId: appId,
+            shuffleId,
+            primaryLocations: primaries,
+            partitionType: PARTITION_TYPE.MAP,
+          })
+        ).status,
+        STATUS_CODE.SUCCESS,
+        'ReserveSlots(live map)',
+      );
+
+      const sub0 = deterministicPayload('live-map-sub0', 2048);
+      const sub1 = deterministicPayload('live-map-sub1', 2048);
+      {
+        using pc = await openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs });
+        await mapPartitionHandshake(pc, { shuffleKey, partitionUniqueId: pId, attemptId: 0, numPartitions: 2, bufferSize: 8192 }, ctx.timeoutMs);
+        await mapPartitionRegionStart(pc, { shuffleKey, partitionUniqueId: pId, attemptId: 0, currentRegionIndex: 0, isBroadcast: false }, ctx.timeoutMs);
+        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: pId, body: buildMapRecord(0, 0, 0, sub0) }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'Map PushData(sub0)');
+        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: pId, body: buildMapRecord(1, 0, 1, sub1) }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'Map PushData(sub1)');
+        await mapPartitionRegionFinish(pc, { shuffleKey, partitionUniqueId: pId, attemptId: 0 }, ctx.timeoutMs);
+      }
+
+      assertStatus(
+        (await commitFiles(worker.ports.rpc, { applicationId: appId, shuffleId, primaryIds: [pId], mapAttempts: [0], epoch: 1 })).status,
+        STATUS_CODE.SUCCESS,
+        'CommitFiles(live map)',
+      );
+      {
+        using fc = await openSession(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
+        const opened = requireOpenStream(
+          await openStream(fc, { shuffleKey, fileName: `${pId}-0`, startIndex: 1, endIndex: 1, initialCredit: 0 }, ctx.timeoutMs),
+          'Live Map OpenStream failed',
+        );
+        const { backlogSeen } = await assertNoDataWhileBlocked(fc, 250, 'Live map stream sent data before credit was granted');
+        const { data } = await drainCreditStream(fc, opened.streamId, ctx.timeoutMs, Math.max(4, backlogSeen));
+        assert(data.includes(sub1), 'Live map stream missing subpartition 1 payload');
+        assert(!data.includes(sub0), 'Live map stream leaked subpartition 0 payload');
+      }
+      assertStatus((await unregisterShuffle(master.ports.rpc, { appId, shuffleId }, { timeoutMs: ctx.timeoutMs })).status, STATUS_CODE.SUCCESS, 'UnregisterShuffle(live map)');
+      return 'Live JVM Master + MapPartition (RequestSlots, ReserveSlots, credit-flow OpenStream, UnregisterShuffle) verified';
     },
   },
   {
