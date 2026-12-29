@@ -1,4 +1,5 @@
-import { openSession } from '../client/session.ts';
+import { SetupError, openSession } from '../client/session.ts';
+import { spawnShuffleClientBridge } from '../client/shuffle-client.ts';
 import {
   assertNoDataWhileBlocked,
   commitFiles,
@@ -20,6 +21,7 @@ import { assert, assertExactMapRecords, assertStatus, requireOpenStream } from '
 import { createClusterHarness, makePartitionLocation } from '../harness/cluster.ts';
 import { buildMapRecord, deterministicPayload } from '../wire/batch.ts';
 import { PARTITION_TYPE, STATUS_CODE } from '../wire/frame.ts';
+import { PbPartitionLocation_Mode } from '../wire/transport.ts';
 import type { Scenario } from './types.ts';
 
 export const MAP_SCENARIOS: readonly Scenario[] = [
@@ -224,6 +226,145 @@ export const MAP_SCENARIOS: readonly Scenario[] = [
         );
       }
       return 'segment-granular map partition (SegmentStart, NotifyRequiredSegment 0->1 gating, single & multi-subpartition SUBPARTITION_READ_DATA) verified';
+    },
+  },
+  {
+    id: 'map-partition-jvm-client-and-replica',
+    suite: 'core',
+    tags: ['map', 'interop', 'replica'],
+    async run(ctx) {
+      if (!ctx.classpath) throw new SetupError('Celeborn JVM classpath is required for map-partition-jvm-client-and-replica');
+      await using cluster = createClusterHarness(ctx);
+      const master = await cluster.startMaster();
+      const worker = await cluster.startWorker({ id: 'worker', prefix: 'worker', master });
+
+      const appId = `oracle-jvm-map-${Date.now()}`;
+      const shuffleId = 35;
+      const shuffleKey = `${appId}-${shuffleId}`;
+      const jvmSub0 = deterministicPayload('jvm-map-sub0', 2048);
+      const jvmSub1a = deterministicPayload('jvm-map-sub1a', 2048);
+      const jvmSub1b = deterministicPayload('jvm-map-sub1b', 2048);
+      const jvmBcast = deterministicPayload('jvm-map-bcast', 1024);
+
+      let uniqueId: string;
+      {
+        await using bridge = await spawnShuffleClientBridge({
+          classpath: ctx.classpath,
+          appId,
+          props: {
+            'celeborn.master.endpoints': `127.0.0.1:${master.ports.rpc}`,
+            'celeborn.shuffle.partition.type': 'MAP',
+            'celeborn.client.push.replicate.enabled': 'false',
+          },
+          timeoutMs: Math.max(ctx.timeoutMs, 60000),
+        });
+        const regReply = await bridge.command(`MAP_REGISTER ${shuffleId} 1 0 0 0`);
+        const regParts = regReply.split(' ');
+        assert(regParts.length >= 6, `Unexpected MAP_REGISTER reply: ${regReply}`);
+        uniqueId = regParts[5];
+        await bridge.command(`MAP_HANDSHAKE ${shuffleId} 0 0 2 8192`);
+        await bridge.command(`MAP_REGION_START ${shuffleId} 0 0 0 false`);
+        await bridge.command(`MAP_PUSH ${shuffleId} 0 0 0 0 ${jvmSub0.toString('base64')}`);
+        await bridge.command(`MAP_PUSH ${shuffleId} 0 1 0 1 ${jvmSub1a.toString('base64')}`);
+        await bridge.command(`MAP_PUSH ${shuffleId} 0 1 0 2 ${jvmSub1b.toString('base64')}`);
+        await bridge.command(`MAP_REGION_FINISH ${shuffleId} 0 0`);
+        await bridge.command(`MAP_REGION_START ${shuffleId} 0 0 1 true`);
+        await bridge.command(`MAP_PUSH ${shuffleId} 0 0 0 3 ${jvmBcast.toString('base64')}`);
+        await bridge.command(`MAP_REGION_FINISH ${shuffleId} 0 0`);
+        await bridge.command(`MAP_END ${shuffleId} 0 0 1 2 0`);
+      }
+
+      {
+        using fc = await openSession(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
+        const opened = requireOpenStream(
+          await openStream(fc, { shuffleKey, fileName: `${uniqueId}-0`, startIndex: 1, endIndex: 1, initialCredit: 0 }, ctx.timeoutMs),
+          'JVM MapPartition OpenStream failed',
+        );
+        const { backlogSeen } = await assertNoDataWhileBlocked(fc, 250, 'JVM MapPartition sent READ_DATA while initialCredit=0');
+        const { data } = await drainCreditStream(fc, opened.streamId, ctx.timeoutMs, Math.max(4, backlogSeen));
+        assertExactMapRecords(
+          data,
+          [
+            { partitionId: 1, attemptId: 0, batchId: 1, payload: jvmSub1a },
+            { partitionId: 1, attemptId: 0, batchId: 2, payload: jvmSub1b },
+            { partitionId: 0, attemptId: 0, batchId: 3, payload: jvmBcast },
+          ],
+          'JVM MapPartition credit stream subpartition [1,1] + broadcast',
+        );
+      }
+
+      const repApp = 'oracle-map-replica';
+      const repShuffleId = 36;
+      const repKey = `${repApp}-${repShuffleId}`;
+      assertStatus(
+        (
+          await reserveSlots(worker.ports.rpc, {
+            applicationId: repApp,
+            shuffleId: repShuffleId,
+            replicaLocations: [makePartitionLocation(worker, { id: 0, mode: 1 })],
+            partitionType: PARTITION_TYPE.MAP,
+          })
+        ).status,
+        STATUS_CODE.SUCCESS,
+        'ReserveSlots(MAP replica)',
+      );
+      const repSub0 = deterministicPayload('map-rep-sub0', 2048);
+      const repSub1 = deterministicPayload('map-rep-sub1', 2048);
+      const repBcast = deterministicPayload('map-rep-bcast', 1024);
+      {
+        using rc = await openSession(worker.ports.replicate, { timeoutMs: ctx.timeoutMs });
+        await mapPartitionHandshake(
+          rc,
+          { mode: PbPartitionLocation_Mode.Replica, shuffleKey: repKey, partitionUniqueId: '0-0', attemptId: 0, numPartitions: 2, bufferSize: 8192 },
+          ctx.timeoutMs,
+        );
+        await mapPartitionRegionStart(
+          rc,
+          { mode: PbPartitionLocation_Mode.Replica, shuffleKey: repKey, partitionUniqueId: '0-0', attemptId: 0, currentRegionIndex: 0, isBroadcast: false },
+          ctx.timeoutMs,
+        );
+        assertStatus((await pushData(rc, { mode: 1, shuffleKey: repKey, partitionUniqueId: '0-0', body: buildMapRecord(0, 0, 0, repSub0) }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'Map Replica PushData(sub=0)');
+        assertStatus((await pushData(rc, { mode: 1, shuffleKey: repKey, partitionUniqueId: '0-0', body: buildMapRecord(1, 0, 1, repSub1) }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'Map Replica PushData(sub=1)');
+        await mapPartitionRegionFinish(
+          rc,
+          { mode: PbPartitionLocation_Mode.Replica, shuffleKey: repKey, partitionUniqueId: '0-0', attemptId: 0 },
+          ctx.timeoutMs,
+        );
+        await mapPartitionRegionStart(
+          rc,
+          { mode: PbPartitionLocation_Mode.Replica, shuffleKey: repKey, partitionUniqueId: '0-0', attemptId: 0, currentRegionIndex: 1, isBroadcast: true },
+          ctx.timeoutMs,
+        );
+        assertStatus((await pushData(rc, { mode: 1, shuffleKey: repKey, partitionUniqueId: '0-0', body: buildMapRecord(0, 0, 2, repBcast) }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'Map Replica PushData(broadcast)');
+        await mapPartitionRegionFinish(
+          rc,
+          { mode: PbPartitionLocation_Mode.Replica, shuffleKey: repKey, partitionUniqueId: '0-0', attemptId: 0 },
+          ctx.timeoutMs,
+        );
+      }
+      assertStatus(
+        (await commitFiles(worker.ports.rpc, { applicationId: repApp, shuffleId: repShuffleId, replicaIds: ['0-0'], mapAttempts: [0], epoch: 1 })).status,
+        STATUS_CODE.SUCCESS,
+        'CommitFiles(MAP replica)',
+      );
+      {
+        using fc = await openSession(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
+        const opened = requireOpenStream(
+          await openStream(fc, { shuffleKey: repKey, fileName: '0-0-1', startIndex: 1, endIndex: 1, initialCredit: 0 }, ctx.timeoutMs),
+          'Map Replica OpenStream(0-0-1) failed',
+        );
+        const { backlogSeen } = await assertNoDataWhileBlocked(fc, 250, 'Map replica sent READ_DATA while initialCredit=0');
+        const { data } = await drainCreditStream(fc, opened.streamId, ctx.timeoutMs, Math.max(4, backlogSeen));
+        assertExactMapRecords(
+          data,
+          [
+            { partitionId: 1, attemptId: 0, batchId: 1, payload: repSub1 },
+            { partitionId: 0, attemptId: 0, batchId: 2, payload: repBcast },
+          ],
+          'Map replica credit stream subpartition [1,1] + broadcast',
+        );
+      }
+      return 'real JVM ShuffleClient MapPartition (registerMapPartitionTask, Netty handshake/region/push, mapPartitionMapperEnd) and MapPartition replica slot credit-stream verified';
     },
   },
 ];

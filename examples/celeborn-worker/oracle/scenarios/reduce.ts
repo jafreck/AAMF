@@ -21,6 +21,7 @@ import {
   deterministicPayload,
   parseBatches,
   parsePrometheusMetrics,
+  sha256,
 } from '../wire/batch.ts';
 import { PARTITION_TYPE, SPLIT_MODE, STATUS_CODE, STORAGE_MASK } from '../wire/frame.ts';
 import { StreamType } from '../wire/transport.ts';
@@ -53,6 +54,28 @@ function assertStorageAccounting(
       info.chunkOffsets[i] > info.chunkOffsets[i - 1],
       `${label}: storageInfo.chunkOffsets must be strictly ascending (${info.chunkOffsets.join(',')})`,
     );
+  }
+}
+
+function assertSortedBatches(
+  raw: Buffer,
+  expectedDigests: ReadonlyMap<string, string>,
+  expectedCount: number,
+  startIndex: number,
+  endIndex: number,
+  label: string,
+): void {
+  const batches = parseBatches(raw);
+  assert(batches.length === expectedCount, `${label}: expected ${expectedCount} batches, got ${batches.length}`);
+  const seen = new Set<string>();
+  for (let i = 0; i < batches.length; i += 1) {
+    const b = batches[i];
+    assert(b.mapId >= startIndex && b.mapId < endIndex, `${label}: out-of-range mapId=${b.mapId}`);
+    if (i > 0) assert(b.mapId >= batches[i - 1].mapId, `${label}: violated ascending mapId order`);
+    const key = `${b.mapId}:${b.attemptId}:${b.batchId}`;
+    assert(!seen.has(key), `${label}: duplicate sorted batch ${key}`);
+    seen.add(key);
+    assert(sha256(b.payload) === expectedDigests.get(key), `${label}: digest mismatch for ${key}`);
   }
 }
 
@@ -905,6 +928,134 @@ export const REDUCE_SCENARIOS: readonly Scenario[] = [
       const regShuffles = byName.get('metrics_RegisteredShuffleCount_Value');
       assert(regShuffles !== undefined && regShuffles >= 1, `Expected Grafana gauge metrics_RegisteredShuffleCount_Value >= 1, got ${regShuffles}`);
       return 'mixed BatchOpenStream partial failure, out-of-range ChunkFetchFailure, post-BufferStreamEnd rejection, and fail/registered metrics verified';
+    },
+  },
+  {
+    id: 'reduce-sort-spill-empty-and-large',
+    suite: 'core',
+    tags: ['reduce', 'sort', 'edge'],
+    async run(ctx) {
+      await using cluster = createClusterHarness(ctx);
+      const worker = await cluster.startWorker({
+        id: 'worker',
+        prefix: 'worker',
+        extraProps: {
+          'celeborn.shuffle.chunk.size': '32k',
+          'celeborn.shuffle.minPartitionSizeToEstimate': '1b',
+          'celeborn.worker.sortPartition.reservedMemoryPerPartition': '64k',
+          'celeborn.worker.partitionSorter.directMemoryRatioThreshold': '0.05',
+        },
+      });
+      const appId = 'oracle-sort-edge';
+      const shuffleId = 37;
+      const shuffleKey = `${appId}-${shuffleId}`;
+
+      const pSort = makePartitionLocation(worker, { id: 0, mode: 0 });
+      const rSort = makePartitionLocation(worker, { id: 0, mode: 1 });
+      const pEmpty = makePartitionLocation(worker, { id: 1, mode: 0 });
+      const pLarge = makePartitionLocation(worker, { id: 2, mode: 0 });
+      assertStatus(
+        (
+          await reserveSlots(worker.ports.rpc, {
+            applicationId: appId,
+            shuffleId,
+            primaryLocations: [pSort, pEmpty, pLarge],
+            replicaLocations: [rSort],
+            partitionType: PARTITION_TYPE.REDUCE,
+            rangeReadFilter: true,
+          })
+        ).status,
+        STATUS_CODE.SUCCESS,
+        'ReserveSlots(sort-edge)',
+      );
+
+      const numMappers = 16;
+      const expectedDigests = new Map<string, string>();
+      const pushOrder = [15, 2, 11, 0, 9, 6, 14, 3, 12, 1, 8, 5, 13, 4, 10, 7];
+      const sortBatches: Buffer[] = [];
+      for (let round = 0; round < 2; round += 1) {
+        for (const mapId of pushOrder) {
+          const batchId = round * 100 + mapId;
+          const payload = deterministicPayload(`spill-m${mapId}-r${round}`, 48 * 1024);
+          expectedDigests.set(`${mapId}:0:${batchId}`, sha256(payload));
+          sortBatches.push(buildBatch(mapId, 0, batchId, payload));
+        }
+      }
+      const largePayload = deterministicPayload('large-single-batch', 2 * 1024 * 1024 + 65536);
+      const largeBatch = buildBatch(0, 0, 777, largePayload);
+
+      {
+        using pc = await openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs });
+        for (const batch of sortBatches) {
+          assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: batch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(sort primary)');
+        }
+        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '2-0', body: largeBatch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(large >2MiB batch)');
+      }
+      {
+        using rc = await openSession(worker.ports.replicate, { timeoutMs: ctx.timeoutMs });
+        for (const batch of sortBatches) {
+          assertStatus((await pushData(rc, { mode: 1, shuffleKey, partitionUniqueId: '0-0', body: batch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(sort replica)');
+        }
+      }
+
+      const commit = await commitFiles(worker.ports.rpc, {
+        applicationId: appId,
+        shuffleId,
+        primaryIds: ['0-0', '1-0', '2-0'],
+        replicaIds: ['0-0'],
+        mapAttempts: Array.from({ length: numMappers }, () => 0),
+        epoch: 1,
+      });
+      assertStatus(commit.status, STATUS_CODE.SUCCESS, 'CommitFiles(sort-edge)');
+      assert(commit.committedPrimaryIds.includes('0-0') && commit.committedPrimaryIds.includes('2-0'), 'Missing committed non-empty primary partitions');
+      assert(commit.committedReplicaIds.includes('0-0'), 'Missing committed replica partition 0-0');
+      assert(!commit.committedPrimaryIds.includes('1-0'), 'Empty 0-byte partition 1-0 must not be reported in committedPrimaryIds');
+      assert(!commit.failedPrimaryIds.includes('1-0'), 'Empty 0-byte partition 1-0 must not fail CommitFiles');
+
+      {
+        using fc = await openSession(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
+        const emptyOpen = await openStream(fc, { shuffleKey, fileName: '1-0-0', startIndex: 0, endIndex: 0x7fffffff }, ctx.timeoutMs);
+        assert(!emptyOpen.ok || emptyOpen.handler.numChunks === 0, 'Empty 0-byte partition 1-0-0 must not serve non-empty chunks');
+
+        const fullOpen = requireOpenStream(
+          await openStream(fc, { shuffleKey, fileName: '0-0-0', startIndex: 0, endIndex: numMappers }, ctx.timeoutMs),
+          'OpenStream(sorted full [0,16)) failed',
+        );
+        assert(fullOpen.numChunks >= 32, `Expected >=32 sorted chunks at 32k chunk size, got ${fullOpen.numChunks}`);
+        assertSortedBatches(
+          await readAllChunks(fc, fullOpen, ctx.timeoutMs),
+          expectedDigests,
+          expectedDigests.size,
+          0,
+          numMappers,
+          'sorted full [0,16)',
+        );
+
+        for (const [label, fileName, startIndex, endIndex] of [
+          ['primary [4,9)', '0-0-0', 4, 9],
+          ['replica [2,6)', '0-0-1', 2, 6],
+        ] as const) {
+          const subOpen = requireOpenStream(
+            await openStream(fc, { shuffleKey, fileName, startIndex, endIndex }, ctx.timeoutMs),
+            `OpenStream(${label}) failed`,
+          );
+          assertSortedBatches(
+            await readAllChunks(fc, subOpen, ctx.timeoutMs),
+            expectedDigests,
+            (endIndex - startIndex) * 2,
+            startIndex,
+            endIndex,
+            label,
+          );
+        }
+
+        const largeOpen = requireOpenStream(
+          await openStream(fc, { shuffleKey, fileName: '2-0-0', startIndex: 0, endIndex: 0x7fffffff }, ctx.timeoutMs),
+          'OpenStream(large >2MiB partition) failed',
+        );
+        assertBytesEqual(largeBatch, await readAllChunks(fc, largeOpen, ctx.timeoutMs), 'large >2MiB batch round-trip');
+      }
+      return 'tight-memory 16-mapper sorted primary & replica range fetch, 0-byte empty partition commit, and >2MiB single-batch round-trip verified';
     },
   },
 ];

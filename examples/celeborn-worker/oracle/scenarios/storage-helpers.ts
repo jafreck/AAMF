@@ -1,8 +1,11 @@
+import { mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
 import { type TlsConnectionOptions, openSession } from '../client/session.ts';
 import { type OracleShuffleClient, assertExactTaggedRecords } from '../client/shuffle-client.ts';
 import { openStream, readAllChunks, sendBufferStreamEnd } from '../client/worker-client.ts';
 import { assert, listFilesRecursive, requireOpenStream } from '../harness/assert.ts';
-import type { WorkerNode } from '../harness/cluster.ts';
+import type { ClusterHarness, WorkerNode, WorkerPorts } from '../harness/cluster.ts';
+import { allocateFreePorts, releasePorts } from '../harness/listeners.ts';
 import { parseBatches, sha256 } from '../wire/batch.ts';
 import { StreamType } from '../wire/transport.ts';
 
@@ -50,6 +53,42 @@ export interface MemoryEvictionShuffleResult {
 
 export function matchesShufflePath(filePath: string, appId: string, shuffleId: number): boolean {
   return filePath.includes(`${appId}/${shuffleId}/`) || filePath.includes(`${appId}-${shuffleId}`);
+}
+
+export interface RecoveryWorkspace {
+  readonly storageDir: string;
+  readonly recoveryDir: string;
+  readonly fixedPorts: WorkerPorts;
+  readonly recoveryProps: Record<string, string>;
+}
+
+export async function withRecoveryWorkspace<T>(
+  cluster: ClusterHarness,
+  prefix: string,
+  extraProps: Record<string, string>,
+  fn: (ws: RecoveryWorkspace) => Promise<T>,
+): Promise<T> {
+  const baseDir = await cluster.ensureWorkDir();
+  const storageDir = join(baseDir, `${prefix}-storage`);
+  const recoveryDir = join(baseDir, `${prefix}-recovery`);
+  await mkdir(storageDir, { recursive: true });
+  await mkdir(recoveryDir, { recursive: true });
+  const recoveryProps: Record<string, string> = {
+    'celeborn.worker.graceful.shutdown.enabled': 'true',
+    'celeborn.worker.graceful.shutdown.recoverPath': recoveryDir,
+    'celeborn.worker.graceful.shutdown.saveCommittedFileInfo.interval': '50ms',
+    'celeborn.worker.graceful.shutdown.saveCommittedFileInfo.sync': 'true',
+    'celeborn.worker.heartbeat.timeout': '2000',
+    ...extraProps,
+  };
+  const [rpc, push, fetchPort, replicate, http] = await allocateFreePorts(5);
+  const fixedPorts: WorkerPorts = { rpc, push, fetch: fetchPort, replicate, http };
+  try {
+    return await fn({ storageDir, recoveryDir, fixedPorts, recoveryProps });
+  } finally {
+    await cluster.cleanup();
+    releasePorts([rpc, push, fetchPort, replicate, http]);
+  }
 }
 
 export async function writeMemoryEvictionShuffle(
