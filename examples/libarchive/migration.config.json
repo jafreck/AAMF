@@ -1,0 +1,231 @@
+{
+  "name": "libarchive-rs",
+  "stateDir": "./state",
+  "source": {
+    "path": "./source",
+    "languages": [
+      "c"
+    ],
+    "include": [
+      "libarchive/**",
+      "libarchive_fe/**",
+      "tar/**",
+      "cpio/**",
+      "cat/**",
+      "unzip/**"
+    ],
+    "exclude": [
+      ".git",
+      "libarchive/test",
+      "tar/test",
+      "cpio/test",
+      "cat/test",
+      "unzip/test",
+      "**/*_windows.c",
+      "**/*_windows.h",
+      "**/archive_windows.c",
+      "**/archive_windows.h",
+      "**/archive_entry_copy_bhfi.c",
+      "**/archive_disk_acl_darwin.c",
+      "**/archive_disk_acl_freebsd.c",
+      "**/archive_disk_acl_linux.c",
+      "**/archive_disk_acl_sunos.c"
+    ],
+    "entryPoints": [
+      "libarchive/archive.h",
+      "libarchive/archive_entry.h",
+      "libarchive/archive_read.c",
+      "libarchive/archive_write.c",
+      "tar/bsdtar.c",
+      "cpio/cpio.c",
+      "cat/bsdcat.c",
+      "unzip/bsdunzip.c"
+    ],
+    "indexers": {
+      "c": {
+        "command": "/bin/sh",
+        "args": [
+          "-c",
+          "set -eu\nscip=\"${SCIP_CLANG:-}\"\nif [ -z \"$scip\" ]; then\n  if command -v scip-clang >/dev/null 2>&1; then scip=\"$(command -v scip-clang)\"; else scip=\"$HOME/.lore/bin/scip-clang\"; fi\nfi\nout=\"$1\"\ntmp=\"${TMPDIR:-/tmp}/raa-libarchive-scip-$$\"\nmkdir -p \"$tmp\"\ntrap 'rm -rf \"$tmp\"' EXIT\ncmake -S \"$PWD\" -B \"$tmp/build\" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DENABLE_TEST=OFF -DENABLE_WERROR=OFF -DENABLE_ACL=OFF\n\"$scip\" --compdb-path \"$tmp/build/compile_commands.json\" --index-output-path \"$out\"",
+          "sh",
+          "{output}"
+        ],
+        "timeoutMs": 2400000
+      }
+    },
+    "assets": [
+      {
+        "path": "CMakeLists.txt",
+        "role": "reference"
+      },
+      {
+        "path": "build/version",
+        "role": "reference"
+      },
+      {
+        "path": "tar/bsdtar.1",
+        "role": "reference"
+      },
+      {
+        "path": "cpio/bsdcpio.1",
+        "role": "reference"
+      },
+      {
+        "path": "cat/bsdcat.1",
+        "role": "reference"
+      },
+      {
+        "path": "unzip/bsdunzip.1",
+        "role": "reference"
+      }
+    ]
+  },
+  "target": {
+    "path": "./target",
+    "language": "rust",
+    "commands": {
+      "build": {
+        "workspace": "cargo build --workspace --all-targets --all-features --locked",
+        "unit": "cargo build -p {unit} --all-targets --all-features --locked"
+      },
+      "test": {
+        "workspace": "cargo test --workspace --all-features --locked",
+        "unit": "cargo test -p {unit} --all-features --locked"
+      },
+      "lint": {
+        "workspace": "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings -F unsafe_code",
+        "unit": "cargo clippy -p {unit} --all-targets --all-features --locked -- -D warnings -F unsafe_code"
+      },
+      "format": {
+        "fix": "cargo fmt --all",
+        "check": "cargo fmt --all --check"
+      }
+    },
+    "oracle": {
+      "command": "node \"$RAA_ORACLE_ASSETS/oracle.ts\" differential --target \"$RAA_TARGET_PATH\" --source \"$RAA_SOURCE_PATH\"",
+      "timeoutMs": 3600000,
+      "assetsPath": "oracle",
+      "network": "none"
+    }
+  },
+  "guidance": [
+    "Replace libarchive v3.8.12 (commit 68acf70c1fb6e490e45bbd0c29590945c29a069d) in 100% safe Rust: the full streaming archive library (archive_read, archive_write, archive_entry, archive_match, archive_read_disk, archive_write_disk, archive_entry_linkresolver) and all four CLI tools (bsdtar, bsdcpio, bsdcat, bsdunzip).",
+    "Every first-party crate root (every lib.rs, main.rs, and src/bin/*.rs) MUST declare #![forbid(unsafe_code)] with zero first-party unsafe blocks, zero FFI, and zero raw libc calls (enforced by clippy -F unsafe_code and the oracle static audit). For TOCTOU-free dirfd-relative extraction (openat/mkdirat/unlinkat/symlinkat/linkat/chmodat/chownat/utimensat with O_NOFOLLOW/O_DIRECTORY/AT_SYMLINK_NOFOLLOW), special files (mkfifo/mknodat), sparse hole discovery (lseek SEEK_DATA/SEEK_HOLE), symlink/directory nanosecond timestamps, xattrs, user/group lookups, and CLI TTY/umask controls, use audited safe-API Rust OS crates such as rustix, filetime, xattr, and uzers instead of writing custom unsafe syscall wrappers.",
+    "Cover every archive read and write format (tar/pax/paxr/ustar/gnutar/v7tar with PAX global headers and GNU sparse 0.0/0.1/1.0, cpio/odc/newc with deferred hardlink payloads/bin/pwb write plus crc read, zip/zip64 streaming and seeking with store/deflate/deflate64/bzip2/lzma/ppmd8/zstd and ZipCrypto/WinZip AES-128/256 encryption plus UTF-8/CP437 hdrcharset, 7zip including store/deflate/bzip2/lzma1/lzma2/ppmd/zstd/Delta/BCJ filters, ar/arbsd/argnu, iso9660 with Rock Ridge and Joliet, mtree, xar, shar/shardump write-only, warc, empty, raw, plus read-only rar4 with LZSS/PPMd/filters, rar5 with compressed/solid/BLAKE2/Delta/ARM filters, cab with store/MSZIP/LZX/Quantum, lha with lh0-lh7/hd2, and rpm) and every native filter (none, gzip, bzip2, xz, lzma, zstd, lz4, compress, uuencode, b64encode, lzip, lzop, and multi-layer stacked filter chains; detect lrzip/grzip headers cleanly and return structured unsupported errors for external-program filters such as filter_fork_posix.c without ever spawning external binaries). Do not omit, stub, or silently downgrade any native format or filter.",
+    "Use a Cargo workspace with one crate per migration unit and keep Cargo.lock committed. Always run cargo check or cargo test after editing any Cargo.toml so Cargo.lock and the shared Cargo cache stay synchronized before returning pass. Pure-Rust compression, hashing, cipher, XML, character-encoding, and safe-API POSIX crates are allowed (using pure-Rust backends such as flate2 with default miniz_oxide rather than zlib/zlib-ng features); third-party archive libraries, C bindings, native -sys compression/crypto/XML crates (including transitively in Cargo.lock), raw libc, nix, memmap, io-uring, and shelling out via std::process::Command to host archive or compression binaries are forbidden and verified by the oracle.",
+    "Expose five workspace binaries under target/debug/ (and ensure cargo build --release compiles cleanly with release-safe arithmetic and streaming throughput; once all debug oracle scenarios pass on an unfiltered run, the oracle builds and re-verifies target/release/ binaries): bsdtar, bsdcpio, bsdcat, bsdunzip, and libarchive-probe. Route libarchive-probe directly through the production Rust library crates without bypassing production parsers, codecs, writers, matchers, link resolvers, or disk readers, and do not add first-party build.rs scripts or custom Cargo.toml build scripts.",
+    "Standard format/filter creation, disk extraction, extraction security, and CLI workflows are verified directly through bsdtar, bsdcpio, bsdcat, and bsdunzip (`bsdtar --version` must include `libarchive 3.8.12`). Exact libarchive-probe CLI/JSON/TSV contract (5 subcommands; exit 0 on ok, 1 on archive/operation error, 2 on invalid CLI/IO; emit valid UTF-8 directly in JSON strings and escape invalid UTF-8 bytes as `\\u00xx`): (1) `inspect [--raw] [--skip-data] [--no-seek] [--chunk-size N] [--max-expand-bytes N (default 67108864)] [--passphrase P]... [--option OPT]... <path>` -> `{\"status\":\"ok\"|\"error\",\"format\":string|null,\"format_code\":number,\"filters\":[string...],\"error\":string|null,\"entries\":[{\"pathname\":string|null,\"filetype\":\"file\"|\"dir\"|\"symlink\"|\"char\"|\"block\"|\"fifo\"|\"socket\"|\"other\",\"mode\":number,\"nlink\":number,\"size\":number|null,\"uid\":number,\"gid\":number,\"uname\":string|null,\"gname\":string|null,\"mtime\":number|null,\"mtime_nsec\":number,\"atime\":number|null,\"atime_nsec\":number,\"ctime\":number|null,\"ctime_nsec\":number,\"symlink\":string|null,\"hardlink\":string|null,\"rdevmajor\":number,\"rdevminor\":number,\"is_encrypted\":bool,\"is_metadata_encrypted\":bool,\"fflags\":string|null,\"acl\":string|null,\"acl_default\":string|null,\"xattrs\":[{\"name\":string,\"hex\":string}],\"sparse\":[{\"offset\":number,\"length\":number}],\"data_bytes\":number|null,\"sha256\":string|null}]}`; omit `\"none\"` from `filters`, hash sparse holes as zero bytes up to `max_expand_bytes`, and fail with `status:\"error\"` and exit 1 if expanded bytes exceed `max_expand_bytes`. (2) `create --spec <tsv> --output <path>` -> `{\"status\":\"ok\"}`; TSV lines are `key\\tval` with archive headers (`format`, `filter`, `option`, `passphrase`, `bytes_per_block`, `bytes_in_last_block`) and per-entry fields (`entry`, `filetype`, `mode` in octal, `uid`, `gid`, `uname`, `gname`, `ino`, `nlink`, `dev`, `mtime`/`atime`/`ctime` as `sec:nsec`, `symlink`, `hardlink`, `rdev` as `maj:min`, `size`, `fflags`, `acl`, `acl_default`, `xattr` as `name=hex`, `sparse` as `offset:length`, `data_b64`, finalized by `commit\\t1`). (3) `match --spec <tsv> --input <archive>` (TSV keys: `include_pattern`, `exclude_pattern`, `include_mtime_newer`, `include_mtime_older`, `include_uid`, `include_gid`, `include_uname`, `include_gname`) -> `{\"matched\":[...],\"excluded\":[...],\"unmatched_inclusions\":[...]}`. (4) `linkresolver --format <tar|pax|newc|cpio_newc|odc> --spec <tsv>` (rows: `pathname\\tdev\\tino\\tnlink\\tsize`, flushing EOF pending entries) -> `{\"entries\":[{\"pathname\":string|null,\"hardlink\":string|null,\"size\":number,\"nlink\":number}]}`. (5) `read-disk [--physical|--logical] --path <dir>` (chdir into `<dir>`, traverse `.`) -> `{\"entries\":[{\"pathname\":string,\"filetype\":string,\"mode\":number,\"size\":number,\"nlink\":number,\"uid\":number,\"gid\":number,\"uname\":string|null,\"gname\":string|null,\"mtime\":number|null,\"mtime_nsec\":number,\"symlink\":string|null,\"rdevmajor\":number,\"rdevminor\":number,\"fflags\":string|null,\"xattrs\":[{\"name\":string,\"hex\":string}],\"sparse\":[{\"offset\":number,\"length\":number}]}]}`.",
+    "Match libarchive v3.8.12 semantics, format/filter auto-detection, ARCHIVE_WARN diagnostics, bidirectional C<->Rust on-wire archive compatibility, true O(1)-memory streaming without whole-archive buffering, sparse block maps, hardlink/symlink resolution, normal archive_write_disk extraction (deferred read-only dir permissions, nanosecond mtimes, sparse disk files, unlink/no-overwrite/no-overwrite-newer), extended attributes, in-memory ACL text formatting, file flags, CLI flags (including bsdtar --mode, verbose listing, append, @archive merging), and error exit codes. Bound all allocations, header lengths, chained -s substitution expansions (CVE-2025-60753), sparse maps (CVE-2026-15028), malformed ZIPs (CVE-2025-1632), oversized gzip filenames (CVE-2025-64031), decompression bombs across all formats/filters, and recursion depth; enforce default TOCTOU-free extraction safety across both library and CLI tools without panicking."
+  ],
+  "policy": {
+    "prohibitedDependencies": [
+      "libarchive",
+      "libarchive2",
+      "libarchive-sys",
+      "libarchive3-sys",
+      "compress-tools",
+      "tar",
+      "tokio-tar",
+      "astral-tokio-tar",
+      "zip",
+      "zip-extract",
+      "rc-zip",
+      "async_zip",
+      "sevenz-rust",
+      "sevenz-rust2",
+      "cpio",
+      "ar",
+      "xar",
+      "mtree",
+      "cab",
+      "delharc",
+      "rpm",
+      "rpm-rs",
+      "iso9660",
+      "warc",
+      "warc_nom_parser",
+      "unrar",
+      "unrar_sys",
+      "rar",
+      "libz-sys",
+      "libz-ng-sys",
+      "libdeflate-sys",
+      "libdeflater",
+      "bzip2",
+      "bzip2-sys",
+      "zstd",
+      "zstd-safe",
+      "zstd-sys",
+      "lzma-sys",
+      "liblzma-sys",
+      "xz2",
+      "lz4",
+      "lzzzz",
+      "lz4-sys",
+      "lzo",
+      "rust-lzo",
+      "minilzo",
+      "lzo-sys",
+      "liblzo2-sys",
+      "libb2-sys",
+      "brotli-sys",
+      "openssl",
+      "openssl-sys",
+      "native-tls",
+      "ring",
+      "aws-lc-sys",
+      "iconv-sys",
+      "libxml2-sys",
+      "expat-sys",
+      "libacl-sys",
+      "libc",
+      "cc",
+      "cmake",
+      "bindgen",
+      "cxx",
+      "pkg-config",
+      "vcpkg",
+      "nix",
+      "memmap2",
+      "memmap",
+      "io-uring"
+    ]
+  },
+  "checks": {
+    "lint": "hard",
+    "offline": false,
+    "timeoutMs": 2400000
+  },
+  "budgets": {
+    "maxRepairAttempts": 15,
+    "maxReviewRounds": 5,
+    "maxReplans": 10
+  },
+  "agents": {
+    "runtime": "antigravity",
+    "concurrency": 4,
+    "timeoutMs": 3600000,
+    "inactivityTimeoutMs": 900000,
+    "progressTimeoutMs": 1800000,
+    "transportRetries": 5,
+    "schemaRetries": 4,
+    "models": {
+      "default": {
+        "model": "gemini-4-neon-high",
+        "effort": "high"
+      },
+      "planner": {
+        "model": "gemini-4-neon-high",
+        "effort": "high"
+      },
+      "worker": {
+        "model": "gemini-4-neon-high",
+        "effort": "high"
+      },
+      "reviewer": {
+        "model": "gemini-4-neon-high",
+        "effort": "high"
+      }
+    }
+  }
+}
