@@ -41,6 +41,8 @@ export function isActiveNodeStatus(status: string): boolean {
 }
 
 export function miniMapNodeColor(node: Node): string {
+  if (node.data.searchRole === 'match') return '#f2cc60';
+  if (node.data.searchRole === 'dim') return '#21262d';
   const status = node.data.status;
   if (node.type === 'containerGroup') {
     return typeof status === 'string' ? `${miniMapColors[status] ?? '#444c56'}55` : '#21262d';

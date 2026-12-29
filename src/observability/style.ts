@@ -121,6 +121,7 @@ html, body, #app { margin: 0; height: 100%; background: var(--bg-canvas); color:
 .main-pane-body { flex: 1; min-height: 0; position: relative; }
 .flow-pane { width: 100%; height: 100%; position: relative; }
 .flow-error-banner { position: absolute; top: 8px; left: 8px; right: 8px; z-index: 20; border: 1px solid var(--status-failed-border); border-radius: 6px; }
+.graph-search-summary { position: absolute; top: 10px; right: 12px; z-index: 18; padding: 4px 10px; border-radius: 999px; font-size: 11px; font-weight: 500; background: rgba(22, 27, 34, 0.92); border: 1px solid #d29922; color: #f2cc60; pointer-events: none; }
 .empty-pane { display: flex; align-items: center; justify-content: center; height: 100%; color: var(--text-muted); font-size: 13px; }
 
 .rf-card { width: 100%; height: 100%; padding: 9px 10px; border-radius: 8px; background: var(--status-bg); border: 1.5px solid var(--status-border); color: var(--text-primary); box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28); transition: box-shadow 140ms ease, filter 140ms ease; }
@@ -134,6 +135,11 @@ html, body, #app { margin: 0; height: 100%; background: var(--bg-canvas); color:
 .rf-selected { box-shadow: 0 0 0 2px #ffffff, 0 0 0 5px rgba(88, 166, 255, 0.35); }
 .rf-retry-target { box-shadow: 0 0 0 2px var(--status-failed-border), 0 0 0 6px rgba(248, 81, 73, 0.35); }
 .rf-retry-impact { box-shadow: 0 0 0 2px var(--status-paused-border), 0 0 0 5px rgba(219, 109, 40, 0.3); }
+.rf-search-match { border-color: #f2cc60; box-shadow: 0 0 0 2px #f2cc60, 0 0 0 6px rgba(242, 204, 96, 0.32); }
+.rf-search-contains { border-color: #d29922; box-shadow: 0 0 0 2px rgba(242, 204, 96, 0.65), 0 0 0 5px rgba(242, 204, 96, 0.18); }
+.rf-search-dim { opacity: 0.32; transition: opacity 140ms ease, box-shadow 140ms ease, filter 140ms ease; }
+.rf-search-dim:hover { opacity: 0.78; }
+.rf-search-badge { border-color: #d29922; color: #f2cc60; background: rgba(210, 153, 34, 0.18); }
 .rf-oracle-card.rf-selected { box-shadow: inset 3px 0 0 var(--status-border), 0 0 0 2px #ffffff, 0 0 0 5px rgba(88, 166, 255, 0.35); }
 
 .rf-node-body { display: flex; flex-direction: column; gap: 4px; font-size: 12px; text-align: left; }

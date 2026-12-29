@@ -172,7 +172,7 @@ describe('observability graph model', () => {
     expect(collapsed.crossTaskEdges).toEqual([]);
   });
 
-  it('does not leak non-matching tasks under statusFilter and marks search-forced units non-toggleable', () => {
+  it('filters by statusFilter while highlighting search matches without filtering out graph nodes', () => {
     const units = [
       makeUnit({ id: 'invoice', status: 'failed', taskTotal: 2 }),
       makeUnit({ id: 'money', status: 'done', taskTotal: 1 }),
@@ -188,12 +188,21 @@ describe('observability graph model', () => {
     expect(failedOnly.entries[0]?.unit.id).toBe('invoice');
     expect(failedOnly.entries[0]?.tasks.map(t => t.id)).toEqual(['invoice-cli']);
     expect(failedOnly.entries[0]?.toggleable).toBe(true);
+    expect(failedOnly.searchActive).toBe(false);
+    expect(failedOnly.matchCount).toBe(0);
 
-    const searchTaskOnly = buildGraphModel({ units, tasks }, new Set(), new Set(), 'invoice-cli');
-    expect(searchTaskOnly.entries).toHaveLength(1);
-    expect(searchTaskOnly.entries[0]?.expanded).toBe(true);
-    expect(searchTaskOnly.entries[0]?.toggleable).toBe(false);
-    expect(searchTaskOnly.entries[0]?.tasks.map(t => t.id)).toEqual(['invoice-cli']);
+    const baselineCollapsed = buildGraphModel({ units, tasks }, new Set(), new Set(), '');
+    const searchTaskCollapsed = buildGraphModel({ units, tasks }, new Set(), new Set(), 'invoice-cli');
+    expect(searchTaskCollapsed.entries.map(e => e.unit.id)).toEqual(['invoice', 'money']);
+    expect(searchTaskCollapsed.entries[0]?.expanded).toBe(false);
+    expect(searchTaskCollapsed.entries[0]?.toggleable).toBe(true);
+    expect(searchTaskCollapsed.searchActive).toBe(true);
+    expect([...searchTaskCollapsed.matchedNodeIds]).toEqual([taskNodeId('invoice-cli')]);
+    expect(searchTaskCollapsed.ancestorMatchCounts.get(unitNodeId('invoice'))).toBe(1);
+    expect(searchTaskCollapsed.ancestorMatchCounts.has(unitNodeId('money'))).toBe(false);
+    expect(searchTaskCollapsed.matchCount).toBe(1);
+    expect(searchTaskCollapsed.topologyKey).toBe(baselineCollapsed.topologyKey);
+    expect(searchTaskCollapsed.fitKey).toBe(baselineCollapsed.fitKey);
   });
 
   it('collapses a matching unit with no status-matching tasks instead of rendering an empty container', () => {
@@ -254,9 +263,15 @@ describe('observability graph model', () => {
     expect(failedOnly.finalizationEntry?.steps.map(s => s.label)).toEqual(['Oracle #1']);
 
     const oracleSearch = buildGraphModel(snapshot, new Set(), new Set(), 'oracle');
-    expect(oracleSearch.setupEntry).toBeNull();
-    expect(oracleSearch.finalizationEntry?.expanded).toBe(true);
-    expect(oracleSearch.finalizationEntry?.steps.map(s => s.label)).toEqual(['Oracle #1', 'Repair #1']);
+    expect(oracleSearch.setupEntry?.id).toBe(SETUP_NODE_ID);
+    expect(oracleSearch.entries.map(e => e.unit.id)).toEqual(['money', 'tax', 'invoice']);
+    expect(oracleSearch.finalizationEntry?.expanded).toBe(false);
+    expect(oracleSearch.matchedNodeIds).toEqual(new Set([
+      stageStepNodeId('fin:oracle:1'),
+      stageStepNodeId('fin:repair:1'),
+    ]));
+    expect(oracleSearch.ancestorMatchCounts.get(FINALIZATION_NODE_ID)).toBe(2);
+    expect(oracleSearch.matchCount).toBe(2);
 
     const multiRoundFin = makeFinalization({
       steps: [
@@ -298,6 +313,7 @@ describe('observability graph model', () => {
 
     const enDashSearch = buildGraphModel(snapshot, new Set(), new Set(), 'Stages 0–2');
     expect(enDashSearch.setupEntry?.id).toBe(SETUP_NODE_ID);
+    expect(enDashSearch.matchedNodeIds.has(SETUP_NODE_ID)).toBe(true);
 
     const failedSetup = makeSetup({
       status: 'failed',
@@ -313,6 +329,7 @@ describe('observability graph model', () => {
       'setup',
     );
     expect(combinedFilter.setupEntry?.steps.map(s => s.id)).toEqual(['setup:check:1']);
+    expect(combinedFilter.matchedNodeIds.has(SETUP_NODE_ID)).toBe(true);
   });
 
   it('reconciles container expansion transitions cleanly across plan, setup, finalization, and run switches', () => {
