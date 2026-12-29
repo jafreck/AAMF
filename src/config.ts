@@ -2,6 +2,7 @@ import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { z } from 'zod';
 import { digest, id, immutable, path, scope } from './contracts.ts';
+import { containsPath } from './platform.ts';
 
 const positive = z.int().positive();
 const timeout = positive.max(2_147_483_647);
@@ -121,10 +122,18 @@ export type OracleNetwork = z.infer<typeof oracleNetworkSchema>;
 const oracleConfinementSchema = z.enum(['confined', 'none']);
 export type OracleConfinement = z.infer<typeof oracleConfinementSchema>;
 
+const oracleServiceSchema = z.strictObject({
+  name: z.string().regex(/^[A-Za-z][A-Za-z0-9_.-]{0,63}$/),
+  command: text,
+  readyTimeoutMs: timeout.optional(),
+});
+export type OracleService = z.infer<typeof oracleServiceSchema>;
+
 const oracleSchema = z.strictObject({
   command: text,
   timeoutMs: timeout.optional(),
   assetsPath: text.optional(),
+  readablePaths: z.array(text).optional(),
   network: oracleNetworkSchema.optional(),
   confinement: oracleConfinementSchema.default('confined'),
   loopbackListeners: z.array(z.strictObject({
@@ -133,6 +142,10 @@ const oracleSchema = z.strictObject({
   })).nonempty().refine(
     listeners => new Set(listeners.map(item => item.name)).size === listeners.length,
     'Duplicate loopback listener name',
+  ).optional(),
+  services: z.array(oracleServiceSchema).nonempty().refine(
+    services => new Set(services.map(item => item.name)).size === services.length,
+    'Duplicate oracle service name',
   ).optional(),
 }).superRefine((value, ctx) => {
   if (value.network === 'loopback' && value.loopbackListeners?.length) {
@@ -147,6 +160,13 @@ const oracleSchema = z.strictObject({
       code: 'custom',
       path: ['loopbackListeners'],
       message: 'loopbackListeners requires OS confinement',
+    });
+  }
+  if (value.services?.length && value.confinement !== 'none' && value.network !== 'loopback') {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['services'],
+      message: 'oracle services require network: loopback when confined',
     });
   }
 });
@@ -316,6 +336,18 @@ export function parseConfig(input: unknown, baseDir = process.cwd()): Spec {
   spec.stateDir = absolute(baseDir, spec.stateDir);
   if (spec.target.oracle?.assetsPath) {
     spec.target.oracle.assetsPath = absolute(baseDir, spec.target.oracle.assetsPath);
+  }
+  if (spec.target.oracle?.readablePaths) {
+    const resolved = [...new Set(spec.target.oracle.readablePaths.map(entry => absolute(baseDir, entry)))];
+    for (const entry of resolved) {
+      if (containsPath(spec.stateDir, entry) || containsPath(entry, spec.stateDir)) {
+        throw new ConfigurationError([{
+          path: ['target', 'oracle', 'readablePaths'],
+          message: `Oracle readablePaths cannot overlap stateDir: ${entry}`,
+        }]);
+      }
+    }
+    spec.target.oracle.readablePaths = resolved;
   }
   if (spec.agents.replayDir) {
     spec.agents.replayDir = absolute(baseDir, spec.agents.replayDir);

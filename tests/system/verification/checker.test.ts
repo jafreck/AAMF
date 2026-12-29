@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { parseConfig } from '../../../src/config.ts';
 import { createChecker, createFormatter } from '../../../src/verification/index.ts';
 import { formatInSandbox, reconcileInSandbox } from '../../../src/verification/sandbox.ts';
+import { OracleServiceError, startOracleServices } from '../../../src/verification/services.ts';
 
 describe('sandboxed invariant checks', () => {
   it('runs build, test, and oracle exit-code invariants without test-output parsing', async () => {
@@ -406,6 +407,285 @@ describe('sandboxed invariant checks', () => {
       expect(buildFail.find(r => r.name === 'build')?.passed).toBe(false);
       expect(buildFail.find(r => r.name === 'oracle')).toBeUndefined();
       await expect(readFile(markerPath, 'utf8')).rejects.toThrow();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('mounts oracle.readablePaths and pack-declared hostPathVars read-only while blocking stateDir symlink escapes', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-oracle-readable-'));
+    const previousJavaHome = process.env.JAVA_HOME;
+    try {
+      const sourceDir = join(root, 'source');
+      const targetDir = join(root, 'target');
+      const stateDir = join(root, 'state');
+      const sharedDeps = join(root, 'shared-deps');
+      const fakeJavaHome = join(root, 'fake-jdk');
+      await mkdir(join(targetDir, 'src'), { recursive: true });
+      await mkdir(sourceDir, { recursive: true });
+      await mkdir(sharedDeps, { recursive: true });
+      await mkdir(fakeJavaHome, { recursive: true });
+      await writeFile(join(sharedDeps, 'dep.txt'), 'SHARED_DEP_OK\n', 'utf8');
+      await writeFile(join(fakeJavaHome, 'release'), 'JAVA_VERSION="17.0.0"\n', 'utf8');
+      await writeFile(join(targetDir, 'package.json'), '{"name":"demo","type":"module"}\n', 'utf8');
+      await writeFile(join(targetDir, 'src/index.js'), 'export const ok = true;\n', 'utf8');
+      await writeFile(
+        join(sourceDir, 'oracle.mjs'),
+        [
+          "import assert from 'node:assert/strict';",
+          "import fs from 'node:fs';",
+          "import path from 'node:path';",
+          `const sharedDeps = ${JSON.stringify(sharedDeps)};`,
+          "const dep = fs.readFileSync(path.join(sharedDeps, 'dep.txt'), 'utf8').trim();",
+          "assert.equal(dep, 'SHARED_DEP_OK');",
+          'let wroteDep = false;',
+          "try { fs.writeFileSync(path.join(sharedDeps, 'tamper.txt'), 'no'); wroteDep = true; } catch {}",
+          'assert.equal(wroteDep, false);',
+          'const javaHome = process.env.JAVA_HOME;',
+          'const release = javaHome ? fs.readFileSync(path.join(javaHome, "release"), "utf8").trim() : "NONE";',
+          'console.log(JSON.stringify({ dep, release }));',
+        ].join('\n') + '\n',
+        'utf8',
+      );
+
+      process.env.JAVA_HOME = fakeJavaHome;
+      const oracleCmd = process.platform === 'win32'
+        ? 'node "%RAA_SOURCE_PATH%\\oracle.mjs"'
+        : 'node "$RAA_SOURCE_PATH/oracle.mjs"';
+
+      const jvmSpec = parseConfig({
+        name: 'oracle-readable-jvm',
+        stateDir,
+        source: { path: sourceDir, languages: ['java'] },
+        target: {
+          path: targetDir,
+          language: 'javascript',
+          commands: { build: 'node --check src/index.js', test: 'node --check src/index.js' },
+          oracle: {
+            command: oracleCmd,
+            readablePaths: [sharedDeps],
+            network: 'loopback',
+          },
+        },
+        checks: { lint: 'off', autoFormat: false },
+      }, root);
+
+      const nonJvmSpec = parseConfig({
+        name: 'oracle-readable-ts',
+        stateDir,
+        source: { path: sourceDir, languages: ['typescript'] },
+        target: {
+          path: targetDir,
+          language: 'javascript',
+          commands: { build: 'node --check src/index.js', test: 'node --check src/index.js' },
+          oracle: {
+            command: oracleCmd,
+            readablePaths: [sharedDeps],
+            network: 'loopback',
+          },
+        },
+        checks: { lint: 'off', autoFormat: false },
+      }, root);
+
+      const req = {
+        cwd: targetDir,
+        sourceRoot: sourceDir,
+        signal: new AbortController().signal,
+        scope: 'workspace' as const,
+        includeOracle: true,
+      };
+      if (process.platform === 'win32') {
+        await expect(createChecker(jvmSpec)(req)).rejects.toThrow(SandboxUnavailableError);
+      } else {
+        const jvmRes = await createChecker(jvmSpec)(req);
+        const jvmOracle = jvmRes.find(r => r.name === 'oracle');
+        expect(jvmOracle?.passed, jvmOracle?.output).toBe(true);
+        expect(JSON.parse(jvmOracle!.output)).toEqual({
+          dep: 'SHARED_DEP_OK',
+          release: 'JAVA_VERSION="17.0.0"',
+        });
+
+        const nonJvmRes = await createChecker(nonJvmSpec)(req);
+        const nonJvmOracle = nonJvmRes.find(r => r.name === 'oracle');
+        expect(nonJvmOracle?.passed, nonJvmOracle?.output).toBe(true);
+        expect(JSON.parse(nonJvmOracle!.output)).toEqual({
+          dep: 'SHARED_DEP_OK',
+          release: 'NONE',
+        });
+
+        const sneakLink = join(root, 'sneak-link');
+        const escapeSpec = parseConfig({
+          name: 'oracle-readable-escape',
+          stateDir,
+          source: { path: sourceDir, languages: ['typescript'] },
+          target: {
+            path: targetDir,
+            language: 'javascript',
+            commands: { build: 'node --check src/index.js', test: 'node --check src/index.js' },
+            oracle: {
+              command: oracleCmd,
+              readablePaths: [sneakLink],
+              network: 'loopback',
+            },
+          },
+          checks: { lint: 'off', autoFormat: false },
+        }, root);
+        await symlink(stateDir, sneakLink);
+        await expect(createChecker(escapeSpec)(req)).rejects.toThrow('cannot overlap stateDir');
+      }
+    } finally {
+      if (previousJavaHome === undefined) delete process.env.JAVA_HOME;
+      else process.env.JAVA_HOME = previousJavaHome;
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('starts host-managed oracle.services in sandbox clone cwd, injects env into confined loopback oracle, and tears down on exit', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-oracle-services-'));
+    try {
+      const sourceDir = join(root, 'source');
+      const targetDir = join(root, 'target');
+      const assetsDir = join(root, 'assets');
+      const hostMarker = join(root, 'service-closed.txt');
+      const serviceUrlFile = join(root, 'service-url.txt');
+      const serviceCwdFile = join(root, 'service-cwd.txt');
+      const outsidePath = join(assetsDir, 'oracle-escape.txt');
+      await mkdir(join(targetDir, 'src'), { recursive: true });
+      await mkdir(sourceDir, { recursive: true });
+      await mkdir(assetsDir, { recursive: true });
+      await writeFile(join(targetDir, 'package.json'), '{"name":"demo","type":"module"}\n', 'utf8');
+      await writeFile(join(targetDir, 'src/index.js'), 'export const ok = true;\n', 'utf8');
+      await writeFile(
+        join(assetsDir, 'service.mjs'),
+        [
+          "import fs from 'node:fs';",
+          "import http from 'node:http';",
+          `const marker = ${JSON.stringify(hostMarker)};`,
+          `const urlFile = ${JSON.stringify(serviceUrlFile)};`,
+          `const cwdFile = ${JSON.stringify(serviceCwdFile)};`,
+          "fs.writeFileSync(cwdFile, process.cwd(), 'utf8');",
+          "fs.writeFileSync('service-scratch.tmp', 'isolated', 'utf8');",
+          "const server = http.createServer((_req, res) => res.end('HOST_SERVICE_PONG'));",
+          "await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });",
+          "const { port } = server.address();",
+          "const url = `http://127.0.0.1:${port}`;",
+          "fs.writeFileSync(urlFile, url, 'utf8');",
+          "console.log('booting host service...');",
+          "console.log(JSON.stringify({ ready: true, env: { TEST_SERVICE_URL: url }, ports: [port] }));",
+          "const shutdown = () => { fs.writeFileSync(marker, 'closed', 'utf8'); server.close(() => process.exit(0)); };",
+          "process.on('SIGTERM', shutdown);",
+          "process.on('SIGINT', shutdown);",
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      await writeFile(
+        join(assetsDir, 'oracle.mjs'),
+        [
+          "import assert from 'node:assert/strict';",
+          "import fs from 'node:fs';",
+          'let escaped = false;',
+          `try { fs.writeFileSync(${JSON.stringify(outsidePath)}, 'bad'); escaped = true; } catch {}`,
+          'assert.equal(escaped, false);',
+          "const endpoint = process.env.TEST_SERVICE_URL;",
+          "assert.ok(endpoint, 'missing TEST_SERVICE_URL');",
+          'const response = await fetch(endpoint);',
+          "assert.equal(await response.text(), 'HOST_SERVICE_PONG');",
+          "console.log('service-oracle-ok');",
+        ].join('\n') + '\n',
+        'utf8',
+      );
+
+      const spec = parseConfig({
+        name: 'oracle-services-sys',
+        stateDir: join(root, 'state'),
+        source: { path: sourceDir, languages: ['typescript'] },
+        target: {
+          path: targetDir,
+          language: 'javascript',
+          commands: { build: 'node --check src/index.js', test: 'node --check src/index.js' },
+          oracle: {
+            command: process.platform === 'win32'
+              ? 'node "%RAA_ORACLE_ASSETS%\\oracle.mjs"'
+              : 'node "$RAA_ORACLE_ASSETS/oracle.mjs"',
+            assetsPath: assetsDir,
+            network: 'loopback',
+            services: [
+              {
+                name: 'echo',
+                command: process.platform === 'win32'
+                  ? 'node "%RAA_ORACLE_ASSETS%\\service.mjs"'
+                  : 'node "$RAA_ORACLE_ASSETS/service.mjs"',
+                readyTimeoutMs: 10_000,
+              },
+            ],
+          },
+        },
+        checks: { lint: 'off', autoFormat: false },
+      }, root);
+
+      const checker = createChecker(spec);
+      const req = {
+        cwd: targetDir,
+        sourceRoot: sourceDir,
+        signal: new AbortController().signal,
+        scope: 'workspace' as const,
+        includeOracle: true,
+      };
+      if (process.platform === 'win32') {
+        await expect(checker(req)).rejects.toThrow(SandboxUnavailableError);
+        const serviceUrl = (await readFile(serviceUrlFile, 'utf8')).trim();
+        expect(serviceUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+        await expect(fetch(serviceUrl)).rejects.toThrow();
+      } else {
+        const results = await checker(req);
+        const oracle = results.find(r => r.name === 'oracle');
+        expect(oracle?.passed, oracle?.output).toBe(true);
+        expect(oracle?.output).toContain('service-oracle-ok');
+        expect(await readFile(hostMarker, 'utf8')).toBe('closed');
+        expect((await readFile(serviceCwdFile, 'utf8')).trim()).not.toBe(targetDir);
+        await expect(readFile(join(targetDir, 'service-scratch.tmp'), 'utf8')).rejects.toThrow();
+        const serviceUrl = (await readFile(serviceUrlFile, 'utf8')).trim();
+        await expect(fetch(serviceUrl)).rejects.toThrow();
+        await expect(readFile(outsidePath, 'utf8')).rejects.toThrow();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects crashed services that print ready without newline and aborts slow siblings immediately', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-oracle-svc-fail-'));
+    try {
+      const crashScript = join(root, 'crash.mjs');
+      const slowScript = join(root, 'slow.mjs');
+      await writeFile(
+        crashScript,
+        "process.stdout.write(JSON.stringify({ ready: true, env: {}, ports: [] })); process.exit(1);\n",
+        'utf8',
+      );
+      await writeFile(
+        slowScript,
+        'setInterval(() => {}, 60_000);\n',
+        'utf8',
+      );
+
+      const startedAt = performance.now();
+      let caught: unknown;
+      try {
+        await startOracleServices(
+          [
+            { name: 'crash', command: `${JSON.stringify(process.execPath)} ${JSON.stringify(crashScript)}`, readyTimeoutMs: 10_000 },
+            { name: 'slow', command: `${JSON.stringify(process.execPath)} ${JSON.stringify(slowScript)}`, readyTimeoutMs: 60_000 },
+          ],
+          { cwd: root, env: process.env, signal: new AbortController().signal },
+        );
+      } catch (error) {
+        caught = error;
+      }
+      const elapsedMs = performance.now() - startedAt;
+      expect(caught).toBeInstanceOf(OracleServiceError);
+      expect((caught as OracleServiceError).code).toBe('SERVICE_STARTUP_FAILED');
+      expect(elapsedMs).toBeLessThan(10_000);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
