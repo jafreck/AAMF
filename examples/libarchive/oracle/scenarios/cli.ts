@@ -37,8 +37,13 @@ export const CLI_SCENARIOS: readonly Scenario[] = [
 
       const listed = linesOf(mustExec(exec, binaries.bsdtar, ['-tf', tarGz], { label: 'bsdtar -tf', caseId, phaseId: 'list' }).stdout);
       const verboseOut = asUtf8(mustExec(exec, binaries.bsdtar, ['-tvf', tarGz], { label: 'bsdtar -tvf', caseId, phaseId: 'verbose-list' }).stdout);
-      if (!verboseOut.includes('root.txt')) {
-        throw new MismatchError('bsdtar -tvf omitted root.txt', { caseId, phaseId: 'verbose-list' });
+      const verboseLines = verboseOut.split(/\r?\n/).filter(Boolean);
+      const rootVerbose = verboseLines.find(line => line.endsWith('root.txt'));
+      if (!rootVerbose || !rootVerbose.startsWith('-rw')) {
+        throw new MismatchError(`bsdtar -tvf unexpected verbose format: ${JSON.stringify(verboseLines)}`, {
+          caseId,
+          phaseId: 'verbose-list',
+        });
       }
 
       const extractDir = join(workDir, 'extract-subst');
@@ -53,6 +58,35 @@ export const CLI_SCENARIOS: readonly Scenario[] = [
       await writeFile(filesFrom, 'root.txt\0sub/keep.txt\0');
       const autoZst = join(workDir, 'auto.tar.zst');
       mustExec(exec, binaries.bsdtar, ['-caf', autoZst, '--null', '-T', filesFrom, '--numeric-owner', '--uid', '1000', '--gid', '1000', '--mtime', '@1700000000', '-C', srcTree], { label: 'bsdtar -caf -T', caseId, phaseId: 'files-from-auto' });
+
+      const autoExtensions: Array<readonly [string, string]> = [
+        ['bsdtar-auto-bz2', join(workDir, 'auto.tar.bz2')],
+        ['bsdtar-auto-xz', join(workDir, 'auto.tar.xz')],
+        ['bsdtar-auto-lz4', join(workDir, 'auto.tar.lz4')],
+        ['bsdtar-auto-zip', join(workDir, 'auto.zip')],
+      ];
+      for (const [label, outPath] of autoExtensions) {
+        mustExec(exec, binaries.bsdtar, ['-caf', outPath, '--numeric-owner', '--uid', '1000', '--gid', '1000', '--mtime', '@1700000000', '-C', srcTree, 'root.txt', 'sub/keep.txt'], {
+          label: `bsdtar -caf (${label})`,
+          caseId,
+          phaseId: label,
+        });
+        await readRequiredOutput(outPath, `bsdtar -caf (${label})`, caseId, label);
+      }
+
+      const cmdlineDerefTar = join(workDir, 'cmdline-deref.tar');
+      mustExec(exec, binaries.bsdtar, ['-cHf', cmdlineDerefTar, ...fixedFlags, '-C', srcTree, 'deref.lnk'], { label: 'bsdtar -cHf', caseId, phaseId: 'cmdline-deref' });
+      const cmdlineDerefEntry = runProbeInspect(binaries['libarchive-probe'], cmdlineDerefTar, {}, exec, caseId, 'inspect-cmdline-deref').parsed.entries?.[0];
+      if (cmdlineDerefEntry?.filetype !== 'file') {
+        throw new MismatchError('bsdtar -H did not dereference command-line symlink', { caseId, phaseId: 'cmdline-deref' });
+      }
+
+      const blockTar = join(workDir, 'blocked.tar');
+      mustExec(exec, binaries.bsdtar, ['-cf', blockTar, '-b', '20', '--format', 'ustar', '--numeric-owner', '--uid', '1000', '--gid', '1000', '--mtime', '@1700000000', '-C', srcTree, 'root.txt'], { label: 'bsdtar -b 20', caseId, phaseId: 'block-factor' });
+      const blockTarBytes = await readRequiredOutput(blockTar, 'bsdtar -b 20', caseId, 'block-factor');
+      if (blockTarBytes.length === 0 || blockTarBytes.length % 10240 !== 0) {
+        throw new MismatchError(`bsdtar -b 20 output size ${blockTarBytes.length} not aligned to 10240 bytes`, { caseId, phaseId: 'block-factor' });
+      }
 
       const mergedZip = join(workDir, 'merged.zip');
       mustExec(exec, binaries.bsdtar, ['-cf', mergedZip, '--format', 'zip', `@${tarGz}`], { label: 'bsdtar @archive', caseId, phaseId: 'at-archive-merge' });
@@ -149,19 +183,25 @@ export const CLI_SCENARIOS: readonly Scenario[] = [
 
       const missingRes = exec(binaries.bsdtar, ['-tf', join(workDir, 'missing.tar')]);
       assertNoCrash(missingRes, 'bsdtar missing', caseId, 'missing');
-      if (missingRes.status === 0) throw new MismatchError('bsdtar succeeded on missing archive', { caseId, phaseId: 'missing' });
+      if (missingRes.status === 0 || asUtf8(missingRes.stderr).trim().length === 0) {
+        throw new MismatchError('bsdtar missing archive must fail with non-zero exit and stderr diagnostic', { caseId, phaseId: 'missing' });
+      }
 
       const unmatchedDir = join(workDir, 'unmatched');
       await mkdir(unmatchedDir, { recursive: true });
       const unmatchedRes = exec(binaries.bsdtar, ['-xf', tarGz, '-C', unmatchedDir, 'does-not-exist.txt']);
       assertNoCrash(unmatchedRes, 'bsdtar unmatched', caseId, 'unmatched');
-      if (unmatchedRes.status === 0) throw new MismatchError('bsdtar -xf succeeded on unmatched member', { caseId, phaseId: 'unmatched' });
+      if (unmatchedRes.status === 0 || asUtf8(unmatchedRes.stderr).trim().length === 0) {
+        throw new MismatchError('bsdtar -xf unmatched member must fail with non-zero exit and stderr diagnostic', { caseId, phaseId: 'unmatched' });
+      }
 
       const corruptDir = join(workDir, 'corrupt');
       await mkdir(corruptDir, { recursive: true });
       const corruptRes = exec(binaries.bsdtar, ['-xf', join(fixturesDir, 'malformed-truncated-gzip.tar.gz'), '-C', corruptDir]);
       assertNoCrash(corruptRes, 'bsdtar corrupt', caseId, 'corrupt');
-      if (corruptRes.status === 0) throw new MismatchError('bsdtar -xf succeeded on truncated gzip', { caseId, phaseId: 'corrupt' });
+      if (corruptRes.status === 0 || asUtf8(corruptRes.stderr).trim().length === 0) {
+        throw new MismatchError('bsdtar -xf truncated gzip must fail with non-zero exit and stderr diagnostic', { caseId, phaseId: 'corrupt' });
+      }
 
       const chainedSubstArgs = ['-tf', tarGz];
       for (let i = 0; i < 8; i += 1) chainedSubstArgs.push('-s', '/./&&&&&&&&&&/g');
@@ -173,8 +213,11 @@ export const CLI_SCENARIOS: readonly Scenario[] = [
       for (const [label, path] of [
         ['bsdtar-targz', tarGz],
         ['bsdtar-deref', derefTar],
+        ['bsdtar-cmdline-deref', cmdlineDerefTar],
+        ['bsdtar-blocked', blockTar],
         ['bsdtar-merged-zip', mergedZip],
         ['bsdtar-auto-zst', autoZst],
+        ...autoExtensions,
         ['bsdtar-mode-tar', modeTar],
         ['bsdtar-append-tar', appendTar],
         ['bsdtar-update-tar', updateTar],
@@ -222,6 +265,7 @@ export const CLI_SCENARIOS: readonly Scenario[] = [
       await writeFile(join(srcTree, 'nested', 'b.txt'), 'cpio-beta\n');
       await utimes(join(srcTree, 'a.txt'), 1700000100, 1700000100);
       await utimes(join(srcTree, 'nested', 'b.txt'), 1700000200, 1700000200);
+      await link(join(srcTree, 'a.txt'), join(srcTree, 'a-hard.txt'));
       await symlink('a.txt', join(srcTree, 'sym.txt'));
 
       const cpioOut = join(workDir, 'out.cpio');
@@ -235,6 +279,38 @@ export const CLI_SCENARIOS: readonly Scenario[] = [
       );
       await writeFile(cpioOut, cpioBytes);
       producedArchives.push({ label: 'bsdcpio-newc', path: cpioOut, cliInterop: 'bsdcpio' });
+
+      const hlCpioOut = join(workDir, 'hardlink.cpio');
+      const hlCpioBytes = asBuffer(
+        mustExec(exec, binaries.bsdcpio, ['-o', '-0', '-H', 'newc', '--quiet'], {
+          label: 'bsdcpio -o hardlinks',
+          caseId,
+          phaseId: 'copy-out-hardlinks',
+          options: { cwd: srcTree, input: 'a.txt\0a-hard.txt\0', encoding: null },
+        }).stdout,
+      );
+      await writeFile(hlCpioOut, hlCpioBytes);
+      producedArchives.push({ label: 'bsdcpio-newc-hardlinks', path: hlCpioOut, cliInterop: 'bsdcpio' });
+      const hlExtractDir = join(workDir, 'extract-hardlinks');
+      await mkdir(hlExtractDir, { recursive: true });
+      mustExec(exec, binaries.bsdcpio, ['-id', '--quiet'], {
+        label: 'bsdcpio -id hardlinks',
+        caseId,
+        phaseId: 'copy-in-hardlinks',
+        options: { cwd: hlExtractDir, input: hlCpioBytes },
+      });
+
+      const ustarOut = join(workDir, 'out-ustar.tar');
+      const ustarBytes = asBuffer(
+        mustExec(exec, binaries.bsdcpio, ['-o', '-H', 'ustar', '--quiet'], {
+          label: 'bsdcpio -H ustar',
+          caseId,
+          phaseId: 'copy-out-ustar',
+          options: { cwd: srcTree, input: 'a.txt\nnested/b.txt\n', encoding: null },
+        }).stdout,
+      );
+      await writeFile(ustarOut, ustarBytes);
+      producedArchives.push({ label: 'bsdcpio-ustar', path: ustarOut, cliInterop: 'bsdcpio' });
 
       const odcGzPath = join(workDir, 'out.odc.gz');
       const odcBytes = asBuffer(
@@ -289,6 +365,10 @@ export const CLI_SCENARIOS: readonly Scenario[] = [
       await mkdir(destDir, { recursive: true });
       mustExec(exec, binaries.bsdcpio, ['-id', '-f', '--quiet', 'nested/*'], { label: 'bsdcpio -id -f', caseId, phaseId: 'copy-in-invert', options: { cwd: destDir, input: cpioBytes } });
 
+      const posDir = join(workDir, 'extract-positive');
+      await mkdir(posDir, { recursive: true });
+      mustExec(exec, binaries.bsdcpio, ['-id', '--quiet', 'nested/*'], { label: 'bsdcpio -id pattern', caseId, phaseId: 'copy-in-positive', options: { cwd: posDir, input: cpioBytes } });
+
       const uncondDir = join(workDir, 'uncond');
       await mkdir(uncondDir, { recursive: true });
       const uncondFile = join(uncondDir, 'a.txt');
@@ -305,7 +385,7 @@ export const CLI_SCENARIOS: readonly Scenario[] = [
 
       const passDir = join(workDir, 'pass');
       await mkdir(passDir, { recursive: true });
-      mustExec(exec, binaries.bsdcpio, ['-pdlm', '--quiet', await realpath(passDir)], { label: 'bsdcpio -pdlm', caseId, phaseId: 'copy-pass', options: { cwd: srcTree, input: 'a.txt\nnested/b.txt\nsym.txt\n' } });
+      mustExec(exec, binaries.bsdcpio, ['-pdlm', '--quiet', await realpath(passDir)], { label: 'bsdcpio -pdlm', caseId, phaseId: 'copy-pass', options: { cwd: srcTree, input: 'a.txt\na-hard.txt\nnested/b.txt\nsym.txt\n' } });
 
       for (const secFixture of ['traversal-cpio-dotdot.cpio', 'traversal-cpio-symlink.cpio']) {
         const sandbox = join(workDir, `sec-${secFixture.replace(/[^a-z0-9]/gi, '_')}`);
@@ -338,6 +418,8 @@ export const CLI_SCENARIOS: readonly Scenario[] = [
           listed,
           verboseLineCount: verboseOut.split(/\r?\n/).filter(Boolean).length,
           extractedInvertTree: await snapshotDirectory(destDir),
+          extractedPositiveTree: await snapshotDirectory(posDir),
+          extractedHardlinkTree: await snapshotDirectory(hlExtractDir),
           passTree: await snapshotDirectory(passDir),
         },
         producedArchives,
@@ -364,6 +446,7 @@ export const CLI_SCENARIOS: readonly Scenario[] = [
         ['zstd', '--zstd'],
         ['lz4', '--lz4'],
         ['lzip', '--lzip'],
+        ['lzop', '--lzop'],
         ['compress', '-Z'],
       ] as const) {
         const payloadPath = join(rawSrc, `${filter}.txt`);
@@ -447,6 +530,9 @@ export const CLI_SCENARIOS: readonly Scenario[] = [
       const encZip = join(workDir, 'enc-aes256.zip');
       mustExec(exec, binaries.bsdtar, ['-cf', encZip, '--format', 'zip', '--options', 'zip:encryption=aes256', '--passphrase', 'unzip-secret-password', '-C', encSrc, 'locked.txt'], { label: 'create aes256 zip', caseId, phaseId: 'enc-create' });
       const encOk = mustExec(exec, binaries.bsdunzip, ['-P', 'unzip-secret-password', '-p', encZip, 'locked.txt'], { label: 'bsdunzip -P aes256', caseId, phaseId: 'enc-decrypt' });
+      const encExtractDir = join(workDir, 'enc-extract-aes');
+      await mkdir(encExtractDir, { recursive: true });
+      mustExec(exec, binaries.bsdunzip, ['-q', '-o', '-P', 'unzip-secret-password', encZip, '-d', encExtractDir], { label: 'bsdunzip -P -d aes256', caseId, phaseId: 'enc-extract-aes' });
       const encBad = exec(binaries.bsdunzip, ['-P', 'wrong-password', '-tq', encZip]);
       assertNoCrash(encBad, 'bsdunzip -P bad', caseId, 'enc-wrong-pass');
       if (encBad.status === 0) throw new MismatchError('bsdunzip accepted wrong AES-256 password', { caseId, phaseId: 'enc-wrong-pass' });
@@ -454,9 +540,21 @@ export const CLI_SCENARIOS: readonly Scenario[] = [
       const zcZip = join(workDir, 'enc-zipcrypt.zip');
       mustExec(exec, binaries.bsdtar, ['-cf', zcZip, '--format', 'zip', '--options', 'zip:encryption=zipcrypt', '--passphrase', 'zipcrypt-secret-pass', '-C', encSrc, 'zc-locked.txt'], { label: 'create zipcrypt zip', caseId, phaseId: 'zc-create' });
       const zcOk = mustExec(exec, binaries.bsdunzip, ['-P', 'zipcrypt-secret-pass', '-p', zcZip, 'zc-locked.txt'], { label: 'bsdunzip -P zipcrypt', caseId, phaseId: 'zc-decrypt' });
+      const zcExtractDir = join(workDir, 'enc-extract-zc');
+      await mkdir(zcExtractDir, { recursive: true });
+      mustExec(exec, binaries.bsdunzip, ['-q', '-o', '-P', 'zipcrypt-secret-pass', zcZip, '-d', zcExtractDir], { label: 'bsdunzip -P -d zipcrypt', caseId, phaseId: 'enc-extract-zc' });
       const zcBad = exec(binaries.bsdunzip, ['-P', 'wrong-password', '-tq', zcZip]);
       assertNoCrash(zcBad, 'bsdunzip -P zc bad', caseId, 'zc-wrong-pass');
       if (zcBad.status === 0) throw new MismatchError('bsdunzip accepted wrong ZipCrypto password', { caseId, phaseId: 'zc-wrong-pass' });
+
+      const updateDir = join(workDir, 'update-freshen');
+      await mkdir(join(updateDir, 'streamed'), { recursive: true });
+      await writeFile(join(updateDir, 'streamed', 'one.txt'), 'old-freshen-target\n');
+      await utimes(join(updateDir, 'streamed', 'one.txt'), 946684800, 946684800);
+      mustExec(exec, binaries.bsdunzip, ['-q', '-f', ddZip, '-d', updateDir], { label: 'bsdunzip -f', caseId, phaseId: 'freshen' });
+      const afterFreshen = await snapshotDirectory(updateDir);
+      mustExec(exec, binaries.bsdunzip, ['-q', '-u', ddZip, '-d', updateDir], { label: 'bsdunzip -u', caseId, phaseId: 'update' });
+      const afterUpdate = await snapshotDirectory(updateDir);
 
       const caseSrc = join(workDir, 'case-src');
       await mkdir(join(caseSrc, 'UPPER'), { recursive: true });
@@ -521,11 +619,16 @@ export const CLI_SCENARIOS: readonly Scenario[] = [
           decryptedSha256: sha256(asUtf8(encOk.stdout)),
           zipcryptDecryptedSha256: sha256(asUtf8(zcOk.stdout)),
           stdoutHeadersSha256: sha256(stdoutHeaders),
+          encExtractTree: await snapshotDirectory(encExtractDir),
+          zcExtractTree: await snapshotDirectory(zcExtractDir),
+          afterFreshen,
+          afterUpdate,
           lowerSymTree: await snapshotDirectory(lowerDir),
           extractedTree: await snapshotDirectory(extractDir),
           junkTree: await snapshotDirectory(junkDir),
           secTree: await snapshotDirectory(secDest),
           absTree: await snapshotDirectory(absDest),
+          symTree: await snapshotDirectory(symDest),
         },
         producedArchives,
       };

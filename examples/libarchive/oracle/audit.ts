@@ -80,6 +80,14 @@ export const TRANSITIVE_PROHIBITED_CRATES: readonly string[] = Object.freeze([
   'io-uring',
   'bindgen',
   'cxx',
+  'cc',
+  'cmake',
+  'pkg-config',
+  'vcpkg',
+  'autotools',
+  'nasm-rs',
+  'system-deps',
+  'metadeps',
 ]);
 
 function normalizeCrateName(name: string): string {
@@ -233,6 +241,52 @@ function declaredCrateRootPaths(manifest: string): string[] {
   return paths;
 }
 
+function declaredCustomBuildScript(manifest: string): string | null {
+  let section = '';
+  for (const raw of manifest.split(/\r?\n/)) {
+    const line = raw.replace(/#.*$/, '');
+    const header = /^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*$/.exec(line);
+    if (header) {
+      section = header[1].trim();
+      continue;
+    }
+    if (section !== 'package') continue;
+    const entry = /^\s*build\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')/.exec(line);
+    if (entry) return (entry[1] ?? entry[2]).replace(/\\(["\\])/g, '$1');
+  }
+  return null;
+}
+
+function declaredDependencyPaths(manifest: string): string[] {
+  const paths: string[] = [];
+  let section = '';
+  const isDepSection = (name: string): boolean =>
+    name === 'dependencies' ||
+    name === 'dev-dependencies' ||
+    name === 'build-dependencies' ||
+    name === 'workspace.dependencies' ||
+    name.startsWith('dependencies.') ||
+    name.startsWith('dev-dependencies.') ||
+    name.startsWith('build-dependencies.') ||
+    name.startsWith('workspace.dependencies.') ||
+    name.startsWith('patch.') ||
+    /\.dependencies(?:\.|$)|\.dev-dependencies(?:\.|$)|\.build-dependencies(?:\.|$)/.test(name);
+  for (const raw of manifest.split(/\r?\n/)) {
+    const line = raw.replace(/#.*$/, '');
+    const header = /^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*$/.exec(line);
+    if (header) {
+      section = header[1].trim();
+      continue;
+    }
+    if (!isDepSection(section)) continue;
+    const inlineMatches = line.matchAll(/\bpath\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')/g);
+    for (const match of inlineMatches) {
+      paths.push((match[1] ?? match[2]).replace(/\\(["\\])/g, '$1'));
+    }
+  }
+  return paths;
+}
+
 function isCrateRootRelative(rel: string): boolean {
   return /(?:^|\/)src\/(?:lib\.rs|main\.rs|bin\/[^/]+\.rs|bin\/[^/]+\/main\.rs)$/.test(rel);
 }
@@ -298,6 +352,23 @@ export async function auditCandidateWorkspace(target: string): Promise<AuditSumm
     if (rel === 'Cargo.toml' || rel.endsWith('/Cargo.toml')) {
       const manifest = await readFile(join(resolvedTarget, rel), 'utf8');
       const base = rel === 'Cargo.toml' ? '' : rel.slice(0, -'/Cargo.toml'.length);
+      const customBuild = declaredCustomBuildScript(manifest);
+      if (customBuild !== null) {
+        throw new MismatchError(`First-party manifest ${rel} declares forbidden custom build script ${customBuild}`, {
+          caseId: 'workspace-safety-and-policy',
+          phaseId: 'no-build-rs',
+        });
+      }
+      const manifestDir = base ? join(resolvedTarget, base) : resolvedTarget;
+      for (const depPath of declaredDependencyPaths(manifest)) {
+        const resolvedDep = resolve(manifestDir, depPath);
+        if (resolvedDep !== resolvedTarget && !resolvedDep.startsWith(`${resolvedTarget}/`)) {
+          throw new MismatchError(`Manifest ${rel} references external path dependency ${depPath}`, {
+            caseId: 'workspace-safety-and-policy',
+            phaseId: 'no-external-path-dep',
+          });
+        }
+      }
       for (const declared of declaredCrateRootPaths(manifest)) {
         const normalized = normalizeRepoPath(base ? `${base}/${declared}` : declared);
         if (normalized && fileSet.has(normalized)) crateRoots.add(normalized);
@@ -358,12 +429,24 @@ export async function auditCandidateWorkspace(target: string): Promise<AuditSumm
         });
       }
       if (/\binclude!\s*\(/.test(prodMasked)) {
-        const includeMatch = /\binclude!\s*\(\s*"([^"]+)"\s*\)/.exec(source);
-        if (includeMatch && /(?:^|\/)(?:\.\.|tests|benches|examples)(?:\/|$)/.test(includeMatch[1])) {
-          throw new MismatchError(`First-party production source ${rel} includes non-production file ${includeMatch[1]}`, {
-            caseId: 'workspace-safety-and-policy',
-            phaseId: 'no-nonprod-include',
-          });
+        const includePattern = /\binclude!\s*\(/g;
+        let includeExec: RegExpExecArray | null;
+        while ((includeExec = includePattern.exec(prodMasked)) !== null) {
+          let cursor = includeExec.index + includeExec[0].length;
+          let depth = 1;
+          while (cursor < prodMasked.length && depth > 0) {
+            if (prodMasked[cursor] === '(') depth += 1;
+            else if (prodMasked[cursor] === ')') depth -= 1;
+            cursor += 1;
+          }
+          const arg = source.slice(includeExec.index + includeExec[0].length, cursor - 1).trim();
+          const literal = /^"([^"]+)"$/.exec(arg);
+          if (!literal || /(?:^|\/)(?:\.\.|tests|benches|examples)(?:\/|$)/.test(literal[1]) || literal[1].startsWith('/')) {
+            throw new MismatchError(`First-party production source ${rel} uses disallowed include!(${arg})`, {
+              caseId: 'workspace-safety-and-policy',
+              phaseId: 'no-nonprod-include',
+            });
+          }
         }
       }
     }

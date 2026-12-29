@@ -67,4 +67,4 @@ export {
   runProbeInspect,
 } from './helpers.ts';
 export { compareMutationalFuzz } from './security.ts';
-export { RSS_DELTA_LIMIT_BYTES, MIN_PLAUSIBLE_RSS_BYTES } from './streaming.ts';
+export { RSS_DELTA_LIMIT_BYTES, MIN_PLAUSIBLE_RSS_BYTES, RELEASE_STREAM_MAX_MS } from './streaming.ts';

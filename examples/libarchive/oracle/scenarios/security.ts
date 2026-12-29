@@ -50,9 +50,29 @@ const BOUNDED_NONCRASH_FIXTURES = [
 const SYNTHETIC_FUZZ_SEEDS = [
   'sample-base.tar',
   'sample-base.tar.gz',
+  'tar-gnu-sparse-10.tar',
+  'zip-data-descriptor.zip',
+  'zip-zip64.zip',
+  'cpio-crc-valid.cpio',
+  'cpio-newc-hardlinks.cpio',
+  'stacked.tar.gz.uu',
+] as const;
+
+const UPSTREAM_FUZZ_SEEDS = [
+  'test_read_format_rar5_compressed.rar',
+  'test_read_format_rar_compress_best.rar',
+  'test_read_format_cab_1.cab',
+  'test_read_format_lha_lh6.lzh',
+  'test_read_filter_rpm_basic.rpm',
+] as const;
+
+const CLI_EXTRACT_FUZZ_SEEDS = new Set([
+  'sample-base.tar',
   'zip-data-descriptor.zip',
   'cpio-crc-valid.cpio',
-] as const;
+]);
+
+const MUTATION_ROUNDS = 3;
 
 interface MutFuzzEntry {
   status: string;
@@ -105,9 +125,17 @@ export const SECURITY_SCENARIOS: readonly Scenario[] = [
           throw new MismatchError(`Expected security rejection on ${label}, got exit 0`, { caseId, phaseId: label });
         }
         const rawTree = await snapshotDirectory(dest);
-        const destTree = rawTree.map(e =>
-          e.target && e.target.startsWith(sandbox) ? { ...e, target: `<SANDBOX>${e.target.slice(sandbox.length)}` } : e,
-        );
+        const workNoSlash = workDir.replace(/^\/+/, '');
+        const normPath = (value: string): string => {
+          if (value.startsWith(workDir)) return `<WORKDIR>${value.slice(workDir.length)}`;
+          if (value.startsWith(workNoSlash)) return `<WORKDIR>${value.slice(workNoSlash.length)}`;
+          return value;
+        };
+        const destTree = rawTree.map(e => ({
+          ...e,
+          path: normPath(e.path),
+          ...(e.target ? { target: normPath(e.target) } : {}),
+        }));
         return { escaped: false, rejected: res.status !== 0, destTree };
       };
 
@@ -216,27 +244,56 @@ export const SECURITY_SCENARIOS: readonly Scenario[] = [
           seeds.push({ name, path: join(generatedDir, name) });
         }
       }
+      const upstreamDir = join(fixturesDir, 'upstream');
+      if (await fileExists(upstreamDir)) {
+        for (const name of UPSTREAM_FUZZ_SEEDS) {
+          const full = join(upstreamDir, name);
+          if (await fileExists(full)) seeds.push({ name: `upstream/${name}`, path: full });
+        }
+      }
 
       const results: Record<string, MutFuzzEntry> = {};
       for (const seedItem of seeds) {
         const seedBytes = await readFile(seedItem.path);
-        for (const kind of MUTATION_KINDS) {
-          const mutName = `${seedItem.name}::${kind}`;
-          const mutPath = join(workDir, `${seedItem.name.replace(/[^a-z0-9_.-]/gi, '_')}.${kind}.mut`);
-          await writeFile(mutPath, mutateArchiveBuffer(seedBytes, rng, kind));
-          const inspected = runProbeInspect(
-            binaries['libarchive-probe'],
-            mutPath,
-            { maxExpandBytes: 262144 },
-            exec,
-            caseId,
-            mutName,
-          );
-          const norm = normalizeInspectResult(inspected.parsed);
-          results[mutName] = {
-            status: norm.status,
-            entries: norm.status === 'ok' ? norm.entries : [],
-          };
+        const safeSeed = seedItem.name.replace(/[^a-z0-9_.-]/gi, '_');
+        const allowNoSeek = !seedItem.name.endsWith('.7z') && !seedItem.name.startsWith('upstream/');
+        for (let round = 0; round < MUTATION_ROUNDS; round += 1) {
+          for (const kind of MUTATION_KINDS) {
+            const mutName = `${seedItem.name}::r${round}::${kind}`;
+            const mutPath = join(workDir, `${safeSeed}.r${round}.${kind}.mut`);
+            await writeFile(mutPath, mutateArchiveBuffer(seedBytes, rng, kind));
+            const inspectOpts =
+              round === 0 && allowNoSeek
+                ? { maxExpandBytes: 262144, noSeek: true, chunkSize: 13 }
+                : { maxExpandBytes: 262144 };
+            const inspected = runProbeInspect(
+              binaries['libarchive-probe'],
+              mutPath,
+              inspectOpts,
+              exec,
+              caseId,
+              mutName,
+            );
+            const norm = normalizeInspectResult(inspected.parsed);
+            results[mutName] = {
+              status: norm.status,
+              entries: norm.status === 'ok' ? norm.entries : [],
+            };
+            if (round === 0 && CLI_EXTRACT_FUZZ_SEEDS.has(seedItem.name)) {
+              const fuzzSandbox = join(workDir, `fuzz-ext-${safeSeed}-${kind}`);
+              const fuzzDest = join(fuzzSandbox, 'dest');
+              await mkdir(fuzzDest, { recursive: true });
+              const extRes = exec(binaries.bsdtar, ['-xf', mutPath, '-C', fuzzDest]);
+              assertNoCrash(extRes, `bsdtar -xf fuzz (${mutName})`, caseId, `ext-${mutName}`);
+              const escaped = (await readdir(fuzzSandbox)).filter(n => n !== 'dest');
+              if (escaped.length > 0) {
+                throw new MismatchError(`bsdtar -xf escaped sandbox on mutated ${mutName}: ${escaped.join(', ')}`, {
+                  caseId,
+                  phaseId: `ext-${mutName}`,
+                });
+              }
+            }
+          }
         }
       }
       return { result: { count: Object.keys(results).length, results }, producedArchives: [] };

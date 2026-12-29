@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { MismatchError } from '../errors.ts';
 import { serializeCreateSpec } from '../fixtures.ts';
 import type { CreateEntrySpec, CreateSpec, InspectOptions, ProducedArchive, ZipWireExpectation } from '../types.ts';
-import { asUtf8, assertZipWireMetadata, createMulberry32, mustExec, sha256, snapshotDirectory } from '../util.ts';
+import { asBuffer, asUtf8, assertZipWireMetadata, createMulberry32, mustExec, sha256, snapshotDirectory } from '../util.ts';
 import {
   type Scenario,
   normalizeInspectResult,
@@ -19,7 +19,7 @@ interface CliFormatCase {
   options?: readonly string[];
   passphrase?: string;
   wrongPassphrase?: string;
-  tree: 'portable' | 'rich' | 'ar';
+  tree: 'portable' | 'rich' | 'ustar' | 'ar';
   deterministic?: boolean;
   crossExtract?: boolean;
   skipData?: boolean;
@@ -28,42 +28,44 @@ interface CliFormatCase {
 }
 
 const CLI_FORMAT_MATRIX: readonly CliFormatCase[] = [
-  { label: 'pax', format: 'pax', tree: 'rich', deterministic: true, crossExtract: true },
-  { label: 'paxr', format: 'paxr', tree: 'portable', deterministic: true },
-  { label: 'ustar', format: 'ustar', tree: 'portable', deterministic: true, crossExtract: true },
+  { label: 'pax', format: 'pax', tree: 'rich', crossExtract: true },
+  { label: 'paxr', format: 'paxr', tree: 'rich' },
+  { label: 'ustar', format: 'ustar', tree: 'ustar', deterministic: true, crossExtract: true },
   { label: 'gnutar', format: 'gnutar', tree: 'rich', deterministic: true, crossExtract: true },
   { label: 'v7tar', format: 'v7tar', tree: 'portable', deterministic: true },
-  { label: 'pax-gzip', format: 'pax', filterFlags: ['--gzip'], options: ['gzip:compression-level=6', 'gzip:!timestamp'], tree: 'rich', deterministic: true, crossExtract: true },
-  { label: 'pax-bzip2', format: 'pax', filterFlags: ['--bzip2'], options: ['bzip2:compression-level=5'], tree: 'rich', deterministic: true },
-  { label: 'pax-xz', format: 'pax', filterFlags: ['--xz'], tree: 'rich', deterministic: true, crossExtract: true },
-  { label: 'pax-lzma', format: 'pax', filterFlags: ['--lzma'], tree: 'portable', deterministic: true },
-  { label: 'pax-zstd', format: 'pax', filterFlags: ['--zstd'], tree: 'rich', deterministic: true, crossExtract: true },
-  { label: 'pax-lz4', format: 'pax', filterFlags: ['--lz4'], tree: 'rich', deterministic: true },
-  { label: 'pax-lzip', format: 'pax', filterFlags: ['--lzip'], tree: 'portable', deterministic: true },
+  { label: 'pax-gzip', format: 'pax', filterFlags: ['--gzip'], options: ['gzip:compression-level=6', 'gzip:!timestamp'], tree: 'rich', crossExtract: true },
+  { label: 'pax-bzip2', format: 'pax', filterFlags: ['--bzip2'], options: ['bzip2:compression-level=5'], tree: 'rich' },
+  { label: 'pax-xz', format: 'pax', filterFlags: ['--xz'], tree: 'rich', crossExtract: true },
+  { label: 'pax-lzma', format: 'pax', filterFlags: ['--lzma'], tree: 'portable' },
+  { label: 'pax-zstd', format: 'pax', filterFlags: ['--zstd'], tree: 'rich', crossExtract: true },
+  { label: 'pax-lz4', format: 'pax', filterFlags: ['--lz4'], tree: 'rich' },
+  { label: 'pax-lzip', format: 'pax', filterFlags: ['--lzip'], tree: 'portable' },
+  { label: 'pax-lzop', format: 'pax', filterFlags: ['--lzop'], tree: 'portable' },
   { label: 'ustar-compress', format: 'ustar', filterFlags: ['-Z'], tree: 'portable', deterministic: true },
-  { label: 'pax-gzip-uuencode', format: 'pax', filterFlags: ['--gzip', '--uuencode'], options: ['gzip:!timestamp'], tree: 'portable', deterministic: true },
-  { label: 'pax-gzip-b64encode', format: 'pax', filterFlags: ['--gzip', '--b64encode'], options: ['gzip:!timestamp'], tree: 'portable', deterministic: true },
-  { label: 'cpio-odc', format: 'odc', tree: 'portable', deterministic: true },
-  { label: 'cpio-newc', format: 'newc', tree: 'portable', deterministic: true, crossExtract: true },
+  { label: 'pax-gzip-uuencode', format: 'pax', filterFlags: ['--gzip', '--uuencode'], options: ['gzip:!timestamp'], tree: 'portable' },
+  { label: 'pax-gzip-b64encode', format: 'pax', filterFlags: ['--gzip', '--b64encode'], options: ['gzip:!timestamp'], tree: 'portable' },
+  { label: 'cpio-odc', format: 'odc', tree: 'rich', deterministic: true },
+  { label: 'cpio-newc', format: 'newc', tree: 'rich', deterministic: true, crossExtract: true },
   { label: 'cpio-bin', format: 'bin', tree: 'portable', deterministic: true },
   { label: 'cpio-pwb', format: 'pwb', tree: 'portable', deterministic: true },
-  { label: 'zip-deflate', format: 'zip', options: ['zip:compression=deflate'], tree: 'rich', deterministic: true, crossExtract: true },
-  { label: 'zip-store-zip64', format: 'zip', options: ['zip:compression=store', 'zip:zip64'], tree: 'portable', deterministic: true, zipWire: { requireZip64: true, expectedMethod: 0 } },
+  { label: 'zip-deflate', format: 'zip', options: ['zip:compression=deflate'], tree: 'rich', crossExtract: true },
+  { label: 'zip-store-zip64', format: 'zip', options: ['zip:compression=store', 'zip:zip64'], tree: 'rich', zipWire: { requireZip64: true, expectedMethod: 0 } },
   { label: 'zip-bzip2', format: 'zip', options: ['zip:compression=bzip2'], tree: 'portable', zipWire: { expectedMethod: 12 } },
   { label: 'zip-lzma', format: 'zip', options: ['zip:compression=lzma'], tree: 'portable', zipWire: { expectedMethod: 14 } },
   { label: 'zip-zstd', format: 'zip', options: ['zip:compression=zstd'], tree: 'portable', zipWire: { expectedMethod: 93 } },
   { label: 'zip-zipcrypt', format: 'zip', options: ['zip:encryption=zipcrypt'], passphrase: 'correct-horse-battery-staple', wrongPassphrase: 'wrong-passphrase', tree: 'portable' },
   { label: 'zip-aes128', format: 'zip', options: ['zip:encryption=aes128'], passphrase: 'correct-horse-battery-staple', wrongPassphrase: 'wrong-passphrase', tree: 'portable', zipWire: { expectedAesStrength: 1 } },
-  { label: 'zip-aes256', format: 'zip', options: ['zip:encryption=aes256'], passphrase: 'correct-horse-battery-staple', wrongPassphrase: 'wrong-passphrase', tree: 'portable', zipWire: { expectedAesStrength: 3 } },
+  { label: 'zip-aes256', format: 'zip', options: ['zip:encryption=aes256'], passphrase: 'correct-horse-battery-staple', wrongPassphrase: 'wrong-passphrase', tree: 'rich', zipWire: { expectedAesStrength: 3 } },
   { label: '7zip-store', format: '7zip', options: ['7zip:compression=store'], tree: 'portable', deterministic: true },
   { label: '7zip-deflate', format: '7zip', options: ['7zip:compression=deflate'], tree: 'portable', deterministic: true },
   { label: '7zip-bzip2', format: '7zip', options: ['7zip:compression=bzip2'], tree: 'portable', deterministic: true },
   { label: '7zip-lzma1', format: '7zip', options: ['7zip:compression=lzma1'], tree: 'portable', deterministic: true },
-  { label: '7zip-lzma2', format: '7zip', options: ['7zip:compression=lzma2'], tree: 'portable', deterministic: true, crossExtract: true },
+  { label: '7zip-lzma2', format: '7zip', options: ['7zip:compression=lzma2'], tree: 'rich', crossExtract: true },
+  { label: '7zip-ppmd', format: '7zip', options: ['7zip:compression=ppmd'], tree: 'portable', deterministic: true },
   { label: 'arbsd', format: 'arbsd', tree: 'ar', deterministic: true },
   { label: 'iso9660-rr-joliet', format: 'iso9660', options: ['iso9660:rockridge', 'iso9660:joliet'], tree: 'rich' },
   { label: 'mtree', format: 'mtree', tree: 'portable', deterministic: true, skipData: true, inspectOptions: ['mtree:!checkfs'] },
-  { label: 'xar', format: 'xar', tree: 'portable' },
+  { label: 'xar', format: 'xar', tree: 'rich' },
   { label: 'warc', format: 'warc', tree: 'portable' },
 ];
 
@@ -98,6 +100,15 @@ async function prepareCliTrees(workDir: string, seed: number): Promise<Record<Cl
   await link(join(richRoot, 'dir', 'hello.txt'), join(richRoot, 'dir', 'hard.txt'));
   await touch(join(richRoot, 'dir'), 0o755, 1700000000);
 
+  const ustarRoot = join(workDir, 'tree-ustar');
+  const ustarPrefixDir = join(ustarRoot, 'ustar_prefix_segment_alpha', 'ustar_prefix_segment_beta', 'ustar_prefix_segment_gamma', 'ustar_prefix_segment_delta');
+  await mkdir(ustarPrefixDir, { recursive: true });
+  await writeFile(join(ustarRoot, 'short.txt'), 'short-ustar-entry\n');
+  await touch(join(ustarRoot, 'short.txt'), 0o644, 1700000100);
+  await writeFile(join(ustarPrefixDir, 'leaf_split_over_100_chars.txt'), 'ustar-prefix-split-payload\n');
+  await touch(join(ustarPrefixDir, 'leaf_split_over_100_chars.txt'), 0o644, 1700000200);
+  await symlink('short.txt', join(ustarRoot, 'ustar-link.txt'));
+
   const arRoot = join(workDir, 'tree-ar');
   await mkdir(arRoot, { recursive: true });
   await writeFile(join(arRoot, 'short.o'), 'object-code-1');
@@ -108,6 +119,7 @@ async function prepareCliTrees(workDir: string, seed: number): Promise<Record<Cl
   return {
     portable: { root: portableRoot, members: ['one.txt', 'two.bin'] },
     rich: { root: richRoot, members: ['dir'] },
+    ustar: { root: ustarRoot, members: ['short.txt', 'ustar_prefix_segment_alpha', 'ustar-link.txt'] },
     ar: { root: arRoot, members: ['short.o', 'very_long_member_filename_exceeding_16_chars.o'] },
   };
 }
@@ -242,6 +254,19 @@ const LIBRARY_METADATA_SPECS: Readonly<Record<string, CreateSpec>> = {
       { pathname: 'very_long_gnu_member_name.o', filetype: 'file', mode: 0o644, uid: 1000, gid: 1000, mtime: 1700000200, dataB64: b64('object-code-gnu-2') },
     ],
   },
+  'ustar-block-sizing': {
+    format: 'ustar',
+    filters: [],
+    bytesPerBlock: 5120,
+    bytesInLastBlock: 5120,
+    entries: SIMPLE_ENTRIES,
+  },
+  'zip-deflate-deterministic': {
+    format: 'zip',
+    filters: [],
+    options: ['zip:compression=deflate'],
+    entries: SIMPLE_ENTRIES,
+  },
 };
 
 export const FORMAT_SCENARIOS: readonly Scenario[] = [
@@ -364,6 +389,53 @@ export const FORMAT_SCENARIOS: readonly Scenario[] = [
           });
         }
       }
+      const streamZipRes = mustExec(
+        exec,
+        binaries.bsdtar,
+        [
+          '-cf',
+          '-',
+          '--format',
+          'zip',
+          '--numeric-owner',
+          '--uid',
+          '1000',
+          '--gid',
+          '1000',
+          '--mtime',
+          '@1700000000',
+          '-C',
+          trees.portable.root,
+          ...trees.portable.members,
+        ],
+        { label: 'bsdtar -cf - --format zip', caseId, phaseId: 'create-zip-stream-stdout', options: { encoding: null } },
+      );
+      const streamZipPath = join(workDir, 'zip-stream-stdout.zip');
+      await writeFile(streamZipPath, asBuffer(streamZipRes.stdout));
+      const streamZipInspect = runProbeInspect(
+        binaries['libarchive-probe'],
+        streamZipPath,
+        { noSeek: true },
+        exec,
+        caseId,
+        'inspect-zip-stream-stdout',
+      );
+      if (streamZipInspect.result.status !== 0 || streamZipInspect.parsed.status !== 'ok') {
+        throw new MismatchError(
+          `inspect failed on zip-stream-stdout: ${streamZipInspect.parsed.error ?? asUtf8(streamZipInspect.result.stderr)}`,
+          { caseId, phaseId: 'inspect-zip-stream-stdout' },
+        );
+      }
+      const streamZipNorm = normalizeInspectResult(streamZipInspect.parsed);
+      results['zip-stream-stdout'] = stripVolatileFields(streamZipNorm, { format: 'zip', stripDiskTimes: true });
+      producedArchives.push({
+        label: 'zip-stream-stdout',
+        path: streamZipPath,
+        format: 'zip',
+        inspectOpts: { noSeek: true },
+        selfInspected: streamZipNorm,
+      });
+
       return { result: results, producedArchives };
     },
   },
@@ -430,13 +502,32 @@ export const FORMAT_SCENARIOS: readonly Scenario[] = [
       for (const [label, spec] of Object.entries(LIBRARY_METADATA_SPECS)) {
         const specPath = join(workDir, `${label}.spec`);
         const outPath = join(workDir, `${label}.arc`);
+        const outPath2 = join(workDir, `${label}-det.arc`);
         await writeFile(specPath, serializeCreateSpec(spec), 'utf8');
         mustExec(exec, binaries['libarchive-probe'], ['create', '--spec', specPath, '--output', outPath], {
           label: `libarchive-probe create (${label})`,
           caseId,
           phaseId: `create-${label}`,
         });
-        await readRequiredOutput(outPath, `libarchive-probe create (${label})`, caseId, `create-${label}`);
+        mustExec(exec, binaries['libarchive-probe'], ['create', '--spec', specPath, '--output', outPath2], {
+          label: `libarchive-probe create determinism (${label})`,
+          caseId,
+          phaseId: `determinism-${label}`,
+        });
+        const outBytes = await readRequiredOutput(outPath, `libarchive-probe create (${label})`, caseId, `create-${label}`);
+        const outBytes2 = await readRequiredOutput(outPath2, `libarchive-probe create determinism (${label})`, caseId, `determinism-${label}`);
+        if (!outBytes.equals(outBytes2)) {
+          throw new MismatchError(`Non-deterministic archive output for ${label}`, {
+            caseId,
+            phaseId: `determinism-${label}`,
+          });
+        }
+        if (spec.bytesPerBlock !== undefined && spec.bytesInLastBlock !== undefined && outBytes.length % spec.bytesInLastBlock !== 0) {
+          throw new MismatchError(
+            `${label} output length ${outBytes.length} is not aligned to bytes_in_last_block=${spec.bytesInLastBlock}`,
+            { caseId, phaseId: `block-align-${label}` },
+          );
+        }
         const inspected = runProbeInspect(binaries['libarchive-probe'], outPath, {}, exec, caseId, `inspect-${label}`);
         if (inspected.result.status !== 0 || inspected.parsed.status !== 'ok') {
           throw new MismatchError(

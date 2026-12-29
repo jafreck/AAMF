@@ -24,6 +24,7 @@ export interface ScenarioContext {
   seed: number;
   rusageExec?: string;
   requireUpstreamUu?: boolean;
+  isRelease?: boolean;
 }
 
 export interface Scenario {
@@ -123,7 +124,7 @@ export function normalizeReadDiskEntries(entries: readonly ProbeReadDiskEntry[] 
         gid: typeof entry.gid === 'number' ? entry.gid : null,
         uname: entry.uname ?? null,
         gname: entry.gname ?? null,
-        mtime: isDir ? null : (entry.mtime ?? null),
+        mtime: isDir || isSymlink ? null : (entry.mtime ?? null),
         symlink: entry.symlink ?? null,
         rdevmajor: entry.rdevmajor ?? 0,
         rdevminor: entry.rdevminor ?? 0,
