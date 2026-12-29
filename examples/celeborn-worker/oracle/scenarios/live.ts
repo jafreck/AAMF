@@ -17,7 +17,7 @@ import {
 import {
   assert,
   assertBytesEqual,
-  assertMapRecordPayloads,
+  assertExactMapRecords,
   assertStatus,
   listFilesRecursive,
   requireOpenStream,
@@ -28,6 +28,7 @@ import {
   assertProcessAlive,
   createClusterHarness,
   matchWorkerEntry,
+  stopProcessGroup,
 } from '../harness/cluster.ts';
 import { getSharedTlsFixtures, sslPropsFor } from '../harness/tls.ts';
 import { buildBatch, buildMapRecord, decodeRoaringBitmap, deterministicPayload, parseBatches } from '../wire/batch.ts';
@@ -244,7 +245,11 @@ export const INTEROP_SCENARIOS: readonly Scenario[] = [
         );
         const { backlogSeen } = await assertNoDataWhileBlocked(fc, 250, 'Live map stream sent data before credit was granted');
         const { data } = await drainCreditStream(fc, opened.streamId, ctx.timeoutMs, Math.max(4, backlogSeen));
-        assertMapRecordPayloads(data, [sub1], 'live map credit stream subpartition [1,1]');
+        assertExactMapRecords(
+          data,
+          [{ partitionId: 1, attemptId: 0, batchId: 1, payload: sub1 }],
+          'live map credit stream subpartition [1,1]',
+        );
       }
       assertStatus((await unregisterShuffle(master.ports.rpc, { appId, shuffleId }, { timeoutMs: ctx.timeoutMs })).status, STATUS_CODE.SUCCESS, 'UnregisterShuffle(live map)');
       return 'Live JVM Master + MapPartition (RequestSlots, ReserveSlots, credit-flow OpenStream, UnregisterShuffle) verified';
@@ -266,17 +271,22 @@ export const INTEROP_SCENARIOS: readonly Scenario[] = [
       const jvmWorker = await cluster.startWorker({ kind: 'jvm', id: 'JVM Worker', master, extraProps: splitProps });
       const rustWorker = await cluster.startWorker({ kind: 'rust', id: 'Rust Worker', master, extraProps: splitProps });
 
+      const fastFailoverProps = {
+        'celeborn.client.fetch.maxRetriesForEachReplica': '1',
+        'celeborn.fetch.io.maxRetries': '1',
+        'celeborn.fetch.io.retryWait': '100ms',
+      };
       await using plainClient = await createShuffleClient(ctx, {
         masters: master,
         codec: 'LZ4',
         replicate: true,
         splitThreshold: '16k',
         splitMode: 'HARD',
+        extraProps: fastFailoverProps,
       });
       const plainWritten = await writeStandardShuffle(plainClient, {
         shuffleId: 100,
         tagPrefix: 'mixed-plain',
-        numPartitions: 4,
         rounds: 3,
         repeatPerPush: 512,
       });
@@ -288,6 +298,8 @@ export const INTEROP_SCENARIOS: readonly Scenario[] = [
         timeoutMs: ctx.timeoutMs,
         requireBidirectional: true,
       });
+      await verifyStandardShuffleReads(plainClient, plainWritten, { checkSubRange: true });
+      await stopProcessGroup(jvmWorker.child);
       await verifyStandardShuffleReads(plainClient, plainWritten, { checkSubRange: true });
       await plainClient.cleanupShuffle(plainWritten.shuffleId);
 
@@ -312,11 +324,11 @@ export const INTEROP_SCENARIOS: readonly Scenario[] = [
         replicate: true,
         tls: validTls,
         sslProps: sslPropsFor(tls.serverKeyStore, tls.trustStore, 'TLSv1.3', ['data', 'push', 'fetch', 'replicate']),
+        extraProps: fastFailoverProps,
       });
       const tlsWritten = await writeStandardShuffle(tlsClient, {
         shuffleId: 104,
         tagPrefix: 'mixed-tls',
-        numPartitions: 4,
       });
       await verifyReplicaByteParity({
         workerA: jvmTlsWorker,
@@ -328,9 +340,11 @@ export const INTEROP_SCENARIOS: readonly Scenario[] = [
         requireBidirectional: true,
       });
       await verifyStandardShuffleReads(tlsClient, tlsWritten, { checkSubRange: true });
+      await stopProcessGroup(rustTlsWorker.child);
+      await verifyStandardShuffleReads(tlsClient, tlsWritten, { checkSubRange: true });
       await tlsClient.cleanupShuffle(tlsWritten.shuffleId);
 
-      return `[${ctx.clientKind}] Bidirectional mixed JVM<->Rust replication (plain + split + TLSv1.3, replica parity verified both directions) verified`;
+      return `[${ctx.clientKind}] Bidirectional mixed JVM<->Rust replication (plain + split + TLSv1.3, replica parity & primary-kill failover verified both directions) verified`;
     },
   },
 ];

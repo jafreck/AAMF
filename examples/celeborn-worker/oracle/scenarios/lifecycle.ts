@@ -92,8 +92,6 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
         const written = await writeStandardShuffle(client, {
           shuffleId: 1,
           tagPrefix: 'crash-durable',
-          numMappers: 3,
-          numPartitions: 2,
           repeatPerPush: 256,
         });
         await delay(250);
@@ -325,8 +323,6 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
       const written = await writeStandardShuffle(client, {
         shuffleId: 8,
         tagPrefix: 'ha',
-        numMappers: 3,
-        numPartitions: 2,
       });
       const shuffleKey = `${client.appId}-${written.shuffleId}`;
 

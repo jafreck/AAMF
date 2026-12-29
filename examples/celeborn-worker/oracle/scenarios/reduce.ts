@@ -218,8 +218,6 @@ export const REDUCE_SCENARIOS: readonly Scenario[] = [
         const written = await writeStandardShuffle(client, {
           shuffleId: idx + 1,
           tagPrefix: codec.toLowerCase(),
-          numMappers: 3,
-          numPartitions: 2,
           repeatPerPush: 128,
         });
         await verifyStandardShuffleReads(client, written, { checkSubRange: true, checkEmptyRange: true });

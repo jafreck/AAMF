@@ -679,6 +679,7 @@ async function createWireShuffleClient(
       const shuffleKey = `${appId}-${shuffleId}`;
 
       const chunks: Buffer[] = [];
+      const seenBatches = new Set<string>();
       for (const loc of part.epochs) {
         const uniqueId = `${loc.id}-${loc.epoch}`;
         const storageInfo = shuffle.storageInfos.get(uniqueId);
@@ -690,22 +691,33 @@ async function createWireShuffleClient(
           if (!ctx.s3) throw new SetupError('S3 backend required for WireShuffleClient S3 read');
           rawBytes = await ctx.s3.readObject(storageInfo.filePath);
         } else {
-          using fc = await openSession(loc.fetchPort, { tls: dataTls, sasl, timeoutMs });
-          const opened = await openStream(
-            fc,
-            { shuffleKey, fileName: `${uniqueId}-0`, startIndex: startMapIndex, endIndex: endMapIndex },
-            timeoutMs,
-          );
-          if (!opened.ok) {
-            throw new MismatchError(`WireShuffleClient OpenStream(${shuffleKey}, ${uniqueId}-0) failed: ${opened.error}`);
+          const readFromLocation = async (fetchPort: number, fileName: string): Promise<Buffer> => {
+            using fc = await openSession(fetchPort, { tls: dataTls, sasl, timeoutMs });
+            const opened = await openStream(
+              fc,
+              { shuffleKey, fileName, startIndex: startMapIndex, endIndex: endMapIndex },
+              timeoutMs,
+            );
+            if (!opened.ok) {
+              throw new MismatchError(`WireShuffleClient OpenStream(${shuffleKey}, ${fileName}) failed: ${opened.error}`);
+            }
+            return opened.handler.numChunks > 0 ? await readAllChunks(fc, opened.handler, timeoutMs) : Buffer.alloc(0);
+          };
+          try {
+            rawBytes = await readFromLocation(loc.fetchPort, `${uniqueId}-0`);
+          } catch (primaryErr) {
+            if (!loc.peer) throw primaryErr;
+            rawBytes = await readFromLocation(loc.peer.fetchPort, `${uniqueId}-1`);
           }
-          rawBytes = opened.handler.numChunks > 0 ? await readAllChunks(fc, opened.handler, timeoutMs) : Buffer.alloc(0);
         }
 
         for (const batch of parseBatches(rawBytes)) {
           if (batch.mapId < startMapIndex || batch.mapId >= endMapIndex) continue;
           const committedAttempt = shuffle.mapAttempts[batch.mapId];
           if (committedAttempt !== undefined && committedAttempt >= 0 && batch.attemptId !== committedAttempt) continue;
+          const batchKey = `${batch.mapId}:${batch.attemptId}:${batch.batchId}`;
+          if (seenBatches.has(batchKey)) continue;
+          seenBatches.add(batchKey);
           chunks.push(decodePayload(batch.payload));
         }
       }
@@ -828,7 +840,7 @@ export async function writeStandardShuffle(
     shuffleId,
     tagPrefix,
     numMappers = 3,
-    numPartitions = 2,
+    numPartitions = 4,
     rounds = 1,
     repeatPerPush = 128,
     multiAttempt = false,

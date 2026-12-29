@@ -8,7 +8,7 @@ import {
   validateWorkerApi,
 } from '../client/session.ts';
 import { assertExactTaggedRecords } from '../client/shuffle-client.ts';
-import { assertMapRecordPayloads } from '../harness/assert.ts';
+import { assertExactMapRecords, assertMapRecordPayloads } from '../harness/assert.ts';
 import { buildMapRecord, parseMapRecords } from '../wire/batch.ts';
 
 describe('oracle integrity assertions and schemas', () => {
@@ -82,6 +82,26 @@ describe('oracle integrity assertions and schemas', () => {
     expect(parsed[1].payload.equals(p1)).toBe(true);
 
     expect(() => assertMapRecordPayloads(framed, [p0, p1], 'valid map')).not.toThrow();
+    expect(() =>
+      assertExactMapRecords(
+        framed,
+        [
+          { partitionId: 1, attemptId: 0, batchId: 10, payload: p0 },
+          { partitionId: 1, attemptId: 0, batchId: 11, payload: p1 },
+        ],
+        'exact headers',
+      ),
+    ).not.toThrow();
+    expect(() =>
+      assertExactMapRecords(
+        framed,
+        [
+          { partitionId: 1, attemptId: 0, batchId: 99, payload: p0 },
+          { partitionId: 1, attemptId: 0, batchId: 11, payload: p1 },
+        ],
+        'bad batchId',
+      ),
+    ).toThrow(MismatchError);
     expect(() => assertMapRecordPayloads(framed, [p0], 'extra record')).toThrow(MismatchError);
     expect(() => assertMapRecordPayloads(framed, [p0, Buffer.from('wrong', 'utf8')], 'bad payload')).toThrow(
       MismatchError,
@@ -108,7 +128,7 @@ describe('oracle integrity assertions and schemas', () => {
       isRegistered: true,
       isShutdown: false,
       isDecommissioning: false,
-      nextInterruptionNotice: null,
+      nextInterruptionNotice: Number('9223372036854775807'),
       diskInfos: { '/mnt/d1': 'status: HEALTHY' },
       resourceConsumptions: {
         u1: { diskBytesWritten: 4096, subResourceConsumptions: { app1: { diskBytesWritten: 1024 } } },
