@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { type HttpResult, MismatchError, parseMasterApi, parseWorkerApi } from '../client/session.ts';
-import { validateMasterApi, validateWorkerApi } from '../generated/openapi.mjs';
+import {
+  type HttpResult,
+  MismatchError,
+  parseMasterApi,
+  parseWorkerApi,
+  validateMasterApi,
+  validateWorkerApi,
+} from '../client/session.ts';
 import { assertExactTaggedRecords } from '../client/shuffle-client.ts';
 import { assertMapRecordPayloads } from '../harness/assert.ts';
 import { buildMapRecord, parseMapRecords } from '../wire/batch.ts';

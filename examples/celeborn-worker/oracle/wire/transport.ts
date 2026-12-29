@@ -1,17 +1,14 @@
-import type { Message, MessageInitShape } from '@bufbuild/protobuf';
+import { create, fromBinary, toBinary, type Message, type MessageInitShape } from '@bufbuild/protobuf';
 import type { GenMessage } from '@bufbuild/protobuf/codegenv2';
 import {
   PbPackedPartitionLocationsPairSchema,
   PbPartitionLocationSchema,
   PbRequestSlotsResponseSchema,
   PbReserveSlotsSchema,
-  create,
-  fromBinary,
-  toBinary,
   type PbPackedPartitionLocationsPair,
   type PbPartitionLocation,
   type PbReserveSlots,
-} from '../generated/transport-messages.mjs';
+} from '../generated/TransportMessages_pb.js';
 import {
   FRAME_TYPE,
   PARTITION_TYPE,
@@ -26,7 +23,8 @@ import {
 } from './frame.ts';
 import { decodeRpcContent } from './rpc-envelope.ts';
 
-export * from '../generated/transport-messages.mjs';
+export { create, fromBinary, toBinary } from '@bufbuild/protobuf';
+export * from '../generated/TransportMessages_pb.js';
 
 export type PartitionLocationInit = MessageInitShape<typeof PbPartitionLocationSchema>;
 

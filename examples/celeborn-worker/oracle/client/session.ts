@@ -1,12 +1,9 @@
+import { readFileSync } from 'node:fs';
 import { type IncomingHttpHeaders, request as nodeHttpRequest } from 'node:http';
 import { connect as netConnect } from 'node:net';
 import { type SecureVersion, connect as tlsConnect } from 'node:tls';
-import {
-  type MasterApiResponses,
-  type WorkerApiResponses,
-  validateMasterApi,
-  validateWorkerApi,
-} from '../generated/openapi.mjs';
+import { z } from 'zod';
+import type { MasterApiResponses, WorkerApiResponses } from '../generated/openapi.d.mts';
 import {
   FRAME_TYPE,
   type TransportSocket,
@@ -454,6 +451,77 @@ export function httpRequest(port: number, options: HttpRequestOptions = {}, time
     req.on('error', error => rejectHttp(new MismatchError(`HTTP ${method} ${path} failed: ${error.message}`)));
     req.end(payload ?? undefined);
   });
+}
+
+interface CompiledOpenApiSpec {
+  readonly defs: Record<string, unknown>;
+  readonly operations: Record<string, Record<string, unknown>>;
+}
+
+interface CompiledOpenApiBundle {
+  readonly worker: CompiledOpenApiSpec;
+  readonly master: CompiledOpenApiSpec;
+}
+
+type OpenApiValidationResult<T> = { ok: true; data: T } | { ok: false; error: string };
+
+let cachedOpenApiBundle: CompiledOpenApiBundle | null = null;
+const workerSchemaCache = new Map<string, ReturnType<typeof z.fromJSONSchema>>();
+const masterSchemaCache = new Map<string, ReturnType<typeof z.fromJSONSchema>>();
+
+function loadOpenApiBundle(): CompiledOpenApiBundle {
+  if (!cachedOpenApiBundle) {
+    cachedOpenApiBundle = JSON.parse(
+      readFileSync(new URL('../generated/openapi-specs.json', import.meta.url), 'utf8'),
+    ) as CompiledOpenApiBundle;
+  }
+  return cachedOpenApiBundle;
+}
+
+function validateAgainstOpenApi<T>(
+  spec: CompiledOpenApiSpec,
+  cache: Map<string, ReturnType<typeof z.fromJSONSchema>>,
+  specName: string,
+  endpoint: string,
+  value: unknown,
+): OpenApiValidationResult<T> {
+  let schema = cache.get(endpoint);
+  if (!schema) {
+    const op = spec.operations[endpoint];
+    if (!op) return { ok: false, error: `Unknown OpenAPI endpoint in ${specName}: ${endpoint}` };
+    schema = z.fromJSONSchema({ ...op, $defs: spec.defs } as Parameters<typeof z.fromJSONSchema>[0]);
+    cache.set(endpoint, schema);
+  }
+  const parsed = schema.safeParse(value);
+  return parsed.success
+    ? { ok: true, data: parsed.data as T }
+    : { ok: false, error: parsed.error.message };
+}
+
+export function validateWorkerApi<K extends keyof WorkerApiResponses>(
+  endpoint: K,
+  value: unknown,
+): OpenApiValidationResult<WorkerApiResponses[K]> {
+  return validateAgainstOpenApi(
+    loadOpenApiBundle().worker,
+    workerSchemaCache,
+    'worker_rest_v1.yaml',
+    endpoint,
+    value,
+  );
+}
+
+export function validateMasterApi<K extends keyof MasterApiResponses>(
+  endpoint: K,
+  value: unknown,
+): OpenApiValidationResult<MasterApiResponses[K]> {
+  return validateAgainstOpenApi(
+    loadOpenApiBundle().master,
+    masterSchemaCache,
+    'master_rest_v1.yaml',
+    endpoint,
+    value,
+  );
 }
 
 export function parseWorkerApi<K extends keyof WorkerApiResponses>(
