@@ -174,8 +174,10 @@ export interface NormalizedReadDiskEntry {
   mode: number | null;
   size: number | null;
   nlink: number | null;
-  has_owner_ids: boolean;
-  has_owner_names: boolean;
+  uid: number | null;
+  gid: number | null;
+  uname: string | null;
+  gname: string | null;
   mtime: number | null;
   symlink: string | null;
   rdevmajor: number;
@@ -291,12 +293,14 @@ export interface SnapshotEntry {
   hardlinkGroup?: number | null;
   target?: string;
   mtime?: number;
+  mtimeMs?: number;
   isSparseOnDisk?: boolean;
 }
 
 export interface ProducedArchive {
   label: string;
   path: string;
+  format?: string;
   specPath?: string;
   inspectOpts?: InspectOptions;
   passphrase?: string;
@@ -319,7 +323,9 @@ export interface AuditSummary {
 
 export interface ReferenceBuildHandle {
   binaries: BinarySet;
+  rusageExec?: string;
   cached: boolean;
+  cacheDir?: string;
   cleanup: () => Promise<void>;
 }
 

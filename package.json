@@ -53,6 +53,7 @@
     "pretest:celeborn": "npm run build:celeborn-proto",
     "test:celeborn": "vitest run --config vitest.celeborn.config.ts",
     "build:celeborn-proto": "node examples/celeborn-worker/oracle/build-proto.ts",
+    "build:libarchive-ref": "node examples/libarchive/oracle/oracle.ts build-reference --source examples/libarchive/source",
     "prequalify:celeborn:hdfs": "npm run build:celeborn-proto",
     "qualify:celeborn:hdfs": "node examples/celeborn-worker/oracle/oracle.ts qualify-hdfs",
     "predev": "npm run sql && npm run client",

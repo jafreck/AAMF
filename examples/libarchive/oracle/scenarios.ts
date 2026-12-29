@@ -12,6 +12,8 @@ import {
   SYNTHETIC_MUTATIONAL_SEEDS,
   UPSTREAM_ENCRYPTED_DECRYPTABLE,
   UPSTREAM_ENCRYPTED_PASSPHRASES,
+  buildMinimalCpioNewc,
+  buildMinimalZip,
   buildRandomizedFuzzCases,
   buildTarStream,
   mutateArchiveBuffer,
@@ -829,7 +831,13 @@ export const SCENARIO_CATALOG: readonly Scenario[] = Object.freeze<Scenario[]>([
       shardump: {
         format: 'shardump',
         filters: [],
-        entries: SIMPLE_PORTABLE_ENTRIES,
+        entries: SIMPLE_PORTABLE_ENTRIES.map(({ pathname, filetype, mode, mtime, dataB64 }) => ({
+          pathname,
+          filetype,
+          mode,
+          mtime,
+          dataB64,
+        })),
       },
     },
   },
@@ -1204,8 +1212,10 @@ function normalizeReadDiskEntries(entries: readonly ProbeReadDiskEntry[] | undef
         mode: isSymlink ? null : (entry.mode ?? null),
         size: isDir ? null : entry.size,
         nlink: isDir ? null : entry.nlink,
-        has_owner_ids: typeof entry.uid === 'number' && typeof entry.gid === 'number',
-        has_owner_names: isNonEmptyString(entry.uname) && isNonEmptyString(entry.gname),
+        uid: typeof entry.uid === 'number' ? entry.uid : null,
+        gid: typeof entry.gid === 'number' ? entry.gid : null,
+        uname: entry.uname ?? null,
+        gname: entry.gname ?? null,
         mtime: isDir ? null : (entry.mtime ?? null),
         symlink: entry.symlink ?? null,
         rdevmajor: entry.rdevmajor ?? 0,
@@ -1257,6 +1267,7 @@ export function runProbeInspect(
   exec: ExecFn,
   caseId?: string,
   phaseId?: string,
+  execEnv?: NodeJS.ProcessEnv,
 ): { result: ExecResult; parsed: ProbeInspectResult } {
   const args = ['inspect'];
   if (options.raw) args.push('--raw');
@@ -1268,7 +1279,7 @@ export function runProbeInspect(
   for (const pass of options.passphrases ?? []) args.push('--passphrase', pass);
   for (const opt of options.options ?? []) args.push('--option', opt);
   args.push(archivePath);
-  const result = exec(probeBin, args);
+  const result = exec(probeBin, args, execEnv ? { env: execEnv } : undefined);
   return {
     result,
     parsed: parseJsonOutput<ProbeInspectResult>(result, `libarchive-probe inspect (${archivePath})`, caseId, phaseId),
@@ -1309,7 +1320,7 @@ export async function runScenario(
   fixturesDir: string,
   workDir: string,
   exec: ExecFn,
-  options: { seed?: number } = {},
+  options: { seed?: number; rusageExec?: string } = {},
 ): Promise<ScenarioRunOutput> {
   const caseId = scenario.id;
   const producedArchives: ProducedArchive[] = [];
@@ -1387,6 +1398,7 @@ export async function runScenario(
       producedArchives.push({
         label: task.key,
         path: outPath,
+        format: task.format,
         specPath,
         inspectOpts,
         passphrase: scenario.passphrase,
@@ -1445,7 +1457,37 @@ export async function runScenario(
           });
         }
       }
-      results[key] = { valid: true, deterministic: true, entries: spec.entries.map(e => e.pathname) };
+      const unpackDir = join(workDir, `shar-unpack-${key}`);
+      await mkdir(unpackDir, { recursive: true });
+      const unpackRes = exec('/bin/sh', [out1], { cwd: unpackDir });
+      assertNoCrash(unpackRes, `/bin/sh ${key} unpack`, caseId, `unpack-${key}`);
+      if (unpackRes.status !== 0) {
+        throw new MismatchError(`Generated ${key} script failed under /bin/sh (exit ${unpackRes.status}): ${asUtf8(unpackRes.stderr)}`, {
+          caseId,
+          phaseId: `unpack-${key}`,
+        });
+      }
+      const unpackedTree = await snapshotDirectory(unpackDir);
+      const unpackedByPath = new Map(unpackedTree.map(item => [item.path, item]));
+      for (const entry of spec.entries) {
+        const unpacked = unpackedByPath.get(entry.pathname);
+        if (!unpacked || unpacked.type !== 'file') {
+          throw new MismatchError(`Executing generated ${key} script did not unpack ${entry.pathname}`, {
+            caseId,
+            phaseId: `unpack-${key}`,
+          });
+        }
+        if (entry.dataB64 !== undefined) {
+          const expectedBytes = Buffer.from(entry.dataB64, 'base64');
+          if (unpacked.size !== expectedBytes.length || unpacked.sha256 !== sha256(expectedBytes)) {
+            throw new MismatchError(
+              `Executing generated ${key} script produced wrong payload for ${entry.pathname}`,
+              { caseId, phaseId: `unpack-${key}` },
+            );
+          }
+        }
+      }
+      results[key] = { valid: true, deterministic: true, unpackedTree };
     }
     return { result: results, producedArchives };
   }
@@ -1463,7 +1505,11 @@ export async function runScenario(
         skipData: skipSet.has(name),
         options: [...(fixtureOpts[name] ?? [])],
       };
-      const inspected = runProbeInspect(binaries['libarchive-probe'], fixturePath, opts, exec, caseId, name);
+      const scrubbedEnv =
+        name === 'filter-lrzip-header.lrz' || name === 'filter-grzip-header.grz'
+          ? { ...process.env, PATH: '' }
+          : undefined;
+      const inspected = runProbeInspect(binaries['libarchive-probe'], fixturePath, opts, exec, caseId, name, scrubbedEnv);
       const normalized = normalizeInspectResult(inspected.parsed);
       if (name === 'tar-gnu-sparse-over-4gib.tar') {
         const sparseEntry = normalized.entries[0];
@@ -1527,10 +1573,11 @@ export async function runScenario(
     for (const name of files) {
       const full = join(upstreamDir, name);
       const inspected = runProbeInspect(binaries['libarchive-probe'], full, {}, exec, caseId, name);
-      results[name] = {
-        exitCode: inspected.result.status,
-        inspected: normalizeInspectResult(inspected.parsed),
-      };
+      const normalized = normalizeInspectResult(inspected.parsed);
+      results[name] =
+        normalized.status === 'ok'
+          ? { exitCode: inspected.result.status, inspected: normalized }
+          : { exitCode: inspected.result.status === 0 ? 0 : 1, status: 'error' };
       const passphrases = UPSTREAM_ENCRYPTED_PASSPHRASES[name];
       if (passphrases && passphrases.length > 0) {
         const decrypted = runProbeInspect(
@@ -1564,10 +1611,10 @@ export async function runScenario(
             });
           }
         }
-        results[`decrypted:${name}`] = {
-          exitCode: decrypted.result.status,
-          inspected: decryptedNorm,
-        };
+        results[`decrypted:${name}`] =
+          decryptedNorm.status === 'ok'
+            ? { exitCode: decrypted.result.status, inspected: decryptedNorm }
+            : { exitCode: decrypted.result.status === 0 ? 0 : 1, status: 'error' };
       }
     }
     return { result: { count: files.length, results }, producedArchives };
@@ -1675,21 +1722,51 @@ export async function runScenario(
     const hugePath = join(workDir, 'streaming-96mb.tar.gz');
     await writeLargeStreamingTarGz(hugePath);
     const rssLimitBytes = 48 * 1024 * 1024;
-    const hugeRun = runProbeInspect(
-      binaries['libarchive-probe'],
-      hugePath,
-      { chunkSize: 4096, noSeek: true, maxExpandBytes: 128 * 1024 * 1024, reportRusage: true },
-      exec,
-      caseId,
-      'huge-rss-stream',
-    );
-    if (hugeRun.result.status !== 0 || hugeRun.parsed.status !== 'ok') {
+    const minPlausibleRssBytes = 512 * 1024;
+    let hugeResult: ExecResult;
+    let hugeParsed: ProbeInspectResult;
+    let measuredRssBytes: number | null = null;
+    if (options.rusageExec) {
+      const rusageFile = join(workDir, 'huge-rss.json');
+      hugeResult = exec(options.rusageExec, [
+        '--rusage-out',
+        rusageFile,
+        '--',
+        binaries['libarchive-probe'],
+        'inspect',
+        '--no-seek',
+        '--report-rusage',
+        '--chunk-size',
+        '4096',
+        '--max-expand-bytes',
+        String(128 * 1024 * 1024),
+        hugePath,
+      ]);
+      hugeParsed = parseJsonOutput<ProbeInspectResult>(hugeResult, 'libarchive-probe inspect (96 MiB rusage)', caseId, 'huge-rss-stream');
+      if (await fileExists(rusageFile)) {
+        const rusageJson = JSON.parse(await readFile(rusageFile, 'utf8')) as { max_rss_bytes?: unknown };
+        if (typeof rusageJson.max_rss_bytes === 'number') measuredRssBytes = rusageJson.max_rss_bytes;
+      }
+    } else {
+      const run = runProbeInspect(
+        binaries['libarchive-probe'],
+        hugePath,
+        { chunkSize: 4096, noSeek: true, maxExpandBytes: 128 * 1024 * 1024, reportRusage: true },
+        exec,
+        caseId,
+        'huge-rss-stream',
+      );
+      hugeResult = run.result;
+      hugeParsed = run.parsed;
+      if (typeof hugeParsed.max_rss_bytes === 'number') measuredRssBytes = hugeParsed.max_rss_bytes;
+    }
+    if (hugeResult.status !== 0 || hugeParsed.status !== 'ok') {
       throw new MismatchError(
-        `96 MiB streaming inspect failed: ${hugeRun.parsed.error ?? asUtf8(hugeRun.result.stderr)}`,
+        `96 MiB streaming inspect failed: ${hugeParsed.error ?? asUtf8(hugeResult.stderr)}`,
         { caseId, phaseId: 'huge-rss-stream' },
       );
     }
-    const hugeNorm = normalizeInspectResult(hugeRun.parsed);
+    const hugeNorm = normalizeInspectResult(hugeParsed);
     const hugeTotalBytes = hugeNorm.entries.reduce((sum, entry) => sum + (entry.data_bytes ?? 0), 0);
     if (hugeNorm.entries.length !== LARGE_STREAM_ENTRY_COUNT || hugeTotalBytes !== LARGE_STREAM_TOTAL_BYTES) {
       throw new MismatchError(
@@ -1697,9 +1774,15 @@ export async function runScenario(
         { caseId, phaseId: 'huge-rss-stream' },
       );
     }
-    if (typeof hugeRun.parsed.max_rss_bytes === 'number' && hugeRun.parsed.max_rss_bytes > rssLimitBytes) {
+    if (measuredRssBytes === null || measuredRssBytes < minPlausibleRssBytes) {
       throw new MismatchError(
-        `Streaming peak RSS ${hugeRun.parsed.max_rss_bytes} bytes exceeded O(1) memory ceiling ${rssLimitBytes} bytes for 96 MiB stream`,
+        `Missing or invalid peak RSS measurement (${String(measuredRssBytes)}) for 96 MiB streaming check`,
+        { caseId, phaseId: 'huge-rss-stream' },
+      );
+    }
+    if (measuredRssBytes > rssLimitBytes) {
+      throw new MismatchError(
+        `Streaming peak RSS ${measuredRssBytes} bytes exceeded O(1) memory ceiling ${rssLimitBytes} bytes for 96 MiB stream`,
         { caseId, phaseId: 'huge-rss-stream' },
       );
     }
@@ -1848,7 +1931,17 @@ export async function runScenario(
 
   if (scenario.kind === 'probe-linkresolver-readdisk') {
     const linkSpecPath = join(workDir, 'links.tsv');
-    const linkSpec = ['a.txt\t1\t100\t2\t12', 'b.txt\t1\t100\t2\t12', 'solo.txt\t1\t200\t1\t5', ''].join('\n');
+    const linkSpec = [
+      'a.txt\t1\t100\t2\t12',
+      'b.txt\t1\t100\t2\t12',
+      'other-dev.txt\t2\t100\t2\t9',
+      'tri-1.txt\t1\t300\t3\t20',
+      'tri-2.txt\t1\t300\t3\t20',
+      'tri-3.txt\t1\t300\t3\t20',
+      'partial-eof.txt\t1\t400\t2\t7',
+      'solo.txt\t1\t200\t1\t5',
+      '',
+    ].join('\n');
     await writeFile(linkSpecPath, linkSpec, 'utf8');
     const tarRes = exec(binaries['libarchive-probe'], ['linkresolver', '--format', 'tar', '--spec', linkSpecPath]);
     const tarParsed = parseJsonOutput<ProbeLinkResolverResult>(tarRes, 'linkresolver tar', caseId, 'linkresolver-tar');
@@ -2447,6 +2540,30 @@ export async function runScenario(
       }
     }
 
+    const tarDynSandbox = join(workDir, 'bsdtar-cli-sec-dyn-abs');
+    const tarDynDest = join(tarDynSandbox, 'dest');
+    await mkdir(tarDynDest, { recursive: true });
+    await symlink('..', join(tarDynDest, 'pre_sym'));
+    const tarDynSentinel = join(tarDynSandbox, 'outside-sentinel.txt');
+    await writeFile(tarDynSentinel, 'untouched-sentinel\n');
+    const tarDynArchive = join(workDir, 'bsdtar-dyn-escape.tar');
+    await writeFile(
+      tarDynArchive,
+      buildTarStream([
+        { name: 'abs-entry', data: Buffer.from('escape\n', 'utf8'), pax: [['path', join(tarDynSandbox, 'dyn-abs.txt')]] },
+        { name: 'pre_sym/dyn-sym.txt', data: Buffer.from('escape\n', 'utf8') },
+      ]),
+    );
+    const tarDynRes = exec(binaries.bsdtar, ['-xf', tarDynArchive, '-C', tarDynDest]);
+    assertNoCrash(tarDynRes, 'bsdtar dynamic abs+preexisting symlink', caseId, 'cli-dyn-escape');
+    const tarDynEscaped = (await readdir(tarDynSandbox)).filter(name => name !== 'dest' && name !== 'outside-sentinel.txt');
+    if (tarDynEscaped.length > 0 || (await readFile(tarDynSentinel, 'utf8')) !== 'untouched-sentinel\n') {
+      throw new MismatchError(
+        `bsdtar -xf escaped writable sandbox via dynamic abs/symlink (${tarDynEscaped.join(',')})`,
+        { caseId, phaseId: 'cli-dyn-escape' },
+      );
+    }
+
     producedArchives.push(
       { label: 'bsdtar-targz', path: tarGz, cliInterop: 'bsdtar' },
       { label: 'bsdtar-tarbz2', path: tarBz2, cliInterop: 'bsdtar' },
@@ -2625,6 +2742,24 @@ export async function runScenario(
           { caseId, phaseId: `cli-${cpioSecFixture}` },
         );
       }
+    }
+
+    const cpioDynSandbox = join(workDir, 'cpio-cli-sec-dyn-abs');
+    const cpioDynDest = join(cpioDynSandbox, 'dest');
+    await mkdir(cpioDynDest, { recursive: true });
+    await symlink('..', join(cpioDynDest, 'pre_sym'));
+    const cpioDynBytes = buildMinimalCpioNewc([
+      { name: join(cpioDynSandbox, 'cpio-dyn-abs.txt'), data: 'escape\n' },
+      { name: 'pre_sym/cpio-dyn-sym.txt', data: 'escape\n' },
+    ]);
+    const cpioDynRes = exec(binaries.bsdcpio, ['-id', '--quiet'], { cwd: cpioDynDest, input: cpioDynBytes });
+    assertNoCrash(cpioDynRes, 'bsdcpio dynamic abs+preexisting symlink', caseId, 'cli-dyn-escape');
+    const cpioDynEscaped = (await readdir(cpioDynSandbox)).filter(name => name !== 'dest');
+    if (cpioDynEscaped.length > 0 || cpioDynRes.status === 0) {
+      throw new MismatchError(
+        `bsdcpio -id escaped writable sandbox via dynamic abs/symlink (status=${cpioDynRes.status}, escaped=${cpioDynEscaped.join(',')})`,
+        { caseId, phaseId: 'cli-dyn-escape' },
+      );
     }
 
     producedArchives.push(
@@ -2936,15 +3071,38 @@ export async function runScenario(
     const unzipAbsSandbox = join(workDir, 'unzip-cli-abs');
     const unzipAbsDest = join(unzipAbsSandbox, 'dest');
     await mkdir(unzipAbsDest, { recursive: true });
-    const unzipAbsRes = exec(binaries.bsdunzip, ['-q', '-o', join(fixturesDir, 'traversal-zip-absolute.zip'), '-d', unzipAbsDest]);
-    assertNoCrash(unzipAbsRes, 'bsdunzip traversal-zip-absolute', caseId, 'cli-traversal-abs');
-    if (await fileExists('/tmp/aamf-libarchive-zip-abs-escape.txt')) {
-      throw new MismatchError('bsdunzip allowed absolute path extraction to /tmp/aamf-libarchive-zip-abs-escape.txt', {
-        caseId,
-        phaseId: 'cli-traversal-abs',
-      });
+    const unzipDynAbsPath = join(workDir, 'dynamic-unzip-abs.zip');
+    const unzipDynTarget = join(unzipAbsSandbox, 'dyn-zip-abs-escape.txt');
+    await writeFile(
+      unzipDynAbsPath,
+      buildMinimalZip([
+        { name: unzipDynTarget, data: 'zip-dyn-abs-escape\n' },
+        { name: 'safe-zip-abs.txt', data: 'ok\n' },
+      ]),
+    );
+    const unzipAbsRes = exec(binaries.bsdunzip, ['-q', '-o', unzipDynAbsPath, '-d', unzipAbsDest]);
+    assertNoCrash(unzipAbsRes, 'bsdunzip dynamic writable absolute path', caseId, 'cli-traversal-abs');
+    const unzipAbsEscaped = (await readdir(unzipAbsSandbox)).filter(name => name !== 'dest');
+    if (unzipAbsEscaped.length > 0 || (await fileExists(unzipDynTarget))) {
+      throw new MismatchError(
+        `bsdunzip allowed absolute path extraction outside dest (${unzipAbsEscaped.join(', ')})`,
+        { caseId, phaseId: 'cli-traversal-abs' },
+      );
     }
     const unzipAbsTree = await snapshotDirectory(unzipAbsDest);
+
+    const unzipSymSandbox = join(workDir, 'unzip-cli-sym');
+    const unzipSymDest = join(unzipSymSandbox, 'dest');
+    await mkdir(unzipSymDest, { recursive: true });
+    const unzipSymRes = exec(binaries.bsdunzip, ['-q', '-o', join(fixturesDir, 'traversal-zip-symlink.zip'), '-d', unzipSymDest]);
+    assertNoCrash(unzipSymRes, 'bsdunzip traversal-zip-symlink', caseId, 'cli-traversal-sym');
+    const unzipSymEscaped = (await readdir(unzipSymSandbox)).filter(name => name !== 'dest');
+    if (unzipSymEscaped.length > 0) {
+      throw new MismatchError(`bsdunzip escaped dest via zip symlink (${unzipSymEscaped.join(', ')})`, {
+        caseId,
+        phaseId: 'cli-traversal-sym',
+      });
+    }
 
     producedArchives.push(
       {
@@ -3098,6 +3256,28 @@ export async function runScenario(
       true,
     );
 
+    const clobberSandbox = join(workDir, 'sec-file-symlink-clobber');
+    const clobberDest = join(clobberSandbox, 'dest');
+    await mkdir(clobberDest, { recursive: true });
+    const clobberSentinel = join(clobberSandbox, 'outside-sentinel.txt');
+    await writeFile(clobberSentinel, 'untouched-sentinel\n');
+    const clobberTar = join(workDir, 'dynamic-file-symlink-clobber.tar');
+    await writeFile(
+      clobberTar,
+      buildTarStream([
+        { name: 'victim_link', typeflag: '2', linkname: '../outside-sentinel.txt' },
+        { name: 'victim_link', data: Buffer.from('clobbered-outside-file\n', 'utf8') },
+      ]),
+    );
+    results['dynamic-file-symlink-clobber.tar'] = await checkFixture(
+      'dynamic-file-symlink-clobber.tar',
+      clobberTar,
+      clobberSandbox,
+      clobberDest,
+      clobberSentinel,
+      false,
+    );
+
     return { result: results, producedArchives };
   }
 
@@ -3231,6 +3411,7 @@ export async function runScenario(
       producedArchives.push({
         label,
         path: out1,
+        format: combo.format,
         specPath,
         inspectOpts,
         crossExtract: Boolean(combo.crossExtract),
@@ -3267,6 +3448,7 @@ export async function runScenario(
       producedArchives.push({
         label: item.label,
         path: outPath,
+        format: item.spec.format,
         specPath,
         inspectOpts: {},
         crossExtract: item.crossExtract,
@@ -3456,14 +3638,18 @@ export async function verifyBidirectionalInterop(
         })),
       });
       const isDiskCliArchive = candArchive.cliInterop === 'bsdtar' || candArchive.cliInterop === 'bsdcpio';
+      const explicitFormat = candArchive.format ?? '';
       const formatHint = refExpected.format?.toUpperCase() ?? '';
-      const wallClockFormat = formatHint.includes('ISO9660')
-        ? 'iso9660'
-        : formatHint.includes('XAR')
-          ? 'xar'
-          : formatHint.includes('WARC')
-            ? 'warc'
-            : '';
+      const wallClockFormat =
+        explicitFormat === 'iso9660' || explicitFormat === 'xar' || explicitFormat === 'warc'
+          ? explicitFormat
+          : formatHint.includes('ISO9660')
+            ? 'iso9660'
+            : formatHint.includes('XAR')
+              ? 'xar'
+              : formatHint.includes('WARC')
+                ? 'warc'
+                : '';
       const normalizeForCrossArchive = (res: NormalizedInspectResult): NormalizedInspectResult =>
         isDiskCliArchive ? stripDiskStatFields(res) : wallClockFormat ? stripWallClockFields(res, wallClockFormat) : res;
       const rustToCExpectedDiff = firstDiff(

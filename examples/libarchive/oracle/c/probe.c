@@ -104,23 +104,66 @@ static void sha256_hex(sha256_ctx *ctx, char out[65]) {
   *out = '\0';
 }
 
+static size_t utf8_valid_len(const unsigned char *p) {
+  unsigned char b0 = p[0];
+  if (b0 < 0x80u) return 1;
+  if ((b0 & 0xe0u) == 0xc0u) {
+    unsigned char b1 = p[1];
+    if ((b1 & 0xc0u) == 0x80u && b0 >= 0xc2u) return 2;
+    return 0;
+  }
+  if ((b0 & 0xf0u) == 0xe0u) {
+    unsigned char b1 = p[1];
+    unsigned char b2 = b1 ? p[2] : 0;
+    if ((b1 & 0xc0u) == 0x80u && (b2 & 0xc0u) == 0x80u) {
+      if (b0 == 0xe0u && b1 < 0xa0u) return 0;
+      if (b0 == 0xedu && b1 >= 0xa0u) return 0;
+      return 3;
+    }
+    return 0;
+  }
+  if ((b0 & 0xf8u) == 0xf0u) {
+    unsigned char b1 = p[1];
+    unsigned char b2 = b1 ? p[2] : 0;
+    unsigned char b3 = b2 ? p[3] : 0;
+    if ((b1 & 0xc0u) == 0x80u && (b2 & 0xc0u) == 0x80u && (b3 & 0xc0u) == 0x80u) {
+      if (b0 == 0xf0u && b1 < 0x90u) return 0;
+      if (b0 > 0xf4u || (b0 == 0xf4u && b1 >= 0x90u)) return 0;
+      return 4;
+    }
+    return 0;
+  }
+  return 0;
+}
+
 static void fprint_json_string(FILE *out, const char *value) {
   if (!value) {
     fputs("null", out);
     return;
   }
   fputc('"', out);
-  for (const unsigned char *p = (const unsigned char *)value; *p; p++) {
+  const unsigned char *p = (const unsigned char *)value;
+  while (*p) {
     unsigned char ch = *p;
-    if (ch == '"') fputs("\\\"", out);
-    else if (ch == '\\') fputs("\\\\", out);
-    else if (ch == '\b') fputs("\\b", out);
-    else if (ch == '\f') fputs("\\f", out);
-    else if (ch == '\n') fputs("\\n", out);
-    else if (ch == '\r') fputs("\\r", out);
-    else if (ch == '\t') fputs("\\t", out);
-    else if (ch < 0x20u) fprintf(out, "\\u%04x", (unsigned int)ch);
-    else fputc((int)ch, out);
+    if (ch == '"') { fputs("\\\"", out); p++; }
+    else if (ch == '\\') { fputs("\\\\", out); p++; }
+    else if (ch == '\b') { fputs("\\b", out); p++; }
+    else if (ch == '\f') { fputs("\\f", out); p++; }
+    else if (ch == '\n') { fputs("\\n", out); p++; }
+    else if (ch == '\r') { fputs("\\r", out); p++; }
+    else if (ch == '\t') { fputs("\\t", out); p++; }
+    else if (ch < 0x20u) { fprintf(out, "\\u%04x", (unsigned int)ch); p++; }
+    else if (ch < 0x80u) { fputc((int)ch, out); p++; }
+    else {
+      size_t n = utf8_valid_len(p);
+      if (n > 0) {
+        fwrite(p, 1, n, out);
+        p += n;
+      } else {
+        fprintf(out, "\\u%04x", (unsigned int)ch);
+        p++;
+      }
+    }
   }
   fputc('"', out);
 }
@@ -499,7 +542,12 @@ static int cmd_inspect(int argc, char **argv) {
           archive_entry_sparse_count(entry) > 0 &&
           archive_entry_size_is_set(entry)) {
         la_int64_t target_size = archive_entry_size(entry);
-        if (target_size > cursor && (uint64_t)target_size <= max_expand_bytes) {
+        if (target_size > cursor) {
+          if ((uint64_t)target_size > max_expand_bytes) {
+            final_rc = ARCHIVE_FAILED;
+            fputs(",\"data_bytes\":null,\"sha256\":null}", mem);
+            break;
+          }
           while (cursor < target_size) {
             size_t gap = (size_t)((target_size - cursor) > (la_int64_t)sizeof(zeros) ? (la_int64_t)sizeof(zeros) : (target_size - cursor));
             sha256_update(&hctx, zeros, gap);

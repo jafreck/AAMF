@@ -172,7 +172,9 @@ export async function snapshotDirectory(
       const rel = relative ? `${relative}/${item.name}` : item.name;
       const full = join(root, rel);
       const info = await lstat(full);
-      const mtimePart = includeMtime ? { mtime: Math.floor(info.mtimeMs / 1000) } : {};
+      const mtimePart = includeMtime
+        ? { mtime: Math.floor(info.mtimeMs / 1000), mtimeMs: Math.trunc(info.mtimeMs) }
+        : {};
       if (info.isSymbolicLink()) {
         const target = await readlink(full);
         entries.push({ path: rel, type: 'symlink', target });
