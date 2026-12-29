@@ -172,20 +172,27 @@
     "timeoutMs": 1800000
   },
   "budgets": {
-    "maxRepairAttempts": 5,
-    "maxReviewRounds": 3
+    "maxRepairAttempts": 40,
+    "maxReviewRounds": 6,
+    "maxReplans": 10
   },
   "agents": {
     "runtime": "antigravity",
-    "concurrency": 4,
+    "concurrency": 12,
     "timeoutMs": 3600000,
     "inactivityTimeoutMs": 600000,
+    "transportRetries": 2,
+    "schemaRetries": 4,
     "models": {
       "default": {
-        "model": "gemini-helium-high",
+        "model": "gemini-4-neon-high",
         "effort": "high"
       },
       "planner": {
+        "model": "gemini-4-neon-high",
+        "effort": "high"
+      },
+      "worker": {
         "model": "gemini-4-neon-high",
         "effort": "high"
       },
