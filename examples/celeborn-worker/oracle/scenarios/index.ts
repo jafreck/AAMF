@@ -6,6 +6,7 @@ import { MAP_SCENARIOS } from './map.ts';
 import { OBSERVABILITY_SCENARIOS } from './observability.ts';
 import { REDUCE_SCENARIOS } from './reduce.ts';
 import { REPLICATION_SCENARIOS } from './replication.ts';
+import { RESOURCE_SCENARIOS } from './resource.ts';
 import { S3_SCENARIOS } from './s3.ts';
 import { SECURITY_SCENARIOS } from './security.ts';
 import { STORAGE_SCENARIOS } from './storage.ts';
@@ -23,6 +24,7 @@ const byId = new Map<string, Scenario>(
     ...MAP_SCENARIOS,
     ...STORAGE_SCENARIOS,
     ...REPLICATION_SCENARIOS,
+    ...RESOURCE_SCENARIOS,
     ...LIFECYCLE_SCENARIOS,
     ...SECURITY_SCENARIOS,
     ...OBSERVABILITY_SCENARIOS,
@@ -65,7 +67,9 @@ const CORE_ORDER: readonly string[] = [
   'sasl-authz-negative-enforcement',
   'security-tls-plus-sasl-combined',
   'rest-v1-legacy-and-metrics',
+  'resource-bounds-backpressure-and-cleanup',
   'master-slots-and-shuffle-expiry',
+  'map-partition-master-interop',
   'bidirectional-mixed-replication',
 ];
 
