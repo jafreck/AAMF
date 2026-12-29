@@ -14,12 +14,14 @@ import {
   reserveSlots,
   sendBufferStreamEnd,
 } from '../client/worker-client.ts';
-import { assert, assertBytesEqual, assertExactMapRecords, assertStatus, requireOpenStream, waitFor } from '../harness/assert.ts';
+import { assert, assertBytesEqual, assertExactMapRecords, assertStatus, delay, listFilesRecursive, requireOpenStream, waitFor } from '../harness/assert.ts';
 import {
   type OracleContext,
   type WorkerNode,
   createClusterHarness,
   makePartitionLocation,
+  sendSignal,
+  waitForExitOrTimeout,
 } from '../harness/cluster.ts';
 import { buildBatch, buildMapRecord, decodeRoaringBitmap, deterministicPayload, parsePrometheusMetrics } from '../wire/batch.ts';
 import { PARTITION_TYPE, STATUS_CODE, STORAGE_MASK, STORAGE_TYPE } from '../wire/frame.ts';
@@ -29,6 +31,7 @@ import {
   matchesShufflePath,
   memoryEvictionProps,
   verifyMemoryEvictionReads,
+  withRecoveryWorkspace,
   writeMemoryEvictionShuffle,
 } from './storage-helpers.ts';
 import type { Scenario } from './types.ts';
@@ -400,6 +403,110 @@ export const HDFS_SCENARIOS: readonly Scenario[] = [
       }
       assertBytesEqual(bRepOnly, await ctx.hdfs.readFile(rInfo1.filePath), 'HDFS replicated replica 1-0-1');
       return 'HDFS rangeReadFilter mapIdBitmap and 2-worker primary->replica replication verified';
+    },
+  },
+  {
+    id: 'hdfs-crash-recovery',
+    suite: 'hdfs',
+    tags: ['hdfs', 'recovery'],
+    async run(ctx) {
+      assert(ctx.hdfs, 'HDFS backend required');
+      await using cluster = createClusterHarness(ctx);
+      const hdfsEnv = { HADOOP_USER_NAME: 'celeborn' };
+      const master = await cluster.startMaster({ extraProps: hdfsBaseProps(ctx), extraEnv: hdfsEnv });
+
+      await withRecoveryWorkspace(
+        cluster,
+        'hdfs-crash',
+        hdfsBaseProps(ctx),
+        async ({ storageDir, recoveryDir, fixedPorts, recoveryProps }) => {
+          const w1 = await cluster.startWorker({
+            id: 'hdfs-before-crash',
+            prefix: 'worker',
+            master,
+            storageDir,
+            recoveryDir,
+            ports: fixedPorts,
+            extraProps: recoveryProps,
+            extraEnv: hdfsEnv,
+          });
+
+          const appId = 'oracle-hdfs-crash';
+          const shuffleId = 107;
+          const shuffleKey = `${appId}-${shuffleId}`;
+          assertStatus(
+            (
+              await requestSlots(
+                master.ports.rpc,
+                { applicationId: appId, shuffleId, partitionIdList: [0], availableStorageTypes: STORAGE_MASK.HDFS },
+                { timeoutMs: ctx.timeoutMs },
+              )
+            ).status,
+            STATUS_CODE.SUCCESS,
+            'Master RequestSlots(HDFS crash)',
+          );
+          assertStatus(
+            (
+              await reserveSlots(w1.ports.rpc, {
+                applicationId: appId,
+                shuffleId,
+                primaryLocations: [makeHdfsLocation(w1, { id: 0 })],
+                availableStorageTypes: STORAGE_MASK.HDFS,
+              })
+            ).status,
+            STATUS_CODE.SUCCESS,
+            'ReserveSlots(HDFS crash)',
+          );
+
+          const batch = buildBatch(0, 0, 0, deterministicPayload('hdfs-durable-crash', 40960));
+          {
+            using pc = await openSession(w1.ports.push, { timeoutMs: ctx.timeoutMs });
+            assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: batch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(HDFS crash)');
+          }
+          const commit = await commitFiles(w1.ports.rpc, { applicationId: appId, shuffleId, primaryIds: ['0-0'], mapAttempts: [0], epoch: 1 });
+          assertStatus(commit.status, STATUS_CODE.SUCCESS, 'CommitFiles(HDFS crash)');
+          const info0 = commit.committedPrimaryStorageInfos['0-0'];
+          if (info0?.type !== STORAGE_TYPE.HDFS) throw new MismatchError(`Expected HDFS storage type, got ${info0?.type}`);
+          await waitFor(
+            async () => (await listFilesRecursive(recoveryDir)).length > 0,
+            { timeoutMs: Math.min(ctx.timeoutMs, 10000), intervalMs: 50, description: 'HDFS recovery metadata under recoverPath' },
+          );
+          await delay(150);
+
+          sendSignal(w1, 'SIGKILL');
+          const exited = await waitForExitOrTimeout(w1.child, 5000);
+          assert(exited && w1.exit?.signal === 'SIGKILL', 'HDFS worker did not terminate with SIGKILL');
+
+          const w2 = await cluster.startWorker({
+            id: 'hdfs-after-crash',
+            prefix: 'worker',
+            master,
+            storageDir,
+            recoveryDir,
+            ports: fixedPorts,
+            extraProps: recoveryProps,
+            extraEnv: hdfsEnv,
+          });
+
+          {
+            using fc = await openSession(w2.ports.fetch, { timeoutMs: ctx.timeoutMs });
+            const opened = requireOpenStream(
+              await openStream(fc, { shuffleKey, fileName: '0-0-0', startIndex: 0, endIndex: 0x7fffffff }, ctx.timeoutMs),
+              'Post-SIGKILL OpenStream(HDFS 0-0-0) failed',
+            );
+            assert(opened.numChunks === 0, `Expected post-SIGKILL HDFS OpenStream numChunks=0, got ${opened.numChunks}`);
+            sendBufferStreamEnd(fc, { streamType: StreamType.ChunkStream, streamId: opened.streamId });
+          }
+          assertBytesEqual(batch, await ctx.hdfs!.readFile(info0.filePath), 'HDFS committed file after SIGKILL recovery');
+          assertStatus((await unregisterShuffle(master.ports.rpc, { appId, shuffleId }, { timeoutMs: ctx.timeoutMs })).status, STATUS_CODE.SUCCESS, 'UnregisterShuffle(HDFS crash)');
+          await waitFor(
+            async () => !(await ctx.hdfs!.pathExists(info0.filePath)),
+            { timeoutMs: Math.min(ctx.timeoutMs, 15000), intervalMs: 250, description: `Recovered HDFS file ${info0.filePath} deletion after UnregisterShuffle` },
+          );
+        },
+      );
+
+      return 'HDFS committed FileInfo metadata, data, and expiry cleanup survived SIGKILL worker restart';
     },
   },
 ];

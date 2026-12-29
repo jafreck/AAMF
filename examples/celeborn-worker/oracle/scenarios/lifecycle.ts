@@ -5,15 +5,23 @@ import { applicationLost, requestSlots, unregisterShuffle } from '../client/mast
 import { httpRequest, nextRequestId, openSession, parseWorkerApi } from '../client/session.ts';
 import { createShuffleClient, verifyStandardShuffleReads, writeStandardShuffle } from '../client/shuffle-client.ts';
 import {
+  assertNoDataWhileBlocked,
   commitFiles,
+  drainSubPartitionStream,
+  mapPartitionHandshake,
+  mapPartitionRegionFinish,
+  mapPartitionRegionStart,
+  mapPartitionSegmentStart,
   openStream,
   pushData,
   readAllChunks,
   reserveSlots,
+  sendNotifyRequiredSegment,
 } from '../client/worker-client.ts';
 import {
   assert,
   assertBytesEqual,
+  assertExactMapRecords,
   assertStatus,
   delay,
   listFilesRecursive,
@@ -31,9 +39,9 @@ import {
   waitForExitOrTimeout,
 } from '../harness/cluster.ts';
 import { allocateFreePorts, releasePorts } from '../harness/listeners.ts';
-import { buildBatch, deterministicPayload, parseBatches } from '../wire/batch.ts';
-import { STATUS_CODE, STORAGE_MASK, encodeChunkFetchRequestFrame, encodePushDataFrame } from '../wire/frame.ts';
-import { matchesShufflePath } from './storage-helpers.ts';
+import { buildBatch, buildMapRecord, deterministicPayload, parseBatches } from '../wire/batch.ts';
+import { PARTITION_TYPE, STATUS_CODE, STORAGE_MASK, encodeChunkFetchRequestFrame, encodePushDataFrame } from '../wire/frame.ts';
+import { matchesShufflePath, withRecoveryWorkspace } from './storage-helpers.ts';
 import type { Scenario } from './types.ts';
 
 async function findActiveLeader(candidates: readonly LiveMasterNode[]): Promise<LiveMasterNode | null> {
@@ -61,23 +69,8 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
     async run(ctx) {
       await using cluster = createClusterHarness(ctx);
       const master = await cluster.startMaster();
-      const baseDir = await cluster.ensureWorkDir();
-      const storageDir = join(baseDir, 'crash-storage');
-      const recoveryDir = join(baseDir, 'crash-recovery');
-      await mkdir(storageDir, { recursive: true });
-      await mkdir(recoveryDir, { recursive: true });
 
-      const recoveryProps = {
-        'celeborn.worker.graceful.shutdown.enabled': 'true',
-        'celeborn.worker.graceful.shutdown.recoverPath': recoveryDir,
-        'celeborn.worker.graceful.shutdown.saveCommittedFileInfo.interval': '50ms',
-        'celeborn.worker.graceful.shutdown.saveCommittedFileInfo.sync': 'true',
-        'celeborn.worker.heartbeat.timeout': '2000',
-      };
-      const [rpc, push, fetchPort, replicate, http] = await allocateFreePorts(5);
-      const fixedPorts = { rpc, push, fetch: fetchPort, replicate, http };
-
-      try {
+      await withRecoveryWorkspace(cluster, 'crash', {}, async ({ storageDir, recoveryDir, fixedPorts, recoveryProps }) => {
         const w1 = await cluster.startWorker({
           id: 'worker-before-crash',
           prefix: 'worker',
@@ -94,14 +87,16 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
           tagPrefix: 'crash-durable',
           repeatPerPush: 256,
         });
-        await delay(250);
+        await waitFor(
+          async () => (await listFilesRecursive(recoveryDir)).length > 0,
+          { timeoutMs: Math.min(ctx.timeoutMs, 10000), intervalMs: 50, description: 'recovery metadata under recoverPath' },
+        );
+        await delay(150);
 
         sendSignal(w1, 'SIGKILL');
         const exited = await waitForExitOrTimeout(w1.child, 5000);
         assert(exited && w1.exit?.signal === 'SIGKILL', 'Worker did not terminate with SIGKILL');
 
-        const recoveryFiles = await listFilesRecursive(recoveryDir);
-        assert(recoveryFiles.length > 0, 'Expected recovery metadata under celeborn.worker.graceful.shutdown.recoverPath');
         const storageFiles = await listFilesRecursive(storageDir);
         assert(
           !storageFiles.some(file => file.endsWith('.redb') || file.includes('recovery')),
@@ -120,10 +115,7 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
 
         await verifyStandardShuffleReads(client, written, { checkSubRange: true });
         await client.cleanupShuffle(written.shuffleId);
-      } finally {
-        await cluster.cleanup();
-        releasePorts([rpc, push, fetchPort, replicate, http]);
-      }
+      });
 
       return `[${ctx.clientKind}] SIGKILL crash recovery preserved committed partitions and sub-range reads across worker restart`;
     },
@@ -131,165 +123,267 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
   {
     id: 'crash-recovery-uncommitted-and-expired',
     suite: 'core',
-    tags: ['lifecycle', 'recovery', 'fault'],
+    tags: ['lifecycle', 'recovery', 'fault', 'sort', 'map'],
     async run(ctx) {
       await using cluster = createClusterHarness(ctx);
       const master = await cluster.startMaster();
-      const baseDir = await cluster.ensureWorkDir();
-      const storageDir = join(baseDir, 'crash-storage');
-      const recoveryDir = join(baseDir, 'crash-recovery');
-      await mkdir(storageDir, { recursive: true });
-      await mkdir(recoveryDir, { recursive: true });
 
-      const recoveryProps = {
-        'celeborn.worker.graceful.shutdown.enabled': 'true',
-        'celeborn.worker.graceful.shutdown.recoverPath': recoveryDir,
-        'celeborn.worker.graceful.shutdown.saveCommittedFileInfo.interval': '50ms',
-        'celeborn.worker.graceful.shutdown.saveCommittedFileInfo.sync': 'true',
-        'celeborn.worker.heartbeat.timeout': '2000',
-      };
-      const [rpc, push, fetchPort, replicate, http] = await allocateFreePorts(5);
-      const fixedPorts = { rpc, push, fetch: fetchPort, replicate, http };
+      await withRecoveryWorkspace(
+        cluster,
+        'crash-edge',
+        { 'celeborn.shuffle.chunk.size': '16k' },
+        async ({ storageDir, recoveryDir, fixedPorts, recoveryProps }) => {
+          const w1 = await cluster.startWorker({
+            id: 'worker-before-crash',
+            prefix: 'worker',
+            master,
+            storageDir,
+            recoveryDir,
+            ports: fixedPorts,
+            extraProps: recoveryProps,
+          });
 
-      try {
-        const w1 = await cluster.startWorker({
-          id: 'worker-before-crash',
-          prefix: 'worker',
-          master,
-          storageDir,
-          recoveryDir,
-          ports: fixedPorts,
-          extraProps: recoveryProps,
-        });
+          const appId = 'oracle-crash';
+          const committedKey = `${appId}-1`;
+          const uncommittedKey = `${appId}-2`;
+          const expiredKey = `${appId}-4`;
+          const sortKey = `${appId}-5`;
+          const mapKey = `${appId}-6`;
 
-        const appId = 'oracle-crash';
-        const committedKey = `${appId}-1`;
-        const uncommittedKey = `${appId}-2`;
-        const expiredKey = `${appId}-4`;
+          for (const sid of [1, 2, 4, 5, 6]) {
+            assertStatus(
+              (
+                await requestSlots(
+                  master.ports.rpc,
+                  { applicationId: appId, shuffleId: sid, partitionIdList: [0], availableStorageTypes: STORAGE_MASK.LOCAL_DISK },
+                  { timeoutMs: ctx.timeoutMs },
+                )
+              ).status,
+              STATUS_CODE.SUCCESS,
+              `Master RequestSlots(crash shuffle ${sid})`,
+            );
+          }
 
-        for (const sid of [1, 2, 4]) {
           assertStatus(
             (
-              await requestSlots(
-                master.ports.rpc,
-                { applicationId: appId, shuffleId: sid, partitionIdList: [0], availableStorageTypes: STORAGE_MASK.LOCAL_DISK },
-                { timeoutMs: ctx.timeoutMs },
-              )
+              await reserveSlots(w1.ports.rpc, {
+                applicationId: appId,
+                shuffleId: 1,
+                primaryLocations: [makePartitionLocation(w1, { id: 0 })],
+                replicaLocations: [makePartitionLocation(w1, { id: 0, mode: 1 })],
+                rangeReadFilter: true,
+              })
             ).status,
             STATUS_CODE.SUCCESS,
-            `Master RequestSlots(crash shuffle ${sid})`,
+            'ReserveSlots(committed primary + replica)',
           );
-        }
+          assertStatus(
+            (await reserveSlots(w1.ports.rpc, { applicationId: appId, shuffleId: 2, primaryLocations: [makePartitionLocation(w1)] })).status,
+            STATUS_CODE.SUCCESS,
+            'ReserveSlots(uncommitted)',
+          );
+          assertStatus(
+            (await reserveSlots(w1.ports.rpc, { applicationId: appId, shuffleId: 4, primaryLocations: [makePartitionLocation(w1)] })).status,
+            STATUS_CODE.SUCCESS,
+            'ReserveSlots(expired before crash)',
+          );
+          assertStatus(
+            (
+              await reserveSlots(w1.ports.rpc, {
+                applicationId: appId,
+                shuffleId: 5,
+                primaryLocations: [makePartitionLocation(w1, { id: 0 })],
+                partitionType: PARTITION_TYPE.REDUCE,
+                rangeReadFilter: true,
+              })
+            ).status,
+            STATUS_CODE.SUCCESS,
+            'ReserveSlots(pre-sorted reduce)',
+          );
+          assertStatus(
+            (
+              await reserveSlots(w1.ports.rpc, {
+                applicationId: appId,
+                shuffleId: 6,
+                primaryLocations: [makePartitionLocation(w1, { id: 0 })],
+                partitionType: PARTITION_TYPE.MAP,
+                isSegmentGranularityVisible: true,
+              })
+            ).status,
+            STATUS_CODE.SUCCESS,
+            'ReserveSlots(crash map)',
+          );
 
-        assertStatus(
-          (
-            await reserveSlots(w1.ports.rpc, {
-              applicationId: appId,
-              shuffleId: 1,
-              primaryLocations: [makePartitionLocation(w1, { id: 0 })],
-              replicaLocations: [makePartitionLocation(w1, { id: 0, mode: 1 })],
-              rangeReadFilter: true,
-            })
-          ).status,
-          STATUS_CODE.SUCCESS,
-          'ReserveSlots(committed primary + replica)',
-        );
-        assertStatus(
-          (await reserveSlots(w1.ports.rpc, { applicationId: appId, shuffleId: 2, primaryLocations: [makePartitionLocation(w1)] })).status,
-          STATUS_CODE.SUCCESS,
-          'ReserveSlots(uncommitted)',
-        );
-        assertStatus(
-          (await reserveSlots(w1.ports.rpc, { applicationId: appId, shuffleId: 4, primaryLocations: [makePartitionLocation(w1)] })).status,
-          STATUS_CODE.SUCCESS,
-          'ReserveSlots(expired before crash)',
-        );
+          const committedBatch = buildBatch(0, 0, 0, deterministicPayload('durable-primary', 6144));
+          const replicaBatch = buildBatch(0, 0, 0, deterministicPayload('durable-replica', 4096));
+          const uncommittedBatch = buildBatch(0, 0, 0, deterministicPayload('ephemeral-uncommitted', 4096));
+          const expiredBatch = buildBatch(0, 0, 0, deterministicPayload('expired-before-crash', 2048));
+          const m2 = deterministicPayload('crash-sort-m2', 18432);
+          const m0 = deterministicPayload('crash-sort-m0', 18432);
+          const m1 = deterministicPayload('crash-sort-m1', 18432);
+          const mapSub0 = Buffer.concat([Buffer.from([1]), deterministicPayload('crash-map-sub0', 2047)]);
+          const mapSub1 = Buffer.concat([Buffer.from([1]), deterministicPayload('crash-map-sub1', 2047)]);
 
-        const committedBatch = buildBatch(0, 0, 0, deterministicPayload('durable-primary', 6144));
-        const replicaBatch = buildBatch(0, 0, 0, deterministicPayload('durable-replica', 4096));
-        const uncommittedBatch = buildBatch(0, 0, 0, deterministicPayload('ephemeral-uncommitted', 4096));
-        const expiredBatch = buildBatch(0, 0, 0, deterministicPayload('expired-before-crash', 2048));
-
-        {
-          using pc = await openSession(w1.ports.push, { timeoutMs: ctx.timeoutMs });
-          assertStatus((await pushData(pc, { shuffleKey: committedKey, partitionUniqueId: '0-0', body: committedBatch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(committed)');
-          assertStatus((await pushData(pc, { shuffleKey: uncommittedKey, partitionUniqueId: '0-0', body: uncommittedBatch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(uncommitted)');
-          assertStatus((await pushData(pc, { shuffleKey: expiredKey, partitionUniqueId: '0-0', body: expiredBatch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(expired before crash)');
-        }
-        {
-          using rc = await openSession(w1.ports.replicate, { timeoutMs: ctx.timeoutMs });
-          assertStatus((await pushData(rc, { mode: 1, shuffleKey: committedKey, partitionUniqueId: '0-0', body: replicaBatch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(replica before crash)');
-        }
-
-        assertStatus(
-          (await commitFiles(w1.ports.rpc, { applicationId: appId, shuffleId: 1, primaryIds: ['0-0'], replicaIds: ['0-0'], mapAttempts: [0], epoch: 1 })).status,
-          STATUS_CODE.SUCCESS,
-          'CommitFiles(primary + replica before SIGKILL)',
-        );
-        assertStatus((await commitFiles(w1.ports.rpc, { applicationId: appId, shuffleId: 4, primaryIds: ['0-0'], mapAttempts: [0], epoch: 1 })).status, STATUS_CODE.SUCCESS, 'CommitFiles(expiring before SIGKILL)');
-
-        assertStatus((await unregisterShuffle(master.ports.rpc, { appId, shuffleId: 4 }, { timeoutMs: ctx.timeoutMs })).status, STATUS_CODE.SUCCESS, 'Master UnregisterShuffle(expired before SIGKILL)');
-        await waitFor(
-          async () => {
-            using fcCheck = await openSession(w1.ports.fetch, { timeoutMs: ctx.timeoutMs });
-            const closed = !(await openStream(fcCheck, { shuffleKey: expiredKey, fileName: '0-0-0' }, ctx.timeoutMs)).ok;
-            if (!closed) return false;
-            const diskFiles = await listFilesRecursive(storageDir);
-            return diskFiles.every(file => !file.includes(`${appId}/4/`) && !file.includes(`${appId}\\4\\`));
-          },
           {
-            timeoutMs: Math.min(ctx.timeoutMs, 15000),
-            intervalMs: 150,
-            description: `Expiring shuffle ${expiredKey} cleanup before SIGKILL`,
-            checkAlive: () => {
-              assertProcessAlive(master);
-              assertProcessAlive(w1);
-            },
-          },
-        );
-        await delay(500);
+            using pc = await openSession(w1.ports.push, { timeoutMs: ctx.timeoutMs });
+            assertStatus((await pushData(pc, { shuffleKey: committedKey, partitionUniqueId: '0-0', body: committedBatch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(committed)');
+            assertStatus((await pushData(pc, { shuffleKey: uncommittedKey, partitionUniqueId: '0-0', body: uncommittedBatch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(uncommitted)');
+            assertStatus((await pushData(pc, { shuffleKey: expiredKey, partitionUniqueId: '0-0', body: expiredBatch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(expired before crash)');
+            for (const batch of [buildBatch(2, 0, 0, m2), buildBatch(0, 0, 0, m0), buildBatch(1, 0, 0, m1)]) {
+              assertStatus((await pushData(pc, { shuffleKey: sortKey, partitionUniqueId: '0-0', body: batch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(pre-sorted reduce)');
+            }
+            await mapPartitionHandshake(pc, { shuffleKey: mapKey, partitionUniqueId: '0-0', attemptId: 0, numPartitions: 2, bufferSize: 8192 }, ctx.timeoutMs);
+            await mapPartitionRegionStart(pc, { shuffleKey: mapKey, partitionUniqueId: '0-0', attemptId: 0, currentRegionIndex: 0, isBroadcast: false }, ctx.timeoutMs);
+            await mapPartitionSegmentStart(pc, { shuffleKey: mapKey, partitionUniqueId: '0-0', attemptId: 0, subPartitionId: 0, segmentId: 0 }, ctx.timeoutMs);
+            assertStatus((await pushData(pc, { shuffleKey: mapKey, partitionUniqueId: '0-0', body: buildMapRecord(0, 0, 0, mapSub0) }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(crash map sub0)');
+            await mapPartitionSegmentStart(pc, { shuffleKey: mapKey, partitionUniqueId: '0-0', attemptId: 0, subPartitionId: 1, segmentId: 0 }, ctx.timeoutMs);
+            assertStatus((await pushData(pc, { shuffleKey: mapKey, partitionUniqueId: '0-0', body: buildMapRecord(1, 0, 1, mapSub1) }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(crash map sub1)');
+            await mapPartitionRegionFinish(pc, { shuffleKey: mapKey, partitionUniqueId: '0-0', attemptId: 0 }, ctx.timeoutMs);
+          }
+          {
+            using rc = await openSession(w1.ports.replicate, { timeoutMs: ctx.timeoutMs });
+            assertStatus((await pushData(rc, { mode: 1, shuffleKey: committedKey, partitionUniqueId: '0-0', body: replicaBatch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(replica before crash)');
+          }
 
-        const tornPc = await openSession(w1.ports.push, { timeoutMs: ctx.timeoutMs });
-        try {
-          const inflight = pushData(
-            tornPc,
-            { shuffleKey: uncommittedKey, partitionUniqueId: '0-0', body: buildBatch(0, 0, 1, deterministicPayload('torn-inflight', 16384)) },
-            2000,
-          ).catch(() => null);
-          sendSignal(w1, 'SIGKILL');
-          await inflight;
-        } finally {
-          tornPc.close();
-        }
-        const exited = await waitForExitOrTimeout(w1.child, 5000);
-        assert(exited && w1.exit?.signal === 'SIGKILL', 'Worker did not terminate with SIGKILL');
-
-        const w2 = await cluster.startWorker({
-          id: 'worker-after-crash',
-          prefix: 'worker',
-          master,
-          storageDir,
-          recoveryDir,
-          ports: fixedPorts,
-          extraProps: recoveryProps,
-        });
-
-        {
-          using fc = await openSession(w2.ports.fetch, { timeoutMs: ctx.timeoutMs });
-          const repOpen = requireOpenStream(
-            await openStream(fc, { shuffleKey: committedKey, fileName: '0-0-1' }, ctx.timeoutMs),
-            'Committed replica partition 0-0-1 lost after SIGKILL + restart',
+          assertStatus(
+            (await commitFiles(w1.ports.rpc, { applicationId: appId, shuffleId: 1, primaryIds: ['0-0'], replicaIds: ['0-0'], mapAttempts: [0], epoch: 1 })).status,
+            STATUS_CODE.SUCCESS,
+            'CommitFiles(primary + replica before SIGKILL)',
           );
-          assertBytesEqual(replicaBatch, await readAllChunks(fc, repOpen, ctx.timeoutMs), 'recovered committed replica partition');
-          assert(!(await openStream(fc, { shuffleKey: uncommittedKey, fileName: '0-0-0' }, ctx.timeoutMs)).ok, 'Uncommitted partition must be rejected after crash recovery');
-          assert(!(await openStream(fc, { shuffleKey: expiredKey, fileName: '0-0-0' }, ctx.timeoutMs)).ok, `Expired shuffle ${expiredKey} resurrected from recovery DB after SIGKILL + restart`);
-        }
-      } finally {
-        await cluster.cleanup();
-        releasePorts([rpc, push, fetchPort, replicate, http]);
-      }
+          assertStatus((await commitFiles(w1.ports.rpc, { applicationId: appId, shuffleId: 4, primaryIds: ['0-0'], mapAttempts: [0], epoch: 1 })).status, STATUS_CODE.SUCCESS, 'CommitFiles(expiring before SIGKILL)');
+          assertStatus((await commitFiles(w1.ports.rpc, { applicationId: appId, shuffleId: 5, primaryIds: ['0-0'], mapAttempts: [0, 0, 0], epoch: 1 })).status, STATUS_CODE.SUCCESS, 'CommitFiles(reduce sort before SIGKILL)');
+          assertStatus((await commitFiles(w1.ports.rpc, { applicationId: appId, shuffleId: 6, primaryIds: ['0-0'], mapAttempts: [0], epoch: 1 })).status, STATUS_CODE.SUCCESS, 'CommitFiles(crash map before SIGKILL)');
 
-      return 'SIGKILL during active write preserved replica partition and rejected uncommitted/expired shuffles';
+          assertStatus((await unregisterShuffle(master.ports.rpc, { appId, shuffleId: 4 }, { timeoutMs: ctx.timeoutMs })).status, STATUS_CODE.SUCCESS, 'Master UnregisterShuffle(expired before SIGKILL)');
+          await waitFor(
+            async () => {
+              using fcCheck = await openSession(w1.ports.fetch, { timeoutMs: ctx.timeoutMs });
+              const closed = !(await openStream(fcCheck, { shuffleKey: expiredKey, fileName: '0-0-0' }, ctx.timeoutMs)).ok;
+              if (!closed) return false;
+              const diskFiles = await listFilesRecursive(storageDir);
+              return diskFiles.every(file => !file.includes(`${appId}/4/`) && !file.includes(`${appId}\\4\\`));
+            },
+            {
+              timeoutMs: Math.min(ctx.timeoutMs, 15000),
+              intervalMs: 150,
+              description: `Expiring shuffle ${expiredKey} cleanup before SIGKILL`,
+              checkAlive: () => {
+                assertProcessAlive(master);
+                assertProcessAlive(w1);
+              },
+            },
+          );
+          await waitFor(
+            async () => (await listFilesRecursive(recoveryDir)).length > 0,
+            { timeoutMs: Math.min(ctx.timeoutMs, 10000), intervalMs: 50, description: 'recovery metadata under recoverPath' },
+          );
+          await delay(500);
+
+          const tornPc = await openSession(w1.ports.push, { timeoutMs: ctx.timeoutMs });
+          try {
+            const inflight = pushData(
+              tornPc,
+              { shuffleKey: uncommittedKey, partitionUniqueId: '0-0', body: buildBatch(0, 0, 1, deterministicPayload('torn-inflight', 16384)) },
+              2000,
+            ).catch(() => null);
+            sendSignal(w1, 'SIGKILL');
+            await inflight;
+          } finally {
+            tornPc.close();
+          }
+          const exited = await waitForExitOrTimeout(w1.child, 5000);
+          assert(exited && w1.exit?.signal === 'SIGKILL', 'Worker did not terminate with SIGKILL');
+
+          const w2 = await cluster.startWorker({
+            id: 'worker-after-crash',
+            prefix: 'worker',
+            master,
+            storageDir,
+            recoveryDir,
+            ports: fixedPorts,
+            extraProps: recoveryProps,
+          });
+
+          {
+            using fc = await openSession(w2.ports.fetch, { timeoutMs: ctx.timeoutMs });
+            const repOpen = requireOpenStream(
+              await openStream(fc, { shuffleKey: committedKey, fileName: '0-0-1' }, ctx.timeoutMs),
+              'Committed replica partition 0-0-1 lost after SIGKILL + restart',
+            );
+            assertBytesEqual(replicaBatch, await readAllChunks(fc, repOpen, ctx.timeoutMs), 'recovered committed replica partition');
+            assert(!(await openStream(fc, { shuffleKey: uncommittedKey, fileName: '0-0-0' }, ctx.timeoutMs)).ok, 'Uncommitted partition must be rejected after crash recovery');
+            assert(!(await openStream(fc, { shuffleKey: expiredKey, fileName: '0-0-0' }, ctx.timeoutMs)).ok, `Expired shuffle ${expiredKey} resurrected from recovery DB after SIGKILL + restart`);
+
+            const postKillMapOpen = requireOpenStream(
+              await openStream(fc, { shuffleKey: mapKey, fileName: '0-0-0', startIndex: 1, endIndex: 1, initialCredit: 4 }, ctx.timeoutMs),
+              'Post-SIGKILL MapPartition OpenStream failed',
+            );
+            await assertNoDataWhileBlocked(fc, 250, 'Post-SIGKILL map stream sent segment data before NotifyRequiredSegment');
+            sendNotifyRequiredSegment(fc, { streamId: postKillMapOpen.streamId, subPartitionId: 1, requiredSegmentId: 0 });
+            const { bySub } = await drainSubPartitionStream(fc, postKillMapOpen.streamId, [1], ctx.timeoutMs);
+            assertExactMapRecords(
+              bySub.get(1) ?? Buffer.alloc(0),
+              [{ partitionId: 1, attemptId: 0, batchId: 1, payload: mapSub1 }],
+              'post-SIGKILL map stream subpartition 1',
+            );
+
+            const preSortOpen = requireOpenStream(
+              await openStream(fc, { shuffleKey: sortKey, fileName: '0-0-0', startIndex: 1, endIndex: 2 }, ctx.timeoutMs),
+              'Pre-graceful-restart OpenStream([1,2)) failed',
+            );
+            const preSortBatches = parseBatches(await readAllChunks(fc, preSortOpen, ctx.timeoutMs));
+            assert(preSortBatches.length === 1 && preSortBatches[0].mapId === 1, 'Pre-graceful-restart sorted sub-range mismatch');
+            assertBytesEqual(m1, preSortBatches[0].payload, 'pre-graceful-restart sorted map 1 payload');
+          }
+
+          const exitResp = parseWorkerApi(
+            await httpRequest(
+              w2.ports.http,
+              { method: 'POST', path: '/api/v1/workers/exit', body: JSON.stringify({ type: 'GRACEFUL' }), contentType: 'application/json' },
+              ctx.timeoutMs,
+            ),
+            'POST /api/v1/workers/exit',
+            'POST /api/v1/workers/exit GRACEFUL (pre-sorted recovery)',
+          );
+          assert(exitResp.success, 'POST /api/v1/workers/exit GRACEFUL returned success=false');
+          assert(await waitForExitOrTimeout(w2.child, Math.min(ctx.timeoutMs, 20000)), 'Worker did not exit on graceful restart');
+          assert(w2.exit?.code === 0, `Graceful restart exited with code=${w2.exit?.code}; expected 0`);
+
+          const w3 = await cluster.startWorker({
+            id: 'worker-after-graceful',
+            prefix: 'worker',
+            master,
+            storageDir,
+            recoveryDir,
+            ports: fixedPorts,
+            extraProps: recoveryProps,
+          });
+
+          {
+            using fc3 = await openSession(w3.ports.fetch, { timeoutMs: ctx.timeoutMs });
+            const postSubOpen = requireOpenStream(
+              await openStream(fc3, { shuffleKey: sortKey, fileName: '0-0-0', startIndex: 1, endIndex: 2 }, ctx.timeoutMs),
+              'Post-restart OpenStream(pre-sorted [1,2)) failed',
+            );
+            const postSub = parseBatches(await readAllChunks(fc3, postSubOpen, ctx.timeoutMs));
+            assert(postSub.length === 1 && postSub[0].mapId === 1, 'Post-restart pre-sorted [1,2) mismatch');
+            assertBytesEqual(m1, postSub[0].payload, 'post-restart pre-sorted map 1 payload');
+
+            const postFullOpen = requireOpenStream(
+              await openStream(fc3, { shuffleKey: sortKey, fileName: '0-0-0', startIndex: 0, endIndex: 3 }, ctx.timeoutMs),
+              'Post-restart OpenStream(pre-sorted [0,3)) failed',
+            );
+            const postFull = parseBatches(await readAllChunks(fc3, postFullOpen, ctx.timeoutMs));
+            assert(
+              JSON.stringify(postFull.map(b => b.mapId)) === JSON.stringify([0, 1, 2]),
+              `Post-restart pre-sorted [0,3) expected mapIds [0,1,2], got [${postFull.map(b => b.mapId).join(',')}]`,
+            );
+            assertBytesEqual(Buffer.concat([m0, m1, m2]), Buffer.concat(postFull.map(b => b.payload)), 'post-restart pre-sorted [0,3) payloads');
+          }
+        },
+      );
+
+      return 'SIGKILL during active write preserved replica & MapPartition, rejected uncommitted/expired shuffles, and graceful restart preserved pre-sorted reduce partition ([1,2) & [0,3))';
     },
   },
   {

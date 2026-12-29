@@ -120,46 +120,29 @@ function isWriteSuccessStatus(status: number): boolean {
   );
 }
 
-async function createJvmShuffleClient(
-  ctx: OracleContext,
-  options: CreateShuffleClientOptions,
-): Promise<OracleShuffleClient> {
-  if (!ctx.classpath) {
-    throw new SetupError('Celeborn JVM classpath is required for JvmShuffleClient');
-  }
-  const masterList = Array.isArray(options.masters) ? options.masters : [options.masters];
-  if (masterList.length === 0) throw new SetupError('JvmShuffleClient requires at least one live JVM Master');
+export interface ShuffleClientBridgeSession extends AsyncDisposable {
+  readonly appId: string;
+  command(line: string, label?: string): Promise<string>;
+  close(): Promise<void>;
+}
 
-  const appId = options.appId ?? `oracle-jvm-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
-  const codec = options.codec ?? 'LZ4';
-  const timeoutMs = Math.max(options.timeoutMs ?? ctx.timeoutMs, 60000);
+export async function spawnShuffleClientBridge(options: {
+  classpath: string;
+  appId: string;
+  props: Record<string, string>;
+  env?: NodeJS.ProcessEnv;
+  timeoutMs: number;
+}): Promise<ShuffleClientBridgeSession> {
+  const { classpath, appId, props, env, timeoutMs } = options;
   const workDir = await mkdtemp(join(tmpdir(), 'celeborn-jvm-client-'));
   const confPath = join(workDir, 'client.conf');
-
-  const props: Record<string, string> = {
-    'celeborn.master.endpoints': masterList.map(m => `127.0.0.1:${m.ports.rpc}`).join(','),
-    'celeborn.client.push.replicate.enabled': String(Boolean(options.replicate)),
-    'celeborn.client.shuffle.expired.checkInterval': '200ms',
-    'celeborn.client.shuffle.compression.codec': codec,
-    'celeborn.client.shuffle.rangeReadFilter.enabled': 'true',
-    'celeborn.client.push.buffer.max.size': '8k',
-    ...(options.splitThreshold
-      ? {
-          'celeborn.client.shuffle.partitionSplit.threshold': options.splitThreshold,
-          'celeborn.client.shuffle.partitionSplit.mode': options.splitMode ?? 'HARD',
-        }
-      : {}),
-    ...(options.authEnabled ? { 'celeborn.auth.enabled': 'true' } : {}),
-    ...options.sslProps,
-    ...options.extraProps,
-  };
   await writeFile(confPath, buildPropertiesText(props), 'utf8');
 
   const child = spawn(
     'java',
-    [...JVM_FLAGS, '-cp', ctx.classpath, SHUFFLE_CLIENT_BRIDGE_PATH, '--properties-file', confPath, '--app-id', appId],
+    [...JVM_FLAGS, '-cp', classpath, SHUFFLE_CLIENT_BRIDGE_PATH, '--properties-file', confPath, '--app-id', appId],
     {
-      env: { ...process.env, CELEBORN_LOCAL_HOSTNAME: '127.0.0.1', ...options.env },
+      env: { ...process.env, CELEBORN_LOCAL_HOSTNAME: '127.0.0.1', ...env },
       detached: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     },
@@ -239,7 +222,7 @@ async function createJvmShuffleClient(
     });
   }
 
-  async function command(line: string, label: string): Promise<string> {
+  async function command(line: string, label = line.split(' ')[0]): Promise<string> {
     if (exited) throw new MismatchError(`ShuffleClientBridge exited before ${label} (${exitDetail})\n${stderrLog}`);
     child.stdin?.write(`${line}\n`);
     const res = await nextResponse(label);
@@ -280,45 +263,86 @@ async function createJvmShuffleClient(
     throw error;
   }
 
+  return { appId, command, close, [Symbol.asyncDispose]: close };
+}
+
+async function createJvmShuffleClient(
+  ctx: OracleContext,
+  options: CreateShuffleClientOptions,
+): Promise<OracleShuffleClient> {
+  if (!ctx.classpath) {
+    throw new SetupError('Celeborn JVM classpath is required for JvmShuffleClient');
+  }
+  const masterList = Array.isArray(options.masters) ? options.masters : [options.masters];
+  if (masterList.length === 0) throw new SetupError('JvmShuffleClient requires at least one live JVM Master');
+
+  const appId = options.appId ?? `oracle-jvm-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
+  const codec = options.codec ?? 'LZ4';
+  const timeoutMs = Math.max(options.timeoutMs ?? ctx.timeoutMs, 60000);
+  const props: Record<string, string> = {
+    'celeborn.master.endpoints': masterList.map(m => `127.0.0.1:${m.ports.rpc}`).join(','),
+    'celeborn.client.push.replicate.enabled': String(Boolean(options.replicate)),
+    'celeborn.client.shuffle.expired.checkInterval': '200ms',
+    'celeborn.client.shuffle.compression.codec': codec,
+    'celeborn.client.shuffle.rangeReadFilter.enabled': 'true',
+    'celeborn.client.push.buffer.max.size': '8k',
+    ...(options.splitThreshold
+      ? {
+          'celeborn.client.shuffle.partitionSplit.threshold': options.splitThreshold,
+          'celeborn.client.shuffle.partitionSplit.mode': options.splitMode ?? 'HARD',
+        }
+      : {}),
+    ...(options.authEnabled ? { 'celeborn.auth.enabled': 'true' } : {}),
+    ...options.sslProps,
+    ...options.extraProps,
+  };
+  const bridge = await spawnShuffleClientBridge({
+    classpath: ctx.classpath,
+    appId,
+    props,
+    env: options.env,
+    timeoutMs,
+  });
+
   return {
     kind: 'jvm',
     appId,
     async push({ shuffleId, mapId, attemptId = 0, partitionId, numMappers, numPartitions, data }) {
-      await command(
+      await bridge.command(
         `PUSH ${shuffleId} ${mapId} ${attemptId} ${partitionId} ${numMappers} ${numPartitions} ${data.toString('base64')}`,
         `PUSH(${shuffleId}, m${mapId}a${attemptId}, p${partitionId})`,
       );
     },
     async mergeAndFlush({ shuffleId, mapId, attemptId = 0, numMappers, numPartitions, entries }) {
       for (const entry of entries) {
-        await command(
+        await bridge.command(
           `MERGE ${shuffleId} ${mapId} ${attemptId} ${entry.partitionId} ${numMappers} ${numPartitions} ${entry.data.toString('base64')}`,
           `MERGE(${shuffleId}, m${mapId}a${attemptId}, p${entry.partitionId})`,
         );
       }
-      await command(`FLUSH_MERGED ${shuffleId} ${mapId} ${attemptId}`, `FLUSH_MERGED(${shuffleId}, m${mapId}a${attemptId})`);
+      await bridge.command(`FLUSH_MERGED ${shuffleId} ${mapId} ${attemptId}`, `FLUSH_MERGED(${shuffleId}, m${mapId}a${attemptId})`);
     },
     async mapperEnd({ shuffleId, mapId, attemptId = 0, numMappers, numPartitions }) {
-      await command(
+      await bridge.command(
         `MAPPER_END ${shuffleId} ${mapId} ${attemptId} ${numMappers} ${numPartitions}`,
         `MAPPER_END(${shuffleId}, m${mapId}a${attemptId})`,
       );
     },
     async cleanupAttempt(shuffleId, mapId, attemptId) {
-      await command(`CLEANUP_ATTEMPT ${shuffleId} ${mapId} ${attemptId}`, `CLEANUP_ATTEMPT(${shuffleId}, m${mapId}a${attemptId})`);
+      await bridge.command(`CLEANUP_ATTEMPT ${shuffleId} ${mapId} ${attemptId}`, `CLEANUP_ATTEMPT(${shuffleId}, m${mapId}a${attemptId})`);
     },
     async read({ shuffleId, partitionId, startMapIndex = 0, endMapIndex = 0x7fffffff }) {
-      const b64 = await command(
+      const b64 = await bridge.command(
         `READ ${shuffleId} ${partitionId} ${startMapIndex} ${endMapIndex}`,
         `READ(${shuffleId}, p${partitionId}, [${startMapIndex},${endMapIndex}))`,
       );
       return Buffer.from(b64, 'base64');
     },
     async cleanupShuffle(shuffleId) {
-      await command(`CLEANUP_SHUFFLE ${shuffleId}`, `CLEANUP_SHUFFLE(${shuffleId})`);
+      await bridge.command(`CLEANUP_SHUFFLE ${shuffleId}`, `CLEANUP_SHUFFLE(${shuffleId})`);
     },
-    close,
-    [Symbol.asyncDispose]: close,
+    close: () => bridge.close(),
+    [Symbol.asyncDispose]: () => bridge.close(),
   };
 }
 
