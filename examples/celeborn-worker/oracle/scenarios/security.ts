@@ -1,7 +1,11 @@
 import { applicationLost, registerApplication, requestSlots } from '../client/master-client.ts';
 import {
+  ConnectionClosedError,
   MismatchError,
+  RpcFailureError,
+  TlsConnectError,
   type TlsConnectionOptions,
+  TransportTimeoutError,
   connectTls,
   httpRequest,
   openSession,
@@ -14,6 +18,7 @@ import {
   batchOpenStream,
   commitFiles,
   destroyWorkerSlots,
+  fetchChunk,
   mapPartitionHandshake,
   openStream,
   pushData,
@@ -23,7 +28,7 @@ import {
   sendOneWayRpc,
   verifyEndpointExists,
 } from '../client/worker-client.ts';
-import { assert, assertBytesEqual, assertStatus, errorMessage, requireOpenStream, waitFor } from '../harness/assert.ts';
+import { assert, assertBytesEqual, assertStatus, requireOpenStream, waitFor } from '../harness/assert.ts';
 import { createClusterHarness, makePartitionLocation } from '../harness/cluster.ts';
 import { getSharedTlsFixtures, sslPropsFor } from '../harness/tls.ts';
 import { buildBatch, deterministicPayload } from '../wire/batch.ts';
@@ -32,19 +37,7 @@ import { MessageType, PbApplicationMetaSchema, encodeProto } from '../wire/trans
 import type { Scenario } from './types.ts';
 
 function isExpectedTlsReject(error: unknown): boolean {
-  const msg = errorMessage(error);
-  return !/timed out/i.test(msg)
-    && /TLS connect failed|certificate|alert|handshake|protocol|version|Connection closed|ECONNRESET|EPIPE|socket hang up/i.test(msg);
-}
-
-function assertDeterministicAuthReject(error: unknown, label: string): void {
-  const msg = errorMessage(error);
-  if (/timed out/i.test(msg)) {
-    throw new MismatchError(`${label} timed out instead of rejecting deterministically: ${msg}`);
-  }
-  if (!/Connection closed|Authentication|SASL|authorized|Access denied|SecurityException|RpcFailure|ECONNRESET|EPIPE|failed/i.test(msg)) {
-    throw error;
-  }
+  return error instanceof TlsConnectError || error instanceof ConnectionClosedError;
 }
 
 async function assertAuthRejected(
@@ -56,11 +49,16 @@ async function assertAuthRejected(
   try {
     rejected = await fn();
   } catch (error) {
-    if (allowTimeout && /Timed out/i.test(errorMessage(error))) {
+    if (error instanceof ConnectionClosedError || error instanceof RpcFailureError) {
       rejected = true;
+    } else if (error instanceof TransportTimeoutError) {
+      if (allowTimeout) {
+        rejected = true;
+      } else {
+        throw new MismatchError(`${label} timed out instead of rejecting deterministically: ${error.message}`);
+      }
     } else {
-      assertDeterministicAuthReject(error, label);
-      rejected = true;
+      throw error;
     }
   }
   assert(rejected, `${label} was NOT rejected`);
@@ -173,7 +171,7 @@ export const SECURITY_SCENARIOS: readonly Scenario[] = [
       };
       const tls12DowngradeOpts: TlsConnectionOptions = { ...validTls, minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2' };
 
-      for (const role of ['push', 'rpc'] as const) {
+      for (const role of ['push', 'fetch', 'replicate', 'rpc'] as const) {
         assert(
           await probeRawFrameRejection(worker.ports[role], Buffer.from([0, 0, 0, 12, 3, 0, 0, 0, 0]), 3000),
           `TLS-enabled ${role} listener did not reject plaintext traffic`,
@@ -187,18 +185,28 @@ export const SECURITY_SCENARIOS: readonly Scenario[] = [
           else throw error;
         }
         assert(downgradeRejected, `TLS 1.3-only ${role} listener did not reject TLS 1.2 downgrade`);
-      }
 
-      let untrustedRejected = false;
-      try {
-        const badConn = await connectTls(worker.ports.push, untrustedTls, 5000);
-        using badSession = badConn.session;
-        await pushData(badSession, { shuffleKey: 'untrusted-0', partitionUniqueId: '0-0', body: Buffer.alloc(16) }, 3000);
-      } catch (error) {
-        if (isExpectedTlsReject(error)) untrustedRejected = true;
-        else throw error;
+        let untrustedRejected = false;
+        try {
+          const badConn = await connectTls(worker.ports[role], untrustedTls, 5000);
+          using badSession = badConn.session;
+          if (role === 'push' || role === 'replicate') {
+            await pushData(
+              badSession,
+              { mode: role === 'replicate' ? 1 : 0, shuffleKey: 'untrusted-0', partitionUniqueId: '0-0', body: Buffer.alloc(16) },
+              3000,
+            );
+          } else if (role === 'fetch') {
+            await openStream(badSession, { shuffleKey: 'untrusted-0', fileName: '0-0-0' }, 3000);
+          } else {
+            await verifyEndpointExists(worker.ports.rpc, RPC_ENDPOINT.WORKER, { tls: untrustedTls, timeoutMs: 3000 });
+          }
+        } catch (error) {
+          if (isExpectedTlsReject(error)) untrustedRejected = true;
+          else throw error;
+        }
+        assert(untrustedRejected, `mTLS ${role} listener did not reject untrusted client certificate`);
       }
-      assert(untrustedRejected, 'mTLS push listener did not reject untrusted client certificate');
 
       {
         const repTls = await connectTls(worker.ports.replicate, validTls, ctx.timeoutMs);
@@ -209,7 +217,7 @@ export const SECURITY_SCENARIOS: readonly Scenario[] = [
         await verifyEndpointExists(worker.ports.rpc, RPC_ENDPOINT.WORKER, { tls: validTls, timeoutMs: ctx.timeoutMs }),
         'TLS-enabled rpc listener did not confirm WorkerEndpoint existence over TLSv1.3',
       );
-      return 'TLSv1.3 plaintext, untrusted client cert, and TLSv1.2 downgrade rejection on push/rpc verified';
+      return 'TLSv1.3 plaintext, untrusted client cert, and TLSv1.2 downgrade rejection across push/fetch/replicate/rpc verified';
     },
   },
   {
@@ -311,9 +319,29 @@ export const SECURITY_SCENARIOS: readonly Scenario[] = [
         return crossRes.status !== STATUS_CODE.SUCCESS;
       });
 
+      await assertAuthRejected('Unauthenticated ReserveSlots', async () => {
+        const res = await reserveSlots(
+          worker.ports.rpc,
+          { applicationId: appId, shuffleId: 98, primaryLocations: [makePartitionLocation(worker)] },
+          { timeoutMs: 5000 },
+        );
+        return res.status !== STATUS_CODE.SUCCESS;
+      });
+
       await assertAuthRejected('Unauthenticated OpenStream', async () => {
         using unauthFetch = await openSession(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
         return !(await openStream(unauthFetch, { shuffleKey, fileName: '0-0-0' }, 5000)).ok;
+      });
+
+      await assertAuthRejected('Unauthenticated BatchOpenStream', async () => {
+        using unauthBatchFetch = await openSession(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
+        const entries = await batchOpenStream(unauthBatchFetch, { shuffleKey, items: [{ fileName: '0-0-0' }] }, 5000);
+        return entries.every(entry => entry.status !== STATUS_CODE.SUCCESS);
+      });
+
+      await assertAuthRejected('Unauthenticated PbChunkFetchRequest', async () => {
+        using unauthChunkFetch = await openSession(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
+        return !(await fetchChunk(unauthChunkFetch, { streamId: 1n, chunkIndex: 0, usePb: true }, 5000)).ok;
       });
 
       await assertAuthRejected('Unauthenticated push-port RPC', async () => {

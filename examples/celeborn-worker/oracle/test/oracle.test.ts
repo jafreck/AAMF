@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { parseConfig } from '../../../../src/config.ts';
 import { runInSandbox } from '../../../../src/verification/sandbox.ts';
+import { selectOracleServices } from '../../../../src/verification/services.ts';
 import { createClusterHarness } from '../harness/cluster.ts';
 import { allocateFreePort, releasePorts } from '../harness/listeners.ts';
 import { countOpenFds, countProcessRssBytes } from '../scenarios/resource.ts';
@@ -51,6 +52,17 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     expect(spec.target.oracle?.command).not.toContain('--profile release');
     expect(spec.target.oracle?.readablePaths).toEqual([resolve('node_modules')]);
     expect(spec.target.oracle?.services?.map(service => service.name)).toEqual(['hdfs', 's3']);
+    const services = spec.target.oracle?.services ?? [];
+    expect(selectOracleServices(services, 'core').map(service => service.name)).toEqual([]);
+    for (const id of CORE_SCENARIO_IDS) {
+      expect(selectOracleServices(services, id).map(service => service.name)).toEqual([]);
+    }
+    for (const id of HDFS_SCENARIO_IDS) {
+      expect(selectOracleServices(services, id).map(service => service.name)).toEqual(['hdfs']);
+    }
+    for (const id of S3_SCENARIO_IDS) {
+      expect(selectOracleServices(services, id).map(service => service.name)).toEqual(['s3']);
+    }
     expect(spec.budgets.maxRepairAttempts).toBe(15);
   });
 

@@ -18,7 +18,7 @@ import {
 } from '../harness/assert.ts';
 import { createClusterHarness, makePartitionLocation } from '../harness/cluster.ts';
 import { buildBatch, deterministicPayload, parseBatches, parsePrometheusMetrics, sha256 } from '../wire/batch.ts';
-import { PARTITION_TYPE, STATUS_CODE, STORAGE_MASK } from '../wire/frame.ts';
+import { PARTITION_TYPE, STATUS_CODE, STORAGE_MASK, STORAGE_TYPE } from '../wire/frame.ts';
 import { PROMETHEUS_METRICS_PROPS, matchesShufflePath } from './storage-helpers.ts';
 import type { Scenario } from './types.ts';
 
@@ -145,7 +145,7 @@ export const RESOURCE_SCENARIOS: readonly Scenario[] = [
       const baselineRss = await Promise.all(workers.map(w => countProcessRssBytes(w.child.pid)));
 
       const appId = 'oracle-resource';
-      const waves = [60, 61];
+      const waves = [60, 61, 62, 63];
       const numPartitions = 2;
       const numMappers = 16;
       const payloadBytes = 256 * 1024;
@@ -322,9 +322,9 @@ export const RESOURCE_SCENARIOS: readonly Scenario[] = [
       const pushMbps = totalPushedBytes / (1024 * 1024) / Math.max(0.001, totalPushMs / 1000);
       const fetchMbps = totalFetchedBytes / (1024 * 1024) / Math.max(0.001, totalFetchMs / 1000);
       const p99PushMs = percentile(pushLatenciesMs, 99);
-      assert(pushMbps >= 1.0, `Sustained replicated push throughput too low: ${pushMbps.toFixed(2)} MiB/s`);
-      assert(fetchMbps >= 1.0, `Sustained concurrent fetch throughput too low: ${fetchMbps.toFixed(2)} MiB/s`);
-      assert(p99PushMs <= 15000, `Sustained push p99 latency too high: ${p99PushMs.toFixed(1)}ms`);
+      assert(pushMbps >= 2.0, `Sustained replicated push throughput too low: ${pushMbps.toFixed(2)} MiB/s`);
+      assert(fetchMbps >= 2.0, `Sustained concurrent fetch throughput too low: ${fetchMbps.toFixed(2)} MiB/s`);
+      assert(p99PushMs <= 10000, `Sustained push p99 latency too high: ${p99PushMs.toFixed(1)}ms`);
 
       const afterFds = await Promise.all(workers.map(w => countOpenFds(w.child.pid)));
       const afterRss = await Promise.all(workers.map(w => countProcessRssBytes(w.child.pid)));
@@ -333,13 +333,13 @@ export const RESOURCE_SCENARIOS: readonly Scenario[] = [
         const baseFd = baselineFds[idx];
         const endFd = afterFds[idx];
         if (baseFd !== null && endFd !== null) {
-          assert(endFd <= baseFd + 64, `Potential FD leak on ${w.id}: baseline=${baseFd}, after=${endFd}`);
+          assert(endFd <= baseFd + 32, `Potential FD leak on ${w.id}: baseline=${baseFd}, after=${endFd}`);
         }
-        if (waveRss[idx].length === 2) {
-          const growthMiB = (waveRss[idx][1] - waveRss[idx][0]) / (1024 * 1024);
+        if (waveRss[idx].length >= 4) {
+          const growthMiB = (waveRss[idx][waveRss[idx].length - 1] - waveRss[idx][1]) / (1024 * 1024);
           assert(
-            growthMiB <= 256,
-            `Unbounded RSS growth across waves on ${w.id}: wave1=${(waveRss[idx][0] / (1024 * 1024)).toFixed(1)}MiB wave2=${(waveRss[idx][1] / (1024 * 1024)).toFixed(1)}MiB`,
+            growthMiB <= 128,
+            `Unbounded RSS growth across waves on ${w.id}: wave2=${(waveRss[idx][1] / (1024 * 1024)).toFixed(1)}MiB wave4=${(waveRss[idx][waveRss[idx].length - 1] / (1024 * 1024)).toFixed(1)}MiB`,
           );
         }
       }
@@ -347,7 +347,242 @@ export const RESOURCE_SCENARIOS: readonly Scenario[] = [
         baselineRss[0] !== null && afterRss[0] !== null
           ? `${(baselineRss[0] / (1024 * 1024)).toFixed(0)}->${(afterRss[0] / (1024 * 1024)).toFixed(0)}MiB`
           : 'n/a';
-      return `16-conn replicated push (${pushMbps.toFixed(1)} MiB/s, p99=${p99PushMs.toFixed(0)}ms), 8-conn multi-chunk full+sorted fetch (${fetchMbps.toFixed(1)} MiB/s), active metrics (>0->0), FD (${baselineFds[0] ?? 'n/a'}->${afterFds[0] ?? 'n/a'}), and RSS (${rssNote}) verified`;
+      return `4-wave 16-conn replicated push (${pushMbps.toFixed(1)} MiB/s, p99=${p99PushMs.toFixed(0)}ms), 8-conn multi-chunk full+sorted fetch (${fetchMbps.toFixed(1)} MiB/s), active metrics (>0->0), FD (${baselineFds[0] ?? 'n/a'}->${afterFds[0] ?? 'n/a'}), and RSS (${rssNote}) verified`;
+    },
+  },
+  {
+    id: 'memory-pressure-pause-and-resume',
+    suite: 'core',
+    serialized: true,
+    tags: ['resource', 'backpressure', 'memory'],
+    async run(ctx) {
+      await using cluster = createClusterHarness(ctx);
+      const master = await cluster.startMaster();
+      const worker = await cluster.startWorker({
+        id: 'worker-mem-pause',
+        prefix: 'worker',
+        master,
+        extraJvmArgs: ['-XX:MaxDirectMemorySize=128m', '-Dio.netty.tryReflectionSetAccessible=true'],
+        extraProps: {
+          'celeborn.storage.availableTypes': 'MEMORY,HDD',
+          'celeborn.worker.storage.createFilePolicy': 'MEMORY,HDD',
+          'celeborn.worker.storage.evictFilePolicy': 'MEMORY,HDD',
+          'celeborn.worker.memoryFileStorage.maxFileSize': '16m',
+          'celeborn.worker.directMemoryRatioForReadBuffer': '0.05',
+          'celeborn.worker.directMemoryRatioForMemoryFileStorage': '0.30',
+          'celeborn.worker.directMemoryRatioToResume': '0.40',
+          'celeborn.worker.directMemoryRatioToPauseReceive': '0.45',
+          'celeborn.worker.directMemoryRatioToPauseReplicate': '0.65',
+          'celeborn.worker.monitor.pinnedMemory.check.enabled': 'false',
+          'celeborn.worker.monitor.memory.check.interval': '5ms',
+          'celeborn.worker.flusher.buffer.size': '2m',
+          'celeborn.worker.flusher.threads': '1',
+          'celeborn.worker.heartbeat.timeout': '2000',
+          'celeborn.shuffle.minPartitionSizeToEstimate': '1b',
+          ...PROMETHEUS_METRICS_PROPS,
+        },
+      });
+
+      const appId = 'oracle-mem-pause';
+      const residentShuffleId = 64;
+      const residentKey = `${appId}-${residentShuffleId}`;
+      assertStatus(
+        (
+          await requestSlots(
+            master.ports.rpc,
+            { applicationId: appId, shuffleId: residentShuffleId, partitionIdList: [0, 1, 2, 3], availableStorageTypes: STORAGE_MASK.MEMORY | STORAGE_MASK.LOCAL_DISK },
+            { timeoutMs: ctx.timeoutMs },
+          )
+        ).status,
+        STATUS_CODE.SUCCESS,
+        'Master RequestSlots(memory-pressure resident)',
+      );
+      const residentPrimaries = Array.from({ length: 4 }, (_, id) =>
+        makePartitionLocation(worker, {
+          id,
+          storageInfo: {
+            type: STORAGE_TYPE.MEMORY,
+            mountPoint: '',
+            availableStorageTypes: STORAGE_MASK.MEMORY | STORAGE_MASK.LOCAL_DISK,
+          },
+        }),
+      );
+      assertStatus(
+        (
+          await reserveSlots(worker.ports.rpc, {
+            applicationId: appId,
+            shuffleId: residentShuffleId,
+            primaryLocations: residentPrimaries,
+            partitionType: PARTITION_TYPE.REDUCE,
+            availableStorageTypes: STORAGE_MASK.MEMORY | STORAGE_MASK.LOCAL_DISK,
+          })
+        ).status,
+        STATUS_CODE.SUCCESS,
+        'ReserveSlots(memory-pressure resident)',
+      );
+      {
+        using memPc = await openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs });
+        for (let partId = 0; partId < 4; partId += 1) {
+          for (let b = 0; b < 16; b += 1) {
+            const batch = buildBatch(0, 0, partId * 20 + b, deterministicPayload(`mem-res-p${partId}-b${b}`, 512 * 1024));
+            assertStatus(
+              (await pushData(memPc, { shuffleKey: residentKey, partitionUniqueId: `${partId}-0`, body: batch }, ctx.timeoutMs)).status,
+              STATUS_CODE.SUCCESS,
+              `PushData(memory resident p${partId} b${b})`,
+            );
+          }
+        }
+      }
+      assertStatus(
+        (
+          await commitFiles(worker.ports.rpc, {
+            applicationId: appId,
+            shuffleId: residentShuffleId,
+            primaryIds: ['0-0', '1-0', '2-0', '3-0'],
+            mapAttempts: [0],
+            epoch: 1,
+          })
+        ).status,
+        STATUS_CODE.SUCCESS,
+        'CommitFiles(memory-pressure resident)',
+      );
+
+      const shuffleId = 65;
+      const shuffleKey = `${appId}-${shuffleId}`;
+      const numPartitions = 8;
+      assertStatus(
+        (
+          await requestSlots(
+            master.ports.rpc,
+            { applicationId: appId, shuffleId, partitionIdList: Array.from({ length: numPartitions }, (_, id) => id), availableStorageTypes: STORAGE_MASK.LOCAL_DISK },
+            { timeoutMs: ctx.timeoutMs },
+          )
+        ).status,
+        STATUS_CODE.SUCCESS,
+        'Master RequestSlots(memory-pressure burst)',
+      );
+      const primaries = Array.from({ length: numPartitions }, (_, id) => makePartitionLocation(worker, { id }));
+      assertStatus(
+        (
+          await reserveSlots(worker.ports.rpc, {
+            applicationId: appId,
+            shuffleId,
+            primaryLocations: primaries,
+            partitionType: PARTITION_TYPE.REDUCE,
+            availableStorageTypes: STORAGE_MASK.LOCAL_DISK,
+          })
+        ).status,
+        STATUS_CODE.SUCCESS,
+        'ReserveSlots(memory-pressure)',
+      );
+
+      const expectedByPart = new Map<number, Map<string, string>>();
+      const work: Array<{ partId: number; mapId: number; batchId: number; batch: Buffer }> = [];
+      for (let partId = 0; partId < numPartitions; partId += 1) {
+        const digests = new Map<string, string>();
+        for (let i = 0; i < 6; i += 1) {
+          const payload = deterministicPayload(`mem-pause-p${partId}-b${i}`, 512 * 1024);
+          digests.set(`0:0:${partId * 100 + i}`, sha256(payload));
+          work.push({ partId, mapId: 0, batchId: partId * 100 + i, batch: buildBatch(0, 0, partId * 100 + i, payload) });
+        }
+        expectedByPart.set(partId, digests);
+      }
+
+      const sessions = await Promise.all(
+        Array.from({ length: 12 }, () => openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs })),
+      );
+      let pauseCount = 0;
+      try {
+        const burstPromise = Promise.all(
+          work.map(async (item, idx) => {
+            const session = sessions[idx % sessions.length];
+            const res = await pushData(
+              session,
+              { shuffleKey, partitionUniqueId: `${item.partId}-0`, body: item.batch },
+              Math.max(ctx.timeoutMs, 45000),
+            );
+            assertStatus(res.status, STATUS_CODE.SUCCESS, `Memory-pressure PushData(p${item.partId} b${item.batchId})`);
+          }),
+        );
+
+        pauseCount = await waitFor(
+          async () => {
+            const cur = await readPrometheusGaugeTotals(worker.ports.http);
+            const total =
+              (cur?.get('metrics_PausePushData_Value') ?? 0) +
+              (cur?.get('metrics_PausePushDataAndReplicate_Value') ?? 0);
+            return total >= 1 ? total : 0;
+          },
+          {
+            timeoutMs: Math.min(ctx.timeoutMs, 15000),
+            intervalMs: 50,
+            description: 'MemoryManager triggering PausePushData under 64MiB direct memory pressure',
+          },
+        );
+
+        assertStatus(
+          (await unregisterShuffle(master.ports.rpc, { appId, shuffleId: residentShuffleId }, { timeoutMs: ctx.timeoutMs })).status,
+          STATUS_CODE.SUCCESS,
+          'UnregisterShuffle(memory-pressure resident)',
+        );
+        await burstPromise;
+      } finally {
+        for (const session of sessions) session.close();
+      }
+
+      await waitFor(
+        async () => {
+          const cur = await readPrometheusGaugeTotals(worker.ports.http);
+          return Boolean(
+            cur &&
+              (cur.get('metrics_PausePushDataStatus_Value') ?? 0) === 0 &&
+              (cur.get('metrics_PausePushDataAndReplicateStatus_Value') ?? 0) === 0,
+          );
+        },
+        { timeoutMs: 15000, intervalMs: 100, description: 'MemoryManager serving state resuming to NONE_PAUSED' },
+      );
+
+      const postBurstBatch = buildBatch(0, 0, 999, deterministicPayload('mem-pause-after-resume', 4096));
+      expectedByPart.get(0)!.set('0:0:999', sha256(postBurstBatch.subarray(16)));
+      {
+        using resumePc = await openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs });
+        assertStatus(
+          (await pushData(resumePc, { shuffleKey, partitionUniqueId: '0-0', body: postBurstBatch }, ctx.timeoutMs)).status,
+          STATUS_CODE.SUCCESS,
+          'PushData after memory-pressure resume',
+        );
+      }
+
+      const commit = await commitFiles(worker.ports.rpc, {
+        applicationId: appId,
+        shuffleId,
+        primaryIds: Array.from({ length: numPartitions }, (_, id) => `${id}-0`),
+        mapAttempts: [0],
+        epoch: 1,
+      });
+      assertStatus(commit.status, STATUS_CODE.SUCCESS, 'CommitFiles(memory-pressure)');
+
+      {
+        using fc = await openSession(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
+        for (let partId = 0; partId < numPartitions; partId += 1) {
+          const opened = requireOpenStream(
+            await openStream(fc, { shuffleKey, fileName: `${partId}-0-0` }, ctx.timeoutMs),
+            `OpenStream(memory-pressure ${partId}-0-0) failed`,
+          );
+          const parsed = parseBatches(await readAllChunks(fc, opened, ctx.timeoutMs));
+          const expected = expectedByPart.get(partId)!;
+          assert(parsed.length === expected.size, `Memory-pressure partition ${partId} batch count mismatch (${parsed.length} != ${expected.size})`);
+          const seen = new Set<string>();
+          for (const b of parsed) {
+            const key = `${b.mapId}:${b.attemptId}:${b.batchId}`;
+            assert(!seen.has(key), `Duplicate batch ${key} after memory-pressure pause/resume`);
+            seen.add(key);
+            assert(sha256(b.payload) === expected.get(key), `Digest mismatch for ${key} after memory-pressure pause/resume`);
+          }
+        }
+      }
+
+      return `MemoryManager pause/resume under 128 MiB direct-memory pressure (pauseCount=${pauseCount}, resumed to NONE_PAUSED, zero data loss) verified`;
     },
   },
 ];

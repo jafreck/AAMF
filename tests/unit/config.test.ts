@@ -176,13 +176,16 @@ describe('config schema', () => {
           command: 'run-oracle',
           network: 'loopback',
           services: [
-            { name: 'hdfs', command: 'node services.ts hdfs', readyTimeoutMs: 60000 },
+            { name: 'hdfs', command: 'node services.ts hdfs', readyTimeoutMs: 60000, matchFilters: ['hdfs', 'hdfs-*'] },
             { name: 's3', command: 'node services.ts s3' },
           ],
         },
       },
     }, '/workspace');
-    expect(spec.target.oracle?.services?.map(service => service.name)).toEqual(['hdfs', 's3']);
+    expect(spec.target.oracle?.services).toEqual([
+      { name: 'hdfs', command: 'node services.ts hdfs', readyTimeoutMs: 60000, matchFilters: ['hdfs', 'hdfs-*'] },
+      { name: 's3', command: 'node services.ts s3' },
+    ]);
 
     expect(() => parseConfig({
       name: 'demo',

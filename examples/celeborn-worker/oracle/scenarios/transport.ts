@@ -1,9 +1,16 @@
-import { nextRequestId, openSession, probeRawFrameRejection } from '../client/session.ts';
+import {
+  ConnectionClosedError,
+  RpcFailureError,
+  nextRequestId,
+  openSession,
+  probeRawFrameRejection,
+} from '../client/session.ts';
 import {
   commitFiles,
   destroyWorkerSlots,
   openStream,
   pushData,
+  pushMergedData,
   readAllChunks,
   reserveSlots,
   verifyEndpointExists,
@@ -16,7 +23,17 @@ import {
   matchWorkerEntry,
 } from '../harness/cluster.ts';
 import { buildBatch, deterministicPayload } from '../wire/batch.ts';
-import { FRAME_TYPE, PARTITION_TYPE, RPC_ENDPOINT, STATUS_CODE, decodeRpcResponseFrame, encodePushDataFrame } from '../wire/frame.ts';
+import {
+  FRAME_TYPE,
+  PARTITION_TYPE,
+  RPC_ENDPOINT,
+  STATUS_CODE,
+  decodeFrame,
+  decodeRpcResponseFrame,
+  encodeFrame,
+  encodePushDataFrame,
+  encodeRpcRequestFrame,
+} from '../wire/frame.ts';
 import type { Scenario } from './types.ts';
 
 export const TRANSPORT_SCENARIOS: readonly Scenario[] = [
@@ -34,6 +51,8 @@ export const TRANSPORT_SCENARIOS: readonly Scenario[] = [
       negativeSize.writeInt32BE(-1, 0);
       negativeSize[4] = FRAME_TYPE.RPC_REQUEST;
       negativeSize.writeInt32BE(-5, 5);
+      const zeroLengthRpc = Buffer.alloc(9);
+      zeroLengthRpc[4] = FRAME_TYPE.RPC_REQUEST;
 
       const roles: readonly WorkerPortRole[] = ['rpc', 'push', 'fetch', 'replicate'];
       for (const role of roles) {
@@ -45,7 +64,78 @@ export const TRANSPORT_SCENARIOS: readonly Scenario[] = [
           await probeRawFrameRejection(worker.ports[role], negativeSize, 3000),
           `Worker ${role} listener did not reject negative frame lengths`,
         );
+        assert(
+          await probeRawFrameRejection(worker.ports[role], zeroLengthRpc, 3000),
+          `Worker ${role} listener did not reject zero-length RPC_REQUEST frame`,
+        );
+
+        using hbSession = await openSession(worker.ports[role], { timeoutMs: ctx.timeoutMs });
+        hbSession.write(encodeFrame(FRAME_TYPE.HEARTBEAT, Buffer.from([0])));
+        const hbReply = decodeFrame(await hbSession.readFrame(3000));
+        assert(
+          hbReply.frameType === FRAME_TYPE.HEARTBEAT && hbReply.message.length === 1 && hbReply.body.length === 0,
+          `Worker ${role} listener did not echo HEARTBEAT frame (got ${hbReply.frameName}, msg=${hbReply.message.length}, body=${hbReply.body.length})`,
+        );
       }
+
+      for (const role of ['push', 'fetch'] as const) {
+        using badRpc = await openSession(worker.ports[role], { timeoutMs: ctx.timeoutMs });
+        const badReqId = nextRequestId();
+        let rejectedBadPb = false;
+        try {
+          const reply = await badRpc.sendRpc(
+            badReqId,
+            encodeRpcRequestFrame(badReqId, Buffer.from([0x00, 0x00, 0x00, 0x33, 0x00, 0x00, 0x00, 0x04, 0xff, 0xff])),
+            3000,
+          );
+          rejectedBadPb = decodeFrame(reply).frameType === FRAME_TYPE.RPC_FAILURE;
+        } catch (error) {
+          if (error instanceof ConnectionClosedError || error instanceof RpcFailureError) {
+            rejectedBadPb = true;
+          } else {
+            throw error;
+          }
+        }
+        assert(rejectedBadPb, `Worker ${role} listener did not reject truncated/corrupt protobuf RPC_REQUEST`);
+      }
+
+      const badMergedKey = 'oracle-bad-merged-99';
+      assertStatus(
+        (
+          await reserveSlots(worker.ports.rpc, {
+            applicationId: 'oracle-bad-merged',
+            shuffleId: 99,
+            primaryLocations: [makePartitionLocation(worker, { id: 0 })],
+          })
+        ).status,
+        STATUS_CODE.SUCCESS,
+        'ReserveSlots(bad PushMergedData probe)',
+      );
+      {
+        using badMergedSession = await openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs });
+        let rejectedMerged = false;
+        try {
+          const res = await pushMergedData(
+            badMergedSession,
+            {
+              shuffleKey: badMergedKey,
+              partitionUniqueIds: ['0-0', '0-0'],
+              batchOffsets: [0, 999999],
+              body: Buffer.alloc(32),
+            },
+            3000,
+          );
+          rejectedMerged = res.status !== STATUS_CODE.SUCCESS;
+        } catch (error) {
+          if (error instanceof ConnectionClosedError || error instanceof RpcFailureError) {
+            rejectedMerged = true;
+          } else {
+            throw error;
+          }
+        }
+        assert(rejectedMerged, 'Worker push listener did not reject malformed PushMergedData with out-of-bounds batchOffsets');
+      }
+
       assert(!worker.exited, `Worker crashed after malformed frame probes\n${worker.output}`);
       assert(
         await verifyEndpointExists(worker.ports.rpc, RPC_ENDPOINT.WORKER, { timeoutMs: ctx.timeoutMs }),

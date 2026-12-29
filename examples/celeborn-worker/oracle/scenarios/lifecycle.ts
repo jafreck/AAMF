@@ -193,12 +193,13 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
                 applicationId: appId,
                 shuffleId: 5,
                 primaryLocations: [makePartitionLocation(w1, { id: 0 })],
+                replicaLocations: [makePartitionLocation(w1, { id: 0, mode: 1 })],
                 partitionType: PARTITION_TYPE.REDUCE,
                 rangeReadFilter: true,
               })
             ).status,
             STATUS_CODE.SUCCESS,
-            'ReserveSlots(pre-sorted reduce)',
+            'ReserveSlots(pre-sorted reduce primary + replica)',
           );
           assertStatus(
             (
@@ -243,6 +244,9 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
           {
             using rc = await openSession(w1.ports.replicate, { timeoutMs: ctx.timeoutMs });
             assertStatus((await pushData(rc, { mode: 1, shuffleKey: committedKey, partitionUniqueId: '0-0', body: replicaBatch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(replica before crash)');
+            for (const batch of [buildBatch(2, 0, 0, m2), buildBatch(0, 0, 0, m0), buildBatch(1, 0, 0, m1)]) {
+              assertStatus((await pushData(rc, { mode: 1, shuffleKey: sortKey, partitionUniqueId: '0-0', body: batch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(pre-sorted reduce replica)');
+            }
           }
 
           assertStatus(
@@ -251,7 +255,7 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
             'CommitFiles(primary + replica before SIGKILL)',
           );
           assertStatus((await commitFiles(w1.ports.rpc, { applicationId: appId, shuffleId: 4, primaryIds: ['0-0'], mapAttempts: [0], epoch: 1 })).status, STATUS_CODE.SUCCESS, 'CommitFiles(expiring before SIGKILL)');
-          assertStatus((await commitFiles(w1.ports.rpc, { applicationId: appId, shuffleId: 5, primaryIds: ['0-0'], mapAttempts: [0, 0, 0], epoch: 1 })).status, STATUS_CODE.SUCCESS, 'CommitFiles(reduce sort before SIGKILL)');
+          assertStatus((await commitFiles(w1.ports.rpc, { applicationId: appId, shuffleId: 5, primaryIds: ['0-0'], replicaIds: ['0-0'], mapAttempts: [0, 0, 0], epoch: 1 })).status, STATUS_CODE.SUCCESS, 'CommitFiles(reduce sort primary + replica before SIGKILL)');
           assertStatus((await commitFiles(w1.ports.rpc, { applicationId: appId, shuffleId: 6, primaryIds: ['0-0'], mapAttempts: [0], epoch: 1 })).status, STATUS_CODE.SUCCESS, 'CommitFiles(crash map before SIGKILL)');
 
           assertStatus((await unregisterShuffle(master.ports.rpc, { appId, shuffleId: 4 }, { timeoutMs: ctx.timeoutMs })).status, STATUS_CODE.SUCCESS, 'Master UnregisterShuffle(expired before SIGKILL)');
@@ -327,13 +331,29 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
               'post-SIGKILL map stream subpartition 1',
             );
 
-            const preSortOpen = requireOpenStream(
-              await openStream(fc, { shuffleKey: sortKey, fileName: '0-0-0', startIndex: 1, endIndex: 2 }, ctx.timeoutMs),
-              'Pre-graceful-restart OpenStream([1,2)) failed',
-            );
-            const preSortBatches = parseBatches(await readAllChunks(fc, preSortOpen, ctx.timeoutMs));
-            assert(preSortBatches.length === 1 && preSortBatches[0].mapId === 1, 'Pre-graceful-restart sorted sub-range mismatch');
-            assertBytesEqual(m1, preSortBatches[0].payload, 'pre-graceful-restart sorted map 1 payload');
+            for (const [label, fileName] of [
+              ['post-SIGKILL pre-sorted primary', '0-0-0'],
+              ['post-SIGKILL pre-sorted replica', '0-0-1'],
+            ] as const) {
+              const postKillSub = requireOpenStream(
+                await openStream(fc, { shuffleKey: sortKey, fileName, startIndex: 1, endIndex: 2 }, ctx.timeoutMs),
+                `${label} OpenStream([1,2)) failed`,
+              );
+              const subBatches = parseBatches(await readAllChunks(fc, postKillSub, ctx.timeoutMs));
+              assert(subBatches.length === 1 && subBatches[0].mapId === 1, `${label} [1,2) mismatch`);
+              assertBytesEqual(m1, subBatches[0].payload, `${label} map 1 payload`);
+
+              const postKillFull = requireOpenStream(
+                await openStream(fc, { shuffleKey: sortKey, fileName, startIndex: 0, endIndex: 3 }, ctx.timeoutMs),
+                `${label} OpenStream([0,3)) failed`,
+              );
+              const fullBatches = parseBatches(await readAllChunks(fc, postKillFull, ctx.timeoutMs));
+              assert(
+                JSON.stringify(fullBatches.map(b => b.mapId)) === JSON.stringify([0, 1, 2]),
+                `${label} [0,3) expected mapIds [0,1,2], got [${fullBatches.map(b => b.mapId).join(',')}]`,
+              );
+              assertBytesEqual(Buffer.concat([m0, m1, m2]), Buffer.concat(fullBatches.map(b => b.payload)), `${label} [0,3) payloads`);
+            }
           }
 
           const exitResp = parseWorkerApi(
@@ -361,29 +381,34 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
 
           {
             using fc3 = await openSession(w3.ports.fetch, { timeoutMs: ctx.timeoutMs });
-            const postSubOpen = requireOpenStream(
-              await openStream(fc3, { shuffleKey: sortKey, fileName: '0-0-0', startIndex: 1, endIndex: 2 }, ctx.timeoutMs),
-              'Post-restart OpenStream(pre-sorted [1,2)) failed',
-            );
-            const postSub = parseBatches(await readAllChunks(fc3, postSubOpen, ctx.timeoutMs));
-            assert(postSub.length === 1 && postSub[0].mapId === 1, 'Post-restart pre-sorted [1,2) mismatch');
-            assertBytesEqual(m1, postSub[0].payload, 'post-restart pre-sorted map 1 payload');
+            for (const [label, fileName] of [
+              ['post-graceful pre-sorted primary', '0-0-0'],
+              ['post-graceful pre-sorted replica', '0-0-1'],
+            ] as const) {
+              const postSubOpen = requireOpenStream(
+                await openStream(fc3, { shuffleKey: sortKey, fileName, startIndex: 1, endIndex: 2 }, ctx.timeoutMs),
+                `Post-restart OpenStream(${label} [1,2)) failed`,
+              );
+              const postSub = parseBatches(await readAllChunks(fc3, postSubOpen, ctx.timeoutMs));
+              assert(postSub.length === 1 && postSub[0].mapId === 1, `${label} [1,2) mismatch`);
+              assertBytesEqual(m1, postSub[0].payload, `${label} map 1 payload`);
 
-            const postFullOpen = requireOpenStream(
-              await openStream(fc3, { shuffleKey: sortKey, fileName: '0-0-0', startIndex: 0, endIndex: 3 }, ctx.timeoutMs),
-              'Post-restart OpenStream(pre-sorted [0,3)) failed',
-            );
-            const postFull = parseBatches(await readAllChunks(fc3, postFullOpen, ctx.timeoutMs));
-            assert(
-              JSON.stringify(postFull.map(b => b.mapId)) === JSON.stringify([0, 1, 2]),
-              `Post-restart pre-sorted [0,3) expected mapIds [0,1,2], got [${postFull.map(b => b.mapId).join(',')}]`,
-            );
-            assertBytesEqual(Buffer.concat([m0, m1, m2]), Buffer.concat(postFull.map(b => b.payload)), 'post-restart pre-sorted [0,3) payloads');
+              const postFullOpen = requireOpenStream(
+                await openStream(fc3, { shuffleKey: sortKey, fileName, startIndex: 0, endIndex: 3 }, ctx.timeoutMs),
+                `Post-restart OpenStream(${label} [0,3)) failed`,
+              );
+              const postFull = parseBatches(await readAllChunks(fc3, postFullOpen, ctx.timeoutMs));
+              assert(
+                JSON.stringify(postFull.map(b => b.mapId)) === JSON.stringify([0, 1, 2]),
+                `${label} [0,3) expected mapIds [0,1,2], got [${postFull.map(b => b.mapId).join(',')}]`,
+              );
+              assertBytesEqual(Buffer.concat([m0, m1, m2]), Buffer.concat(postFull.map(b => b.payload)), `${label} [0,3) payloads`);
+            }
           }
         },
       );
 
-      return 'SIGKILL during active write preserved replica & MapPartition, rejected uncommitted/expired shuffles, and graceful restart preserved pre-sorted reduce partition ([1,2) & [0,3))';
+      return 'SIGKILL during active write preserved primary+replica reduce & MapPartition, rejected uncommitted/expired shuffles, and graceful restart preserved pre-sorted primary+replica reduce partitions ([1,2) & [0,3))';
     },
   },
   {

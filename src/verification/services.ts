@@ -77,6 +77,25 @@ export interface OracleServiceCluster {
   close(): Promise<void>;
 }
 
+function matchesOracleFilter(pattern: string, filter: string): boolean {
+  if (pattern.endsWith('*')) {
+    return filter.startsWith(pattern.slice(0, -1));
+  }
+  return filter === pattern;
+}
+
+export function selectOracleServices(
+  services: readonly OracleService[],
+  filter?: string,
+): readonly OracleService[] {
+  const normalized = filter?.trim();
+  if (!normalized) return services;
+  return services.filter(service => {
+    if (!service.matchFilters?.length) return true;
+    return service.matchFilters.some(pattern => matchesOracleFilter(pattern, normalized));
+  });
+}
+
 export function parseServiceReadyLine(
   serviceName: string,
   line: string,

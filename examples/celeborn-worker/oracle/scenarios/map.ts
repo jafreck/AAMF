@@ -1,4 +1,5 @@
-import { SetupError, openSession } from '../client/session.ts';
+import { requestSlots } from '../client/master-client.ts';
+import { RpcFailureError, SetupError, httpRequest, openSession, parseWorkerApi } from '../client/session.ts';
 import { spawnShuffleClientBridge } from '../client/shuffle-client.ts';
 import {
   assertNoDataWhileBlocked,
@@ -14,14 +15,21 @@ import {
   readSegmentBatch,
   readSingleCreditFrame,
   reserveSlots,
+  sendDirectTransportRpc,
   sendNotifyRequiredSegment,
   sendReadAddCredit,
 } from '../client/worker-client.ts';
-import { assert, assertExactMapRecords, assertStatus, requireOpenStream } from '../harness/assert.ts';
+import { assert, assertExactMapRecords, assertStatus, requireOpenStream, waitFor } from '../harness/assert.ts';
 import { createClusterHarness, makePartitionLocation } from '../harness/cluster.ts';
 import { buildMapRecord, deterministicPayload } from '../wire/batch.ts';
-import { PARTITION_TYPE, STATUS_CODE } from '../wire/frame.ts';
-import { PbPartitionLocation_Mode } from '../wire/transport.ts';
+import { PARTITION_TYPE, STATUS_CODE, STORAGE_MASK } from '../wire/frame.ts';
+import {
+  MessageType,
+  PbPartitionLocation_Mode,
+  PbPushDataHandShakeSchema,
+  PbRegionStartSchema,
+  encodeProto,
+} from '../wire/transport.ts';
 import type { Scenario } from './types.ts';
 
 export const MAP_SCENARIOS: readonly Scenario[] = [
@@ -365,6 +373,227 @@ export const MAP_SCENARIOS: readonly Scenario[] = [
         );
       }
       return 'real JVM ShuffleClient MapPartition (registerMapPartitionTask, Netty handshake/region/push, mapPartitionMapperEnd) and MapPartition replica slot credit-stream verified';
+    },
+  },
+  {
+    id: 'map-partition-errors-and-segment-replica',
+    suite: 'core',
+    tags: ['map', 'segment', 'replica', 'errors'],
+    async run(ctx) {
+      await using cluster = createClusterHarness(ctx);
+      const master = await cluster.startMaster();
+      const worker = await cluster.startWorker({
+        id: 'worker',
+        prefix: 'worker',
+        master,
+        extraProps: {
+          'celeborn.worker.heartbeat.timeout': '2000',
+          'celeborn.worker.decommission.checkInterval': '100ms',
+        },
+      });
+      const appId = 'oracle-map-err-seg-rep';
+      const shuffleId = 38;
+      const shuffleKey = `${appId}-${shuffleId}`;
+
+      assertStatus(
+        (
+          await requestSlots(
+            master.ports.rpc,
+            { applicationId: appId, shuffleId, partitionIdList: [0, 1], availableStorageTypes: STORAGE_MASK.LOCAL_DISK },
+            { timeoutMs: ctx.timeoutMs },
+          )
+        ).status,
+        STATUS_CODE.SUCCESS,
+        'Master RequestSlots(map errors + segment replica)',
+      );
+      assertStatus(
+        (
+          await reserveSlots(worker.ports.rpc, {
+            applicationId: appId,
+            shuffleId,
+            primaryLocations: [makePartitionLocation(worker, { id: 0, mode: 0 }), makePartitionLocation(worker, { id: 1, mode: 0 })],
+            replicaLocations: [makePartitionLocation(worker, { id: 0, mode: 1 })],
+            partitionType: PARTITION_TYPE.MAP,
+            isSegmentGranularityVisible: true,
+            partitionSplitEnabled: true,
+          })
+        ).status,
+        STATUS_CODE.SUCCESS,
+        'ReserveSlots(map errors + segment replica)',
+      );
+
+      const seg0Sub1 = Buffer.concat([Buffer.from([1]), deterministicPayload('rep-seg0-sub1', 2047)]);
+      const eos = Buffer.from([7, 0, 0, 0]);
+      const seg1Sub1 = Buffer.concat([Buffer.from([1]), deterministicPayload('rep-seg1-sub1', 2047)]);
+
+      {
+        using pc = await openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs });
+        let missingHsRejected = false;
+        try {
+          await mapPartitionHandshake(pc, { shuffleKey, partitionUniqueId: '99-0', attemptId: 0, numPartitions: 2 }, ctx.timeoutMs);
+        } catch (error) {
+          if (error instanceof RpcFailureError) missingHsRejected = true;
+          else throw error;
+        }
+        assert(missingHsRejected, 'Map PushDataHandShake for unreserved partition 99-0 must return RPC_FAILURE');
+
+        let missingRsRejected = false;
+        try {
+          await mapPartitionRegionStart(pc, { shuffleKey, partitionUniqueId: '99-0', attemptId: 0, currentRegionIndex: 0 }, ctx.timeoutMs);
+        } catch (error) {
+          if (error instanceof RpcFailureError) missingRsRejected = true;
+          else throw error;
+        }
+        assert(missingRsRejected, 'Map RegionStart for unreserved partition 99-0 must return RPC_FAILURE');
+
+        const missingPush = await pushData(
+          pc,
+          { shuffleKey, partitionUniqueId: '99-0', body: buildMapRecord(0, 0, 0, deterministicPayload('map-missing', 256)) },
+          ctx.timeoutMs,
+        );
+        assert(missingPush.status !== STATUS_CODE.SUCCESS, 'Map PushData for unreserved partition 99-0 must fail');
+
+        await mapPartitionHandshake(pc, { shuffleKey, partitionUniqueId: '0-0', attemptId: 0, numPartitions: 2, bufferSize: 8192 }, ctx.timeoutMs);
+        await mapPartitionRegionStart(pc, { shuffleKey, partitionUniqueId: '0-0', attemptId: 0, currentRegionIndex: 0, isBroadcast: false }, ctx.timeoutMs);
+        await mapPartitionSegmentStart(pc, { shuffleKey, partitionUniqueId: '0-0', attemptId: 0, subPartitionId: 0, segmentId: 0 }, ctx.timeoutMs);
+        assertStatus(
+          (await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: buildMapRecord(0, 0, 0, seg0Sub1) }, ctx.timeoutMs)).status,
+          STATUS_CODE.SUCCESS,
+          'Map primary PushData(0-0)',
+        );
+        await mapPartitionRegionFinish(pc, { shuffleKey, partitionUniqueId: '0-0', attemptId: 0 }, ctx.timeoutMs);
+      }
+
+      {
+        using rc = await openSession(worker.ports.replicate, { timeoutMs: ctx.timeoutMs });
+        await mapPartitionHandshake(
+          rc,
+          { mode: PbPartitionLocation_Mode.Replica, shuffleKey, partitionUniqueId: '0-0', attemptId: 0, numPartitions: 2, bufferSize: 8192 },
+          ctx.timeoutMs,
+        );
+        await mapPartitionRegionStart(
+          rc,
+          { mode: PbPartitionLocation_Mode.Replica, shuffleKey, partitionUniqueId: '0-0', attemptId: 0, currentRegionIndex: 0, isBroadcast: false },
+          ctx.timeoutMs,
+        );
+        await mapPartitionSegmentStart(
+          rc,
+          { mode: PbPartitionLocation_Mode.Replica, shuffleKey, partitionUniqueId: '0-0', attemptId: 0, subPartitionId: 1, segmentId: 0 },
+          ctx.timeoutMs,
+        );
+        assertStatus((await pushData(rc, { mode: 1, shuffleKey, partitionUniqueId: '0-0', body: buildMapRecord(1, 0, 1, seg0Sub1) }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'Map replica segment 0 push');
+        assertStatus((await pushData(rc, { mode: 1, shuffleKey, partitionUniqueId: '0-0', body: buildMapRecord(1, 0, 2, eos) }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'Map replica segment 0 eos');
+        await mapPartitionSegmentStart(
+          rc,
+          { mode: PbPartitionLocation_Mode.Replica, shuffleKey, partitionUniqueId: '0-0', attemptId: 0, subPartitionId: 1, segmentId: 1 },
+          ctx.timeoutMs,
+        );
+        assertStatus((await pushData(rc, { mode: 1, shuffleKey, partitionUniqueId: '0-0', body: buildMapRecord(1, 0, 3, seg1Sub1) }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'Map replica segment 1 push');
+        await mapPartitionRegionFinish(
+          rc,
+          { mode: PbPartitionLocation_Mode.Replica, shuffleKey, partitionUniqueId: '0-0', attemptId: 0 },
+          ctx.timeoutMs,
+        );
+      }
+
+      assertStatus(
+        (await commitFiles(worker.ports.rpc, { applicationId: appId, shuffleId, primaryIds: ['0-0'], replicaIds: ['0-0'], mapAttempts: [0], epoch: 1 })).status,
+        STATUS_CODE.SUCCESS,
+        'CommitFiles(map errors + segment replica)',
+      );
+
+      {
+        using closedPc = await openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs });
+        const latePush = await pushData(
+          closedPc,
+          { shuffleKey, partitionUniqueId: '0-0', body: buildMapRecord(0, 0, 9, deterministicPayload('map-after-commit', 256)) },
+          ctx.timeoutMs,
+        );
+        assert(latePush.status !== STATUS_CODE.SUCCESS, 'Map PushData after CommitFiles must not succeed');
+      }
+
+      {
+        using fc = await openSession(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
+        const opened = requireOpenStream(
+          await openStream(fc, { shuffleKey, fileName: '0-0-1', startIndex: 1, endIndex: 1, initialCredit: 4 }, ctx.timeoutMs),
+          'Segment Replica Map OpenStream(0-0-1) failed',
+        );
+        await assertNoDataWhileBlocked(fc, 250, 'Replica segment map stream sent data before NotifyRequiredSegment');
+        sendNotifyRequiredSegment(fc, { streamId: opened.streamId, subPartitionId: 1, requiredSegmentId: 0 });
+        const seg0 = await readSegmentBatch(
+          fc,
+          opened.streamId,
+          1,
+          buf => buf.includes(seg0Sub1) && buf.includes(eos),
+          ctx.timeoutMs,
+        );
+        assertExactMapRecords(
+          seg0.data,
+          [
+            { partitionId: 1, attemptId: 0, batchId: 1, payload: seg0Sub1 },
+            { partitionId: 1, attemptId: 0, batchId: 2, payload: eos },
+          ],
+          'replica segment 0 subpartition 1',
+        );
+        sendNotifyRequiredSegment(fc, { streamId: opened.streamId, subPartitionId: 1, requiredSegmentId: 1 });
+        const seg1 = await drainSubPartitionStream(fc, opened.streamId, [1], ctx.timeoutMs);
+        assert(seg0.sawSubPartitionFrame || seg1.sawSubPartitionFrame, 'Expected SUBPARTITION_READ_DATA on replica segment stream');
+        assertExactMapRecords(
+          seg1.bySub.get(1) ?? Buffer.alloc(0),
+          [{ partitionId: 1, attemptId: 0, batchId: 3, payload: seg1Sub1 }],
+          'replica segment 1 subpartition 1',
+        );
+      }
+
+      await master.sendWorkerEvent('DECOMMISSIONTHENIDLE', [worker]);
+      await waitFor(
+        async () => parseWorkerApi(await httpRequest(worker.ports.http, { path: '/api/v1/workers' }, 3000), 'GET /api/v1/workers').isShutdown,
+        { timeoutMs: Math.min(ctx.timeoutMs, 15000), intervalMs: 150, description: 'worker entering shutdown state for map HARD_SPLIT check' },
+      );
+
+      {
+        using drainPc = await openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs });
+        const hsReply = await sendDirectTransportRpc(
+          drainPc,
+          MessageType.PUSH_DATA_HAND_SHAKE,
+          encodeProto(PbPushDataHandShakeSchema, {
+            mode: PbPartitionLocation_Mode.Primary,
+            shuffleKey,
+            partitionUniqueId: '1-0',
+            attemptId: 0,
+            numPartitions: 2,
+            bufferSize: 8192,
+          }),
+          ctx.timeoutMs,
+        );
+        assert(
+          hsReply.ok && hsReply.body.length >= 1 && hsReply.body[0] === STATUS_CODE.HARD_SPLIT,
+          `Map PushDataHandShake during shutdown expected HARD_SPLIT, got ${JSON.stringify(hsReply)}`,
+        );
+        const rsReply = await sendDirectTransportRpc(
+          drainPc,
+          MessageType.REGION_START,
+          encodeProto(PbRegionStartSchema, {
+            mode: PbPartitionLocation_Mode.Primary,
+            shuffleKey,
+            partitionUniqueId: '1-0',
+            attemptId: 0,
+            currentRegionIndex: 0,
+            isBroadcast: false,
+          }),
+          ctx.timeoutMs,
+        );
+        assert(
+          rsReply.ok && rsReply.body.length >= 1 && rsReply.body[0] === STATUS_CODE.HARD_SPLIT,
+          `Map RegionStart during shutdown expected HARD_SPLIT, got ${JSON.stringify(rsReply)}`,
+        );
+      }
+      assertStatus(
+        (await commitFiles(worker.ports.rpc, { applicationId: appId, shuffleId, primaryIds: ['1-0'], mapAttempts: [0], epoch: 2 })).status,
+        STATUS_CODE.SUCCESS,
+        'CommitFiles(drain map 1-0)',
+      );
+      return 'MapPartition error paths (unreserved RPC_FAILURE, post-commit rejection, shutdown HARD_SPLIT) and segment-granular replica credit-stream verified';
     },
   },
 ];

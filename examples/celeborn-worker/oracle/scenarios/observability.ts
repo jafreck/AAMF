@@ -83,8 +83,66 @@ export const OBSERVABILITY_SCENARIOS: readonly Scenario[] = [
       if (v1DynConf.status === 200) {
         parseWorkerApi(v1DynConf, 'GET /api/v1/conf/dynamic');
       }
+      const v1DynUpsert = await httpRequest(
+        worker.ports.http,
+        {
+          method: 'POST',
+          path: '/api/v1/conf/dynamic/upsert',
+          body: JSON.stringify({ level: 'SYSTEM', configs: { 'celeborn.oracle.test.key': '1' } }),
+          contentType: 'application/json',
+        },
+        ctx.timeoutMs,
+      );
+      assert(
+        v1DynUpsert.status === v1DynConf.status,
+        `POST /api/v1/conf/dynamic/upsert status ${v1DynUpsert.status} inconsistent with GET /api/v1/conf/dynamic (${v1DynConf.status})`,
+      );
+      if (v1DynUpsert.status === 200) {
+        parseWorkerApi(v1DynUpsert, 'POST /api/v1/conf/dynamic/upsert');
+      }
+      const v1DynDelete = await httpRequest(
+        worker.ports.http,
+        {
+          method: 'POST',
+          path: '/api/v1/conf/dynamic/delete',
+          body: JSON.stringify({ level: 'SYSTEM', configs: ['celeborn.oracle.test.key'] }),
+          contentType: 'application/json',
+        },
+        ctx.timeoutMs,
+      );
+      assert(
+        v1DynDelete.status === v1DynConf.status,
+        `POST /api/v1/conf/dynamic/delete status ${v1DynDelete.status} inconsistent with GET /api/v1/conf/dynamic (${v1DynConf.status})`,
+      );
+      if (v1DynDelete.status === 200) {
+        parseWorkerApi(v1DynDelete, 'POST /api/v1/conf/dynamic/delete');
+      }
       parseWorkerApi(await httpRequest(worker.ports.http, { path: '/api/v1/container_info' }, ctx.timeoutMs), 'GET /api/v1/container_info');
       parseWorkerApi(await httpRequest(worker.ports.http, { path: '/api/v1/loggers' }, ctx.timeoutMs), 'GET /api/v1/loggers');
+      const setLogger = parseWorkerApi(
+        await httpRequest(
+          worker.ports.http,
+          {
+            method: 'POST',
+            path: '/api/v1/loggers',
+            body: JSON.stringify({ name: 'org.apache.celeborn.oracle.test', level: 'DEBUG' }),
+            contentType: 'application/json',
+          },
+          ctx.timeoutMs,
+        ),
+        'POST /api/v1/loggers',
+      );
+      assert(setLogger.success, 'POST /api/v1/loggers returned success=false');
+      const updatedLogger = parseWorkerApi(
+        await httpRequest(worker.ports.http, { path: '/api/v1/loggers?name=org.apache.celeborn.oracle.test' }, ctx.timeoutMs),
+        'GET /api/v1/loggers',
+      );
+      assert(
+        (updatedLogger.loggers ?? []).some(
+          entry => entry.name === 'org.apache.celeborn.oracle.test' && (entry.level ?? '').toUpperCase() === 'DEBUG',
+        ),
+        `GET /api/v1/loggers?name=org.apache.celeborn.oracle.test did not reflect updated DEBUG level: ${JSON.stringify(updatedLogger)}`,
+      );
 
       const shuffles = parseWorkerApi(await httpRequest(worker.ports.http, { path: '/api/v1/shuffles' }, ctx.timeoutMs), 'GET /api/v1/shuffles');
       assert((shuffles.shuffleIds ?? []).includes(shuffleKey), `GET /api/v1/shuffles missing ${shuffleKey}`);

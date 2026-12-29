@@ -30,6 +30,37 @@ export class MismatchError extends Error {
   }
 }
 
+export class TransportTimeoutError extends MismatchError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'TransportTimeoutError';
+  }
+}
+
+export class ConnectionClosedError extends MismatchError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ConnectionClosedError';
+  }
+}
+
+export class TlsConnectError extends MismatchError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'TlsConnectError';
+  }
+}
+
+export class RpcFailureError extends MismatchError {
+  readonly remoteError: string;
+
+  constructor(message: string, remoteError: string) {
+    super(message);
+    this.name = 'RpcFailureError';
+    this.remoteError = remoteError;
+  }
+}
+
 export class SetupError extends Error {
   exitCode = 2;
 
@@ -71,10 +102,10 @@ export class TransportSession implements Disposable {
       },
     );
     socket.on('close', () => {
-      this.failAll(new MismatchError('Connection closed while waiting for frame'));
+      this.failAll(new ConnectionClosedError('Connection closed while waiting for frame'));
     });
     socket.on('error', error => {
-      this.failAll(new MismatchError(`Connection closed while waiting for frame: ${error.message}`));
+      this.failAll(new ConnectionClosedError(`Connection closed while waiting for frame: ${error.message}`));
     });
   }
 
@@ -146,7 +177,7 @@ export class TransportSession implements Disposable {
     return new Promise<Buffer>((resolveFrame, rejectFrame) => {
       const timer = setTimeout(() => {
         this.rpcWaiters.delete(requestId);
-        rejectFrame(new MismatchError(`Timed out after ${timeoutMs}ms waiting for RPC reply ${requestId}`));
+        rejectFrame(new TransportTimeoutError(`Timed out after ${timeoutMs}ms waiting for RPC reply ${requestId}`));
       }, timeoutMs);
       this.rpcWaiters.set(requestId, { resolve: resolveFrame, reject: rejectFrame, timer });
     });
@@ -187,7 +218,7 @@ export class TransportSession implements Disposable {
         rejectFrame(error);
       };
       const timer = setTimeout(() => {
-        settleReject(new MismatchError(`Timed out after ${timeoutMs}ms waiting for chunk ${key}`));
+        settleReject(new TransportTimeoutError(`Timed out after ${timeoutMs}ms waiting for chunk ${key}`));
       }, timeoutMs);
       const waiter: PendingWaiter = { resolve: settleResolve, reject: settleReject, timer };
       this.chunkWaiters.set(key, waiter);
@@ -203,7 +234,7 @@ export class TransportSession implements Disposable {
     return new Promise<Buffer>((resolveFrame, rejectFrame) => {
       const timer = setTimeout(() => {
         if (this.nextWaiter?.resolve === resolveFrame) this.nextWaiter = null;
-        rejectFrame(new MismatchError(`Timed out after ${timeoutMs}ms waiting for frame`));
+        rejectFrame(new TransportTimeoutError(`Timed out after ${timeoutMs}ms waiting for frame`));
       }, timeoutMs);
       this.nextWaiter = { resolve: resolveFrame, reject: rejectFrame, timer };
     });
@@ -267,7 +298,7 @@ export function connectTcp(port: number, timeoutMs: number): Promise<TransportSe
     socket.setNoDelay(true);
     const timer = setTimeout(() => {
       socket.destroy();
-      rejectSession(new MismatchError(`Timed out connecting TCP to 127.0.0.1:${port}`));
+      rejectSession(new TransportTimeoutError(`Timed out connecting TCP to 127.0.0.1:${port}`));
     }, timeoutMs);
     socket.once('connect', () => {
       clearTimeout(timer);
@@ -275,7 +306,7 @@ export function connectTcp(port: number, timeoutMs: number): Promise<TransportSe
     });
     socket.once('error', error => {
       clearTimeout(timer);
-      rejectSession(new MismatchError(`TCP connect failed to 127.0.0.1:${port}: ${error.message}`));
+      rejectSession(new ConnectionClosedError(`TCP connect failed to 127.0.0.1:${port}: ${error.message}`));
     });
   });
 }
@@ -314,7 +345,7 @@ export function connectTls(
       }
     };
     const timer = setTimeout(
-      () => finish(null, new MismatchError(`TLS handshake timed out on port ${port}`)),
+      () => finish(null, new TransportTimeoutError(`TLS handshake timed out on port ${port}`)),
       timeoutMs,
     );
     socket.once('secureConnect', () => {
@@ -334,7 +365,7 @@ export function connectTls(
       finish({ session: new TransportSession(socket), protocol: socket.getProtocol() }, null);
     });
     socket.once('error', error =>
-      finish(null, new MismatchError(`TLS connect failed on port ${port}: ${error.message}`)),
+      finish(null, new TlsConnectError(`TLS connect failed on port ${port}: ${error.message}`)),
     );
   });
 }
@@ -349,7 +380,7 @@ async function readSaslResponseText(
   try {
     reply = await session.sendRpc(requestId, frame, timeoutMs);
   } catch (error) {
-    if (error instanceof MismatchError && error.message.startsWith('Connection closed')) {
+    if (error instanceof ConnectionClosedError) {
       return { ok: false, reason: 'rejected-closed' };
     }
     return { ok: false, reason: error instanceof Error ? error.message : String(error) };

@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  ConnectionClosedError,
   type HttpResult,
   MismatchError,
+  RpcFailureError,
+  TlsConnectError,
+  TransportTimeoutError,
   parseMasterApi,
   parseWorkerApi,
   validateMasterApi,
@@ -155,5 +159,21 @@ describe('oracle integrity assertions and schemas', () => {
     expect(validateMasterApi('GET /api/v1/masters', validMaster).ok).toBe(true);
     expect(parseMasterApi(jsonResult(validMaster), 'GET /api/v1/masters')).toEqual(validMaster);
     expect(() => parseMasterApi(jsonResult({}), 'GET /api/v1/masters')).toThrow(MismatchError);
+  });
+
+  it('distinguishes typed transport, TLS, timeout, and RPC failure errors as MismatchError subclasses', () => {
+    const timeout = new TransportTimeoutError('timed out');
+    const closed = new ConnectionClosedError('closed');
+    const tls = new TlsConnectError('tls alert');
+    const rpc = new RpcFailureError('rpc failed', 'SecurityException');
+
+    for (const err of [timeout, closed, tls, rpc]) {
+      expect(err).toBeInstanceOf(MismatchError);
+      expect(err.exitCode).toBe(1);
+    }
+    expect(rpc.remoteError).toBe('SecurityException');
+    expect(timeout).not.toBeInstanceOf(ConnectionClosedError);
+    expect(timeout).not.toBeInstanceOf(TlsConnectError);
+    expect(tls).not.toBeInstanceOf(RpcFailureError);
   });
 });

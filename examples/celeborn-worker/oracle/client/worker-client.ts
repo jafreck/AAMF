@@ -65,7 +65,9 @@ import {
 import {
   MismatchError,
   type OpenSessionOptions,
+  RpcFailureError,
   type TransportSession,
+  TransportTimeoutError,
   nextRequestId,
   openSession,
 } from './session.ts';
@@ -190,13 +192,16 @@ async function sendEndpointRpcOnSession(
   const frame = await session.sendRpc(reqId, encodeRpcRequestFrame(reqId, body), timeoutMs);
   const decoded = decodeFrame(frame);
   if (decoded.frameType === FRAME_TYPE.RPC_FAILURE) {
-    throw new MismatchError(`Worker RPC ${endpoint} failed: ${decodeRpcFailureFrame(frame).errorString}`);
+    const remoteError = decodeRpcFailureFrame(frame).errorString;
+    throw new RpcFailureError(`Worker RPC ${endpoint} failed: ${remoteError}`, remoteError);
   }
   if (decoded.frameType !== FRAME_TYPE.RPC_RESPONSE) {
     throw new MismatchError(`Worker RPC ${endpoint} expected RPC_RESPONSE, got ${summarizeFrame(frame)}`);
   }
   const inner = decodeRpcContent(decodeRpcResponseFrame(frame).body);
-  if (inner.kind === 'rpc-failure') throw new MismatchError(`Worker RPC ${endpoint} returned Java RpcFailure`);
+  if (inner.kind === 'rpc-failure') {
+    throw new RpcFailureError(`Worker RPC ${endpoint} returned Java RpcFailure`, 'Java RpcFailure');
+  }
   if (inner.kind !== 'transport') {
     throw new MismatchError(`Worker RPC ${endpoint} expected TransportMessage response, got ${inner.kind}`);
   }
@@ -434,7 +439,7 @@ export async function batchOpenStream(
     }),
     timeoutMs,
   );
-  if (!result.ok) throw new MismatchError(`BatchOpenStream failed: ${result.error}`);
+  if (!result.ok) throw new RpcFailureError(`BatchOpenStream failed: ${result.error}`, result.error);
   const inner = decodeRpcContent(result.body);
   if (inner.kind !== 'transport' || inner.messageType !== MessageType.BATCH_OPEN_STREAM_RESPONSE) {
     throw new MismatchError(`BatchOpenStream expected BATCH_OPEN_STREAM_RESPONSE, got ${summarizeFrame(result.frame)}`);
@@ -553,7 +558,7 @@ export async function mapPartitionHandshake(
     encodeProto(PbPushDataHandShakeSchema, { bufferSize: 65536, ...params }),
     timeoutMs,
   );
-  if (!res.ok) throw new MismatchError(`PushDataHandShake failed: ${res.error}`);
+  if (!res.ok) throw new RpcFailureError(`PushDataHandShake failed: ${res.error}`, res.error);
 }
 
 export async function mapPartitionRegionStart(
@@ -574,7 +579,7 @@ export async function mapPartitionRegionStart(
     encodeProto(PbRegionStartSchema, params),
     timeoutMs,
   );
-  if (!res.ok) throw new MismatchError(`RegionStart failed: ${res.error}`);
+  if (!res.ok) throw new RpcFailureError(`RegionStart failed: ${res.error}`, res.error);
 }
 
 export async function mapPartitionRegionFinish(
@@ -593,7 +598,7 @@ export async function mapPartitionRegionFinish(
     encodeProto(PbRegionFinishSchema, params),
     timeoutMs,
   );
-  if (!res.ok) throw new MismatchError(`RegionFinish failed: ${res.error}`);
+  if (!res.ok) throw new RpcFailureError(`RegionFinish failed: ${res.error}`, res.error);
 }
 
 export async function mapPartitionSegmentStart(
@@ -614,7 +619,7 @@ export async function mapPartitionSegmentStart(
     encodeProto(PbSegmentStartSchema, params),
     timeoutMs,
   );
-  if (!res.ok) throw new MismatchError(`SegmentStart failed: ${res.error}`);
+  if (!res.ok) throw new RpcFailureError(`SegmentStart failed: ${res.error}`, res.error);
 }
 
 export async function assertNoDataWhileBlocked(
@@ -630,7 +635,7 @@ export async function assertNoDataWhileBlocked(
     try {
       frame = await session.readFrame(remaining);
     } catch (error) {
-      if (error instanceof MismatchError && error.message.startsWith('Timed out')) break;
+      if (error instanceof TransportTimeoutError) break;
       throw error;
     }
     const decoded = decodeFrame(frame);
@@ -751,7 +756,7 @@ export async function readSegmentBatch(
     try {
       frame = await session.readFrame(300);
     } catch (error) {
-      if (error instanceof MismatchError && error.message.startsWith('Timed out')) {
+      if (error instanceof TransportTimeoutError) {
         if (stopWhen(Buffer.concat(received))) break;
         continue;
       }
@@ -793,7 +798,7 @@ export async function drainSubPartitionStream(
     try {
       frame = await session.readFrame(onIdle ? 350 : timeoutMs);
     } catch (error) {
-      if (onIdle && error instanceof MismatchError && error.message.startsWith('Timed out') && onIdle(buckets)) {
+      if (onIdle && error instanceof TransportTimeoutError && onIdle(buckets)) {
         continue;
       }
       throw error;
