@@ -13,7 +13,6 @@ import {
   addGuidance,
   finishAttempt,
   recordCheckpoint,
-  recordEvent,
   savePlan,
   setRunHead,
   setSourceBinding,
@@ -152,12 +151,16 @@ const DEMO_TARGETS: Readonly<Record<string, string>> = {
   ].join('\n') + '\n',
 };
 
-async function seedLoreDb(dbPath: string, sourceDir: string) {
+function writeDemoSources(sourceDir: string): void {
   for (const [relPath, contents] of Object.entries(DEMO_SOURCES)) {
     const dest = join(sourceDir, relPath);
     mkdirSync(dirname(dest), { recursive: true });
     writeFileSync(dest, contents, 'utf8');
   }
+}
+
+async function seedLoreDb(dbPath: string, sourceDir: string) {
+  writeDemoSources(sourceDir);
   await indexCodebase({
     rootDir: sourceDir,
     dbPath,
@@ -427,7 +430,6 @@ async function seedRunDb(runDbPath: string, spec: Spec) {
 
     setRunHead(writer, head, 'completed');
     recordCheckpoint(writer, { name: 'final', stage: 4, revision: head });
-    recordEvent(db, { kind: 'checkpoint', target: 'final', toCommit: head.commit });
     finish(writer, 'completed');
   } finally {
     db.close();
@@ -449,7 +451,7 @@ function createDemoControl(spec: Spec): ControlPlane {
       concurrency: spec.agents.concurrency,
       reviewMode: spec.checks.review,
       lintMode: spec.checks.lint,
-      hasOracle: true,
+      hasOracle: Boolean(spec.target.oracle),
       maxRepairAttempts: spec.budgets.maxRepairAttempts,
       maxReviewRounds: spec.budgets.maxReviewRounds,
       onExhausted: spec.budgets.onExhausted,
@@ -468,7 +470,7 @@ function createDemoControl(spec: Spec): ControlPlane {
       };
     },
     async start() {
-      throw new Error('Demo run is already seeded; run raa ui -c <config> to start real migrations');
+      throw new Error('Demo server runs without a live LLM provider; run raa ui -c <config> to start real migrations');
     },
     async resume() {
       throw new Error('Demo run is completed; use Retry on a unit or task to preview DAG invalidation');
@@ -531,7 +533,7 @@ async function main() {
     name: 'visualize-demo',
     stateDir,
     source: { path: demoSourceDir, languages: ['typescript'], entryPoints: ENTRY_POINTS },
-    target: { path: join(outDir, 'out'), language: 'javascript' },
+    target: { path: join(outDir, 'out'), language: 'javascript', oracle: { command: 'true' } },
   }, outDir);
 
   if (!values.setup) {
@@ -540,24 +542,20 @@ async function main() {
     const overview = readLoreOverview(loreDbPath, ENTRY_POINTS);
     if (!overview) throw new Error(`Failed to read seeded lore.db at ${loreDbPath}`);
   } else {
-    for (const [relPath, contents] of Object.entries(DEMO_SOURCES)) {
-      const dest = join(demoSourceDir, relPath);
-      mkdirSync(dirname(dest), { recursive: true });
-      writeFileSync(dest, contents, 'utf8');
-    }
+    writeDemoSources(demoSourceDir);
   }
 
   writeFileSync(join(outDir, 'migration.config.json'), JSON.stringify({
     name: 'visualize-demo',
     stateDir: './state',
     source: { path: './source', languages: ['typescript'], entryPoints: ENTRY_POINTS },
-    target: { path: './out', language: 'javascript' },
+    target: { path: './out', language: 'javascript', oracle: { command: 'true' } },
   }, null, 2));
 
   if (values['seed-only']) return;
   const server = await serve(runDbPath, port, {
     entryPoints: ENTRY_POINTS,
-    hasOracle: true,
+    hasOracle: Boolean(spec.target.oracle),
     reviewMode: 'unit',
     control: createDemoControl(spec),
   });

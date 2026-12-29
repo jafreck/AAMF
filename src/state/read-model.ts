@@ -138,6 +138,30 @@ export function readFacts(db: Statements): RunFacts | null {
   };
 }
 
+export function readAttemptById(db: Statements, attemptId: number): AttemptRecord | undefined {
+  const row = db.prepare(sql.READ_ATTEMPT_BY_ID).get(attemptId);
+  return row ? mapAttempt(row) : undefined;
+}
+
+export interface TaskContext {
+  readonly run: RunRecord;
+  readonly task: TaskRecord;
+  readonly unit: UnitRecord | null;
+}
+
+export function readTaskContext(db: Statements, taskId: string): TaskContext | null {
+  const rawRun = db.prepare(sql.READ_RUN).get();
+  if (!rawRun) return null;
+  const rawTask = db.prepare(sql.READ_TASK_BY_ID).get(taskId);
+  if (!rawTask) return null;
+  const run = mapRun(rawRun);
+  const taskDeps = readTaskDepsMap(db);
+  const task = mapTask(rawTask, taskDeps);
+  const rawUnit = db.prepare(sql.READ_UNIT_BY_ID).get(task.unitId);
+  const unit = rawUnit ? mapUnit(rawUnit, readUnitDepsMap(db)) : null;
+  return { run, task, unit };
+}
+
 export function queryRun<T>(file: string, body: (db: DatabaseSync) => T): T {
   using db = reopen(file);
   return snapshot(db, body);

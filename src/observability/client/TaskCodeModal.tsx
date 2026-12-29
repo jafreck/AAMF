@@ -227,6 +227,9 @@ export function TaskCodeModal({
   const [selectedTarget, setSelectedTarget] = useState<string | null>(null);
   const [rightMode, setRightMode] = useState<'file' | 'diff'>('file');
 
+  const initialFileRef = useRef(initialFile);
+  const backdropPressedRef = useRef(false);
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
   const cacheRef = useRef(new Map<string, TaskCodeFileResponse>());
   const [sourceState, setSourceState] = useState<{ file: CodeFileContent | null; loading: boolean; error: string | null }>({
     file: null, loading: false, error: null,
@@ -234,6 +237,12 @@ export function TaskCodeModal({
   const [targetState, setTargetState] = useState<{ file: CodeFileContent | null; diff: string | null; loading: boolean; error: string | null }>({
     file: null, diff: null, loading: false, error: null,
   });
+
+  useEffect(() => {
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    closeButtonRef.current?.focus();
+    return () => previous?.focus();
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -246,8 +255,9 @@ export function TaskCodeModal({
     void loadCode(taskId).then(data => {
       if (cancelled) return;
       setPayload(data);
-      const srcInit = initialFile && data.sources.includes(initialFile) ? initialFile : (data.sources[0] ?? null);
-      const tgtMatch = initialFile ? data.targets.find(t => t.path === initialFile)?.path : undefined;
+      const preferred = initialFileRef.current;
+      const srcInit = preferred && data.sources.includes(preferred) ? preferred : (data.sources[0] ?? null);
+      const tgtMatch = preferred ? data.targets.find(t => t.path === preferred)?.path : undefined;
       const tgtInit = tgtMatch ?? data.targets[0]?.path ?? null;
       setSelectedSource(srcInit);
       setSelectedTarget(tgtInit);
@@ -255,7 +265,7 @@ export function TaskCodeModal({
       if (!cancelled) setIndexError(err instanceof Error ? err.message : String(err));
     });
     return () => { cancelled = true; };
-  }, [taskId, initialFile, loadCode]);
+  }, [taskId, loadCode]);
 
   useEffect(() => {
     if (!selectedSource) {
@@ -305,7 +315,9 @@ export function TaskCodeModal({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
+      if (event.key !== 'Escape') return;
+      if (event.target instanceof HTMLInputElement && event.target.value) return;
+      onClose();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -339,7 +351,17 @@ export function TaskCodeModal({
   };
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label={`Task code for ${taskId}`} onClick={onClose}>
+    <div
+      className="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Task code for ${taskId}`}
+      onMouseDown={e => { backdropPressedRef.current = e.target === e.currentTarget; }}
+      onClick={e => {
+        if (backdropPressedRef.current && e.target === e.currentTarget) onClose();
+        backdropPressedRef.current = false;
+      }}
+    >
       <div className="code-modal" onClick={e => e.stopPropagation()}>
         <header className="modal-head">
           <div className="modal-title-group">
@@ -372,7 +394,7 @@ export function TaskCodeModal({
                 Retry Task
               </button>
             ) : null}
-            <button type="button" className="inspector-action" onClick={onClose}>Close (Esc)</button>
+            <button ref={closeButtonRef} type="button" className="inspector-action" onClick={onClose}>Close (Esc)</button>
           </div>
         </header>
 

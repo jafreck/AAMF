@@ -196,19 +196,21 @@ export function createProcessControlPlane(
     async retry(target, options) {
       const args = [
         'retry',
+        ...(options.until ? [`--until=${options.until}`] : []),
+        ...(options.model ? [`--model=${options.model}`] : []),
+        ...(options.guidance ?? []).map(line => `--guidance=${line}`),
+        '--',
         target,
-        ...(options.until ? ['--until', options.until] : []),
-        ...(options.model ? ['--model', options.model] : []),
-        ...(options.guidance ?? []).flatMap(line => ['--guidance', line]),
       ];
       return launchSubcommand(`retry ${target}`, args);
     },
     async replan(unitId, options) {
       const args = [
         'replan',
+        ...(options.reason ? [`--reason=${options.reason}`] : []),
+        ...(options.guidance ?? []).map(line => `--guidance=${line}`),
+        '--',
         unitId,
-        ...(options.reason ? ['--reason', options.reason] : []),
-        ...(options.guidance ?? []).flatMap(line => ['--guidance', line]),
       ];
       return launchSubcommand(`replan ${unitId}`, args);
     },
@@ -232,6 +234,7 @@ export function createProcessControlPlane(
       return () => { listeners.delete(listener); };
     },
     dispose() {
+      listeners.clear();
       if (child) {
         cancelRequested = true;
         child.kill('SIGTERM');
@@ -246,8 +249,10 @@ async function spawnCompanionUi(
   configPath: string,
   port: string,
   open: boolean,
+  signal: AbortSignal,
 ): Promise<{ readonly url: string; readonly close: () => void }> {
-  const args = [cliEntrypoint, '-c', configPath, 'ui', '--port', port, ...(open ? ['--open'] : [])];
+  signal.throwIfAborted();
+  const args = [cliEntrypoint, '-c', configPath, 'ui', '--read-only', '--port', port, ...(open ? ['--open'] : [])];
   const child = spawn(process.execPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
   const url = await new Promise<string>((resolveUrl, rejectUrl) => {
     let buffer = '';
@@ -257,6 +262,8 @@ async function spawnCompanionUi(
       const newline = buffer.indexOf('\n');
       if (newline >= 0) {
         cleanup();
+        child.stdout.resume();
+        child.stderr.resume();
         resolveUrl(buffer.slice(0, newline).trim());
       }
     };
@@ -271,16 +278,23 @@ async function spawnCompanionUi(
       cleanup();
       rejectUrl(new Error(stderr.trim() || `UI server exited with code ${exitCode ?? 'unknown'}`));
     };
+    const onAbort = () => {
+      cleanup();
+      if (!child.killed) child.kill('SIGTERM');
+      rejectUrl(signal.reason instanceof Error ? signal.reason : new Error('Aborted'));
+    };
     const cleanup = () => {
       child.stdout.off('data', onData);
       child.stderr.off('data', onStderr);
       child.off('error', onError);
       child.off('exit', onExit);
+      signal.removeEventListener('abort', onAbort);
     };
     child.stdout.on('data', onData);
     child.stderr.on('data', onStderr);
     child.once('error', onError);
     child.once('exit', onExit);
+    signal.addEventListener('abort', onAbort, { once: true });
   });
   return {
     url,
@@ -336,10 +350,11 @@ export async function main(argv: string[]): Promise<number> {
   async function withLifecycleMonitor<T>(
     spec: MigrationSpec,
     opts: { readonly ui?: boolean; readonly uiPort?: string; readonly open?: boolean; readonly dryRun?: boolean },
+    signal: AbortSignal,
     body: () => Promise<T>,
   ): Promise<T> {
     const companion = opts.ui && !opts.dryRun
-      ? await spawnCompanionUi(configPath(), opts.uiPort ?? '0', Boolean(opts.open))
+      ? await spawnCompanionUi(configPath(), opts.uiPort ?? '0', Boolean(opts.open), signal)
       : null;
     if (companion) {
       console.error(`Dashboard: ${companion.url}`);
@@ -358,8 +373,8 @@ export async function main(argv: string[]): Promise<number> {
             lastLine = line;
             console.error(line);
           }
-        } catch {
-          return;
+        } catch (error) {
+          process.emitWarning(`Lifecycle status poll failed: ${String(error)}`, { code: 'RAA_STATUS_POLL' });
         }
       }, 1000);
     }
@@ -400,7 +415,7 @@ export async function main(argv: string[]): Promise<number> {
           if (runAvailability(database(spec)) === 'ready') throw new Error('Run exists; use resume');
           await backend.preflight(spec, { signal });
         }
-        return withLifecycleMonitor(spec, opts, () =>
+        return withLifecycleMonitor(spec, opts, signal, () =>
           backend.open(spec).run({ until, dryRun: Boolean(opts.dryRun), signal }),
         );
       },
@@ -417,7 +432,7 @@ export async function main(argv: string[]): Promise<number> {
     .action(opts => controlled(
       signal => {
         const spec = config();
-        return withLifecycleMonitor(spec, opts, () =>
+        return withLifecycleMonitor(spec, opts, signal, () =>
           backend.open(spec).resume({ until: parseStop(opts.until), dryRun: Boolean(opts.dryRun), signal }),
         );
       },
@@ -444,7 +459,7 @@ export async function main(argv: string[]): Promise<number> {
     .action((target, opts) => controlled(
       signal => {
         const spec = config();
-        return withLifecycleMonitor(spec, opts, () =>
+        return withLifecycleMonitor(spec, opts, signal, () =>
           backend.open(spec).retry(target, {
             until: parseStop(opts.until),
             model: opts.model,
@@ -540,9 +555,10 @@ export async function main(argv: string[]): Promise<number> {
     .description('Launch the live RAA workbench UI and control plane')
     .option('--port <port>', 'localhost HTTP port', '0')
     .option('--open', 'open dashboard in the default browser')
+    .option('--read-only', 'serve the dashboard without control-plane mutations')
     .action(async opts => {
       const spec = config();
-      const control = createProcessControlPlane(configPath(), spec, backend);
+      const control = opts.readOnly ? undefined : createProcessControlPlane(configPath(), spec, backend);
       const server = await serve(
         database(spec),
         z.coerce.number().int().min(0).max(65535).parse(opts.port),
@@ -561,8 +577,9 @@ export async function main(argv: string[]): Promise<number> {
       }
       await new Promise<void>(resolveShutdown => {
         const shutdown = () => {
+          process.off('SIGINT', shutdown);
+          process.off('SIGTERM', shutdown);
           server.close(() => resolveShutdown());
-          server.closeAllConnections();
         };
         process.once('SIGINT', shutdown);
         process.once('SIGTERM', shutdown);

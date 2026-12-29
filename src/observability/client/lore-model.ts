@@ -33,7 +33,10 @@ export function buildLoreModel(
     const cyclic = new Set(lore.cycles.flat());
     const entrySet = new Set(lore.entryPoints);
     const visible = lore.modules.filter(m =>
-      !query || m.files.some(file => file.toLowerCase().includes(query)) || `module-${m.id}`.includes(query),
+      !query
+      || m.files.some(file => file.toLowerCase().includes(query))
+      || `module ${m.id}`.includes(query)
+      || `module-${m.id}`.includes(query),
     );
     const ids = new Set(visible.map(m => m.id));
     const items: LoreNodeItem[] = visible.map(m => {
@@ -68,7 +71,12 @@ export function buildLoreModel(
 
   const unitMatches = new Set<string>();
   for (const u of snapshot.units) {
-    if (!query || u.id.toLowerCase().includes(query) || u.root.toLowerCase().includes(query)) {
+    if (
+      !query
+      || u.id.toLowerCase().includes(query)
+      || u.root.toLowerCase().includes(query)
+      || (u.packageName ?? '').toLowerCase().includes(query)
+    ) {
       unitMatches.add(u.id);
     }
   }

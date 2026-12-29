@@ -11,6 +11,7 @@ export interface LoreGraphProps {
   readonly snapshot: DashboardSnapshot;
   readonly mode: LoreViewMode;
   readonly search: string;
+  readonly selectedUnitId?: string | null;
   readonly onSelectUnit: (unitId: string) => void;
 }
 
@@ -25,6 +26,7 @@ interface LoreCardData extends Record<string, unknown> {
   readonly status: string;
   readonly surface: 'status' | 'neutral';
   readonly unitId: string | null;
+  readonly selected: boolean;
 }
 
 function LoreCardNode({ data }: NodeProps<Node<LoreCardData>>) {
@@ -32,6 +34,7 @@ function LoreCardNode({ data }: NodeProps<Node<LoreCardData>>) {
     'rf-card',
     data.surface === 'neutral' ? 'rf-card-neutral' : '',
     data.unitId === null ? 'rf-static' : '',
+    data.selected ? 'rf-selected' : '',
   ].filter(Boolean).join(' ');
   return (
     <div className={classes} data-status={data.status}>
@@ -48,7 +51,7 @@ function LoreCardNode({ data }: NodeProps<Node<LoreCardData>>) {
 
 const loreNodeTypes: NodeTypes = { loreCard: LoreCardNode };
 
-export function LoreGraph({ lore, snapshot, mode, search, onSelectUnit }: LoreGraphProps) {
+export function LoreGraph({ lore, snapshot, mode, search, selectedUnitId, onSelectUnit }: LoreGraphProps) {
   const unitById = useMemo(() => new Map<string, DashboardUnit>(snapshot.units.map(u => [u.id, u])), [snapshot.units]);
   const model = useMemo(() => buildLoreModel(lore, snapshot, mode, search), [lore, snapshot, mode, search]);
 
@@ -89,12 +92,13 @@ export function LoreGraph({ lore, snapshot, mode, search, onSelectUnit }: LoreGr
           status,
           surface,
           unitId: item.unitId,
+          selected: item.kind === 'unit' && item.unitId !== null && item.unitId === selectedUnitId,
         },
       });
     }
     const computedEdges: Edge[] = buildOrthogonalEdges(activeModel.links, committed.layout.routes, loreEdgeStyle);
     return { nodes: computedNodes, edges: computedEdges };
-  }, [committed, unitById]);
+  }, [committed, unitById, selectedUnitId]);
 
   if (!lore) return <div className="empty-pane">No Lore SCIP index available for this run yet.</div>;
   if (!model.items.length) return <div className="empty-pane">No Lore nodes match the filter.</div>;

@@ -3,6 +3,7 @@ import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { probeAdvisoryLock } from '../advisory-lock.ts';
 import { checkNameSchema, type CheckName } from '../contracts.ts';
+import { errorCode } from '../platform.ts';
 
 const sessionLockPath = (runDbFile: string) => join(dirname(runDbFile), 'session.lock');
 const liveStatusPath = (runDbFile: string) => join(dirname(runDbFile), 'live.json');
@@ -41,12 +42,6 @@ const liveStatusSchema = z.strictObject({
   pid: z.number(),
 });
 
-function errorCode(error: unknown): string | undefined {
-  return error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
-    ? error.code
-    : undefined;
-}
-
 function unlinkIfExists(filePath: string): void {
   try {
     unlinkSync(filePath);
@@ -81,7 +76,11 @@ export function openLiveSession(
         writeFileSync(staged, JSON.stringify(payload), { mode: 0o600 });
         renameSync(staged, target);
       } catch (error) {
-        unlinkIfExists(staged);
+        try {
+          unlinkIfExists(staged);
+        } catch (cleanupError) {
+          process.emitWarning(`Failed to clean up staged live status: ${String(cleanupError)}`, { code: 'RAA_LIVE_STATUS' });
+        }
         process.emitWarning(`Failed to update live status: ${String(error)}`, { code: 'RAA_LIVE_STATUS' });
       }
     },
@@ -105,14 +104,17 @@ export function readLiveObservation(
     if (errorCode(error) === 'ENOENT') return { active, status: null };
     throw error;
   }
+  let decoded: unknown;
   try {
-    const parsed = liveStatusSchema.safeParse(JSON.parse(raw));
-    if (!parsed.success) return { active, status: null };
-    if (parsed.data.runId !== expected.runId || parsed.data.session !== expected.owner) {
-      return { active, status: null };
-    }
-    return { active, status: parsed.data };
-  } catch {
+    decoded = JSON.parse(raw);
+  } catch (error) {
+    if (error instanceof SyntaxError) return { active, status: null };
+    throw error;
+  }
+  const parsed = liveStatusSchema.safeParse(decoded);
+  if (!parsed.success) return { active, status: null };
+  if (parsed.data.runId !== expected.runId || parsed.data.session !== expected.owner) {
     return { active, status: null };
   }
+  return { active, status: parsed.data };
 }

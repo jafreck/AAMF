@@ -1,5 +1,5 @@
 import { ReportGenerator, type ReportJson } from '../reporting/index.ts';
-import { queryRun, readFacts, readHeadMarker, readLiveObservation, runAvailability, type RunFacts } from '../state/read-model.ts';
+import { queryRun, readAttemptById, readFacts, readHeadMarker, readLiveObservation, runAvailability, type RunFacts } from '../state/read-model.ts';
 import type { AttemptRecord } from '../state/store.ts';
 import type { DashboardCapabilities, DashboardSnapshot, RunInvalidation } from './model.ts';
 import { emptySnapshot, projectFacts } from './projection.ts';
@@ -77,7 +77,7 @@ export class RunObservations {
   attempt(id: number): AttemptRecord | undefined {
     const availability = runAvailability(this.dbPath);
     if (availability !== 'ready') return undefined;
-    return queryRun(this.dbPath, readFacts)?.attempts.find(item => item.id === id);
+    return queryRun(this.dbPath, db => readAttemptById(db, id));
   }
 
   inspect(view: InspectView): unknown {

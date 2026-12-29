@@ -72,9 +72,14 @@ export const EMPTY_GRAPH_LAYOUT: GraphLayout = {
   bounds: null,
 };
 
+function isElkCtor(value: unknown): value is new () => ElkInstance {
+  return typeof value === 'function';
+}
+
 function createElk(): ElkInstance {
-  const Ctor = (typeof elkModule === 'function' ? elkModule : elkModule.default) as new () => ElkInstance;
-  return new Ctor();
+  const candidate: unknown = typeof elkModule === 'function' ? elkModule : elkModule.default;
+  if (!isElkCtor(candidate)) throw new Error('Failed to load ELK layout engine');
+  return new candidate();
 }
 
 const elk = createElk();

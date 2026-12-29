@@ -147,6 +147,45 @@ export interface Revision {
   readonly tree: string;
 }
 
+export interface UndoPreview {
+  readonly targetKind: 'unit' | 'task';
+  readonly unitId: string;
+  readonly taskId: string | null;
+  readonly invalidatedUnits: readonly string[];
+  readonly invalidatedTasks: readonly string[];
+  readonly preservedUnits: readonly string[];
+  readonly preservedTasks: readonly string[];
+}
+
+export interface CodeFileContent {
+  readonly path: string;
+  readonly content: string | null;
+  readonly missing: boolean;
+  readonly binary: boolean;
+  readonly truncated: boolean;
+}
+
+export interface TaskTargetEntry {
+  readonly path: string;
+  readonly change: 'added' | 'modified' | 'deleted' | 'planned';
+}
+
+export interface TaskCodePayload {
+  readonly taskId: string;
+  readonly unitId: string;
+  readonly status: 'pending' | 'running' | 'done' | 'paused' | 'failed';
+  readonly description: string;
+  readonly baseCommit: string | null;
+  readonly commitSha: string | null;
+  readonly sources: readonly string[];
+  readonly targets: readonly TaskTargetEntry[];
+}
+
+export interface TaskCodeFileResponse {
+  readonly file: CodeFileContent;
+  readonly diff: string | null;
+}
+
 export const checkNameSchema = z.enum(['build', 'test', 'lint', 'format', 'oracle', 'dependencies']);
 export type CheckName = z.infer<typeof checkNameSchema>;
 

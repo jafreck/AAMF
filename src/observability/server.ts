@@ -23,6 +23,17 @@ const stopSchema = z.union([
   z.templateLiteral(['unit:', idSchema]),
 ]);
 
+const targetSchema = z.union([
+  idSchema,
+  z.templateLiteral(['unit:', idSchema]),
+  z.templateLiteral(['task:', idSchema]),
+]);
+
+const modelNameSchema = z.string().trim().min(1).refine(
+  value => !value.startsWith('-') && !value.includes('\0'),
+  'Invalid model name',
+);
+
 const preflightBodySchema = z.strictObject({
   skipIndex: z.boolean().optional(),
 });
@@ -32,13 +43,13 @@ const startBodySchema = z.strictObject({
 });
 
 const retryPreviewBodySchema = z.strictObject({
-  target: z.string().trim().min(1),
+  target: targetSchema,
 });
 
 const retryBodySchema = z.strictObject({
-  target: z.string().trim().min(1),
+  target: targetSchema,
   until: stopSchema.optional(),
-  model: z.string().trim().min(1).optional(),
+  model: modelNameSchema.optional(),
   guidance: z.array(z.string().trim().min(1)).optional(),
 });
 
@@ -52,7 +63,10 @@ const guidanceBodySchema = z.strictObject({
   scope: z.enum(['global', 'unit', 'task']),
   targetId: z.string().trim().min(1).nullable().optional(),
   body: z.string().trim().min(1),
-});
+}).refine(
+  value => value.scope === 'global' || Boolean(value.targetId),
+  'targetId is required when scope is unit or task',
+);
 
 const guidanceToggleBodySchema = z.strictObject({
   active: z.boolean(),
@@ -108,7 +122,7 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
-    const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk as Buffer;
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
     total += buf.length;
     if (total > MAX_BODY_BYTES) {
       throw new HttpError(413, 'Request body too large');
@@ -121,6 +135,28 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
   } catch {
     throw new HttpError(400, 'Invalid JSON body');
   }
+}
+
+function decodeTaskId(rawTaskId: string): string {
+  let taskId: string;
+  try {
+    taskId = decodeURIComponent(rawTaskId);
+  } catch {
+    throw new HttpError(400, 'Invalid task id');
+  }
+  if (!idSchema.safeParse(taskId).success) {
+    throw new HttpError(400, 'Invalid task id');
+  }
+  return taskId;
+}
+
+function errorHttpStatus(message: string): number {
+  if (message.includes('already running') || message.includes('active') || message.startsWith('Workspace locked:')) {
+    return 409;
+  }
+  if (message.startsWith('Unknown ')) return 404;
+  if (message.startsWith('No run ') || message.includes('requires a targetId')) return 400;
+  return 500;
 }
 
 class HttpError extends Error {
@@ -163,11 +199,27 @@ export async function serve(
     status: control?.status() ?? READ_ONLY_STATUS,
   });
 
+  let controlBroadcastCount = 0;
   const unsubscribeControl = control?.subscribe?.(() => {
+    controlBroadcastCount++;
     eventStreams.notifyControl(currentControlState());
   });
 
+  const runControlMutation = async <T>(action: () => Promise<T>): Promise<T> => {
+    const before = controlBroadcastCount;
+    const result = await action();
+    if (controlBroadcastCount === before) {
+      eventStreams.notifyControl(currentControlState());
+    }
+    return result;
+  };
+
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    if (!isAllowedOrigin(req, server)) {
+      sendJson(res, 403, { error: 'Forbidden origin or host' });
+      return;
+    }
+
     const method = req.method ?? 'GET';
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     const { pathname } = url;
@@ -219,12 +271,7 @@ export async function serve(
           sendJson(res, 501, { error: 'Task code inspection requires control plane mode' });
           return;
         }
-        const rawTaskId = pathname.slice('/api/task/'.length, -'/code'.length);
-        const taskId = decodeURIComponent(rawTaskId);
-        if (!idSchema.safeParse(taskId).success) {
-          sendJson(res, 400, { error: 'Invalid task id' });
-          return;
-        }
+        const taskId = decodeTaskId(pathname.slice('/api/task/'.length, -'/code'.length));
         try {
           const payload = await control.taskCode(taskId);
           sendJson(res, 200, payload);
@@ -239,12 +286,7 @@ export async function serve(
           sendJson(res, 501, { error: 'Task code inspection requires control plane mode' });
           return;
         }
-        const rawTaskId = pathname.slice('/api/task/'.length, -'/file'.length);
-        const taskId = decodeURIComponent(rawTaskId);
-        if (!idSchema.safeParse(taskId).success) {
-          sendJson(res, 400, { error: 'Invalid task id' });
-          return;
-        }
+        const taskId = decodeTaskId(pathname.slice('/api/task/'.length, -'/file'.length));
         const side = url.searchParams.get('side');
         const filePath = url.searchParams.get('path');
         if ((side !== 'source' && side !== 'target') || !filePath) {
@@ -265,10 +307,6 @@ export async function serve(
     }
 
     if (method === 'POST') {
-      if (!isAllowedOrigin(req, server)) {
-        sendJson(res, 403, { error: 'Forbidden origin or host' });
-        return;
-      }
       const headerToken = typeof req.headers['x-raa-token'] === 'string' ? req.headers['x-raa-token'] : undefined;
       if (!tokensMatch(token, headerToken)) {
         sendJson(res, 403, { error: 'Invalid session token' });
@@ -288,21 +326,18 @@ export async function serve(
       }
       if (pathname === '/api/run') {
         const body = parseBody(startBodySchema, rawBody);
-        const status = await control.start(body);
-        eventStreams.notifyControl(currentControlState());
+        const status = await runControlMutation(() => control.start(body));
         sendJson(res, 202, { config: control.configSummary(), status });
         return;
       }
       if (pathname === '/api/resume') {
         const body = parseBody(startBodySchema, rawBody);
-        const status = await control.resume(body);
-        eventStreams.notifyControl(currentControlState());
+        const status = await runControlMutation(() => control.resume(body));
         sendJson(res, 202, { config: control.configSummary(), status });
         return;
       }
       if (pathname === '/api/cancel') {
-        const status = await control.cancel();
-        eventStreams.notifyControl(currentControlState());
+        const status = await runControlMutation(() => control.cancel());
         sendJson(res, 200, { config: control.configSummary(), status });
         return;
       }
@@ -317,29 +352,26 @@ export async function serve(
       }
       if (pathname === '/api/retry') {
         const body = parseBody(retryBodySchema, rawBody);
-        const status = await control.retry(body.target, {
+        const status = await runControlMutation(() => control.retry(body.target, {
           until: body.until,
           model: body.model,
           guidance: body.guidance,
-        });
-        eventStreams.notifyControl(currentControlState());
+        }));
         sendJson(res, 202, { config: control.configSummary(), status });
         return;
       }
       if (pathname === '/api/replan') {
         const body = parseBody(replanBodySchema, rawBody);
-        const status = await control.replan(body.unitId, {
+        const status = await runControlMutation(() => control.replan(body.unitId, {
           reason: body.reason,
           guidance: body.guidance,
-        });
-        eventStreams.notifyControl(currentControlState());
+        }));
         sendJson(res, 202, { config: control.configSummary(), status });
         return;
       }
       if (pathname === '/api/guidance') {
         const body = parseBody(guidanceBodySchema, rawBody);
-        const record = await control.addGuidance(body);
-        eventStreams.notifyControl(currentControlState());
+        const record = await runControlMutation(() => control.addGuidance(body));
         sendJson(res, 201, record);
         return;
       }
@@ -351,16 +383,14 @@ export async function serve(
           return;
         }
         const body = parseBody(guidanceToggleBodySchema, rawBody);
-        const record = await control.setGuidanceActive(guidanceId, body.active);
-        eventStreams.notifyControl(currentControlState());
+        const record = await runControlMutation(() => control.setGuidanceActive(guidanceId, body.active));
         sendJson(res, 200, record);
         return;
       }
       if (pathname === '/api/export') {
         const body = parseBody(exportBodySchema, rawBody);
         try {
-          const record = await control.exportRef(body.source, { ref: body.ref, expected: body.expected });
-          eventStreams.notifyControl(currentControlState());
+          const record = await runControlMutation(() => control.exportRef(body.source, { ref: body.ref, expected: body.expected }));
           sendJson(res, 200, record);
         } catch (error) {
           sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) });
@@ -382,8 +412,7 @@ export async function serve(
         return;
       }
       const message = error instanceof Error ? error.message : String(error);
-      const status = message.includes('already running') || message.includes('active') ? 409 : 500;
-      sendJson(res, status, { error: message });
+      sendJson(res, errorHttpStatus(message), { error: message });
     });
   });
 
@@ -399,6 +428,7 @@ export async function serve(
 
   await new Promise<void>((resolveListen, rejectListen) => {
     const onError = (error: Error) => {
+      unsubscribeControl?.();
       rejectListen(error);
     };
     server.once('error', onError);

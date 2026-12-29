@@ -6,6 +6,7 @@ import type { AttemptRecord, CheckpointRecord, EventRecord } from '../state/stor
 import {
   formatDuration,
   isBlockingFinding,
+  isHardCheckFailure,
   shortCommit,
   type DashboardCapabilities,
   type DashboardFinalization,
@@ -82,7 +83,7 @@ function sumCost(attempts: readonly AttemptRecord[]): number | null {
 const joinMeta = (head: string, tail: string): string => (tail ? `${head} · ${tail}` : head);
 
 function checkSummaryMeta(checks: readonly CheckResult[], status: StageStepStatus, durationMs: number | null): string {
-  const hardFailures = checks.filter(c => !c.passed && c.severity === 'hard');
+  const hardFailures = checks.filter(isHardCheckFailure);
   const dur = formatDuration(durationMs, '');
   if (hardFailures.length) return joinMeta(`${hardFailures.map(c => c.name).join(', ')} ✗`, dur);
   if (checks.length) return joinMeta(`${checks.filter(c => c.passed).length}/${checks.length} ✓`, dur);
@@ -155,7 +156,7 @@ function projectSetupVerify(
     if (attempt.kind === 'check') {
       checkIdx++;
       const status = attempt.status === 'running' ? 'verifying' : mapAttemptStatus(attempt.status);
-      const hardFailures = attempt.checks.filter(c => !c.passed && c.severity === 'hard');
+      const hardFailures = attempt.checks.filter(isHardCheckFailure);
       if (hardFailures.length) lastTrigger = hardFailures.map(c => c.name).join(', ');
       else if (attempt.status === 'failed') lastTrigger = 'build';
       else if (attempt.status === 'passed') lastTrigger = null;
@@ -171,7 +172,7 @@ function projectSetupVerify(
           attemptId: attempt.id,
           checks: attempt.checks,
           summary: attempt.summary,
-          diagnostics: status !== 'done' && !attempt.checks.some(c => !c.passed) ? attempt.diagnostics : null,
+          diagnostics: status !== 'done' && !hardFailures.length ? attempt.diagnostics : null,
           commit: attempt.resultCommit,
           durationMs: attempt.durationMs,
           cost: attempt.cost,
@@ -259,12 +260,12 @@ export function buildSetup(
   );
 
   const latestScaffold = scaffoldAttempts.at(-1);
-  const scaffoldStatus: StageStepStatus = skeletonCp
+  const scaffoldStatus: StageStepStatus = skeletonCp || latestScaffold?.status === 'passed'
     ? 'done'
-    : latestScaffold
-      ? mapAttemptStatus(latestScaffold.status)
-      : liveActive && livePhase === 'scaffolding' && verifyAttempts.length === 0
-        ? 'running'
+    : latestScaffold?.status === 'running' || (liveActive && livePhase === 'scaffolding' && verifyAttempts.length === 0)
+      ? 'running'
+      : latestScaffold
+        ? mapAttemptStatus(latestScaffold.status)
         : 'pending';
   const scaffoldCommit = latestScaffold?.resultCommit ?? skeletonCp?.commit ?? null;
   const scaffoldStep = makeStep(
@@ -297,7 +298,11 @@ export function buildSetup(
     status = 'running';
   } else if (latest && latest.status !== 'passed') {
     status = mapAttemptStatus(latest.status);
-  } else if (setupAttempts.length > 0 && (facts.run.status === 'paused' || facts.run.status === 'cancelled')) {
+  } else if (
+    facts.run.status === 'failed'
+    || facts.run.status === 'cancelled'
+    || (setupAttempts.length > 0 && facts.run.status === 'paused')
+  ) {
     status = facts.run.status;
   } else if (steps.some(s => s.status === 'paused')) {
     status = 'paused';
@@ -337,7 +342,7 @@ function projectFinalizationCheck(
   const nonOracle = attempt.checks.filter(c => c.name !== 'oracle');
   const oracleCheck = attempt.checks.find(c => c.name === 'oracle') ?? null;
 
-  const failedNonOracle = nonOracle.filter(c => !c.passed && c.severity === 'hard');
+  const failedNonOracle = nonOracle.filter(isHardCheckFailure);
   const nonOracleHardFailed = failedNonOracle.length > 0;
   const oracleOnly = (oracleCheck !== null && nonOracle.length === 0)
     || (attempt.status === 'running' && liveOracleRunning && nonOracle.length === 0);
@@ -350,7 +355,6 @@ function projectFinalizationCheck(
     else if (attempt.status === 'running') checksStatus = liveOracleRunning && nonOracle.length > 0 ? 'done' : 'verifying';
     else checksStatus = mapAttemptStatus(attempt.status);
 
-    const hasFailedNonOracle = nonOracle.some(c => !c.passed);
     acc.steps.push(makeStep(
       'finalization',
       'check',
@@ -366,7 +370,7 @@ function projectFinalizationCheck(
           : checksStatus === 'done'
             ? 'Workspace checks passed'
             : attempt.summary,
-        diagnostics: checksStatus !== 'done' && !hasFailedNonOracle ? attempt.diagnostics : null,
+        diagnostics: checksStatus !== 'done' && !nonOracleHardFailed ? attempt.diagnostics : null,
         commit: attempt.resultCommit,
         durationMs: dur,
         cost: attempt.cost,
@@ -375,7 +379,7 @@ function projectFinalizationCheck(
   }
 
   const showOracle = oracleCheck !== null
-    || (oracleConfigured && attempt.status === 'running' && (liveOracleRunning || (!oracleOnly && checksStatus === 'done')));
+    || (oracleConfigured && attempt.status === 'running' && liveOracleRunning);
   if (showOracle) {
     acc.steps.push(makeStep(
       'finalization',
@@ -474,9 +478,10 @@ export function buildFinalization(
   const sessionCaps = latestSessionCapabilities(facts.events);
   const observedOracle = finalAttempts.some(a => a.checks.some(c => c.name === 'oracle')) || liveOracleRunning;
   const observedReview = finalAttempts.some(a => a.kind === 'review');
-  const oracleConfigured = capabilities?.hasOracle ?? (sessionCaps.hasOracle === true || observedOracle);
+  const oracleConfigured = (capabilities?.hasOracle ?? sessionCaps.hasOracle === true) || observedOracle;
   const reviewMode = capabilities?.reviewMode ?? sessionCaps.reviewMode;
   const reviewConfigured = (reviewMode !== undefined && reviewMode !== 'none') || observedReview;
+  const unitsIncomplete = facts.units.some(u => u.status !== 'done' || u.needsReverify);
 
   const acc: FinalizationAcc = {
     steps: [],
@@ -488,6 +493,12 @@ export function buildFinalization(
     latestChecks: [],
   };
 
+  const latestAttempt = finalAttempts.at(-1);
+  const finalizationStale = !finalCp
+    && unitsIncomplete
+    && latestAttempt?.status !== 'running'
+    && !(liveActive && livePhase === 'finalizing');
+
   if (!finalAttempts.length) {
     const commit = finalCp?.commit ?? null;
     acc.steps.push(makeStep(
@@ -495,8 +506,8 @@ export function buildFinalization(
       'check',
       'fin:check:1',
       'Workspace Checks',
-      finalCp ? 'passed' : 'build · test · lint',
-      finalCp ? 'done' : liveActive && livePhase === 'finalizing' ? 'verifying' : 'pending',
+      finalCp || liveOracleRunning ? 'passed' : 'build · test · lint',
+      finalCp || liveOracleRunning ? 'done' : liveActive && livePhase === 'finalizing' ? 'verifying' : 'pending',
       { summary: finalCp ? 'Workspace checks completed.' : 'Full-workspace dependencies, build, test, lint, and format checks.', commit },
     ));
     if (oracleConfigured) {
@@ -527,9 +538,9 @@ export function buildFinalization(
       else if (attempt.kind === 'repair' || attempt.kind === 'conflict') projectFinalizationRepair(acc, attempt);
       else if (attempt.kind === 'review') projectFinalizationReview(acc, attempt);
     }
-    if (!finalCp) {
+    if (!finalCp && !finalizationStale) {
       const last = acc.steps.at(-1);
-      if (oracleConfigured && last?.kind === 'check' && last.status === 'verifying') {
+      if (oracleConfigured && acc.reviewIdx === 0 && last?.kind === 'check' && last.status === 'verifying') {
         acc.steps.push(makeStep('finalization', 'oracle', `fin:oracle:${acc.checkIdx}`, `Oracle #${acc.checkIdx}`, 'waiting', 'pending', {
           summary: 'Runs after workspace checks complete.',
         }));
@@ -538,7 +549,7 @@ export function buildFinalization(
       if (
         reviewConfigured
         && acc.reviewIdx === 0
-        && (facts.run.status === 'running' || liveActive)
+        && liveActive
         && tail !== undefined
         && (tail.kind === 'check' || tail.kind === 'oracle')
         && (tail.status === 'done' || tail.status === 'verifying' || tail.status === 'running' || tail.status === 'pending')
@@ -551,8 +562,11 @@ export function buildFinalization(
   }
 
   const latestOracleStep = [...acc.steps].reverse().find(s => s.kind === 'oracle');
-  const oracleStatus: StageStepStatus | null = oracleConfigured ? (latestOracleStep?.status ?? (finalCp ? 'done' : 'pending')) : null;
-  const latestAttempt = finalAttempts.at(-1);
+  const oracleStatus: StageStepStatus | null = oracleConfigured
+    ? (finalizationStale
+      ? 'pending'
+      : (latestOracleStep?.status ?? (finalCp ? 'done' : 'pending')))
+    : null;
   let status: StageStepStatus = 'pending';
   if (finalCp) {
     status = 'done';
@@ -560,10 +574,14 @@ export function buildFinalization(
     status = latestAttempt.kind === 'review' ? 'reviewing' : latestAttempt.kind === 'check' ? 'verifying' : 'running';
   } else if (liveActive && livePhase === 'finalizing') {
     status = 'verifying';
+  } else if (finalizationStale) {
+    status = 'pending';
   } else if (finalAttempts.length > 0) {
     status = facts.run.status === 'paused' || facts.run.status === 'failed' || facts.run.status === 'cancelled'
       ? facts.run.status
       : (acc.steps.at(-1)?.status ?? 'verifying');
+  } else if (facts.units.length > 0 && !unitsIncomplete && (facts.run.status === 'failed' || facts.run.status === 'cancelled')) {
+    status = facts.run.status;
   }
 
   return {

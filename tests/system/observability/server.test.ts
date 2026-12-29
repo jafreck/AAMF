@@ -1,4 +1,5 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -225,6 +226,7 @@ describe('React Flow dashboard HTTP and SSE server', () => {
       let runId: string;
       let baseCommit: string;
       let taskCommit: string;
+      let secondTaskCommit: string;
       {
         using db = open(dbPath);
         const writer = claim(db, spec);
@@ -239,14 +241,19 @@ describe('React Flow dashboard HTTP and SSE server', () => {
           return git.commitWorktree(cwd, initRev, 'Implement alpha-a', { unitId: 'alpha', taskId: 'alpha-a', kind: 'task' });
         });
         taskCommit = committed.revision.commit;
-        setRunHead(writer, committed.revision, 'paused');
-        recordCheckpoint(writer, { name: 'final', stage: 4, revision: committed.revision });
-        updateUnit(writer, 'alpha', { status: 'done', baseCommit, mergedCommit: taskCommit });
+        const committedB = await git.checkout(committed.revision, async cwd => {
+          await writeFile(join(cwd, 'src/alpha/b.js'), 'export const second = 2;\n', 'utf8');
+          return git.commitWorktree(cwd, committed.revision, 'Implement alpha-b', { unitId: 'alpha', taskId: 'alpha-b', kind: 'task' });
+        });
+        secondTaskCommit = committedB.revision.commit;
+        setRunHead(writer, committedB.revision, 'paused');
+        recordCheckpoint(writer, { name: 'final', stage: 4, revision: committedB.revision });
+        updateUnit(writer, 'alpha', { status: 'done', baseCommit, mergedCommit: secondTaskCommit });
         updateUnit(writer, 'beta', { status: 'done' });
         updateUnit(writer, 'app', { status: 'done' });
         updateTask(writer, 'alpha-a', { status: 'done', baseCommit, commitSha: taskCommit });
-        updateTask(writer, 'alpha-b', { status: 'done' });
-        updateTask(writer, 'beta-c', { status: 'done' });
+        updateTask(writer, 'alpha-b', { status: 'done', baseCommit, commitSha: secondTaskCommit });
+        updateTask(writer, 'beta-c', { status: 'pending' });
         updateTask(writer, 'app-main', { status: 'done' });
         finish(writer, 'paused');
       }
@@ -379,22 +386,84 @@ describe('React Flow dashboard HTTP and SSE server', () => {
         const missingCode = await fetch(`${baseUrl}/api/task/does-not-exist/code`);
         expect(missingCode.status).toBe(404);
 
-        const guidanceRes = await fetch(`${baseUrl}/api/guidance`, {
+        const malformedTaskCode = await fetch(`${baseUrl}/api/task/%E0%A4%A/code`);
+        expect(malformedTaskCode.status).toBe(400);
+
+        const taskBCodeRes = await fetch(`${baseUrl}/api/task/alpha-b/code`);
+        expect(taskBCodeRes.status).toBe(200);
+        const taskBCode = await taskBCodeRes.json() as { targets: { path: string; change: string }[] };
+        expect(taskBCode.targets).toEqual([{ path: 'src/alpha/b.js', change: 'added' }]);
+
+        const pendingCodeRes = await fetch(`${baseUrl}/api/task/beta-c/code`);
+        expect(pendingCodeRes.status).toBe(200);
+        const pendingCode = await pendingCodeRes.json() as { commitSha: string | null; targets: { path: string; change: string }[] };
+        expect(pendingCode.commitSha).toBeNull();
+        expect(pendingCode.targets).toEqual([{ path: 'src/beta/c.js', change: 'planned' }]);
+
+        const outsideFile = join(root, 'secret.txt');
+        await writeFile(outsideFile, 'top-secret\n', 'utf8');
+        await symlink(outsideFile, join(sourceDir, 'b.ts'));
+        const symlinkRes = await fetch(`${baseUrl}/api/task/alpha-b/file?side=source&path=b.ts`);
+        expect(symlinkRes.status).toBe(200);
+        const symlinkPayload = await symlinkRes.json() as { file: { missing: boolean; content: string | null } };
+        expect(symlinkPayload.file.missing).toBe(true);
+        expect(symlinkPayload.file.content).toBeNull();
+
+        const rebindStatus = await new Promise<number>((resolveStatus, rejectStatus) => {
+          const req = httpRequest(
+            { hostname: '127.0.0.1', port: addr.port, path: '/api/snapshot', headers: { host: 'evil.example' } },
+            res => {
+              res.resume();
+              resolveStatus(res.statusCode ?? 0);
+            },
+          );
+          req.once('error', rejectStatus);
+          req.end();
+        });
+        expect(rebindStatus).toBe(403);
+
+        const badFlagRetry = await fetch(`${baseUrl}/api/retry`, {
           method: 'POST',
           headers: { 'content-type': 'application/json', 'x-raa-token': token },
-          body: JSON.stringify({ scope: 'unit', targetId: 'alpha', body: 'Use strict types' }),
+          body: JSON.stringify({ target: '--dry-run' }),
         });
-        expect(guidanceRes.status).toBe(201);
-        const created = await guidanceRes.json() as { id: number; active: boolean };
-        expect(created.active).toBe(true);
+        expect(badFlagRetry.status).toBe(400);
 
-        const toggleRes = await fetch(`${baseUrl}/api/guidance/${created.id}/toggle`, {
+        const missingTargetGuidance = await fetch(`${baseUrl}/api/guidance`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-raa-token': token },
+          body: JSON.stringify({ scope: 'unit', body: 'Missing targetId' }),
+        });
+        expect(missingTargetGuidance.status).toBe(400);
+
+        const unknownGuidanceToggle = await fetch(`${baseUrl}/api/guidance/9999/toggle`, {
           method: 'POST',
           headers: { 'content-type': 'application/json', 'x-raa-token': token },
           body: JSON.stringify({ active: false }),
         });
-        expect(toggleRes.status).toBe(200);
-        expect((await toggleRes.json() as { active: boolean }).active).toBe(false);
+        expect(unknownGuidanceToggle.status).toBe(404);
+
+        const holdRunLock = acquireAdvisoryLock(join(stateDir, 'run.lock'), 'Run');
+        try {
+          const liveGuidanceRes = await fetch(`${baseUrl}/api/guidance`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-raa-token': token },
+            body: JSON.stringify({ scope: 'unit', targetId: 'alpha', body: 'Use strict types' }),
+          });
+          expect(liveGuidanceRes.status).toBe(201);
+          const created = await liveGuidanceRes.json() as { id: number; active: boolean };
+          expect(created.active).toBe(true);
+
+          const toggleRes = await fetch(`${baseUrl}/api/guidance/${created.id}/toggle`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-raa-token': token },
+            body: JSON.stringify({ active: false }),
+          });
+          expect(toggleRes.status).toBe(200);
+          expect((await toggleRes.json() as { active: boolean }).active).toBe(false);
+        } finally {
+          holdRunLock();
+        }
 
         const exportRes = await fetch(`${baseUrl}/api/export`, {
           method: 'POST',

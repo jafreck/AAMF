@@ -4,6 +4,7 @@ import {
   formatAttemptHighlights,
   formatAttemptKind,
   formatAttemptTarget,
+  formatCost,
   formatDuration,
   shortCommit,
 } from './format.ts';
@@ -13,13 +14,23 @@ export interface LedgerProps {
   readonly snapshot: DashboardSnapshot;
   readonly search: string;
   readonly selectedAttemptId: number | null;
+  readonly canToggleGuidance?: boolean;
   readonly onSelectAttempt: (id: number) => void;
+  readonly onToggleGuidance?: (id: number, active: boolean) => Promise<void>;
 }
 
 type LedgerTab = 'attempts' | 'events' | 'guidance';
 
-export function Ledger({ snapshot, search, selectedAttemptId, onSelectAttempt }: LedgerProps) {
+export function Ledger({
+  snapshot,
+  search,
+  selectedAttemptId,
+  canToggleGuidance,
+  onSelectAttempt,
+  onToggleGuidance,
+}: LedgerProps) {
   const [tab, setTab] = useState<LedgerTab>('attempts');
+  const [togglingId, setTogglingId] = useState<number | null>(null);
   const query = normalizeSearchQuery(search);
 
   const attempts = snapshot.attempts.filter(a => {
@@ -79,7 +90,7 @@ export function Ledger({ snapshot, search, selectedAttemptId, onSelectAttempt }:
               return (
                 <tr
                   key={a.id}
-                  className={selectedAttemptId === a.id ? 'selected' : ''}
+                  className={`clickable${selectedAttemptId === a.id ? ' selected' : ''}`}
                   onClick={() => onSelectAttempt(a.id)}
                 >
                   <td>{a.id}</td>
@@ -88,7 +99,7 @@ export function Ledger({ snapshot, search, selectedAttemptId, onSelectAttempt }:
                   <td><span className="pill" data-status={a.status}>{a.status}</span></td>
                   <td>{a.model ?? '-'}</td>
                   <td>{formatDuration(a.durationMs)}</td>
-                  <td>{a.cost !== null ? `$${a.cost.toFixed(4)}` : '-'}</td>
+                  <td>{formatCost(a.cost)}</td>
                   <td><code>{shortCommit(a.resultCommit)}</code></td>
                   <td className="truncate">
                     {highlights.length ? (
@@ -146,6 +157,7 @@ export function Ledger({ snapshot, search, selectedAttemptId, onSelectAttempt }:
               <th>Origin</th>
               <th>Status</th>
               <th>Guidance</th>
+              {canToggleGuidance && onToggleGuidance ? <th>Action</th> : null}
             </tr>
           </thead>
           <tbody>
@@ -161,6 +173,23 @@ export function Ledger({ snapshot, search, selectedAttemptId, onSelectAttempt }:
                   </span>
                 </td>
                 <td>{g.body}</td>
+                {canToggleGuidance && onToggleGuidance ? (
+                  <td>
+                    <button
+                      type="button"
+                      className="inspector-action"
+                      disabled={togglingId === g.id}
+                      onClick={() => {
+                        setTogglingId(g.id);
+                        void onToggleGuidance(g.id, !g.active).finally(() => {
+                          setTogglingId(prev => (prev === g.id ? null : prev));
+                        });
+                      }}
+                    >
+                      {g.active ? 'Disable' : 'Enable'}
+                    </button>
+                  </td>
+                ) : null}
               </tr>
             ))}
           </tbody>

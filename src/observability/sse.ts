@@ -46,8 +46,9 @@ export function createEventStreamHub(
     }
     if (client.lastKey === key) return;
     client.lastKey = key;
+    const frame = `event: invalidation\ndata: ${JSON.stringify(inv)}\n\n`;
     try {
-      client.res.write(`event: invalidation\ndata: ${JSON.stringify(inv)}\n\n`);
+      client.res.write(frame);
     } catch {
       client.close();
     }

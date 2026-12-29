@@ -1,6 +1,6 @@
 import type { SourceOverview } from '../contracts.ts';
 import client, { css as clientCss } from './client.generated.ts';
-import type { ControlStateResponse, DashboardSnapshot } from './model.ts';
+import type { ControlBootstrap, DashboardSnapshot } from './model.ts';
 import { style as dashboardCss } from './style.ts';
 
 const encoded = (value: unknown) => JSON.stringify(value).replaceAll('<', '\\u003c');
@@ -14,14 +14,10 @@ function escapeHtml(text: string): string {
     .replaceAll("'", '&#39;');
 }
 
-export interface PageBootstrapControl extends ControlStateResponse {
-  readonly token: string;
-}
-
 export function renderDashboardPage(
   snapshot: DashboardSnapshot,
   lore: SourceOverview | null,
-  control?: PageBootstrapControl,
+  control?: ControlBootstrap,
 ): string {
   const titleName = snapshot.run?.name ?? control?.config?.name ?? 'Migration';
   const loreTag = lore ? `\n<script type="application/json" id="lore">${encoded(lore)}</script>` : '';

@@ -86,8 +86,8 @@ export function SetupView({ config, controlStatus, onPreflight, onStart }: Setup
           </span>
         </div>
 
-        {error ?? controlStatus.lastError ? (
-          <div className="setup-error" role="alert">{error ?? controlStatus.lastError}</div>
+        {error ? (
+          <div className="setup-error" role="alert">{error}</div>
         ) : null}
 
         <div className="setup-actions">
@@ -96,8 +96,11 @@ export function SetupView({ config, controlStatus, onPreflight, onStart }: Setup
             <select
               className="control-select"
               value={until}
-              disabled={busy}
-              onChange={e => setUntil(e.target.value as Stop)}
+              disabled={checking || busy}
+              onChange={e => {
+                const matched = launchStops.find(opt => opt.value === e.target.value);
+                if (matched) setUntil(matched.value);
+              }}
             >
               {launchStops.map(opt => (
                 <option key={opt.value} value={opt.value}>{opt.label}</option>
@@ -117,7 +120,7 @@ export function SetupView({ config, controlStatus, onPreflight, onStart }: Setup
           <button
             type="button"
             className="btn-primary"
-            disabled={busy || !controlStatus.writable}
+            disabled={checking || busy || !controlStatus.writable}
             onClick={() => void handleStart()}
           >
             {busy ? 'Starting...' : 'Start Migration'}

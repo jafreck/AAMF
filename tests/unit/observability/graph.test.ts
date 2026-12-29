@@ -372,6 +372,23 @@ describe('observability graph model', () => {
     expect(switched.runId).toBe('run-b');
     expect(switched.expanded.has(SETUP_NODE_ID)).toBe(true);
     expect(switched.expanded.has(FINALIZATION_NODE_ID)).toBe(false);
+
+    const setupDoneNoUnits = createContainerExpansionState({
+      run: runA,
+      units: [],
+      tasks: [],
+      setup: setupDone,
+      finalization: finPending,
+    });
+    expect(setupDoneNoUnits.expanded.has(SETUP_NODE_ID)).toBe(true);
+    const afterUnitsArrive = reconcileContainerExpansion(setupDoneNoUnits, {
+      run: runA,
+      units: [makeUnit({ id: 'money', status: 'running', taskTotal: 1 })],
+      tasks: [makeTask({ id: 'money-a', unitId: 'money', status: 'running' })],
+      setup: setupDone,
+      finalization: finPending,
+    });
+    expect(afterUnitsArrive.expanded.has(SETUP_NODE_ID)).toBe(false);
   });
 
   it('preserves mapped units when searching source files in Lore mapping mode', () => {
@@ -405,6 +422,20 @@ describe('observability graph model', () => {
     const unitSearch = buildLoreModel(lore, { units, tasks }, 'mapping', 'parser');
     const sharedSrc = unitSearch.items.find(item => item.id === 'src:src/common.ts');
     expect(sharedSrc?.unitId).toBe('parser');
+
+    const loreWithModules: SourceOverview = {
+      ...lore,
+      modules: [
+        { id: 2, files: ['src/parser/lexer.ts'], symbolCount: 3, symbols: ['lex'], totalLines: 20, dependsOn: [], dependedOnBy: [] },
+      ],
+    };
+    expect(buildLoreModel(loreWithModules, { units, tasks }, 'modules', 'module 2').items.map(i => i.id)).toEqual(['mod:2']);
+    expect(buildLoreModel(loreWithModules, { units, tasks }, 'modules', 'module-2').items.map(i => i.id)).toEqual(['mod:2']);
+
+    const pkgUnit = makeUnit({ id: 'lexer', root: 'out/lexer', packageName: '@demo/lexer-pkg', taskTotal: 1 });
+    const pkgTask = makeTask({ id: 't-pkg', unitId: 'lexer', sources: ['src/origin.ts'], paths: ['out/lexer/index.js'] });
+    expect(buildGraphModel({ units: [pkgUnit], tasks: [pkgTask] }, new Set(['lexer']), new Set(), 'lexer-pkg').entries).toHaveLength(1);
+    expect(buildGraphModel({ units: [pkgUnit], tasks: [pkgTask] }, new Set(['lexer']), new Set(), 'origin.ts').entries[0]?.tasks.map(t => t.id)).toEqual(['t-pkg']);
   });
 
   it('rounds orthogonal polyline bends while preserving 2-point and collinear paths', () => {

@@ -125,7 +125,7 @@ export function createContainerExpansionState(snapshot: ExpansionSnapshot): Cont
     runId: snapshot.run?.id ?? null,
     expanded: defaultExpandedContainers(snapshot),
     hadTasks: snapshot.tasks.length > 0,
-    setupWasActive: snapshot.setup.status !== 'done',
+    setupWasActive: snapshot.setup.status !== 'done' || snapshot.units.length === 0,
     finalizationAutoExpanded: snapshot.finalization.status !== 'pending',
   };
 }
@@ -147,7 +147,11 @@ export function reconcileContainerExpansion(
   const hasTasks = snapshot.tasks.length > 0;
   if (hasTasks !== hadTasks) {
     hadTasks = hasTasks;
-    expanded = defaultExpandedContainers(snapshot);
+    const defaults = new Set(defaultExpandedContainers(snapshot));
+    if (snapshot.setup.steps.length && !prev.expanded.has(SETUP_NODE_ID)) {
+      defaults.delete(SETUP_NODE_ID);
+    }
+    expanded = defaults;
   }
 
   if (snapshot.setup.status !== 'done') {
@@ -163,7 +167,7 @@ export function reconcileContainerExpansion(
 
   if (snapshot.finalization.status === 'pending') {
     finalizationAutoExpanded = false;
-  } else if (!finalizationAutoExpanded) {
+  } else if (!finalizationAutoExpanded && hasVisibleFinalization(snapshot)) {
     finalizationAutoExpanded = true;
     if (!expanded.has(FINALIZATION_NODE_ID)) {
       const next = new Set(expanded);
@@ -461,6 +465,7 @@ export function buildGraphModel(
       containerTextMatch: !query
         || unit.id.toLowerCase().includes(query)
         || unit.root.toLowerCase().includes(query)
+        || (unit.packageName ?? '').toLowerCase().includes(query)
         || unit.contract.toLowerCase().includes(query),
       containerStatus: unit.status,
       allItems: allTasks,
@@ -469,6 +474,7 @@ export function buildGraphModel(
         !query
         || task.id.toLowerCase().includes(query)
         || task.description.toLowerCase().includes(query)
+        || task.sources.some(s => s.toLowerCase().includes(query))
         || task.paths.some(p => p.toLowerCase().includes(query)),
       expandedContainers,
       statusFilter,

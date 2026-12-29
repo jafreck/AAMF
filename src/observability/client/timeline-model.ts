@@ -1,4 +1,5 @@
 import type { AttemptRecord } from '../../state/store.ts';
+import { isHardCheckFailure } from '../model.ts';
 import { attemptDurationMs, formatAttemptKind, formatAttemptTarget } from './format.ts';
 import { normalizeSearchQuery } from './graph-model.ts';
 
@@ -7,7 +8,7 @@ export const MAX_ZOOM = 12;
 export const MIN_BAR_WIDTH = 8;
 
 const kindColors: Readonly<Record<string, string>> = {
-  plan: 'var(--status-reviewing-border)',
+  plan: 'var(--status-running-border)',
   replan: 'var(--status-reviewing-text)',
   scaffold: 'var(--status-running-border)',
   task: 'var(--status-done-border)',
@@ -79,16 +80,23 @@ export function attemptBarSegments(attempt: Pick<AttemptRecord, 'checks'>): read
   }
   const segments: TimelineBarSegment[] = [];
   if (otherMs > 0) {
-    const otherFailed = otherChecks.some(c => !c.passed && c.severity === 'hard');
+    const otherFailed = otherChecks.some(isHardCheckFailure);
+    const oracleRatio = oracleMs > 0 ? oracleMs / total : 0.15;
     segments.push({
       label: 'checks',
-      ratio: otherMs / total,
+      ratio: 1 - oracleRatio,
       color: otherFailed ? 'var(--status-failed-border)' : 'var(--status-verifying-border)',
     });
+    segments.push({
+      label: oracle.passed ? 'oracle pass' : 'oracle fail',
+      ratio: oracleRatio,
+      color: oracleColor,
+    });
+    return segments;
   }
   segments.push({
     label: oracle.passed ? 'oracle pass' : 'oracle fail',
-    ratio: oracleMs / total,
+    ratio: 1,
     color: oracleColor,
   });
   return segments;

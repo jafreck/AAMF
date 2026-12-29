@@ -1,10 +1,11 @@
 import { randomBytes } from 'node:crypto';
-import { canonical, SemanticCorrection, type Plan, type PlanPatch, type Revision } from '../contracts.ts';
+import { canonical, SemanticCorrection, type Plan, type PlanPatch, type Revision, type UndoPreview } from '../contracts.ts';
 import { validatePlan } from '../knowledge/index.ts';
 import { mergePlanPatch } from '../knowledge/plan.ts';
 import { write } from '../state/schema.ts';
 import {
   activeGuidanceFor,
+  addGuidance,
   applyPlanUpdate,
   getCheckpoint,
   getRun,
@@ -100,15 +101,23 @@ function remapTaskCommits(
   anchorCommit: string,
   replayed: ReplayOutcome['replayed'],
   skipTaskIds?: ReadonlySet<string>,
+  branchHistory?: readonly CommitRecord[],
 ): void {
   const byOrigCommit = new Map(replayed.map(item => [item.original.commit, item.replayed.commit]));
+  const baseMap = new Map<string, string>([[oldBaseCommit, anchorCommit]]);
+  if (branchHistory) {
+    let cursor = anchorCommit;
+    for (const entry of branchHistory) {
+      const next = byOrigCommit.get(entry.commit);
+      if (next) cursor = next;
+      baseMap.set(entry.commit, cursor);
+    }
+  } else {
+    for (const [orig, next] of byOrigCommit) baseMap.set(orig, next);
+  }
   for (const member of listTasks(s.writer.db, unitId)) {
     if (skipTaskIds?.has(member.id)) continue;
-    const nextBase = member.baseCommit === oldBaseCommit
-      ? anchorCommit
-      : member.baseCommit
-        ? byOrigCommit.get(member.baseCommit)
-        : undefined;
+    const nextBase = member.baseCommit ? baseMap.get(member.baseCommit) : undefined;
     const nextSha = member.commitSha ? byOrigCommit.get(member.commitSha) : undefined;
     if (nextBase !== undefined || nextSha !== undefined) {
       updateTask(s.writer, member.id, {
@@ -119,15 +128,7 @@ function remapTaskCommits(
   }
 }
 
-export interface UndoPreview {
-  readonly targetKind: 'unit' | 'task';
-  readonly unitId: string;
-  readonly taskId: string | null;
-  readonly invalidatedUnits: readonly string[];
-  readonly invalidatedTasks: readonly string[];
-  readonly preservedUnits: readonly string[];
-  readonly preservedTasks: readonly string[];
-}
+export type { UndoPreview };
 
 export interface UndoResult extends UndoPreview {
   readonly conflictResolved: readonly string[];
@@ -455,7 +456,7 @@ export async function undoTarget(
         resolveReplayConflict,
       );
       await s.git.setRef(unitBranchRef, replayedBranch.revision);
-      remapTaskCommits(s, unit.id, unit.baseCommit, anchorRev.commit, replayedBranch.replayed, invalidatedTaskSet);
+      remapTaskCommits(s, unit.id, unit.baseCommit, anchorRev.commit, replayedBranch.replayed, invalidatedTaskSet, branchHistory);
       updateUnit(s.writer, unit.id, {
         status: 'running',
         baseCommit: anchorRev.commit,
@@ -647,6 +648,7 @@ export async function replanUnit(
   unitId: string,
   reason: string,
   signal: AbortSignal,
+  extraGuidance: readonly string[] = [],
 ): Promise<Plan> {
   signal.throwIfAborted();
   const { db } = s.writer;
@@ -666,6 +668,13 @@ export async function replanUnit(
   const doneUnits = new Set(listUnits(db).filter(u => u.status === 'done').map(u => u.id));
   if (doneUnits.has(unitId)) {
     throw new Error(`Unit ${unitId} is already done; undo it before replanning`);
+  }
+
+  if (extraGuidance.length) {
+    s.markMutated?.();
+    for (const line of extraGuidance) {
+      addGuidance(db, { scope: 'unit', targetId: unitId, body: line, origin: 'operator' });
+    }
   }
 
   const files = await s.git.listFiles(headRev);

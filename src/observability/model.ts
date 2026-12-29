@@ -1,4 +1,17 @@
-import type { CheckName, CheckResult, GuidanceRecord, GuidanceScope, Issue, SkippedSource, Stop } from '../contracts.ts';
+import type {
+  CheckName,
+  CheckResult,
+  CodeFileContent,
+  GuidanceRecord,
+  GuidanceScope,
+  Issue,
+  SkippedSource,
+  Stop,
+  TaskCodeFileResponse,
+  TaskCodePayload,
+  TaskTargetEntry,
+  UndoPreview,
+} from '../contracts.ts';
 import type { LiveStatus } from '../state/live.ts';
 import type { CostTotals, RunAvailability, RunMarker } from '../state/read-model.ts';
 import type {
@@ -10,7 +23,15 @@ import type {
   TaskRecord,
 } from '../state/store.ts';
 
-export type { AttemptScope, ReviewMode };
+export type {
+  AttemptScope,
+  CodeFileContent,
+  ReviewMode,
+  TaskCodeFileResponse,
+  TaskCodePayload,
+  TaskTargetEntry,
+};
+export type RetryPreview = UndoPreview;
 
 export type NodeState = 'pending' | 'running' | 'verifying' | 'reviewing' | 'done' | 'paused' | 'failed';
 export type StageStepStatus = NodeState | 'cancelled' | 'interrupted';
@@ -131,7 +152,7 @@ export interface RunInvalidation {
   readonly runId: string | null;
   readonly availability: RunAvailability;
   readonly liveActive: boolean;
-  readonly livePhase: string | null;
+  readonly livePhase: LiveStatus['phase'] | null;
   readonly liveDetail: string | null;
   readonly liveCheck: CheckName | null;
 }
@@ -150,6 +171,10 @@ export function invalidationKey(inv: RunInvalidation): string {
 
 export function isBlockingFinding(finding: Pick<Issue, 'severity'>): boolean {
   return finding.severity !== 'minor' && finding.severity !== 'info';
+}
+
+export function isHardCheckFailure(check: Pick<CheckResult, 'passed' | 'severity'>): boolean {
+  return !check.passed && check.severity === 'hard';
 }
 
 export function formatDuration(durationMs: number | null, empty = '-'): string {
@@ -195,45 +220,6 @@ export interface PreflightSummary {
   readonly error?: string;
 }
 
-export interface RetryPreview {
-  readonly targetKind: 'unit' | 'task';
-  readonly unitId: string;
-  readonly taskId: string | null;
-  readonly invalidatedUnits: readonly string[];
-  readonly invalidatedTasks: readonly string[];
-  readonly preservedUnits: readonly string[];
-  readonly preservedTasks: readonly string[];
-}
-
-export interface CodeFileContent {
-  readonly path: string;
-  readonly content: string | null;
-  readonly missing: boolean;
-  readonly binary: boolean;
-  readonly truncated: boolean;
-}
-
-export interface TaskTargetEntry {
-  readonly path: string;
-  readonly change: 'added' | 'modified' | 'deleted' | 'planned';
-}
-
-export interface TaskCodePayload {
-  readonly taskId: string;
-  readonly unitId: string;
-  readonly status: TaskRecord['status'];
-  readonly description: string;
-  readonly baseCommit: string | null;
-  readonly commitSha: string | null;
-  readonly sources: readonly string[];
-  readonly targets: readonly TaskTargetEntry[];
-}
-
-export interface TaskCodeFileResponse {
-  readonly file: CodeFileContent;
-  readonly diff: string | null;
-}
-
 export interface ControlStatus {
   readonly writable: boolean;
   readonly managedActive: boolean;
@@ -244,6 +230,10 @@ export interface ControlStatus {
 export interface ControlStateResponse {
   readonly config: ConfigSummary | null;
   readonly status: ControlStatus;
+}
+
+export interface ControlBootstrap extends ControlStateResponse {
+  readonly token: string;
 }
 
 export interface ControlPlane {

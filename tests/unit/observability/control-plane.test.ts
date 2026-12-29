@@ -137,4 +137,19 @@ describe('telemetry, live workers, unpriced cost, and CLI formatters', () => {
     expect(computeRunTelemetry(snap, facts.run.createdAt + 60_000).burnRatePerMin).toBeNull();
     expect(formatSnapshotHuman(snap)).not.toContain('$0');
   });
+
+  it('ignores stale running attempts when live session lock is inactive', () => {
+    const spec = makeSpec('/tmp/obs-crashed');
+    using db = open(':memory:');
+    const writer = claim(db, spec);
+    savePlan(writer, makeMultiUnitPlan());
+    startAttempt(writer, { unitId: 'alpha', taskId: 'alpha-a', kind: 'task', role: 'worker', model: 'sonnet' });
+
+    const facts = readFacts(db)!;
+    const crashedSnap = projectFacts(facts, { active: false, status: null });
+    expect(activeWorkers(crashedSnap)).toEqual([]);
+    const t1 = computeRunTelemetry(crashedSnap, facts.run.createdAt + 60_000);
+    const t2 = computeRunTelemetry(crashedSnap, facts.run.createdAt + 600_000);
+    expect(t1.elapsedMs).toBe(t2.elapsedMs);
+  });
 });

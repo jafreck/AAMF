@@ -50,6 +50,7 @@ export interface Git extends AsyncDisposable {
   readonly runPrefix: string;
   initial(): Promise<Revision>;
   resolveCommit(commit: string): Promise<Revision>;
+  parentCommit(commit: string): Promise<Revision | null>;
   getRef(ref: string): Promise<Revision | null>;
   setRef(ref: string, rev: Revision): Promise<void>;
   deleteRef(ref: string): Promise<void>;
@@ -130,14 +131,23 @@ function parseMergeTreeOutput(stdout: Buffer, exitCode: number): { tree: string;
   return { tree, conflicts };
 }
 
-export async function openGit(spec: Spec, runId: string): Promise<Git> {
+export async function openGit(
+  spec: Spec,
+  runId: string,
+  options: { readonly readOnly?: boolean } = {},
+): Promise<Git> {
   const adapter = language(spec, spec.target.language);
   const runPrefix = `refs/raa/${id.parse(runId)}`;
   const stateDir = resolve(spec.stateDir);
 
-  await mkdir(spec.target.path, { recursive: true });
+  if (!options.readOnly) {
+    await mkdir(spec.target.path, { recursive: true });
+  }
   const { gitDir, common, exists } = await repository(spec);
   if (!exists) {
+    if (options.readOnly) {
+      throw new Error(`No Git repository at ${spec.target.path}`);
+    }
     if (!spec.target.git.autoInit) {
       throw new Error(`No Git repository at ${spec.target.path} and autoInit is disabled`);
     }
@@ -212,6 +222,14 @@ export async function openGit(spec: Spec, runId: string): Promise<Git> {
     return { commit: oid, tree };
   }
 
+  async function parentCommit(commit: string): Promise<Revision | null> {
+    const oid = assertOid(commit);
+    const result = await run(['rev-parse', '--verify', '--quiet', `${oid}^`], { allowExitCodes: [1, 128] });
+    if (result.exitCode !== 0) return null;
+    const parent = result.stdout.toString('utf8').trim();
+    return parent ? resolveCommit(parent) : null;
+  }
+
   async function getRef(ref: string): Promise<Revision | null> {
     const result = await run(['rev-parse', '--verify', '--quiet', ref], { allowExitCodes: [1] });
     if (result.exitCode !== 0) return null;
@@ -249,7 +267,7 @@ export async function openGit(spec: Spec, runId: string): Promise<Git> {
 
   async function readFile(rev: Revision, filePath: string): Promise<Buffer | null> {
     const normalized = path.parse(filePath);
-    const result = await run(['show', `${assertOid(rev.tree)}:${normalized}`], { allowExitCodes: [128] });
+    const result = await run(['cat-file', 'blob', `${assertOid(rev.tree)}:${normalized}`], { allowExitCodes: [128] });
     if (result.exitCode !== 0) return null;
     return result.stdout;
   }
@@ -437,6 +455,7 @@ export async function openGit(spec: Spec, runId: string): Promise<Git> {
       return resolveCommit(head.stdout.toString('utf8').trim());
     },
     resolveCommit,
+    parentCommit,
     getRef,
     setRef,
     deleteRef,
