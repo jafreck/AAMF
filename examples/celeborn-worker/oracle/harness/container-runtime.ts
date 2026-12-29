@@ -141,14 +141,6 @@ export function runRuntime(runtime: ContainerRuntimeSpec, args: readonly string[
   });
 }
 
-export function runRuntimeBuffer(runtime: ContainerRuntimeSpec, args: readonly string[], options: RunRuntimeOptions = {}) {
-  return spawnSync(runtime.command, [...runtime.prefixArgs, ...args], {
-    timeout: options.timeout ?? 60000,
-    encoding: 'buffer',
-    maxBuffer: options.maxBuffer ?? 64 * 1024 * 1024,
-  });
-}
-
 export function removeContainer(runtime: ContainerRuntimeSpec, containerName: string): void {
   try {
     runRuntime(runtime, ['rm', '-f', containerName], { timeout: 15000 });
