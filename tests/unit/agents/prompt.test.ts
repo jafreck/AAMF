@@ -337,11 +337,26 @@ describe('3-role agents and prompt builder', () => {
 
     expect(withLogs.system).toContain('$RAA_ORACLE_LOG_DIR');
     expect(withoutLogs.system).not.toContain('$RAA_ORACLE_LOG_DIR');
+    expect(withLogs.system).not.toContain('raa-verify');
     const detailsMatch = /## Details\n([^\n]+)/.exec(withLogs.prompt);
     expect(detailsMatch).not.toBeNull();
     expect(JSON.parse(detailsMatch![1])).toEqual({
       oracleLogDir: '/tmp/state/oracle-logs/run-1',
       oracleLogDirs: ['/tmp/state/oracle-logs/run-1'],
     });
+
+    const withMcp = buildPrompt(spec, {
+      role: 'worker',
+      job: 'repair',
+      workId: 'workspace:repair:1',
+      attempt: 1,
+      architecture: 'Modular',
+      scope: ['.'],
+      guidance: [],
+      diagnostics: '[oracle (hard, exit 1)]\nFull logs: /tmp/state/oracle-logs/run-1',
+      details: { verifyMcp: true, oracleLogDirs: ['/tmp/state/oracle-logs/run-1'] },
+    });
+    expect(withMcp.system).toContain('raa-verify');
+    expect(withMcp.system).not.toContain('$RAA_ORACLE_LOG_DIR');
   });
 });
