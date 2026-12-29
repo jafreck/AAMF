@@ -5,14 +5,11 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  HandleResponseSchema,
-  MasterInfoResponseSchema,
-  MasterWorkersResponseSchema,
-  ShufflesResponseSchema,
   type MasterInfoResponse,
   type MasterWorkersResponse,
   type WorkerData,
-  parseApiJson,
+  parseMasterApi,
+  validateMasterApiJson,
 } from '../client/openapi.ts';
 import { MismatchError, SetupError, httpRequest } from '../client/session.ts';
 import { sha256 } from '../wire/batch.ts';
@@ -513,15 +510,15 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
         },
         async getWorkers() {
           const res = await httpRequest(http, { path: '/api/v1/workers' }, Math.min(ctx.timeoutMs, 5000));
-          return parseApiJson(res, MasterWorkersResponseSchema, 'Master GET /api/v1/workers');
+          return parseMasterApi(ctx.source, res, 'GET /api/v1/workers', 'Master GET /api/v1/workers');
         },
         async getShuffles() {
           const res = await httpRequest(http, { path: '/api/v1/shuffles' }, Math.min(ctx.timeoutMs, 5000));
-          return parseApiJson(res, ShufflesResponseSchema, 'Master GET /api/v1/shuffles').shuffleIds;
+          return parseMasterApi(ctx.source, res, 'GET /api/v1/shuffles', 'Master GET /api/v1/shuffles').shuffleIds ?? [];
         },
         async getGroupInfo() {
           const res = await httpRequest(http, { path: '/api/v1/masters' }, Math.min(ctx.timeoutMs, 5000));
-          return parseApiJson(res, MasterInfoResponseSchema, 'Master GET /api/v1/masters');
+          return parseMasterApi(ctx.source, res, 'GET /api/v1/masters', 'Master GET /api/v1/masters');
         },
         async sendWorkerEvent(eventType: string, targetWorkers: WorkerNode[]) {
           const res = await httpRequest(
@@ -543,7 +540,7 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
             },
             Math.min(ctx.timeoutMs, 5000),
           );
-          const parsed = parseApiJson(res, HandleResponseSchema, `Master POST /api/v1/workers/events (${eventType})`);
+          const parsed = parseMasterApi(ctx.source, res, 'POST /api/v1/workers/events', `Master POST /api/v1/workers/events (${eventType})`);
           if (!parsed.success) {
             throw new MismatchError(
               `Master POST /api/v1/workers/events (${eventType}) returned success=false: ${res.body}`,
@@ -559,7 +556,7 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
       await waitFor(
         async () => {
           const res = await httpRequest(http, { path: '/api/v1/workers' }, 2000);
-          return res.status === 200 && MasterWorkersResponseSchema.safeParse(res.json).success;
+          return res.status === 200 && validateMasterApiJson(ctx.source, res.json, 'GET /api/v1/workers');
         },
         {
           timeoutMs: ctx.timeoutMs,

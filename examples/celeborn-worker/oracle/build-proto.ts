@@ -53,6 +53,7 @@ const vendorEntry = [
   "import parsePrometheusTextFormat from 'parse-prometheus-text-format';",
   "import { RoaringBitmap32, roaringLibraryInitialize } from 'roaring-wasm';",
   "export { SaxesParser } from 'saxes';",
+  "export { parse as parseYaml } from 'yaml';",
   "export { z } from 'zod';",
   'const [, xxhash] = await Promise.all([roaringLibraryInitialize(), xxhashInit()]);',
   'export function lz4CompressBlock(src, dst) {',
@@ -91,6 +92,7 @@ const vendorEntry = [
 
 const vendorDts = [
   "export { SaxesParser, type SaxesTagPlain } from 'saxes';",
+  'export declare function parseYaml(text: string): unknown;',
   "export { z } from 'zod';",
   'export interface PrometheusMetricEntry {',
   '  value: string;',

@@ -21,7 +21,7 @@ import {
 } from './storage-helpers.ts';
 import type { Scenario } from './types.ts';
 
-function parseDiskEntries(diskInfos: Record<string, unknown> | undefined): Array<{ mountPoint: string; storageType: number; healthy: boolean }> {
+function parseDiskEntries(diskInfos: Record<string, unknown> | null | undefined): Array<{ mountPoint: string; storageType: number; healthy: boolean }> {
   if (!diskInfos) return [];
   return Object.entries(diskInfos).map(([mountPoint, raw]) => {
     const desc = String(raw);

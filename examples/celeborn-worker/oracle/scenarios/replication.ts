@@ -1,5 +1,5 @@
 import { requestSlots } from '../client/master-client.ts';
-import { UnavailablePeersResponseSchema, parseApiJson } from '../client/openapi.ts';
+import { parseWorkerApi } from '../client/openapi.ts';
 import { httpRequest, openSession } from '../client/session.ts';
 import { createShuffleClient, verifyStandardShuffleReads, writeStandardShuffle } from '../client/shuffle-client.ts';
 import {
@@ -373,13 +373,13 @@ export const REPLICATION_SCENARIOS: readonly Scenario[] = [
           `Expected Celeborn replica failure status when peer worker2 is down, got ${JSON.stringify(res)}`,
         );
       }
-      const unavailable = parseApiJson(
+      const unavailable = parseWorkerApi(
+        ctx.source,
         await httpRequest(w1.ports.http, { path: '/api/v1/workers/unavailable_peers' }, ctx.timeoutMs),
-        UnavailablePeersResponseSchema,
         'GET /api/v1/workers/unavailable_peers',
       );
       assert(
-        unavailable.peers.some(p => p.worker.rpcPort === w2.ports.rpc && p.worker.replicatePort === w2.ports.replicate),
+        (unavailable.peers ?? []).some(p => p.worker.rpcPort === w2.ports.rpc && p.worker.replicatePort === w2.ports.replicate),
         `Expected stopped worker2 in /api/v1/workers/unavailable_peers, got ${JSON.stringify(unavailable)}`,
       );
       const prom = await httpRequest(w1.ports.http, { path: '/metrics/prometheus' }, ctx.timeoutMs);

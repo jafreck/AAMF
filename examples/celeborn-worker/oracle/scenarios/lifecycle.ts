@@ -2,7 +2,7 @@ import { mkdir } from 'node:fs/promises';
 import { connect as netConnect } from 'node:net';
 import { join } from 'node:path';
 import { applicationLost, requestSlots, unregisterShuffle } from '../client/master-client.ts';
-import { HandleResponseSchema, WorkerInfoResponseSchema, parseApiJson } from '../client/openapi.ts';
+import { parseWorkerApi } from '../client/openapi.ts';
 import { httpRequest, nextRequestId, openSession } from '../client/session.ts';
 import { createShuffleClient, verifyStandardShuffleReads, writeStandardShuffle } from '../client/shuffle-client.ts';
 import {
@@ -439,20 +439,21 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
           assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: preDrainBatch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(pre-drain)');
         }
 
-        const exitResp = parseApiJson(
+        const exitResp = parseWorkerApi(
+          ctx.source,
           await httpRequest(
             worker.ports.http,
             { method: 'POST', path: '/api/v1/workers/exit', body: JSON.stringify({ type: 'GRACEFUL' }), contentType: 'application/json' },
             ctx.timeoutMs,
           ),
-          HandleResponseSchema,
+          'POST /api/v1/workers/exit',
           'POST /api/v1/workers/exit GRACEFUL',
         );
         assert(exitResp.success, 'POST /api/v1/workers/exit expected success=true');
 
         await waitFor(
           async () => {
-            const info = parseApiJson(await httpRequest(worker.ports.http, { path: '/api/v1/workers' }, 3000), WorkerInfoResponseSchema, 'GET /api/v1/workers');
+            const info = parseWorkerApi(ctx.source, await httpRequest(worker.ports.http, { path: '/api/v1/workers' }, 3000), 'GET /api/v1/workers');
             const mInfo = await master.getWorkers();
             const reported = Boolean(
               mInfo.shutdownWorkers?.some(item => matchWorkerEntry(item, worker)) ||
@@ -559,7 +560,7 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
       await waitFor(
         async () => {
           const mInfo = await master.getWorkers();
-          const wInfo = parseApiJson(await httpRequest(worker.ports.http, { path: '/api/v1/workers' }, 3000), WorkerInfoResponseSchema, 'GET /api/v1/workers');
+          const wInfo = parseWorkerApi(ctx.source, await httpRequest(worker.ports.http, { path: '/api/v1/workers' }, 3000), 'GET /api/v1/workers');
           return Boolean(mInfo.decommissioningWorkers?.some(item => matchWorkerEntry(item, worker)) && wInfo.isDecommissioning && wInfo.isShutdown);
         },
         { timeoutMs: Math.min(ctx.timeoutMs, 15000), intervalMs: 150, description: 'Master DECOMMISSIONTHENIDLE -> REPORT_WORKER_DECOMMISSION', checkAlive },
@@ -578,8 +579,8 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
 
       await waitFor(
         async () => {
-          const wInfo = parseApiJson(await httpRequest(worker.ports.http, { path: '/api/v1/workers' }, 3000), WorkerInfoResponseSchema, 'GET /api/v1/workers');
-          return wInfo.workerState.toLowerCase() === 'idle';
+          const wInfo = parseWorkerApi(ctx.source, await httpRequest(worker.ports.http, { path: '/api/v1/workers' }, 3000), 'GET /api/v1/workers');
+          return (wInfo.workerState ?? '').toLowerCase() === 'idle';
         },
         { timeoutMs: Math.min(ctx.timeoutMs, 15000), intervalMs: 150, description: 'workerState=Idle after shuffle expired', checkAlive },
       );
@@ -587,7 +588,7 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
       await master.sendWorkerEvent('RECOMMISSION', [worker]);
       await waitFor(
         async () => {
-          const wInfo = parseApiJson(await httpRequest(worker.ports.http, { path: '/api/v1/workers' }, 3000), WorkerInfoResponseSchema, 'GET /api/v1/workers');
+          const wInfo = parseWorkerApi(ctx.source, await httpRequest(worker.ports.http, { path: '/api/v1/workers' }, 3000), 'GET /api/v1/workers');
           const mEntry = (await master.getWorkers()).workers.find(item => matchWorkerEntry(item, worker));
           return Boolean(!wInfo.isShutdown && !wInfo.isDecommissioning && mEntry && (mEntry.workerState ?? '').toLowerCase() === 'normal');
         },
@@ -613,7 +614,7 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
       await waitFor(
         async () => {
           const mInfo = await master.getWorkers();
-          const wInfo = parseApiJson(await httpRequest(worker.ports.http, { path: '/api/v1/workers' }, 3000), WorkerInfoResponseSchema, 'GET /api/v1/workers');
+          const wInfo = parseWorkerApi(ctx.source, await httpRequest(worker.ports.http, { path: '/api/v1/workers' }, 3000), 'GET /api/v1/workers');
           return Boolean(mInfo.decommissioningWorkers?.some(item => matchWorkerEntry(item, worker)) && wInfo.isDecommissioning && wInfo.isShutdown);
         },
         { timeoutMs: Math.min(ctx.timeoutMs, 15000), intervalMs: 150, description: 'Master DECOMMISSION -> decommissioningWorkers and worker isShutdown', checkAlive },
@@ -742,13 +743,14 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
       );
 
       const wHttpDecomm = await cluster.startWorker({ id: 'worker-http-decomm', prefix: 'worker', master, extraProps: fastHb });
-      const decommResp = parseApiJson(
+      const decommResp = parseWorkerApi(
+        ctx.source,
         await httpRequest(
           wHttpDecomm.ports.http,
           { method: 'POST', path: '/api/v1/workers/exit', body: JSON.stringify({ type: 'DECOMMISSION' }), contentType: 'application/json' },
           ctx.timeoutMs,
         ),
-        HandleResponseSchema,
+        'POST /api/v1/workers/exit',
         'POST /api/v1/workers/exit DECOMMISSION',
       );
       assert(decommResp.success, 'POST /api/v1/workers/exit DECOMMISSION returned success=false');

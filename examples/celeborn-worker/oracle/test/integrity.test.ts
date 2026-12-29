@@ -1,11 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import {
-  ContainerInfoSchema,
-  DynamicConfigResponseSchema,
-  LoggersResponseSchema,
-  ThreadStackResponseSchema,
-} from '../client/openapi.ts';
-import { MismatchError } from '../client/session.ts';
+import { createOpenApiValidator } from '../client/openapi.ts';
+import { type HttpResult, MismatchError } from '../client/session.ts';
 import { assertExactTaggedRecords } from '../client/shuffle-client.ts';
 import { assertMapRecordPayloads } from '../harness/assert.ts';
 import { buildMapRecord, parseMapRecords } from '../wire/batch.ts';
@@ -88,25 +83,87 @@ describe('oracle integrity assertions and schemas', () => {
     expect(() => parseMapRecords(framed.subarray(0, framed.length - 1))).toThrow();
   });
 
-  it('enforces worker_rest_v1 OpenAPI schemas for loggers, thread_dump, container_info, and dynamic conf', () => {
-    expect(LoggersResponseSchema.safeParse({ loggers: [{ name: '', level: 'INFO' }] }).success).toBe(true);
-    expect(LoggersResponseSchema.safeParse({ loggers: [{ wrong: 123 }] }).success).toBe(false);
+  it('validates HTTP JSON responses directly from OpenAPI 3 YAML specs including recursive refs and optional nulls', () => {
+    const specYaml = `
+openapi: 3.0.1
+paths:
+  /api/v1/workers:
+    get:
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkerInfoResponse'
+components:
+  schemas:
+    WorkerResourceConsumption:
+      type: object
+      properties:
+        diskBytesWritten:
+          type: integer
+          format: int64
+        subResourceConsumptions:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/WorkerResourceConsumption'
+    WorkerInfoResponse:
+      type: object
+      properties:
+        host:
+          type: string
+        rpcPort:
+          type: integer
+          format: int32
+        mode:
+          type: string
+          enum:
+            - PRIMARY
+            - REPLICA
+        nextInterruptionNotice:
+          type: integer
+          format: int64
+        resourceConsumptions:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/WorkerResourceConsumption'
+      required:
+        - host
+        - rpcPort
+`;
+    const validator = createOpenApiValidator(specYaml, 'test_worker_rest_v1.yaml');
+    const jsonResult = (json: unknown): HttpResult => ({
+      status: 200,
+      contentType: 'application/json',
+      headers: {},
+      body: JSON.stringify(json),
+      json,
+    });
 
-    expect(
-      ThreadStackResponseSchema.safeParse({
-        threadStacks: [{ threadId: 1, threadName: 'main', threadState: 'RUNNABLE', stackTrace: ['a.b(C.java:1)'] }],
-      }).success,
-    ).toBe(true);
-    expect(ThreadStackResponseSchema.safeParse({ threadStacks: ['not-an-object'] }).success).toBe(false);
+    const valid = {
+      host: '127.0.0.1',
+      rpcPort: 9097,
+      mode: 'PRIMARY',
+      nextInterruptionNotice: null,
+      resourceConsumptions: {
+        u1: { diskBytesWritten: 4096, subResourceConsumptions: { app1: { diskBytesWritten: 1024 } } },
+      },
+    };
+    expect(validator.safeValidate(valid, 'GET', '/api/v1/workers')).toBe(true);
+    expect(validator.parseResponse(jsonResult(valid), 'GET', '/api/v1/workers')).toEqual(valid);
 
-    expect(ContainerInfoSchema.safeParse({ containerName: null, containerTags: ['a'] }).success).toBe(true);
-    expect(ContainerInfoSchema.safeParse({ containerTags: 'not-an-array' }).success).toBe(false);
-
-    expect(
-      DynamicConfigResponseSchema.safeParse({
-        configs: [{ level: 'SYSTEM', desc: null, configs: [{ name: 'k', value: 'v' }] }],
-      }).success,
-    ).toBe(true);
-    expect(DynamicConfigResponseSchema.safeParse({ configs: [{ level: 'INVALID' }] }).success).toBe(false);
+    expect(() => validator.parseResponse(jsonResult({ host: '127.0.0.1' }), 'GET', '/api/v1/workers')).toThrow(
+      MismatchError,
+    );
+    expect(() =>
+      validator.parseResponse(jsonResult({ host: '127.0.0.1', rpcPort: 9097, mode: 'INVALID' }), 'GET', '/api/v1/workers'),
+    ).toThrow(MismatchError);
+    expect(() =>
+      validator.parseResponse(
+        jsonResult({ host: '127.0.0.1', rpcPort: 9097, resourceConsumptions: { u1: { diskBytesWritten: 'bad' } } }),
+        'GET',
+        '/api/v1/workers',
+      ),
+    ).toThrow(MismatchError);
   });
 });
