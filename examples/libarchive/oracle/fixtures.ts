@@ -1,13 +1,21 @@
+import { createWriteStream } from 'node:fs';
 import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { deflateRawSync, gzipSync } from 'node:zlib';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { createGzip, deflateRawSync, gzipSync } from 'node:zlib';
 import { SetupError } from './errors.ts';
 import type { CreateEntrySpec, CreateSpec, MatchSpec } from './types.ts';
 import { createMulberry32, decodeUuencode, encodeBase64Archive, encodeUuencode, fileExists } from './util.ts';
 import { crc32 } from './validators.ts';
 
-export const DEFAULT_UPSTREAM_UU_LIMIT = 250;
+export const DEFAULT_UPSTREAM_UU_LIMIT = 0;
 export const DEFAULT_FUZZ_SEED = 0x3812a4f1;
+export const LARGE_STREAM_ENTRY_BYTES = 32 * 1024 * 1024;
+export const LARGE_STREAM_ENTRY_COUNT = 3;
+export const LARGE_STREAM_TOTAL_BYTES = LARGE_STREAM_ENTRY_BYTES * LARGE_STREAM_ENTRY_COUNT;
+export const OVER_4GIB_SPARSE_SIZE = 5368709120;
+export const OVER_4GIB_SPARSE_HIGH_OFFSET = 4294971392;
 
 export interface TarItemInput {
   name: string;
@@ -561,6 +569,28 @@ function buildGnuSparse10Tar(): Buffer {
   ]);
 }
 
+function buildGnuSparseOver4GiBTar(): Buffer {
+  const sparseMap = Buffer.from(`2\n4096\n16\n${OVER_4GIB_SPARSE_HIGH_OFFSET}\n16\n`, 'ascii');
+  const mapBlockLen = Math.ceil(sparseMap.length / 512) * 512;
+  const mapPadded = Buffer.alloc(mapBlockLen);
+  sparseMap.copy(mapPadded);
+  const seg1 = Buffer.from('OVER4G-SEG-ONE!!', 'ascii');
+  const seg2 = Buffer.from('OVER4G-SEG-TWO!!', 'ascii');
+  const storedData = Buffer.concat([mapPadded, seg1, seg2]);
+  return buildTarStream([
+    {
+      name: 'sparse-5gib.bin',
+      data: storedData,
+      pax: [
+        ['GNU.sparse.major', '1'],
+        ['GNU.sparse.minor', '0'],
+        ['GNU.sparse.name', 'sparse-5gib.bin'],
+        ['GNU.sparse.realsize', String(OVER_4GIB_SPARSE_SIZE)],
+      ],
+    },
+  ]);
+}
+
 function buildGnuSparse01Tar(): Buffer {
   const seg1 = Buffer.from('SPARSE01-AAA', 'ascii');
   const seg2 = Buffer.from('SPARSE01-BBB', 'ascii');
@@ -607,7 +637,10 @@ function adler32(buf: Buffer): number {
   return ((b << 16) | a) >>> 0;
 }
 
+let cachedSyntheticFixtures: Record<string, Buffer> | null = null;
+
 export function buildSyntheticFixtures(): Record<string, Buffer> {
+  if (cachedSyntheticFixtures) return { ...cachedSyntheticFixtures };
   const sampleTar = buildTarStream([
     { name: 'alpha.txt', data: Buffer.from('alpha-payload\n', 'utf8'), mode: 0o644, uid: 1000, gid: 1000, uname: 'alice', gname: 'devs', mtime: 1650000000 },
     { name: 'dir/', typeflag: '5', mode: 0o755, uid: 1000, gid: 1000, uname: 'alice', gname: 'devs', mtime: 1700000000 },
@@ -752,7 +785,7 @@ export function buildSyntheticFixtures(): Record<string, Buffer> {
   ]);
   const largeStreamingTarGz = deterministicGzip(largeStreamingTar);
 
-  const sparseMapNorm = Buffer.from('2\n4096\n16\n16384\n16\n', 'ascii');
+  const sparseMapNorm = Buffer.from('2\n65536\n16\n327680\n16\n', 'ascii');
   const sparseMapPadded = Buffer.alloc(512);
   sparseMapNorm.copy(sparseMapPadded);
   const extractNormalRichTar = buildTarStream([
@@ -779,7 +812,7 @@ export function buildSyntheticFixtures(): Record<string, Buffer> {
         ['GNU.sparse.major', '1'],
         ['GNU.sparse.minor', '0'],
         ['GNU.sparse.name', 'sparse.bin'],
-        ['GNU.sparse.realsize', '32768'],
+        ['GNU.sparse.realsize', '524288'],
       ],
     },
   ]);
@@ -841,7 +874,7 @@ export function buildSyntheticFixtures(): Record<string, Buffer> {
     'utf8',
   );
 
-  return {
+  cachedSyntheticFixtures = {
     'sample-base.tar': sampleTar,
     'sample-base.tar.gz': sampleTarGz,
     'empty.archive': Buffer.alloc(0),
@@ -873,6 +906,7 @@ export function buildSyntheticFixtures(): Record<string, Buffer> {
     'tar-gnu-sparse-00.tar': buildGnuSparse00Tar(),
     'tar-gnu-sparse-01.tar': buildGnuSparse01Tar(),
     'tar-gnu-sparse-10.tar': buildGnuSparse10Tar(),
+    'tar-gnu-sparse-over-4gib.tar': buildGnuSparseOver4GiBTar(),
     'zip-data-descriptor.zip': buildMinimalZip([
       { name: 'streamed/one.txt', data: 'data-descriptor-entry-one\n', dataDescriptor: true },
       { name: 'streamed/two.txt', data: 'data-descriptor-entry-two\n'.repeat(20), dataDescriptor: true },
@@ -1008,6 +1042,7 @@ export function buildSyntheticFixtures(): Record<string, Buffer> {
     'malformed-ar-truncated.a': truncatedAr,
     'malformed-warc-truncated.warc': truncatedWarc,
   };
+  return { ...cachedSyntheticFixtures };
 }
 
 export const CURATED_UPSTREAM_UU_FIXTURES: readonly string[] = Object.freeze([
@@ -1048,9 +1083,48 @@ const UPSTREAM_EXCLUDED_PATTERNS = [
   /grzip/i,
   /multi[._-]?vol/i,
   /\.part[0-9]+\./i,
+  /\.p[0-9]+\.cab\.uu$/i,
   /\.r[0-9]{2}\.uu$/i,
   /cab[0-9]+\.uu$/i,
+  /splitted_rar/i,
+  /_split_uaf_[0-9]+\./i,
 ];
+
+export const UPSTREAM_ENCRYPTED_PASSPHRASES: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  'test_read_format_zip_winzip_aes128.zip': ['password'],
+  'test_read_format_zip_winzip_aes256.zip': ['password'],
+  'test_read_format_zip_winzip_aes256_stored.zip': ['password'],
+  'test_read_format_zip_winzip_aes256_large.zip': ['password'],
+  'test_read_format_zip_winzip_aes256_large_bzip2.zip': ['password'],
+  'test_read_format_zip_winzip_aes256_large_lzma.zip': ['password'],
+  'test_read_format_zip_winzip_aes256_large_ppmd.zip': ['password'],
+  'test_read_format_zip_winzip_aes256_large_xz.zip': ['password'],
+  'test_read_format_zip_winzip_aes256_large_zstd.zip': ['password'],
+  'test_read_format_zip_traditional_encryption_data.zip': ['12345678'],
+  'test_read_format_zip_ppmd8_aes256_streaming.zipx': ['test_password_zipx'],
+  'test_option_passphrase.zip': ['pass1'],
+  'test_encrypted.zip': ['password'],
+  'test_read_format_rar5_encrypted.rar': ['password', 'password2'],
+  'test_read_format_rar5_encrypted_filenames.rar': ['password'],
+  'test_read_format_rar4_encrypted.rar': ['password', 'password2'],
+  'test_read_format_7zip_encryption.7z': ['12345678'],
+});
+
+export const UPSTREAM_ENCRYPTED_DECRYPTABLE: ReadonlySet<string> = new Set([
+  'test_read_format_zip_winzip_aes128.zip',
+  'test_read_format_zip_winzip_aes256.zip',
+  'test_read_format_zip_winzip_aes256_stored.zip',
+  'test_read_format_zip_winzip_aes256_large.zip',
+  'test_read_format_zip_winzip_aes256_large_bzip2.zip',
+  'test_read_format_zip_winzip_aes256_large_lzma.zip',
+  'test_read_format_zip_winzip_aes256_large_ppmd.zip',
+  'test_read_format_zip_winzip_aes256_large_xz.zip',
+  'test_read_format_zip_winzip_aes256_large_zstd.zip',
+  'test_read_format_zip_traditional_encryption_data.zip',
+  'test_read_format_zip_ppmd8_aes256_streaming.zipx',
+  'test_option_passphrase.zip',
+  'test_encrypted.zip',
+]);
 
 function isExcludedUpstreamFixture(name: string): boolean {
   return UPSTREAM_EXCLUDED_PATTERNS.some(pattern => pattern.test(name));
@@ -1163,6 +1237,8 @@ export function serializeCreateSpec(spec: CreateSpec): string {
     if (entry.nlink !== undefined) lines.push(`nlink\t${entry.nlink}`);
     if (entry.dev !== undefined) lines.push(`dev\t${entry.dev}`);
     if (entry.mtime !== undefined) lines.push(`mtime\t${entry.mtime}:${entry.mtimeNsec ?? 0}`);
+    if (entry.atime !== undefined) lines.push(`atime\t${entry.atime}:${entry.atimeNsec ?? 0}`);
+    if (entry.ctime !== undefined) lines.push(`ctime\t${entry.ctime}:${entry.ctimeNsec ?? 0}`);
     if (entry.symlink !== undefined) lines.push(`symlink\t${entry.symlink}`);
     if (entry.hardlink !== undefined) lines.push(`hardlink\t${entry.hardlink}`);
     if (entry.rdev !== undefined) lines.push(`rdev\t${entry.rdev[0]}:${entry.rdev[1]}`);
@@ -1263,6 +1339,7 @@ export function buildRandomizedFuzzCases(seed: number = DEFAULT_FUZZ_SEED): Fuzz
         uname: 'alice',
         gname: 'devs',
         mtime: 1700000000 + comboIdx * 60,
+        size: 0,
       });
     }
     const fileCount = combo.supportsDirs ? 4 : 3;
@@ -1326,4 +1403,121 @@ export function buildRandomizedFuzzCases(seed: number = DEFAULT_FUZZ_SEED): Fuzz
       },
     };
   });
+}
+
+export const SYNTHETIC_MUTATIONAL_SEEDS: readonly string[] = Object.freeze([
+  'sample-base.tar',
+  'sample-base.tar.gz',
+  'zip-data-descriptor.zip',
+  'cpio-crc-valid.cpio',
+  'warc-sample.warc',
+]);
+
+const MUTATIONAL_SEED_ENTRIES: readonly CreateEntrySpec[] = Object.freeze([
+  {
+    pathname: 'seed-a.txt',
+    filetype: 'file',
+    mode: 0o644,
+    uid: 1000,
+    gid: 1000,
+    uname: 'alice',
+    gname: 'devs',
+    mtime: 1700000100,
+    dataB64: Buffer.from('mutational-fuzz-seed-alpha-payload\n'.repeat(16), 'utf8').toString('base64'),
+  },
+  {
+    pathname: 'seed-b.bin',
+    filetype: 'file',
+    mode: 0o640,
+    uid: 1000,
+    gid: 1000,
+    uname: 'alice',
+    gname: 'devs',
+    mtime: 1700000200,
+    dataB64: Buffer.from([0, 1, 2, 3, 4, 5, 250, 251, 252, 253, 254, 255]).toString('base64'),
+  },
+]);
+
+export const MUTATIONAL_SEED_SPECS: Readonly<Record<string, CreateSpec>> = Object.freeze({
+  'seed-7zip.7z': { format: '7zip', filters: [], entries: MUTATIONAL_SEED_ENTRIES },
+  'seed-ar.a': { format: 'arbsd', filters: [], entries: MUTATIONAL_SEED_ENTRIES },
+  'seed-iso.iso': { format: 'iso9660', filters: [], entries: MUTATIONAL_SEED_ENTRIES },
+  'seed-xar.xar': { format: 'xar', filters: [], entries: MUTATIONAL_SEED_ENTRIES },
+  'seed-bzip2.tar.bz2': { format: 'pax', filters: ['bzip2'], entries: MUTATIONAL_SEED_ENTRIES },
+  'seed-xz.tar.xz': { format: 'pax', filters: ['xz'], entries: MUTATIONAL_SEED_ENTRIES },
+  'seed-zstd.tar.zst': { format: 'pax', filters: ['zstd'], entries: MUTATIONAL_SEED_ENTRIES },
+  'seed-lz4.tar.lz4': { format: 'pax', filters: ['lz4'], entries: MUTATIONAL_SEED_ENTRIES },
+});
+
+export type MutationKind = 'trunc-early' | 'trunc-late' | 'bitflip-hdr' | 'corrupt-body';
+
+export const MUTATION_KINDS: readonly MutationKind[] = Object.freeze([
+  'trunc-early',
+  'trunc-late',
+  'bitflip-hdr',
+  'corrupt-body',
+]);
+
+export function mutateArchiveBuffer(seedBytes: Buffer, rng: () => number, kind: MutationKind): Buffer {
+  const len = seedBytes.length;
+  if (len <= 1) return Buffer.alloc(0);
+  if (kind === 'trunc-early') {
+    const upper = Math.max(1, Math.min(len - 1, Math.max(8, Math.floor(len / 3))));
+    const cut = 1 + Math.floor(rng() * upper);
+    return Buffer.from(seedBytes.subarray(0, Math.min(len - 1, cut)));
+  }
+  if (kind === 'trunc-late') {
+    const lower = Math.max(1, Math.floor(len / 2));
+    const span = Math.max(1, len - lower);
+    const cut = lower + Math.floor(rng() * span);
+    return Buffer.from(seedBytes.subarray(0, Math.min(len - 1, cut)));
+  }
+  const copy = Buffer.from(seedBytes);
+  if (kind === 'bitflip-hdr') {
+    const region = Math.min(len, 64);
+    const flips = 1 + Math.floor(rng() * 3);
+    for (let i = 0; i < flips; i += 1) {
+      const pos = Math.floor(rng() * region);
+      const mask = 1 << Math.floor(rng() * 8);
+      copy[pos] ^= mask;
+    }
+    return copy;
+  }
+  const start = Math.min(len - 1, 16);
+  const region = Math.max(1, len - start);
+  const edits = 2 + Math.floor(rng() * 5);
+  for (let i = 0; i < edits; i += 1) {
+    const pos = start + Math.floor(rng() * region);
+    copy[pos] = (copy[pos] ^ (1 + Math.floor(rng() * 255))) & 0xff;
+  }
+  return copy;
+}
+
+export async function writeLargeStreamingTarGz(outputPath: string): Promise<{ totalBytes: number; entryCount: number }> {
+  const chunkBytes = 64 * 1024;
+  async function* tarChunks(): AsyncGenerator<Buffer> {
+    for (let idx = 0; idx < LARGE_STREAM_ENTRY_COUNT; idx += 1) {
+      const header = buildTarHeader({
+        name: `stream/large-part-${idx}.bin`,
+        mode: 0o644,
+        uid: 1000,
+        gid: 1000,
+        size: LARGE_STREAM_ENTRY_BYTES,
+        mtime: 1700001000 + idx * 60,
+        typeflag: '0',
+      });
+      yield header;
+      const pattern = Buffer.alloc(chunkBytes, 0x41 + idx);
+      let remaining = LARGE_STREAM_ENTRY_BYTES;
+      while (remaining > 0) {
+        const take = Math.min(chunkBytes, remaining);
+        yield take === chunkBytes ? pattern : pattern.subarray(0, take);
+        remaining -= take;
+      }
+    }
+    yield Buffer.alloc(1024);
+  }
+  const gzip = createGzip({ level: 1 });
+  await pipeline(Readable.from(tarChunks()), gzip, createWriteStream(outputPath));
+  return { totalBytes: LARGE_STREAM_TOTAL_BYTES, entryCount: LARGE_STREAM_ENTRY_COUNT };
 }

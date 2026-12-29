@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -8,8 +8,10 @@ import { MismatchError, SetupError } from './errors.ts';
 import {
   DEFAULT_FUZZ_SEED,
   DEFAULT_UPSTREAM_UU_LIMIT,
+  MUTATIONAL_SEED_SPECS,
   buildSyntheticFixtures,
   collectUpstreamUuFixtures,
+  serializeCreateSpec,
 } from './fixtures.ts';
 import { PINNED_REFERENCE, buildReferenceBinaries, verifyReferenceIdentity } from './reference.ts';
 import {
@@ -138,6 +140,8 @@ async function resolveReference(
 async function materializeFixtures(
   fixturesDir: string,
   sourceDir: string | null,
+  refProbeBin: string,
+  exec: ExecFn,
   options: OracleCliOptions,
 ): Promise<number> {
   const fixtures = buildSyntheticFixtures();
@@ -150,7 +154,18 @@ async function materializeFixtures(
     await mkdir(dirname(full), { recursive: true });
     await writeFile(full, data);
   }
-  return Object.keys(fixtures).length;
+  const seedDir = join(fixturesDir, 'mutational-seeds');
+  await mkdir(seedDir, { recursive: true });
+  for (const [seedName, spec] of Object.entries(MUTATIONAL_SEED_SPECS)) {
+    const specPath = join(seedDir, `${seedName}.spec`);
+    const outPath = join(seedDir, seedName);
+    await writeFile(specPath, serializeCreateSpec(spec), 'utf8');
+    const created = exec(refProbeBin, ['create', '--spec', specPath, '--output', outPath]);
+    if (created.status !== 0) {
+      throw new SetupError(`Failed to build mutational seed ${seedName} with reference probe (exit ${created.status})`);
+    }
+  }
+  return Object.keys(fixtures).length + Object.keys(MUTATIONAL_SEED_SPECS).length;
 }
 
 async function writeReportIfConfigured(env: NodeJS.ProcessEnv, report: DifferentialReport): Promise<void> {
@@ -176,7 +191,7 @@ export async function differential(options: OracleCliOptions, deps: OracleDeps =
   const candidateBinaries = deps.candidateBinaries ?? (await resolveCandidateBinaries(target, env, profile));
   const ref = await resolveReference(options, exec, env, deps.referenceBinaries);
 
-  const work = await mkdtemp(join(tmpdir(), 'libarchive-oracle-diff-'));
+  const work = await realpath(await mkdtemp(join(tmpdir(), 'libarchive-oracle-diff-')));
   try {
     const versionRes = exec(ref.binaries['libarchive-probe'], ['version']);
     const versionParsed = parseJsonOutput<ProbeVersionResult>(
@@ -188,7 +203,7 @@ export async function differential(options: OracleCliOptions, deps: OracleDeps =
     verifyReferenceIdentity(versionParsed, ref.sourceDir, exec);
 
     const fixturesDir = join(work, 'fixtures');
-    await materializeFixtures(fixturesDir, ref.sourceDir, options);
+    await materializeFixtures(fixturesDir, ref.sourceDir, ref.binaries['libarchive-probe'], exec, options);
 
     const selected = selectScenarios({
       caseId: options.case,
@@ -307,7 +322,7 @@ export async function certifyReference(
   const seed = parseOptionalInt(options.seed, 'seed', DEFAULT_FUZZ_SEED);
   const ref = await resolveReference(options, exec, env, deps.referenceBinaries);
 
-  const work = await mkdtemp(join(tmpdir(), 'libarchive-oracle-certify-'));
+  const work = await realpath(await mkdtemp(join(tmpdir(), 'libarchive-oracle-certify-')));
   try {
     const versionRes = exec(ref.binaries['libarchive-probe'], ['version']);
     const versionParsed = parseJsonOutput<ProbeVersionResult>(
@@ -319,7 +334,7 @@ export async function certifyReference(
     verifyReferenceIdentity(versionParsed, ref.sourceDir, exec);
 
     const fixturesDir = join(work, 'fixtures');
-    await materializeFixtures(fixturesDir, ref.sourceDir, options);
+    await materializeFixtures(fixturesDir, ref.sourceDir, ref.binaries['libarchive-probe'], exec, options);
 
     const selected = selectScenarios({
       caseId: options.case,

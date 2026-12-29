@@ -77,6 +77,10 @@ export interface ProbeInspectEntry {
   gname: string | null;
   mtime: number | null;
   mtime_nsec?: number;
+  atime?: number | null;
+  atime_nsec?: number;
+  ctime?: number | null;
+  ctime_nsec?: number;
   symlink?: string | null;
   hardlink?: string | null;
   rdevmajor?: number;
@@ -101,6 +105,7 @@ export interface ProbeInspectResult {
   warnings?: string[];
   error?: string | null;
   entries?: ProbeInspectEntry[];
+  max_rss_bytes?: number;
 }
 
 export interface NormalizedInspectEntry {
@@ -115,6 +120,10 @@ export interface NormalizedInspectEntry {
   gname: string | null;
   mtime: number | null;
   mtime_nsec: number;
+  atime: number | null;
+  atime_nsec: number;
+  ctime: number | null;
+  ctime_nsec: number;
   symlink: string | null;
   hardlink: string | null;
   rdevmajor: number;
@@ -205,6 +214,7 @@ export interface InspectOptions {
   raw?: boolean;
   skipData?: boolean;
   noSeek?: boolean;
+  reportRusage?: boolean;
   chunkSize?: number;
   maxExpandBytes?: number;
   passphrases?: string[];
@@ -224,6 +234,10 @@ export interface CreateEntrySpec {
   dev?: number;
   mtime?: number;
   mtimeNsec?: number;
+  atime?: number;
+  atimeNsec?: number;
+  ctime?: number;
+  ctimeNsec?: number;
   symlink?: string;
   hardlink?: string;
   rdev?: readonly [number, number];
@@ -277,6 +291,7 @@ export interface SnapshotEntry {
   hardlinkGroup?: number | null;
   target?: string;
   mtime?: number;
+  isSparseOnDisk?: boolean;
 }
 
 export interface ProducedArchive {
