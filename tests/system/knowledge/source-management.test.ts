@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { indexCodebase } from '@jafreck/lore';
+import { indexCodebase, openLore } from '@jafreck/lore';
 import { describe, expect, it } from 'vitest';
 import { parseConfig } from '../../../src/config.ts';
 import { canonical } from '../../../src/contracts.ts';
@@ -265,6 +265,43 @@ describe('knowledge source management', () => {
         new AbortController().signal,
         { root: join(root, 'mirror-bad'), snapshot: snapshotDir },
       )).rejects.toThrow(/Incomplete SCIP compilation database/);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('indexes .h, .inl, and .ipp headers under cpp while excluding .c files with Lore 0.11.0', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-lore-cpp-'));
+    try {
+      const sourceDir = join(root, 'source');
+      const dbPath = join(root, 'lore.db');
+      await mkdir(join(sourceDir, 'include'), { recursive: true });
+      await mkdir(join(sourceDir, 'src'), { recursive: true });
+      await writeFile(join(sourceDir, 'include', 'angle.h'), 'int angle(void);\n', 'utf8');
+      await writeFile(join(sourceDir, 'include', 'inline.inl'), 'inline int one() { return 1; }\n', 'utf8');
+      await writeFile(join(sourceDir, 'include', 'detail.ipp'), 'template <typename T> T id(T x) { return x; }\n', 'utf8');
+      await writeFile(join(sourceDir, 'src', 'angle.cpp'), '#include "angle.h"\nint angle() { return 0; }\n', 'utf8');
+      await writeFile(join(sourceDir, 'src', 'legacy.c'), 'int legacy(void) { return 0; }\n', 'utf8');
+
+      await indexCodebase({
+        rootDir: await realpath(sourceDir),
+        dbPath,
+        languages: ['cpp'],
+        respectGitignore: false,
+        runIndexers: false,
+      });
+
+      const lore = openLore(dbPath);
+      try {
+        expect(lore.listFiles().map(file => file.path)).toEqual([
+          'include/angle.h',
+          'include/detail.ipp',
+          'include/inline.inl',
+          'src/angle.cpp',
+        ]);
+      } finally {
+        lore.close();
+      }
     } finally {
       await rm(root, { recursive: true, force: true });
     }
