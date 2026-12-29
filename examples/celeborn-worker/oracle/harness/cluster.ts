@@ -78,6 +78,8 @@ export interface OracleContext {
   source?: string;
   classpath?: string;
   timeoutMs: number;
+  diffSeed?: number;
+  diffSteps?: number;
   workerLauncher?: WorkerLauncher;
   scenarioLogDir?: string;
   recordProcessLogs?: (logs: readonly ProcessLogSnapshot[]) => void;
@@ -146,6 +148,8 @@ export interface StartWorkerOptions {
   ports?: WorkerPorts;
   waitForRegister?: boolean;
   cliArgs?: (context: { confPath: string; ports: WorkerPorts }) => string[];
+  launcher?: WorkerLauncher;
+  cwd?: string;
 }
 
 export interface ClusterHarness extends AsyncDisposable {
@@ -660,6 +664,8 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
     ports: fixedPorts,
     waitForRegister = true,
     cliArgs,
+    launcher,
+    cwd: cwdOverride,
   }: StartWorkerOptions = {}): Promise<WorkerNode> {
     const dir = await ensureWorkDir();
     const storage = storageDir ?? join(dir, 'storage', `${id}-${Date.now()}`);
@@ -721,7 +727,10 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
     let spawnSpec: WorkerLaunchSpec;
     let cwd: string;
     const workerEnv: NodeJS.ProcessEnv = { ...process.env, ...extraEnv };
-    if (kind === ctx.subjectKind && ctx.workerLauncher) {
+    if (launcher) {
+      spawnSpec = launcher(workerArgs, workerEnv);
+      cwd = cwdOverride ?? (kind === 'jvm' && ctx.source ? ctx.source : ctx.target);
+    } else if (kind === ctx.subjectKind && ctx.workerLauncher) {
       spawnSpec = ctx.workerLauncher(workerArgs, workerEnv);
       cwd = ctx.target;
     } else if (kind === 'jvm') {

@@ -15,6 +15,7 @@ import {
   resolveCandidateBinary,
   verifyPinnedCelebornSource,
 } from './harness/cluster.ts';
+import { DEFAULT_DIFF_SEED, DEFAULT_DIFF_STEPS, runDifferentialComparison } from './harness/differential.ts';
 import { type HdfsBackend, startHdfsBackend } from './harness/hdfs-container.ts';
 import { type S3Backend, startGarageBackend } from './harness/s3-container.ts';
 import {
@@ -34,6 +35,8 @@ const FLAGS = {
   tag: { type: 'string' },
   timeout: { type: 'string', default: '30000' },
   concurrency: { type: 'string' },
+  seed: { type: 'string' },
+  steps: { type: 'string' },
   'log-dir': { type: 'string' },
   'skip-build': { type: 'boolean', default: false },
   'hdfs-uri': { type: 'string' },
@@ -59,6 +62,8 @@ interface CliOptions {
   tag?: string;
   timeout?: string;
   concurrency?: string;
+  seed?: string;
+  steps?: string;
   'log-dir'?: string;
   'skip-build'?: boolean;
   'hdfs-uri'?: string;
@@ -97,9 +102,10 @@ class ReportedSuiteError extends Error {
 
 function usage(): string {
   return [
-    'oracle.ts <verify|certify-jvm|list> [options]',
-    '  verify [--target <rust-dir>] --source <celeborn-0.7.0-dir> [--suite <core|hdfs|s3>] [--case <id>] [--tag <tag>] [--binary <path>] [--profile <debug|release>] [--concurrency <n>] [--log-dir <dir>] [--skip-build] [--container-runtime <docker|podman|nerdctl|colima>] [--hdfs-image <image>] [--hdfs-uri <uri>] [--webhdfs-uri <uri>] [--garage-image <image>] [--s3-endpoint <url>] [--s3-bucket <name>] [--s3-region <region>] [--s3-access-key <key>] [--s3-secret-key <secret>] [--timeout <ms>]',
-    '  certify-jvm --source <celeborn-0.7.0-dir> [--suite <core|hdfs|s3>] [--case <id>] [--tag <tag>] [--concurrency <n>] [--log-dir <dir>] [--skip-build] [--container-runtime <docker|podman|nerdctl|colima>] [--hdfs-image <image>] [--hdfs-uri <uri>] [--webhdfs-uri <uri>] [--garage-image <image>] [--s3-endpoint <url>] [--s3-bucket <name>] [--s3-region <region>] [--s3-access-key <key>] [--s3-secret-key <secret>] [--timeout <ms>]',
+    'oracle.ts <verify|certify-jvm|diff|list> [options]',
+    '  verify [--target <rust-dir>] --source <celeborn-0.7.0-dir> [--suite <core|hdfs|s3>] [--case <id>] [--tag <tag>] [--binary <path>] [--profile <debug|release>] [--concurrency <n>] [--seed <n>] [--steps <n>] [--log-dir <dir>] [--skip-build] [--container-runtime <docker|podman|nerdctl|colima>] [--hdfs-image <image>] [--hdfs-uri <uri>] [--webhdfs-uri <uri>] [--garage-image <image>] [--s3-endpoint <url>] [--s3-bucket <name>] [--s3-region <region>] [--s3-access-key <key>] [--s3-secret-key <secret>] [--timeout <ms>]',
+    '  certify-jvm --source <celeborn-0.7.0-dir> [--suite <core|hdfs|s3>] [--case <id>] [--tag <tag>] [--concurrency <n>] [--seed <n>] [--steps <n>] [--log-dir <dir>] [--skip-build] [--container-runtime <docker|podman|nerdctl|colima>] [--hdfs-image <image>] [--hdfs-uri <uri>] [--webhdfs-uri <uri>] [--garage-image <image>] [--s3-endpoint <url>] [--s3-bucket <name>] [--s3-region <region>] [--s3-access-key <key>] [--s3-secret-key <secret>] [--timeout <ms>]',
+    '  diff --target <rust-dir> --source <celeborn-0.7.0-dir> [--binary <path>] [--profile <debug|release>] [--seed <n>] [--steps <n>] [--log-dir <dir>] [--skip-build] [--timeout <ms>]',
     '  list [--suite <core|hdfs|s3>] [--tag <tag>]',
   ].join('\n');
 }
@@ -115,13 +121,17 @@ function parseTimeout(raw: string | undefined): number {
   return timeoutMs;
 }
 
-function parseConcurrency(raw: string | undefined, fallback: number): number {
+function parsePositiveInt(raw: string | undefined, name: string, fallback: number): number {
   if (raw === undefined) return fallback;
   const parsed = Number(raw);
   if (!Number.isInteger(parsed) || parsed < 1) {
-    throw new SetupError(`Invalid --concurrency: ${raw} (expected positive integer)`);
+    throw new SetupError(`Invalid --${name}: ${raw} (expected positive integer)`);
   }
   return parsed;
+}
+
+function parseConcurrency(raw: string | undefined, fallback: number): number {
+  return parsePositiveInt(raw, 'concurrency', fallback);
 }
 
 function parseProfile(raw: string | undefined, fallback: 'debug' | 'release'): 'debug' | 'release' {
@@ -367,6 +377,8 @@ async function executeOracle(subjectKind: SubjectKind, options: CliOptions): Pro
       hdfs: hdfs ?? undefined,
       s3: s3 ?? undefined,
       timeoutMs,
+      diffSeed: options.seed !== undefined ? parsePositiveInt(options.seed, 'seed', DEFAULT_DIFF_SEED) : undefined,
+      diffSteps: options.steps !== undefined ? parsePositiveInt(options.steps, 'steps', DEFAULT_DIFF_STEPS) : undefined,
       workerLauncher: subjectKind === 'jvm' ? createJvmWorkerLauncher(classpath) : undefined,
     };
 
@@ -407,6 +419,38 @@ async function executeOracle(subjectKind: SubjectKind, options: CliOptions): Pro
   }
 }
 
+async function runDiffCommand(options: CliOptions): Promise<void> {
+  const timeoutMs = parseTimeout(options.timeout);
+  const seed = parsePositiveInt(options.seed, 'seed', DEFAULT_DIFF_SEED);
+  const steps = parsePositiveInt(options.steps, 'steps', DEFAULT_DIFF_STEPS);
+  const source = resolve(requireOption(options.source ?? process.env.RAA_SOURCE_PATH, 'source'));
+  verifyPinnedCelebornSource(source);
+  const classpath = buildCelebornJvmClasspath(source, options['skip-build']);
+  const target = resolve(requireOption(options.target ?? process.env.RAA_TARGET_PATH, 'target'));
+  const profile = parseProfile(options.profile, 'debug');
+  const binary = await resolveCandidateBinary(target, options.binary, profile);
+  const logDir = resolveLogDir(options['log-dir']);
+  const scenarioLogDir = logDir ? join(logDir, 'differential-jvm-state-machine') : undefined;
+  const detail = await runDifferentialComparison(
+    {
+      subjectKind: 'rust',
+      target,
+      binary,
+      source,
+      classpath,
+      timeoutMs,
+      diffSeed: seed,
+      diffSteps: steps,
+      scenarioLogDir,
+    },
+    { seed, steps },
+  );
+  if (scenarioLogDir) {
+    await rm(scenarioLogDir, { recursive: true, force: true });
+  }
+  console.log(`PASS [diff] ${detail}`);
+}
+
 async function main(): Promise<void> {
   const raw = process.argv.slice(2);
   const command = raw[0];
@@ -430,6 +474,7 @@ async function main(): Promise<void> {
     console.log(scenarios.map(s => s.id).join('\n'));
     return;
   }
+  if (command === 'diff') return runDiffCommand(values);
   if (command === 'verify') return executeOracle('rust', values);
   if (command === 'certify-jvm') return executeOracle('jvm', values);
   throw new SetupError(`Unknown oracle command: ${command}\n${usage()}`);

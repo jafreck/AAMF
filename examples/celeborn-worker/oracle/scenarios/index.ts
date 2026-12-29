@@ -1,4 +1,5 @@
 import { SetupError } from '../client/session.ts';
+import { DIFFERENTIAL_SCENARIOS } from './differential.ts';
 import { HDFS_SCENARIOS } from './hdfs.ts';
 import { LIFECYCLE_SCENARIOS } from './lifecycle.ts';
 import { INTEROP_SCENARIOS } from './live.ts';
@@ -29,6 +30,7 @@ const byId = new Map<string, Scenario>(
     ...SECURITY_SCENARIOS,
     ...OBSERVABILITY_SCENARIOS,
     ...INTEROP_SCENARIOS,
+    ...DIFFERENTIAL_SCENARIOS,
   ].map(s => [s.id, s]),
 );
 
@@ -68,6 +70,7 @@ const CORE_ORDER: readonly string[] = [
   'jvm-shuffle-client-interop',
   'map-partition-master-interop',
   'bidirectional-mixed-replication',
+  'differential-jvm-state-machine',
 ];
 
 export const CORE_SCENARIOS: readonly Scenario[] = CORE_ORDER.map(id => {

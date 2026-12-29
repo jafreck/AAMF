@@ -6,6 +6,12 @@ import { describe, expect, it, onTestFinished } from 'vitest';
 import { parseConfig } from '../../../../src/config.ts';
 import { runInSandbox } from '../../../../src/verification/sandbox.ts';
 import { createClusterHarness } from '../harness/cluster.ts';
+import {
+  DEFAULT_DIFF_SEED,
+  compareObservations,
+  createPrng,
+  generateDiffOps,
+} from '../harness/differential.ts';
 import { allocateFreePort, releasePorts } from '../harness/listeners.ts';
 import { countOpenFds } from '../scenarios/resource.ts';
 import {
@@ -58,6 +64,7 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     expect(CORE_SCENARIO_IDS.length).toBeGreaterThan(25);
     expect(CORE_SCENARIO_IDS).toContain('resource-bounds-backpressure-and-cleanup');
     expect(CORE_SCENARIO_IDS).toContain('map-partition-master-interop');
+    expect(CORE_SCENARIO_IDS).toContain('differential-jvm-state-machine');
     expect(HDFS_SCENARIO_IDS).toContain('hdfs-live-shuffle-client');
     expect(S3_SCENARIO_IDS.length).toBeGreaterThan(0);
 
@@ -237,5 +244,62 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
       expect(fds!).toBeGreaterThan(0);
     }
     expect(await countOpenFds(undefined)).toBeNull();
+  });
+
+  it('generates deterministic differential op sequences, detects semantic divergences, and validates diff CLI', () => {
+    const rngA = createPrng(DEFAULT_DIFF_SEED);
+    const rngB = createPrng(DEFAULT_DIFF_SEED);
+    expect(Array.from({ length: 8 }, () => rngA.int(0, 1000))).toEqual(
+      Array.from({ length: 8 }, () => rngB.int(0, 1000)),
+    );
+
+    const opsA = generateDiffOps(DEFAULT_DIFF_SEED, 64);
+    const opsB = generateDiffOps(DEFAULT_DIFF_SEED, 64);
+    const opsC = generateDiffOps(DEFAULT_DIFF_SEED + 1, 64);
+    expect(opsA).toEqual(opsB);
+    expect(opsA).not.toEqual(opsC);
+    expect(opsA).toHaveLength(64);
+    const kinds = new Set(opsA.map(op => op.op));
+    expect(kinds).toEqual(new Set(['reserve', 'push', 'push_merged', 'commit', 'fetch', 'destroy', 'http']));
+
+    const commitOp = {
+      op: 'commit' as const,
+      shuffleId: 1,
+      primaryIds: ['0-0'],
+      mapAttempts: [0],
+      epoch: 1,
+      mockFailure: false,
+      serdeVersion: 'V1' as const,
+    };
+    const baseObs = {
+      op: 'commit' as const,
+      status: 0,
+      committedPrimaryIds: ['0-0'],
+      failedPrimaryIds: [],
+      totalWritten: '1024',
+      fileCount: 1,
+      mapIdBitmap: { '0-0': [0, 1] },
+      storageInfos: { '0-0': { type: 'LOCAL', fileSize: '1024' } },
+    };
+    expect(compareObservations(42, 3, commitOp, baseObs, { ...baseObs })).toBeNull();
+    const mismatch = compareObservations(42, 3, commitOp, baseObs, {
+      ...baseObs,
+      mapIdBitmap: { '0-0': [0] },
+    });
+    expect(mismatch).toContain('seed=42 step=3');
+    expect(mismatch).toContain('JVM reference');
+    expect(mismatch).toContain('Candidate');
+
+    const tagDiff = runOracle(['list', '--tag', 'differential']);
+    expect(tagDiff.status).toBe(0);
+    expect(tagDiff.stdout.trim().split('\n')).toEqual(['differential-jvm-state-machine']);
+
+    const diffBadSeed = runOracle(['diff', '--seed', '0']);
+    expect(diffBadSeed.status).toBe(2);
+    expect(diffBadSeed.stderr).toContain('Invalid --seed');
+
+    const diffMissingSource = runOracle(['diff']);
+    expect(diffMissingSource.status).toBe(2);
+    expect(diffMissingSource.stderr).toContain('--source');
   });
 });
