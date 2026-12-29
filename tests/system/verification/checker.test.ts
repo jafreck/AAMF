@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SandboxUnavailableError } from '@cadre-dev/framework/sandbox';
@@ -407,6 +407,88 @@ describe('sandboxed invariant checks', () => {
       expect(buildFail.find(r => r.name === 'oracle')).toBeUndefined();
       await expect(readFile(markerPath, 'utf8')).rejects.toThrow();
     } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('retains RAA_ORACLE_LOG_DIR on failed oracle checks, cleans it up on pass, and exposes JAVA_HOME as readable', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-oracle-logs-'));
+    const previousJavaHome = process.env.JAVA_HOME;
+    try {
+      const sourceDir = join(root, 'source');
+      const targetDir = join(root, 'target');
+      const stateDir = join(root, 'state');
+      const fakeJavaHome = join(root, 'fake-jdk');
+      await mkdir(join(targetDir, 'src'), { recursive: true });
+      await mkdir(sourceDir, { recursive: true });
+      await mkdir(fakeJavaHome, { recursive: true });
+      await writeFile(join(fakeJavaHome, 'release'), 'JAVA_VERSION="17.0.0"\n', 'utf8');
+      await writeFile(join(targetDir, 'package.json'), '{"name":"demo","type":"module"}\n', 'utf8');
+      await writeFile(join(targetDir, 'src/index.js'), 'export const mode = "pass";\n', 'utf8');
+      await writeFile(
+        join(sourceDir, 'oracle.mjs'),
+        [
+          "import fs from 'node:fs';",
+          "import path from 'node:path';",
+          "const logDir = process.env.RAA_ORACLE_LOG_DIR;",
+          "if (!logDir) throw new Error('missing RAA_ORACLE_LOG_DIR');",
+          "const release = fs.readFileSync(path.join(process.env.JAVA_HOME, 'release'), 'utf8').trim();",
+          "fs.writeFileSync(path.join(logDir, 'worker.log'), `${release}\\n`, 'utf8');",
+          "const src = fs.readFileSync(path.join(process.env.RAA_TARGET_PATH, 'src', 'index.js'), 'utf8');",
+          "console.log(`LOG_DIR=${logDir}`);",
+          "if (src.includes('fail')) { console.error('oracle-failed'); process.exit(1); }",
+        ].join('\n') + '\n',
+        'utf8',
+      );
+
+      process.env.JAVA_HOME = fakeJavaHome;
+      const spec = parseConfig({
+        name: 'oracle-logs-sys',
+        stateDir,
+        source: { path: sourceDir, languages: ['typescript'] },
+        target: {
+          path: targetDir,
+          language: 'javascript',
+          commands: { build: 'node --check src/index.js', test: 'node --check src/index.js' },
+          oracle: {
+            command: process.platform === 'win32'
+              ? 'node "%RAA_SOURCE_PATH%\\oracle.mjs"'
+              : 'node "$RAA_SOURCE_PATH/oracle.mjs"',
+            network: 'loopback',
+          },
+        },
+        checks: { lint: 'off', autoFormat: false },
+      }, root);
+
+      const checker = createChecker(spec);
+      const req = {
+        cwd: targetDir,
+        sourceRoot: sourceDir,
+        signal: new AbortController().signal,
+        scope: 'workspace' as const,
+        includeOracle: true,
+      };
+      if (process.platform === 'win32') {
+        await expect(checker(req)).rejects.toThrow(SandboxUnavailableError);
+      } else {
+        const passResults = await checker(req);
+        const passOracle = passResults.find(r => r.name === 'oracle');
+        expect(passOracle?.passed, passOracle?.output).toBe(true);
+        expect(await readdir(join(stateDir, 'oracle-logs'))).toEqual([]);
+
+        await writeFile(join(targetDir, 'src/index.js'), 'export const mode = "fail";\n', 'utf8');
+        const failResults = await checker(req);
+        const failOracle = failResults.find(r => r.name === 'oracle');
+        expect(failOracle?.passed).toBe(false);
+        const logDirMatch = /LOG_DIR=(.+)/.exec(failOracle?.output ?? '');
+        expect(logDirMatch?.[1]).toBeTruthy();
+        const retainedLogDir = logDirMatch![1].trim();
+        expect(await readFile(join(retainedLogDir, 'worker.log'), 'utf8')).toBe('JAVA_VERSION="17.0.0"\n');
+        expect(await readdir(join(stateDir, 'checks'))).toEqual([]);
+      }
+    } finally {
+      if (previousJavaHome === undefined) delete process.env.JAVA_HOME;
+      else process.env.JAVA_HOME = previousJavaHome;
       await rm(root, { recursive: true, force: true });
     }
   });
