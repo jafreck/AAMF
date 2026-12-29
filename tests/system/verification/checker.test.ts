@@ -535,6 +535,7 @@ describe('sandboxed invariant checks', () => {
       const targetDir = join(root, 'target');
       const assetsDir = join(root, 'assets');
       const hostMarker = join(root, 'service-closed.txt');
+      const serviceUrlFile = join(root, 'service-url.txt');
       const outsidePath = join(assetsDir, 'oracle-escape.txt');
       await mkdir(join(targetDir, 'src'), { recursive: true });
       await mkdir(sourceDir, { recursive: true });
@@ -547,11 +548,14 @@ describe('sandboxed invariant checks', () => {
           "import fs from 'node:fs';",
           "import http from 'node:http';",
           `const marker = ${JSON.stringify(hostMarker)};`,
+          `const urlFile = ${JSON.stringify(serviceUrlFile)};`,
           "const server = http.createServer((_req, res) => res.end('HOST_SERVICE_PONG'));",
           "await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });",
           "const { port } = server.address();",
+          "const url = `http://127.0.0.1:${port}`;",
+          "fs.writeFileSync(urlFile, url, 'utf8');",
           "console.log('booting host service...');",
-          "console.log(JSON.stringify({ ready: true, env: { TEST_SERVICE_URL: `http://127.0.0.1:${port}` }, ports: [port] }));",
+          "console.log(JSON.stringify({ ready: true, env: { TEST_SERVICE_URL: url }, ports: [port] }));",
           "const shutdown = () => { fs.writeFileSync(marker, 'closed', 'utf8'); server.close(() => process.exit(0)); };",
           "process.on('SIGTERM', shutdown);",
           "process.on('SIGINT', shutdown);",
@@ -613,13 +617,17 @@ describe('sandboxed invariant checks', () => {
       };
       if (process.platform === 'win32') {
         await expect(checker(req)).rejects.toThrow(SandboxUnavailableError);
-        expect(await readFile(hostMarker, 'utf8')).toBe('closed');
+        const serviceUrl = (await readFile(serviceUrlFile, 'utf8')).trim();
+        expect(serviceUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+        await expect(fetch(serviceUrl)).rejects.toThrow();
       } else {
         const results = await checker(req);
         const oracle = results.find(r => r.name === 'oracle');
         expect(oracle?.passed, oracle?.output).toBe(true);
         expect(oracle?.output).toContain('service-oracle-ok');
         expect(await readFile(hostMarker, 'utf8')).toBe('closed');
+        const serviceUrl = (await readFile(serviceUrlFile, 'utf8')).trim();
+        await expect(fetch(serviceUrl)).rejects.toThrow();
         await expect(readFile(outsidePath, 'utf8')).rejects.toThrow();
       }
     } finally {
