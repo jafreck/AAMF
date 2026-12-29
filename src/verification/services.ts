@@ -1,5 +1,5 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
-import { resolveShellCommand, trackProcess } from '@cadre-dev/framework/sandbox';
+import { trackProcess } from '@cadre-dev/framework/sandbox';
 import { z } from 'zod';
 import type { OracleService } from '../config.ts';
 
@@ -114,9 +114,14 @@ function sendSignal(child: ChildProcess, signal: NodeJS.Signals): void {
 
 function stopProcess(child: ChildProcess, exitPromise: Promise<void>): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null) return exitPromise;
-  sendSignal(child, 'SIGTERM');
   if (process.platform === 'win32' && child.pid !== undefined && child.pid > 0) {
-    execFile('taskkill', ['/T', '/F', '/PID', String(child.pid)], () => undefined);
+    execFile('taskkill', ['/T', '/F', '/PID', String(child.pid)], error => {
+      if (error && child.exitCode === null && child.signalCode === null) {
+        sendSignal(child, 'SIGKILL');
+      }
+    });
+  } else {
+    sendSignal(child, 'SIGTERM');
   }
   return new Promise<void>(resolve => {
     let settled = false;
@@ -144,12 +149,12 @@ async function startOneService(
   },
 ): Promise<StartedService> {
   options.signal.throwIfAborted();
-  const resolved = resolveShellCommand(service.command);
   const useProcessGroup = process.platform !== 'win32';
-  const child = spawn(resolved.command, [...resolved.args], {
+  const child = spawn(service.command, {
     cwd: options.cwd,
     env: options.env,
     detached: useProcessGroup,
+    shell: true,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   trackProcess(child);
