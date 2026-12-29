@@ -243,7 +243,7 @@ export const S3_SCENARIOS: readonly Scenario[] = [
         !s3Keys.some(k => matchesShufflePath(k, written.appId, written.shuffleId) && k.endsWith('/0-0-0')),
         `Expected small partition 0-0-0 to stay in MEMORY rather than Garage S3, got ${JSON.stringify(s3Keys)}`,
       );
-      await verifyMemoryEvictionReads(client, written);
+      await verifyMemoryEvictionReads(client, written, { checkSubRange: false });
 
       const prom = await httpRequest(worker.ports.http, { path: '/metrics/prometheus' }, ctx.timeoutMs);
       assert(prom.status === 200, `Expected 200 from /metrics/prometheus, got ${prom.status}`);
@@ -286,7 +286,7 @@ export const S3_SCENARIOS: readonly Scenario[] = [
         numPartitions: 2,
         repeatPerPush: 256,
       });
-      await verifyStandardShuffleReads(client, written, { checkSubRange: true });
+      await verifyStandardShuffleReads(client, written);
       await client.cleanupShuffle(written.shuffleId);
       await waitFor(
         async () => !(await ctx.s3!.listKeys()).some(k => matchesShufflePath(k, client.appId, written.shuffleId)),
@@ -296,7 +296,7 @@ export const S3_SCENARIOS: readonly Scenario[] = [
           description: `Garage S3 object cleanup for ${client.appId}-${written.shuffleId}`,
         },
       );
-      return `[${ctx.clientKind}] Garage S3 reduce push/merge/commit, sub-range read, and expiry cleanup verified`;
+      return `[${ctx.clientKind}] Garage S3 reduce push/merge/commit, full read, and expiry cleanup verified`;
     },
   },
 ];

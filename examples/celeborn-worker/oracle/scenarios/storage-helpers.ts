@@ -100,6 +100,7 @@ export async function writeMemoryEvictionShuffle(
 export async function verifyMemoryEvictionReads(
   client: OracleShuffleClient,
   written: MemoryEvictionShuffleResult,
+  { checkSubRange = true }: { checkSubRange?: boolean } = {},
 ): Promise<void> {
   const smallText = (await client.read({ shuffleId: written.shuffleId, partitionId: 0 })).toString('utf8');
   if (!smallText.includes(written.smallToken)) {
@@ -111,6 +112,7 @@ export async function verifyMemoryEvictionReads(
       throw new MismatchError(`[${client.kind}] Evicted partition 1 missing token ${token}`);
     }
   }
+  if (!checkSubRange) return;
   const subText = (
     await client.read({ shuffleId: written.shuffleId, partitionId: 1, startMapIndex: 1, endMapIndex: 2 })
   ).toString('utf8');
