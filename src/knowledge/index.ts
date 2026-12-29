@@ -553,6 +553,7 @@ export async function cleanupOrphans(stateDir: string): Promise<void> {
   );
   await sweepEntries(join(root, 'sandbox'), name => name.startsWith('agent-cache-'));
   await sweepEntries(join(root, 'checks'), () => true);
+  await sweepEntries(join(root, 'oracle-logs'), () => true);
 }
 
 function createSourceSnapshot(params: {
