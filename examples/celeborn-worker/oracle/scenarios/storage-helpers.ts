@@ -1,10 +1,10 @@
-import { MismatchError, httpRequest, openSession } from '../client/session.ts';
-import { commitFiles, openStream, pushData, readAllChunks, reserveSlots } from '../client/worker-client.ts';
-import { assert, assertBytesEqual, assertStatus, requireOpenStream } from '../harness/assert.ts';
-import { type OracleContext, type WorkerNode, makePartitionLocation } from '../harness/cluster.ts';
-import { buildBatch, deterministicPayload, parsePrometheusMetrics } from '../wire/batch.ts';
-import { STATUS_CODE, STORAGE_TYPE } from '../wire/frame.ts';
-import type { PbCommitFilesResponse, PbStorageInfo } from '../wire/transport.ts';
+import { MismatchError, type TlsConnectionOptions, openSession } from '../client/session.ts';
+import type { OracleShuffleClient } from '../client/shuffle-client.ts';
+import { openStream, readAllChunks, sendBufferStreamEnd } from '../client/worker-client.ts';
+import { assert, listFilesRecursive, requireOpenStream } from '../harness/assert.ts';
+import type { WorkerNode } from '../harness/cluster.ts';
+import { parseBatches, sha256 } from '../wire/batch.ts';
+import { StreamType } from '../wire/transport.ts';
 
 export const PROMETHEUS_METRICS_PROPS: Readonly<Record<string, string>> = Object.freeze({
   'celeborn.metrics.enabled': 'true',
@@ -30,132 +30,219 @@ export function memoryEvictionProps(
   };
 }
 
-export interface MemoryEvictionFlowParams {
-  ctx: OracleContext;
-  worker: WorkerNode;
-  appId: string;
-  shuffleId: number;
-  tagPrefix: string;
-  storageMask: number;
-  mountPoint?: string;
-  expectedEvictedType: number;
-  largePartBBytes?: number;
-  verifySmallMemoryRead?: boolean;
-  evictedMetricNames?: readonly string[];
+function makeEvictionPayload(tag: string, repeat: number): Buffer {
+  const chunks: string[] = [];
+  for (let i = 0; i < repeat; i += 1) {
+    chunks.push(`${tag}#${i}\n`);
+  }
+  return Buffer.from(chunks.join(''), 'utf8');
 }
 
-export interface MemoryEvictionFlowResult {
-  shuffleKey: string;
-  small: Buffer;
-  largeExpected: Buffer;
-  smallInfo: PbStorageInfo;
-  largeInfo: PbStorageInfo;
-  commit: PbCommitFilesResponse;
+export interface MemoryEvictionShuffleResult {
+  readonly appId: string;
+  readonly shuffleId: number;
+  readonly shuffleKey: string;
+  readonly smallToken: string;
+  readonly largeTokens: readonly string[];
 }
 
-export async function runMemoryEvictionFlow(
-  params: MemoryEvictionFlowParams,
-): Promise<MemoryEvictionFlowResult> {
-  const {
-    ctx,
-    worker,
-    appId,
-    shuffleId,
-    tagPrefix,
-    storageMask,
-    mountPoint = '',
-    expectedEvictedType,
-    largePartBBytes = 20480,
-    verifySmallMemoryRead = true,
-    evictedMetricNames,
-  } = params;
-  const shuffleKey = `${appId}-${shuffleId}`;
-  const memInfo = { type: STORAGE_TYPE.MEMORY, mountPoint, availableStorageTypes: storageMask };
-  assertStatus(
-    (
-      await reserveSlots(
-        worker.ports.rpc,
-        {
-          applicationId: appId,
-          shuffleId,
-          primaryLocations: [
-            makePartitionLocation(worker, { id: 0, storageInfo: memInfo }),
-            makePartitionLocation(worker, { id: 1, storageInfo: memInfo }),
-          ],
-          availableStorageTypes: storageMask,
-        },
-        { timeoutMs: ctx.timeoutMs },
-      )
-    ).status,
-    STATUS_CODE.SUCCESS,
-    `ReserveSlots(${tagPrefix})`,
-  );
+export function matchesShufflePath(filePath: string, appId: string, shuffleId: number): boolean {
+  return filePath.includes(`${appId}/${shuffleId}/`) || filePath.includes(`${appId}-${shuffleId}`);
+}
 
-  const small = buildBatch(0, 0, 0, deterministicPayload(`${tagPrefix}-small`, 1024));
-  const largeA = buildBatch(0, 0, 1, deterministicPayload(`${tagPrefix}-large-a`, 20480));
-  const largeB = buildBatch(0, 0, 2, deterministicPayload(`${tagPrefix}-large-b`, largePartBBytes));
-  {
-    using pc = await openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs });
-    assertStatus(
-      (await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: small }, ctx.timeoutMs)).status,
-      STATUS_CODE.SUCCESS,
-      `PushData(${tagPrefix} small)`,
-    );
-    assertStatus(
-      (await pushData(pc, { shuffleKey, partitionUniqueId: '1-0', body: largeA }, ctx.timeoutMs)).status,
-      STATUS_CODE.SUCCESS,
-      `PushData(${tagPrefix} large A)`,
-    );
-    assertStatus(
-      (await pushData(pc, { shuffleKey, partitionUniqueId: '1-0', body: largeB }, ctx.timeoutMs)).status,
-      STATUS_CODE.SUCCESS,
-      `PushData(${tagPrefix} large B)`,
-    );
-  }
+export async function writeMemoryEvictionShuffle(
+  client: OracleShuffleClient,
+  options: { readonly shuffleId: number; readonly tagPrefix: string },
+): Promise<MemoryEvictionShuffleResult> {
+  const { shuffleId, tagPrefix } = options;
+  const numMappers = 3;
+  const numPartitions = 2;
+  const smallToken = `${tagPrefix}-SMALL-P0`;
+  const largeTokens: string[] = [];
 
-  const commit = await commitFiles(
-    worker.ports.rpc,
-    {
-      applicationId: appId,
-      shuffleId,
-      primaryIds: ['0-0', '1-0'],
-      mapAttempts: [0],
-      epoch: 1,
-    },
-    { timeoutMs: ctx.timeoutMs },
-  );
-  assertStatus(commit.status, STATUS_CODE.SUCCESS, `CommitFiles(${tagPrefix})`);
-  const smallInfo = commit.committedPrimaryStorageInfos['0-0'];
-  const largeInfo = commit.committedPrimaryStorageInfos['1-0'];
-  if (smallInfo?.type !== STORAGE_TYPE.MEMORY) {
-    throw new MismatchError(`Expected 0-0 to remain MEMORY (${STORAGE_TYPE.MEMORY}), got ${smallInfo?.type}`);
-  }
-  if (largeInfo?.type !== expectedEvictedType) {
-    throw new MismatchError(`Expected 1-0 to evict to storageType ${expectedEvictedType}, got ${largeInfo?.type}`);
-  }
-
-  if (verifySmallMemoryRead) {
-    using fc = await openSession(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
-    const open0 = requireOpenStream(
-      await openStream(fc, { shuffleKey, fileName: '0-0-0' }, ctx.timeoutMs),
-      `OpenStream(${tagPrefix} MEMORY 0-0-0) failed`,
-    );
-    assertBytesEqual(small, await readAllChunks(fc, open0, ctx.timeoutMs), `${tagPrefix} MEMORY-resident 0-0-0`);
-  }
-
-  if (evictedMetricNames && evictedMetricNames.length > 0) {
-    const prom = await httpRequest(worker.ports.http, { path: '/metrics/prometheus' }, ctx.timeoutMs);
-    assert(prom.status === 200, `Expected 200 from /metrics/prometheus, got ${prom.status}`);
-    const evicted = parsePrometheusMetrics(prom.body).find(s => evictedMetricNames.includes(s.name));
-    assert(evicted && typeof evicted.value === 'number' && evicted.value >= 1, 'Expected evicted file metric >= 1');
+  for (let mapId = 0; mapId < numMappers; mapId += 1) {
+    if (mapId === 0) {
+      await client.push({
+        shuffleId,
+        mapId,
+        attemptId: 0,
+        partitionId: 0,
+        numMappers,
+        numPartitions,
+        data: makeEvictionPayload(smallToken, 16),
+      });
+    }
+    for (let round = 0; round < 2; round += 1) {
+      const token = `${tagPrefix}-LARGE-M${mapId}-R${round}-P1`;
+      largeTokens.push(token);
+      await client.push({
+        shuffleId,
+        mapId,
+        attemptId: 0,
+        partitionId: 1,
+        numMappers,
+        numPartitions,
+        data: makeEvictionPayload(token, 512),
+      });
+    }
+    await client.mapperEnd({ shuffleId, mapId, attemptId: 0, numMappers, numPartitions });
   }
 
   return {
-    shuffleKey,
-    small,
-    largeExpected: Buffer.concat([largeA, largeB]),
-    smallInfo,
-    largeInfo,
-    commit,
+    appId: client.appId,
+    shuffleId,
+    shuffleKey: `${client.appId}-${shuffleId}`,
+    smallToken,
+    largeTokens,
   };
+}
+
+export async function verifyMemoryEvictionReads(
+  client: OracleShuffleClient,
+  written: MemoryEvictionShuffleResult,
+): Promise<void> {
+  const smallText = (await client.read({ shuffleId: written.shuffleId, partitionId: 0 })).toString('utf8');
+  if (!smallText.includes(written.smallToken)) {
+    throw new MismatchError(`[${client.kind}] MEMORY-resident partition 0 missing token ${written.smallToken}`);
+  }
+  const largeText = (await client.read({ shuffleId: written.shuffleId, partitionId: 1 })).toString('utf8');
+  for (const token of written.largeTokens) {
+    if (!largeText.includes(token)) {
+      throw new MismatchError(`[${client.kind}] Evicted partition 1 missing token ${token}`);
+    }
+  }
+  const subText = (
+    await client.read({ shuffleId: written.shuffleId, partitionId: 1, startMapIndex: 1, endMapIndex: 2 })
+  ).toString('utf8');
+  for (const token of written.largeTokens) {
+    const isMap1 = token.includes('-M1-');
+    if (isMap1 && !subText.includes(token)) {
+      throw new MismatchError(`[${client.kind}] Evicted partition 1 sub-range [1,2) missing ${token}`);
+    }
+    if (!isMap1 && subText.includes(token)) {
+      throw new MismatchError(`[${client.kind}] Evicted partition 1 sub-range [1,2) leaked ${token}`);
+    }
+  }
+}
+
+async function listShufflePartitionFiles(
+  worker: WorkerNode,
+  appId: string,
+  shuffleId: number,
+): Promise<{ readonly primaries: Set<string>; readonly replicas: Set<string> }> {
+  const files = await listFilesRecursive(worker.storage);
+  const primaries = new Set<string>();
+  const replicas = new Set<string>();
+  for (const file of files) {
+    if (!matchesShufflePath(file, appId, shuffleId)) continue;
+    const base = file.slice(file.lastIndexOf('/') + 1);
+    const match = /^(\d+-\d+)-([01])$/.exec(base);
+    if (!match) continue;
+    if (match[2] === '0') primaries.add(match[1]);
+    else replicas.add(match[1]);
+  }
+  return { primaries, replicas };
+}
+
+async function fetchRawPartition(
+  worker: WorkerNode,
+  shuffleKey: string,
+  fileName: string,
+  timeoutMs: number,
+  tls?: TlsConnectionOptions,
+): Promise<Buffer> {
+  using fc = await openSession(worker.ports.fetch, { tls, timeoutMs });
+  const opened = requireOpenStream(
+    await openStream(fc, { shuffleKey, fileName }, timeoutMs),
+    `OpenStream(${worker.id}, ${shuffleKey}, ${fileName}) failed`,
+  );
+  if (opened.numChunks === 0) {
+    sendBufferStreamEnd(fc, { streamType: StreamType.ChunkStream, streamId: opened.streamId });
+    return Buffer.alloc(0);
+  }
+  return await readAllChunks(fc, opened, timeoutMs);
+}
+
+function batchFingerprints(raw: Buffer): string[] {
+  return parseBatches(raw)
+    .map(b => `${b.mapId}:${b.attemptId}:${b.batchId}:${sha256(b.payload)}`)
+    .sort();
+}
+
+export async function verifyReplicaByteParity(options: {
+  readonly workerA: WorkerNode;
+  readonly workerB: WorkerNode;
+  readonly appId: string;
+  readonly shuffleId: number;
+  readonly timeoutMs: number;
+  readonly tls?: TlsConnectionOptions;
+  readonly requireBidirectional?: boolean;
+}): Promise<number> {
+  const { workerA, workerB, appId, shuffleId, timeoutMs, tls, requireBidirectional = false } = options;
+  const shuffleKey = `${appId}-${shuffleId}`;
+  const filesA = await listShufflePartitionFiles(workerA, appId, shuffleId);
+  const filesB = await listShufflePartitionFiles(workerB, appId, shuffleId);
+
+  const totalPrimaries = filesA.primaries.size + filesB.primaries.size;
+  assert(totalPrimaries >= 1, `Expected >= 1 committed primary partition for ${shuffleKey}`);
+  if (requireBidirectional) {
+    assert(
+      filesA.primaries.size >= 1 && filesB.primaries.size >= 1,
+      `Expected bidirectional primaries on both ${workerA.id} (${filesA.primaries.size}) and ${workerB.id} (${filesB.primaries.size}) for ${shuffleKey}`,
+    );
+  }
+
+  let verifiedPairs = 0;
+  for (const [primaryWorker, primarySet, replicaWorker, replicaSet] of [
+    [workerA, filesA.primaries, workerB, filesB.replicas],
+    [workerB, filesB.primaries, workerA, filesA.replicas],
+  ] as const) {
+    const byPart = new Map<string, string[]>();
+    for (const idEpoch of [...primarySet].sort()) {
+      const partId = idEpoch.slice(0, idEpoch.indexOf('-'));
+      const list = byPart.get(partId) ?? [];
+      list.push(idEpoch);
+      byPart.set(partId, list);
+    }
+
+    for (const [partId, epochs] of byPart) {
+      const primaryUnique = new Set<string>();
+      const replicaUnique = new Set<string>();
+      for (const idEpoch of epochs) {
+        assert(
+          replicaSet.has(idEpoch),
+          `Missing replica ${idEpoch}-1 on ${replicaWorker.id} for primary ${idEpoch}-0 on ${primaryWorker.id} (${shuffleKey})`,
+        );
+        const primaryBytes = await fetchRawPartition(primaryWorker, shuffleKey, `${idEpoch}-0`, timeoutMs, tls);
+        const replicaBytes = await fetchRawPartition(replicaWorker, shuffleKey, `${idEpoch}-1`, timeoutMs, tls);
+        const primaryBatches = batchFingerprints(primaryBytes);
+        const replicaBatches = batchFingerprints(replicaBytes);
+        if (epochs.length === 1) {
+          assert(
+            primaryBytes.length === replicaBytes.length,
+            `Primary/replica byte length mismatch for ${shuffleKey} ${idEpoch}: ${primaryWorker.id}=${primaryBytes.length}B vs ${replicaWorker.id}=${replicaBytes.length}B`,
+          );
+          assert(
+            primaryBatches.length === replicaBatches.length &&
+              primaryBatches.every((entry, idx) => entry === replicaBatches[idx]),
+            `Primary/replica batch payload mismatch for ${shuffleKey} ${idEpoch} (${primaryWorker.id} -> ${replicaWorker.id})`,
+          );
+        } else {
+          for (const fp of primaryBatches) primaryUnique.add(fp);
+          for (const fp of replicaBatches) replicaUnique.add(fp);
+        }
+        verifiedPairs += 1;
+      }
+      if (epochs.length > 1) {
+        const primarySorted = [...primaryUnique].sort();
+        const replicaSorted = [...replicaUnique].sort();
+        assert(
+          primarySorted.length === replicaSorted.length &&
+            primarySorted.every((entry, idx) => entry === replicaSorted[idx]),
+          `Split partition ${partId} primary/replica batch set mismatch for ${shuffleKey} (${primaryWorker.id} -> ${replicaWorker.id})`,
+        );
+      }
+    }
+  }
+  return verifiedPairs;
 }

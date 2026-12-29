@@ -1,6 +1,7 @@
 import { requestSlots } from '../client/master-client.ts';
 import { UnavailablePeersResponseSchema, parseApiJson } from '../client/openapi.ts';
 import { httpRequest, openSession } from '../client/session.ts';
+import { createShuffleClient, verifyStandardShuffleReads, writeStandardShuffle } from '../client/shuffle-client.ts';
 import {
   commitFiles,
   destroyWorkerSlots,
@@ -20,94 +21,48 @@ import {
 } from '../harness/cluster.ts';
 import { buildBatch, deterministicPayload, parsePrometheusMetrics } from '../wire/batch.ts';
 import { SPLIT_MODE, STATUS_CODE, STORAGE_MASK } from '../wire/frame.ts';
+import { verifyReplicaByteParity } from './storage-helpers.ts';
 import type { Scenario } from './types.ts';
 
 export const REPLICATION_SCENARIOS: readonly Scenario[] = [
   {
     id: 'replication-two-workers',
     suite: 'core',
-    tags: ['replication'],
+    dualClient: true,
+    tags: ['replication', 'split'],
     async run(ctx) {
       await using cluster = createClusterHarness(ctx);
-      const w1 = await cluster.startWorker({
-        id: 'worker1',
-        prefix: 'worker1',
-        extraProps: {
-          'celeborn.metrics.enabled': 'true',
-          'celeborn.metrics.conf.*.sink.prometheusServlet.class':
-            'org.apache.celeborn.common.metrics.sink.PrometheusServlet',
-        },
+      const master = await cluster.startMaster();
+      const splitProps = {
+        'celeborn.worker.shuffle.partitionSplit.min': '4k',
+        'celeborn.worker.flusher.buffer.size': '4k',
+      };
+      const w1 = await cluster.startWorker({ id: 'worker1', prefix: 'worker1', master, extraProps: splitProps });
+      const w2 = await cluster.startWorker({ id: 'worker2', prefix: 'worker2', master, extraProps: splitProps });
+
+      await using client = await createShuffleClient(ctx, {
+        masters: master,
+        codec: 'LZ4',
+        replicate: true,
+        splitThreshold: '16k',
+        splitMode: 'HARD',
       });
-      const w2 = await cluster.startWorker({ id: 'worker2', prefix: 'worker2' });
-      const appId = 'oracle-replication';
-      const shuffleId = 7;
-      const shuffleKey = `${appId}-${shuffleId}`;
-
-      const replicaLoc = makePartitionLocation(w2, { id: 0, mode: 1 });
-      const primaryLoc = makePartitionLocation(w1, { id: 0, mode: 0, peer: replicaLoc });
-      assertStatus((await reserveSlots(w1.ports.rpc, { applicationId: appId, shuffleId, primaryLocations: [primaryLoc] })).status, STATUS_CODE.SUCCESS, 'ReserveSlots(worker1 primary)');
-      assertStatus((await reserveSlots(w2.ports.rpc, { applicationId: appId, shuffleId, replicaLocations: [replicaLoc] })).status, STATUS_CODE.SUCCESS, 'ReserveSlots(worker2 replica)');
-
-      const b0 = buildBatch(0, 0, 0, deterministicPayload('rep-0', 2048));
-      const b1 = buildBatch(0, 0, 1, deterministicPayload('rep-1', 16384));
-      const b2 = buildBatch(0, 0, 2, deterministicPayload('rep-2', 4096));
-      {
-        using pc = await openSession(w1.ports.push, { timeoutMs: ctx.timeoutMs });
-        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: b0 }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(replicated b0)');
-        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: b1 }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(replicated b1)');
-        assertStatus((await pushMergedData(pc, { shuffleKey, partitionUniqueIds: ['0-0'], batchOffsets: [0], body: b2 }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushMergedData(replicated b2)');
-      }
-
-      assertStatus((await commitFiles(w1.ports.rpc, { applicationId: appId, shuffleId, primaryIds: ['0-0'], mapAttempts: [0], epoch: 1 })).status, STATUS_CODE.SUCCESS, 'CommitFiles(worker1)');
-      assertStatus((await commitFiles(w2.ports.rpc, { applicationId: appId, shuffleId, replicaIds: ['0-0'], mapAttempts: [0], epoch: 1 })).status, STATUS_CODE.SUCCESS, 'CommitFiles(worker2)');
-
-      const expected = Buffer.concat([b0, b1, b2]);
-      for (const [label, worker, fileName] of [
-        ['worker1 primary', w1, '0-0-0'],
-        ['worker2 replica', w2, '0-0-1'],
-      ] as const) {
-        using fc = await openSession(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
-        const opened = requireOpenStream(await openStream(fc, { shuffleKey, fileName }, ctx.timeoutMs), `OpenStream(${label}) failed`);
-        assertBytesEqual(expected, await readAllChunks(fc, opened, ctx.timeoutMs), `${label} replicated bytes (no double delivery)`);
-      }
-
-      const replica2Loc = makePartitionLocation(w2, { id: 1, mode: 1 });
-      const primary2Loc = makePartitionLocation(w1, { id: 1, mode: 0, peer: replica2Loc });
-      assertStatus((await reserveSlots(w1.ports.rpc, { applicationId: appId, shuffleId, primaryLocations: [primary2Loc] })).status, STATUS_CODE.SUCCESS, 'ReserveSlots(worker1 fail-replica)');
-      await stopProcessGroup(w2.child);
-
-      {
-        using failPc = await openSession(w1.ports.push, { timeoutMs: ctx.timeoutMs });
-        const res = await pushData(
-          failPc,
-          { shuffleKey, partitionUniqueId: '1-0', body: buildBatch(0, 0, 9, deterministicPayload('rep-fail', 512)) },
-          ctx.timeoutMs,
-        );
-        assert(res.status !== STATUS_CODE.SUCCESS, 'Expected replica failure status when peer worker2 is down, got SUCCESS');
-      }
-
-      const unavailable = parseApiJson(
-        await httpRequest(w1.ports.http, { path: '/api/v1/workers/unavailable_peers' }, ctx.timeoutMs),
-        UnavailablePeersResponseSchema,
-        'GET /api/v1/workers/unavailable_peers',
-      );
-      assert(
-        unavailable.peers.some(p => p.worker.rpcPort === w2.ports.rpc && p.worker.replicatePort === w2.ports.replicate),
-        `Expected stopped worker2 in /api/v1/workers/unavailable_peers, got ${JSON.stringify(unavailable)}`,
-      );
-
-      const prom = await httpRequest(w1.ports.http, { path: '/metrics/prometheus' }, ctx.timeoutMs);
-      assert(prom.status === 200, `GET /metrics/prometheus on worker1 failed: ${prom.status}`);
-      const failMetric = parsePrometheusMetrics(prom.body)
-        .filter(
-          s =>
-            s.name === 'metrics_ReplicateDataCreateConnectionFailCount_Count' ||
-            s.name === 'metrics_ReplicateDataFailCount_Count' ||
-            s.name === 'metrics_ReplicateDataWriteFailCount_Count',
-        )
-        .reduce((acc, s) => acc + (typeof s.value === 'number' ? s.value : 0), 0);
-      assert(failMetric >= 1, `Expected Prometheus replica failure counter >= 1 after peer failure, got ${failMetric}`);
-      return 'live worker1->worker2 replication (no double delivery), unavailable_peers tracking, and replica failure metrics verified';
+      const written = await writeStandardShuffle(client, {
+        shuffleId: 7,
+        tagPrefix: 'rep-split',
+        rounds: 3,
+        repeatPerPush: 512,
+      });
+      const verifiedPairs = await verifyReplicaByteParity({
+        workerA: w1,
+        workerB: w2,
+        appId: client.appId,
+        shuffleId: written.shuffleId,
+        timeoutMs: ctx.timeoutMs,
+      });
+      await verifyStandardShuffleReads(client, written, { checkSubRange: true });
+      await client.cleanupShuffle(written.shuffleId);
+      return `[${ctx.clientKind}] 2-worker primary->replica replication (${verifiedPairs} primary/replica pair(s) byte-verified) and split/revive verified`;
     },
   },
   {
@@ -272,7 +227,16 @@ export const REPLICATION_SCENARIOS: readonly Scenario[] = [
     async run(ctx) {
       await using cluster = createClusterHarness(ctx);
       const flusherProps = { 'celeborn.worker.flusher.buffer.size': '4k' };
-      const w1 = await cluster.startWorker({ id: 'worker1', prefix: 'worker1', extraProps: flusherProps });
+      const w1 = await cluster.startWorker({
+        id: 'worker1',
+        prefix: 'worker1',
+        extraProps: {
+          ...flusherProps,
+          'celeborn.metrics.enabled': 'true',
+          'celeborn.metrics.conf.*.sink.prometheusServlet.class':
+            'org.apache.celeborn.common.metrics.sink.PrometheusServlet',
+        },
+      });
       const w2 = await cluster.startWorker({ id: 'worker2', prefix: 'worker2', extraProps: flusherProps });
       const appId = 'oracle-rep-split';
       const splitShuffleId = 33;
@@ -369,7 +333,45 @@ export const REPLICATION_SCENARIOS: readonly Scenario[] = [
         const opened = requireOpenStream(await openStream(fc, { shuffleKey: splitKey, fileName }, ctx.timeoutMs), `OpenStream(${label}) failed`);
         assertBytesEqual(okBatch, await readAllChunks(fc, opened, ctx.timeoutMs), `${label} non-split bytes`);
       }
-      return 'replicated HARD_SPLIT, replicated PushMergedData partial split, and live-peer missing-replica error verified';
+
+      const replicaDownLoc = makePartitionLocation(w2, { id: 3, mode: 1 });
+      const primaryDownLoc = makePartitionLocation(w1, { id: 3, mode: 0, peer: replicaDownLoc });
+      assertStatus(
+        (await reserveSlots(w1.ports.rpc, { applicationId: appId, shuffleId: splitShuffleId, primaryLocations: [primaryDownLoc] })).status,
+        STATUS_CODE.SUCCESS,
+        'ReserveSlots(worker1 peer-down)',
+      );
+      await stopProcessGroup(w2.child);
+      {
+        using failPc = await openSession(w1.ports.push, { timeoutMs: ctx.timeoutMs });
+        const res = await pushData(
+          failPc,
+          { shuffleKey: splitKey, partitionUniqueId: '3-0', body: buildBatch(0, 0, 99, deterministicPayload('rep-fail', 512)) },
+          ctx.timeoutMs,
+        );
+        assert(res.status !== STATUS_CODE.SUCCESS, 'Expected replica failure status when peer worker2 is down, got SUCCESS');
+      }
+      const unavailable = parseApiJson(
+        await httpRequest(w1.ports.http, { path: '/api/v1/workers/unavailable_peers' }, ctx.timeoutMs),
+        UnavailablePeersResponseSchema,
+        'GET /api/v1/workers/unavailable_peers',
+      );
+      assert(
+        unavailable.peers.some(p => p.worker.rpcPort === w2.ports.rpc && p.worker.replicatePort === w2.ports.replicate),
+        `Expected stopped worker2 in /api/v1/workers/unavailable_peers, got ${JSON.stringify(unavailable)}`,
+      );
+      const prom = await httpRequest(w1.ports.http, { path: '/metrics/prometheus' }, ctx.timeoutMs);
+      assert(prom.status === 200, `GET /metrics/prometheus on worker1 failed: ${prom.status}`);
+      const failMetric = parsePrometheusMetrics(prom.body)
+        .filter(
+          s =>
+            s.name === 'metrics_ReplicateDataCreateConnectionFailCount_Count' ||
+            s.name === 'metrics_ReplicateDataFailCount_Count' ||
+            s.name === 'metrics_ReplicateDataWriteFailCount_Count',
+        )
+        .reduce((acc, s) => acc + (typeof s.value === 'number' ? s.value : 0), 0);
+      assert(failMetric >= 1, `Expected Prometheus replica failure counter >= 1 after peer failure, got ${failMetric}`);
+      return 'replicated HARD_SPLIT, replicated PushMergedData partial split, missing-replica error, unavailable_peers, and replica failure metrics verified';
     },
   },
 ];

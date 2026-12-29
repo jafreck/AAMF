@@ -1,19 +1,24 @@
 import { chmod, mkdir, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { requestSlots } from '../client/master-client.ts';
-import { openSession } from '../client/session.ts';
+import { httpRequest, openSession } from '../client/session.ts';
+import { createShuffleClient } from '../client/shuffle-client.ts';
 import {
   commitFiles,
-  openStream,
   pushData,
-  readAllChunks,
   reserveSlots,
 } from '../client/worker-client.ts';
-import { assert, assertBytesEqual, assertStatus, listFilesRecursive, requireOpenStream, waitFor } from '../harness/assert.ts';
+import { assert, assertStatus, listFilesRecursive, waitFor } from '../harness/assert.ts';
 import { assertProcessAlive, createClusterHarness, makePartitionLocation, matchWorkerEntry } from '../harness/cluster.ts';
-import { buildBatch, deterministicPayload } from '../wire/batch.ts';
+import { buildBatch, deterministicPayload, parsePrometheusMetrics } from '../wire/batch.ts';
 import { STATUS_CODE, STORAGE_MASK, STORAGE_TYPE } from '../wire/frame.ts';
-import { PROMETHEUS_METRICS_PROPS, memoryEvictionProps, runMemoryEvictionFlow } from './storage-helpers.ts';
+import {
+  PROMETHEUS_METRICS_PROPS,
+  matchesShufflePath,
+  memoryEvictionProps,
+  verifyMemoryEvictionReads,
+  writeMemoryEvictionShuffle,
+} from './storage-helpers.ts';
 import type { Scenario } from './types.ts';
 
 function parseDiskEntries(diskInfos: Record<string, unknown> | undefined): Array<{ mountPoint: string; storageType: number; healthy: boolean }> {
@@ -41,9 +46,11 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = [
   {
     id: 'memory-hdd-ssd-tiering',
     suite: 'core',
+    dualClient: true,
     tags: ['storage', 'tiering', 'memory'],
     async run(ctx) {
       await using cluster = createClusterHarness(ctx);
+      const master = await cluster.startMaster();
       const baseDir = await cluster.ensureWorkDir();
       const ssdDir = join(baseDir, 'tier-ssd');
       const hddDir = join(baseDir, 'tier-hdd');
@@ -53,6 +60,7 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = [
       const worker = await cluster.startWorker({
         id: 'worker',
         prefix: 'worker',
+        master,
         storageDir: ssdDir,
         extraProps: memoryEvictionProps('MEMORY,SSD,HDD', {
           'celeborn.worker.storage.dirs': `${ssdDir}:disktype=SSD,${hddDir}:disktype=HDD`,
@@ -60,32 +68,43 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = [
         }),
       });
 
-      const { shuffleKey, largeExpected } = await runMemoryEvictionFlow({
-        ctx,
-        worker,
-        appId: 'oracle-tiering',
+      await using client = await createShuffleClient(ctx, {
+        masters: master,
+        codec: 'NONE',
+        availableStorageTypes: STORAGE_MASK.MEMORY | STORAGE_MASK.LOCAL_DISK,
+        extraProps: { 'celeborn.storage.availableTypes': 'MEMORY,SSD,HDD' },
+      });
+      const written = await writeMemoryEvictionShuffle(client, {
         shuffleId: 6,
         tagPrefix: 'mem-tier',
-        storageMask: STORAGE_MASK.MEMORY | STORAGE_MASK.LOCAL_DISK,
-        mountPoint: worker.mountPoint ?? '/',
-        expectedEvictedType: STORAGE_TYPE.SSD,
-        largePartBBytes: 12288,
-        evictedMetricNames: ['metrics_EvictedFileCount_Value', 'metrics_EvictedLocalFileCount_Value'],
       });
 
-      {
-        using fc = await openSession(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
-        const open1 = requireOpenStream(
-          await openStream(fc, { shuffleKey, fileName: '1-0-0' }, ctx.timeoutMs),
-          'OpenStream(evicted) failed',
-        );
-        assertBytesEqual(largeExpected, await readAllChunks(fc, open1, ctx.timeoutMs), 'evicted partition');
-      }
-
       const ssdFiles = await listFilesRecursive(ssdDir);
-      const diskFiles = [...ssdFiles, ...(await listFilesRecursive(hddDir))];
-      assert(diskFiles.length >= 1, 'Expected evicted partition file on SSD disk tier');
-      return 'MEMORY/SSD/HDD tiering (SSD preferred over HDD), direct memory read, eviction to SSD, and eviction metrics verified';
+      const hddFiles = await listFilesRecursive(hddDir);
+      assert(
+        ssdFiles.some(f => matchesShufflePath(f, written.appId, written.shuffleId) && /(?:^|\/)1-0-0$/.test(f)),
+        `Expected evicted partition 1-0-0 on SSD tier, got ssd=${JSON.stringify(ssdFiles)} hdd=${JSON.stringify(hddFiles)}`,
+      );
+      assert(
+        !hddFiles.some(f => matchesShufflePath(f, written.appId, written.shuffleId) && /(?:^|\/)1-0-0$/.test(f)),
+        `Expected SSD preferred over HDD for evicted partition 1-0-0, got hdd=${JSON.stringify(hddFiles)}`,
+      );
+      assert(
+        ![...ssdFiles, ...hddFiles].some(f => matchesShufflePath(f, written.appId, written.shuffleId) && /(?:^|\/)0-0-0$/.test(f)),
+        `Expected small partition 0-0-0 to remain in MEMORY rather than disk, got ssd=${JSON.stringify(ssdFiles)} hdd=${JSON.stringify(hddFiles)}`,
+      );
+
+      await verifyMemoryEvictionReads(client, written);
+
+      const prom = await httpRequest(worker.ports.http, { path: '/metrics/prometheus' }, ctx.timeoutMs);
+      assert(prom.status === 200, `Expected 200 from /metrics/prometheus, got ${prom.status}`);
+      const evicted = parsePrometheusMetrics(prom.body).find(
+        s => s.name === 'metrics_EvictedFileCount_Value' || s.name === 'metrics_EvictedLocalFileCount_Value',
+      );
+      assert(evicted && typeof evicted.value === 'number' && evicted.value >= 1, 'Expected evicted file metric >= 1');
+
+      await client.cleanupShuffle(written.shuffleId);
+      return `[${ctx.clientKind}] MEMORY/SSD/HDD tiering (small in MEMORY, large evicted to SSD over HDD), eviction metrics, and byte-exact read verified`;
     },
   },
   {
