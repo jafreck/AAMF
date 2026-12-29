@@ -213,14 +213,20 @@ async function resolveCommandDirectory(root: string, workingDirectory: string, m
   return directory;
 }
 
-async function projectFiles(root: string, exclude: readonly string[], signal: AbortSignal): Promise<string[]> {
+const IGNORED_MIRROR_ENTRIES = new Set(['.git', '.hg', '.svn', '.lore']);
+
+async function projectFiles(
+  root: string,
+  mirrorExclude: readonly string[],
+  signal: AbortSignal,
+): Promise<string[]> {
   const files: string[] = [];
   async function walk(dir: string) {
     signal.throwIfAborted();
     for (const entry of await readdir(join(root, dir), { withFileTypes: true })) {
-      if (entry.name === '.git') continue;
+      if (IGNORED_MIRROR_ENTRIES.has(entry.name)) continue;
       const file = dir ? `${dir}/${entry.name}` : entry.name;
-      if (exclude.some(pattern => matchesGlob(file, pattern))) continue;
+      if (mirrorExclude.some(pattern => matchesGlob(file, pattern))) continue;
       if (entry.isDirectory()) await walk(file);
       else if (entry.isFile()) files.push(file);
     }
@@ -236,13 +242,23 @@ export async function projectInputs(
   languages: string[],
   signal: AbortSignal,
   mirror: { readonly root: string; readonly snapshot: string },
-  exclude: readonly string[] = [],
-  options: { readonly indexerArgs?: Record<string, readonly string[]>; readonly explicitIndexing?: boolean } = {},
+  mirrorExclude: readonly string[] = [],
+  options: {
+    readonly indexerArgs?: Record<string, readonly string[]>;
+    readonly explicitIndexing?: boolean;
+  } = {},
 ): Promise<void> {
   const canonicalRoot = await realpath(root);
   const adapters = resolveAdapters(spec, languages);
   const configuredAdapters = sourceAdapters(spec);
   const metadataAdapters = [...new Map([...configuredAdapters, ...adapters].map(item => [item.id, item])).values()];
+  const explicitIndexing = options.explicitIndexing ?? Object.keys(spec.source.indexing.indexers).length > 0;
+  const extraExclude = explicitIndexing
+    ? []
+    : (await Promise.all(
+      adapters.map(adapter => Promise.resolve(adapter.scip?.conflictExclusions?.(canonicalRoot) ?? [])),
+    )).flat();
+  const contextExclude = [...new Set([...spec.source.indexing.exclude, ...mirrorExclude, ...extraExclude])];
 
   const dirs = new Set(['.']);
   for (const file of files) {
@@ -260,7 +276,7 @@ export async function projectInputs(
     for (const entry of entries) {
       if (!isMetadataFile(metadataAdapters, entry.name)) continue;
       const file = path.parse(toPosixPath(join(dir, entry.name)));
-      if (code.has(file)) continue;
+      if (code.has(file) || contextExclude.some(pattern => matchesGlob(file, pattern))) continue;
       const original = join(canonicalRoot, file);
       if (!entry.isFile() || await realpath(original) !== original) {
         throw new Error(`Invalid index input: ${file}`);
@@ -292,12 +308,6 @@ export async function projectInputs(
     await writeFile(join(mirror.root, native.file), JSON.stringify(commands), { flag: 'wx', signal });
   }
 
-  const extraExclude = options.explicitIndexing
-    ? []
-    : (await Promise.all(
-      adapters.map(adapter => Promise.resolve(adapter.scip?.conflictExclusions?.(canonicalRoot) ?? [])),
-    )).flat();
-  const contextExclude = [...exclude, ...extraExclude];
   for (const file of await projectFiles(canonicalRoot, contextExclude, signal)) {
     if (code.has(file) || mirrored.has(file)) continue;
     if ([...compDbFiles].some(name => file === name || file.endsWith(`/${name}`))) continue;
@@ -311,7 +321,7 @@ export async function projectInputs(
     await writeFile(dest, bytes, { flag: 'wx', signal, mode: executable ? 0o500 : 0o400 });
   }
 
-  if (!options.explicitIndexing) {
+  if (!explicitIndexing) {
     for (const adapter of adapters) {
       await adapter.scip?.prepareMirror?.(canonicalRoot, mirror.root, files, signal);
     }

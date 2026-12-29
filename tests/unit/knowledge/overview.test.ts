@@ -50,11 +50,13 @@ describe('indexer configuration', () => {
       source: {
         path: 'source',
         languages: ['typescript'],
-        indexers: {
-          typescript: {
-            cwd: 'packages/app',
-            timeoutMs: 90_000,
-            env: { NODE_OPTIONS: '--max-old-space-size=4096' },
+        indexing: {
+          indexers: {
+            typescript: {
+              cwd: 'packages/app',
+              timeoutMs: 90_000,
+              env: { NODE_OPTIONS: '--max-old-space-size=4096' },
+            },
           },
         },
       },
@@ -79,9 +81,11 @@ describe('indexer configuration', () => {
       source: {
         path: 'source',
         languages: ['scala', 'java'],
-        indexers: {
-          scala: { command: '/bin/sh', args: ['-c', 'echo ok', 'sh', '{output}'] },
-          java: { command: '/bin/sh', args: ['-c', 'echo ok', 'sh', '{output}'] },
+        indexing: {
+          indexers: {
+            scala: { command: '/bin/sh', args: ['-c', 'echo ok', 'sh', '{output}'] },
+            java: { command: '/bin/sh', args: ['-c', 'echo ok', 'sh', '{output}'] },
+          },
         },
       },
       target: { path: 'target', language: 'rust' },

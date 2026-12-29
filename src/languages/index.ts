@@ -196,7 +196,7 @@ export function checkCapabilities(spec: Spec): void {
   for (const adapter of sources) {
     if (!adapter.scip?.command) throw new Error(`Missing SCIP source support for ${adapter.id}`);
   }
-  for (const name of Object.keys(spec.source.indexers)) {
+  for (const name of Object.keys(spec.source.indexing.indexers)) {
     if (!sources.some(adapter => adapter.id === name)) {
       throw new Error(`Unknown SCIP indexer language: ${name}`);
     }

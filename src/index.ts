@@ -55,7 +55,7 @@ function redactEnvMap(env: Readonly<Record<string, string>>): Record<string, str
 
 export function sanitizeSpecForDisplay(spec: MigrationSpec): Readonly<Record<string, unknown>> {
   const indexers = Object.fromEntries(
-    Object.entries(spec.source.indexers).map(([lang, entry]) => [
+    Object.entries(spec.source.indexing.indexers).map(([lang, entry]) => [
       lang,
       { ...entry, env: redactEnvMap(entry.env) },
     ]),
@@ -64,7 +64,10 @@ export function sanitizeSpecForDisplay(spec: MigrationSpec): Readonly<Record<str
     ...spec,
     source: {
       ...spec.source,
-      indexers,
+      indexing: {
+        ...spec.source.indexing,
+        indexers,
+      },
     },
     agents: {
       ...spec.agents,

@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { indexCodebase, openLore } from '@jafreck/lore';
+import { indexCodebase, openLore, resolveExecutable } from '@jafreck/lore';
 import { describe, expect, it } from 'vitest';
 import { parseConfig } from '../../../src/config.ts';
 import { canonical } from '../../../src/contracts.ts';
@@ -345,6 +345,196 @@ describe('knowledge source management', () => {
           expect(containsPath(canonicalState, indexedRoot)).toBe(false);
           expect(containsPath(await realpath(enclosing), indexedRoot)).toBe(false);
           expect(existsSync(indexedRoot)).toBe(false);
+        } finally {
+          lore.close();
+        }
+      } finally {
+        await releaseSource(source);
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves source.exclude in mirror while pruning source.indexing.exclude, VCS, nested, and conflict excludes', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-mirror-exclude-'));
+    try {
+      const cSource = join(root, 'c-src');
+      const snapshotDir = join(root, 'snapshot');
+      const mirrorDir = join(root, 'mirror');
+      await mkdir(join(cSource, 'libarchive/test'), { recursive: true });
+      await mkdir(join(cSource, 'cat/test'), { recursive: true });
+      await mkdir(join(cSource, 'build/cmake'), { recursive: true });
+      await mkdir(join(cSource, 'builddir'), { recursive: true });
+      await mkdir(join(cSource, '.hg'), { recursive: true });
+      await mkdir(join(cSource, '.lore'), { recursive: true });
+      await mkdir(join(cSource, 'state'), { recursive: true });
+      await mkdir(join(cSource, 'target'), { recursive: true });
+      await mkdir(join(snapshotDir, 'libarchive'), { recursive: true });
+      await mkdir(mirrorDir, { recursive: true });
+
+      const archiveC = 'int archive_read(void) { return 0; }\n';
+      await writeFile(join(cSource, 'libarchive/archive.c'), archiveC, 'utf8');
+      await writeFile(join(snapshotDir, 'libarchive/archive.c'), archiveC, 'utf8');
+      await writeFile(join(cSource, 'CMakeLists.txt'), 'add_subdirectory(libarchive)\nadd_subdirectory(cat)\n', 'utf8');
+      await writeFile(join(cSource, 'libarchive/CMakeLists.txt'), 'add_subdirectory(test)\n', 'utf8');
+      await writeFile(join(cSource, 'libarchive/test/CMakeLists.txt'), 'if(ENABLE_TEST)\nendif()\n', 'utf8');
+      await writeFile(join(cSource, 'cat/CMakeLists.txt'), 'add_subdirectory(test)\n', 'utf8');
+      await writeFile(join(cSource, 'cat/test/CMakeLists.txt'), 'if(ENABLE_TEST)\nendif()\n', 'utf8');
+      await writeFile(join(cSource, 'build/version'), '3.8.12\n', 'utf8');
+      await writeFile(join(cSource, 'build/cmake/helpers.cmake'), 'set(HELPER 1)\n', 'utf8');
+      await writeFile(join(cSource, 'builddir/out.o'), 'obj\n', 'utf8');
+      await writeFile(join(cSource, '.hg/dirstate'), 'hg\n', 'utf8');
+      await writeFile(join(cSource, '.lore/cache.db'), 'lore\n', 'utf8');
+      await writeFile(join(cSource, 'state/lore.db'), 'state\n', 'utf8');
+      await writeFile(join(cSource, 'target/Cargo.toml'), '[workspace]\n', 'utf8');
+
+      const cSpec = parseConfig({
+        name: 'libarchive-mirror-test',
+        stateDir: join(cSource, 'state'),
+        source: {
+          path: cSource,
+          languages: ['c'],
+          exclude: ['.git', 'libarchive/test', 'cat/test'],
+        },
+        target: { path: join(cSource, 'target'), language: 'rust' },
+      }, root);
+      const indexerArgs = { c: ['-c', 'cmake -S "$PWD"', 'sh', '{output}'] };
+
+      await projectInputs(
+        cSpec,
+        await realpath(cSource),
+        ['libarchive/archive.c'],
+        ['c'],
+        new AbortController().signal,
+        { root: mirrorDir, snapshot: snapshotDir },
+        ['state', 'state/**', 'target', 'target/**'],
+        { indexerArgs, explicitIndexing: true },
+      );
+
+      expect(await readFile(join(mirrorDir, 'libarchive/test/CMakeLists.txt'), 'utf8')).toContain('ENABLE_TEST');
+      expect(await readFile(join(mirrorDir, 'cat/test/CMakeLists.txt'), 'utf8')).toContain('ENABLE_TEST');
+      expect(await readFile(join(mirrorDir, 'build/version'), 'utf8')).toBe('3.8.12\n');
+      expect(await readFile(join(mirrorDir, 'build/cmake/helpers.cmake'), 'utf8')).toContain('HELPER');
+      expect(existsSync(join(mirrorDir, '.hg/dirstate'))).toBe(false);
+      expect(existsSync(join(mirrorDir, '.lore/cache.db'))).toBe(false);
+      expect(existsSync(join(mirrorDir, 'state/lore.db'))).toBe(false);
+      expect(existsSync(join(mirrorDir, 'target/Cargo.toml'))).toBe(false);
+
+      const prunedSpec = parseConfig({
+        name: 'libarchive-mirror-pruned-test',
+        stateDir: join(cSource, 'state'),
+        source: {
+          path: cSource,
+          languages: ['c'],
+          exclude: ['.git', 'libarchive/test', 'cat/test'],
+          indexing: {
+            exclude: ['build', 'builddir'],
+          },
+        },
+        target: { path: join(cSource, 'target'), language: 'rust' },
+      }, root);
+      const prunedMirror = join(root, 'mirror-pruned');
+      await mkdir(prunedMirror, { recursive: true });
+      await projectInputs(
+        prunedSpec,
+        await realpath(cSource),
+        ['libarchive/archive.c'],
+        ['c'],
+        new AbortController().signal,
+        { root: prunedMirror, snapshot: snapshotDir },
+        ['state', 'state/**', 'target', 'target/**'],
+        { indexerArgs, explicitIndexing: true },
+      );
+      expect(existsSync(join(prunedMirror, 'libarchive/test/CMakeLists.txt'))).toBe(true);
+      expect(existsSync(join(prunedMirror, 'build/version'))).toBe(false);
+      expect(existsSync(join(prunedMirror, 'build/cmake/helpers.cmake'))).toBe(false);
+      expect(existsSync(join(prunedMirror, 'builddir/out.o'))).toBe(false);
+
+      const javaSource = join(root, 'java-src');
+      const javaSnapshot = join(root, 'java-snapshot');
+      const javaMirror = join(root, 'java-mirror');
+      await mkdir(join(javaSource, 'src/main/java'), { recursive: true });
+      await mkdir(join(javaSnapshot, 'src/main/java'), { recursive: true });
+      await mkdir(javaMirror, { recursive: true });
+      await writeFile(join(javaSource, 'src/main/java/App.java'), 'class App {}\n', 'utf8');
+      await writeFile(join(javaSnapshot, 'src/main/java/App.java'), 'class App {}\n', 'utf8');
+      await writeFile(join(javaSource, 'pom.xml'), '<project/>\n', 'utf8');
+      await writeFile(join(javaSource, 'build.gradle'), 'plugins {}\n', 'utf8');
+
+      const javaSpec = parseConfig({
+        name: 'java-conflict-test',
+        stateDir: join(root, 'java-state'),
+        source: { path: javaSource, languages: ['java'] },
+        target: { path: join(root, 'java-target'), language: 'rust' },
+      }, root);
+      await projectInputs(
+        javaSpec,
+        await realpath(javaSource),
+        ['src/main/java/App.java'],
+        ['java'],
+        new AbortController().signal,
+        { root: javaMirror, snapshot: javaSnapshot },
+      );
+      expect(existsSync(join(javaMirror, 'pom.xml'))).toBe(true);
+      expect(existsSync(join(javaMirror, 'build.gradle'))).toBe(false);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps source.exclude available to indexers while omitting source.indexing.exclude and nested state from mirror and Lore DB', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-index-excluded-dir-'));
+    try {
+      const sourceDir = join(root, 'source');
+      const stateDir = join(sourceDir, 'state');
+      const scipTs = resolveExecutable('scip-typescript');
+      expect(scipTs).toBeTruthy();
+
+      await mkdir(join(sourceDir, 'src/test'), { recursive: true });
+      await mkdir(join(sourceDir, 'tmp-build'), { recursive: true });
+      await writeFile(join(sourceDir, 'tsconfig.json'), '{"include":["src/lib.ts"]}\n', 'utf8');
+      await writeFile(join(sourceDir, 'src/lib.ts'), 'export function greet(): string { return "hi"; }\n', 'utf8');
+      await writeFile(join(sourceDir, 'src/test/CMakeLists.txt'), 'if(ENABLE_TEST)\nendif()\n', 'utf8');
+      await writeFile(join(sourceDir, 'src/test/lib.test.ts'), 'export const excluded = 1;\n', 'utf8');
+      await writeFile(join(sourceDir, 'tmp-build/generated.ts'), 'export const artifact = 1;\n', 'utf8');
+
+      const wrapperScript = [
+        'const fs = require("node:fs");',
+        'const cp = require("node:child_process");',
+        'if (!fs.existsSync("src/test/CMakeLists.txt")) process.exit(2);',
+        'if (fs.existsSync("tmp-build")) process.exit(3);',
+        'if (fs.existsSync("state")) process.exit(4);',
+        'const res = cp.spawnSync(process.argv[1], ["index", "--output", process.argv[2]], { stdio: "inherit" });',
+        'process.exit(res.status ?? 1);',
+      ].join(' ');
+
+      const spec = parseConfig({
+        name: 'excluded-subdir-index-test',
+        stateDir,
+        source: {
+          path: sourceDir,
+          languages: ['typescript'],
+          exclude: ['.git', 'src/test'],
+          indexing: {
+            exclude: ['tmp-build'],
+            indexers: {
+              typescript: {
+                command: process.execPath,
+                args: ['-e', wrapperScript, scipTs!, '{output}'],
+              },
+            },
+          },
+        },
+        target: { path: join(root, 'target'), language: 'javascript' },
+      }, root);
+
+      const source = await indexSource(spec, new AbortController().signal);
+      try {
+        expect(source.files).toEqual(['src/lib.ts']);
+        const lore = openLore(join(stateDir, 'lore.db'));
+        try {
+          expect(lore.listFiles().map(file => file.path)).toEqual(['src/lib.ts']);
         } finally {
           lore.close();
         }
