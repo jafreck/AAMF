@@ -236,6 +236,7 @@ export function createChecker(spec: Spec): CheckRunner {
         oracle = false,
         checkVars: Record<string, string> = vars,
       ): Promise<CheckResult> => {
+        request.signal.throwIfAborted();
         emitCheck('start', name);
         const result = await runCommandCheck(job, name, command, severity, checkVars, oracle);
         results.push(result);
@@ -244,6 +245,7 @@ export function createChecker(spec: Spec): CheckRunner {
       };
 
       if (hasDepPolicy) {
+        request.signal.throwIfAborted();
         emitCheck('start', 'dependencies');
         const depResult = manifestError
           ? { ok: false, output: manifestError }

@@ -252,7 +252,7 @@ export async function resolveMergeConflict(
         kind: 'conflict',
         scope: params.unitId ? 'unit' : 'finalization',
         unitId: params.unitId,
-        taskId: params.taskId,
+        taskId: params.unitId ? params.taskId : null,
         base: params.conflictRevision,
         cwd,
         priority: params.priority,

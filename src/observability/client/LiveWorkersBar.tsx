@@ -14,13 +14,14 @@ export interface LiveWorkersBarProps {
 
 export function LiveWorkersBar({ snapshot, workers, nowMs, onSelect, onClose }: LiveWorkersBarProps) {
   const hasActiveCheck = snapshot.live.active && snapshot.live.check !== null;
+  const activeCount = workers.length + (hasActiveCheck ? 1 : 0);
 
   return (
     <section className="workers-panel" aria-label="Live workers">
       <div className="workers-head">
         <div className="workers-title">
           <span className="status-dot" aria-hidden="true" />
-          <strong>Live Workers ({workers.length})</strong>
+          <strong>Live Workers ({activeCount})</strong>
           {snapshot.live.phase ? <span className="workers-phase">{snapshot.live.phase}</span> : null}
           {snapshot.live.detail ? <span className="workers-detail">{snapshot.live.detail}</span> : null}
         </div>

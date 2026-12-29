@@ -97,6 +97,12 @@ export class FakeGit implements Git {
     return { commit: rec.commit, tree: rec.tree };
   }
 
+  async parentCommit(commit: string): Promise<Revision | null> {
+    const rec = this.commits.get(commit);
+    if (!rec) throw new Error(`Unknown commit: ${commit}`);
+    return rec.parent ? this.resolveCommit(rec.parent) : null;
+  }
+
   async getRef(ref: string): Promise<Revision | null> {
     return this.refs.get(ref) ?? null;
   }

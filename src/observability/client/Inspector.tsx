@@ -27,7 +27,9 @@ import type { Selection } from './selection.ts';
 
 export interface InspectorActions {
   readonly canMutate: boolean;
+  readonly canExport: boolean;
   readonly canReadCode: boolean;
+  readonly canWriteGuidance: boolean;
   readonly retryTarget: string | null;
   readonly retryPreview: RetryPreview | null;
   readonly retryPreviewLoading: boolean;
@@ -125,7 +127,7 @@ function RunOverviewInspector({
         <>
           <div className="section-head-row">
             <h4>Checkpoints</h4>
-            {actions?.canMutate ? (
+            {actions?.canExport ? (
               <button type="button" className="inspector-action" onClick={actions.onOpenExport}>Export</button>
             ) : null}
           </div>
@@ -340,8 +342,9 @@ function UnitInspector({
           ) : null}
         </div>
       ) : null}
-      {actions && showingRetry ? (
+      {actions?.canMutate && showingRetry ? (
         <RetryPanel
+          key={unitTarget}
           target={unitTarget}
           label={unit.id}
           preview={actions.retryPreview}
@@ -351,8 +354,9 @@ function UnitInspector({
           onCancel={actions.onCloseRetry}
         />
       ) : null}
-      {actions && replanning ? (
+      {actions?.canMutate && replanning && unit.status !== 'done' ? (
         <ReplanPanel
+          key={unit.id}
           unitId={unit.id}
           onSubmit={async opts => {
             await actions.onReplanUnit(unit.id, opts);
@@ -399,7 +403,7 @@ function UnitInspector({
         showDuration
       />
       <GuidanceList guidance={unitGuidance} />
-      {actions?.canMutate ? (
+      {actions?.canWriteGuidance ? (
         <AddGuidanceForm scope="unit" targetId={unit.id} onAdd={actions.onAddGuidance} />
       ) : null}
       <AttemptList
@@ -479,8 +483,9 @@ function TaskInspector({
           ) : null}
         </div>
       ) : null}
-      {actions && showingRetry ? (
+      {actions?.canMutate && showingRetry ? (
         <RetryPanel
+          key={taskTarget}
           target={taskTarget}
           label={task.id}
           preview={actions.retryPreview}
@@ -524,7 +529,7 @@ function TaskInspector({
         ))}
       </ul>
       <GuidanceList guidance={taskGuidance} />
-      {actions?.canMutate ? (
+      {actions?.canWriteGuidance ? (
         <AddGuidanceForm scope="task" targetId={task.id} onAdd={actions.onAddGuidance} />
       ) : null}
       <AttemptList title="Attempts" attempts={taskAttempts} onSelect={onSelect} />
@@ -636,9 +641,9 @@ export function Inspector({ snapshot, selection, actions, onSelect }: InspectorP
       return <StageStepInspector step={step} stage={selection.stage} onSelect={onSelect} />;
     }
     case 'unit':
-      return <UnitInspector snapshot={snapshot} unitId={selection.id} actions={actions} onSelect={onSelect} />;
+      return <UnitInspector key={selection.id} snapshot={snapshot} unitId={selection.id} actions={actions} onSelect={onSelect} />;
     case 'task':
-      return <TaskInspector snapshot={snapshot} taskId={selection.id} actions={actions} onSelect={onSelect} />;
+      return <TaskInspector key={selection.id} snapshot={snapshot} taskId={selection.id} actions={actions} onSelect={onSelect} />;
     case 'attempt':
       return <AttemptInspector snapshot={snapshot} attemptId={selection.id} onSelect={onSelect} />;
   }

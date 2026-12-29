@@ -68,7 +68,7 @@ html, body, #app { margin: 0; height: 100%; background: var(--bg-canvas); color:
 .live-detail { font-size: 12px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 280px; }
 .metrics { display: flex; align-items: center; gap: 14px; font-size: 12px; color: var(--text-dim); flex-wrap: wrap; }
 .metrics strong { color: var(--text-primary); font-weight: 600; }
-.metric-group { display: inline-flex; align-items: center; gap: 5px; }
+.workers-toggle.on .pill { box-shadow: 0 0 0 1.5px var(--accent-link); }
 
 .status-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex-shrink: 0; animation: pulse-dot 1.8s ease-in-out infinite; }
 @keyframes pulse-dot { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
@@ -110,10 +110,6 @@ html, body, #app { margin: 0; height: 100%; background: var(--bg-canvas); color:
 .status-dropdown-footer { padding: 6px 10px; border-top: 1px solid var(--border-subtle); display: flex; justify-content: flex-end; }
 .chip { display: inline-flex; align-items: center; gap: 5px; background: var(--bg-surface); color: var(--text-muted); border: 1px solid var(--border-default); border-radius: 999px; padding: 3px 9px; font-size: 11px; cursor: pointer; transition: border-color 120ms ease, color 120ms ease, background-color 120ms ease, opacity 120ms ease; }
 .chip:hover { color: var(--text-primary); border-color: var(--text-muted); }
-.chip.muted { opacity: 0.45; }
-.chip.muted:hover { opacity: 0.85; }
-.chip.on { background: var(--status-bg); color: var(--status-text); border-color: var(--status-border); }
-.chip-count { font-size: 10px; opacity: 0.85; }
 .chip-reset { border-style: dashed; color: var(--text-secondary); }
 
 .search { margin-left: auto; background: var(--bg-surface); color: var(--text-primary); border: 1px solid var(--border-default); border-radius: 6px; padding: 5px 10px; font-size: 12px; min-width: 220px; }
@@ -218,8 +214,8 @@ html, body, #app { margin: 0; height: 100%; background: var(--bg-canvas); color:
 .ledger-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .ledger-table th, .ledger-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border-subtle); }
 .ledger-table th { color: var(--text-muted); font-weight: 600; }
-.ledger-table tbody tr { cursor: pointer; }
-.ledger-table tbody tr:hover { background: var(--bg-surface); }
+.ledger-table tbody tr.clickable { cursor: pointer; }
+.ledger-table tbody tr.clickable:hover { background: var(--bg-surface); }
 .ledger-table tbody tr.selected { background: var(--bg-selected-row); }
 .truncate { max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 

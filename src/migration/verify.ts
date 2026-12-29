@@ -105,6 +105,7 @@ export async function runCheckAndRepair(
       baseCommit: current.commit,
     });
     let checks: CheckResult[];
+    let latestChecks: readonly CheckResult[] = [];
     try {
       checks = await s.git.checkout(current, cwd => s.scheduler.runSlot(
         () => s.check({
@@ -121,6 +122,7 @@ export async function runCheckAndRepair(
                 if (event.phase === 'start') {
                   s.onPhase?.('finalizing', `Running workspace ${event.name}`, event.name);
                 } else {
+                  latestChecks = event.results;
                   updateAttemptChecks(s.writer, checkAttemptId, event.results);
                   s.onPhase?.('finalizing', `Finished workspace ${event.name}`);
                 }
@@ -137,6 +139,7 @@ export async function runCheckAndRepair(
       finishAttempt(s.writer, checkAttemptId, {
         status: signal.aborted ? 'cancelled' : 'failed',
         diagnostics: error instanceof Error ? error.message : String(error),
+        ...(latestChecks.length ? { checks: latestChecks } : {}),
       });
       throw error;
     }
@@ -442,6 +445,7 @@ export async function runReviewLoop(
           subject: current,
           plan: params.plan,
           unit: params.unit,
+          includeFormatCheck: params.scope === 'workspace',
           priority: params.priority,
         },
         signal,

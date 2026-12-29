@@ -450,4 +450,71 @@ describe('observability projection and reporting', () => {
     expect(oracleStep?.status).toBe('failed');
     expect(oracleStep?.checks[0]?.output).toBe('scenario 4 failed');
   });
+
+  it('handles stale finalization after retry, observed oracle override, setup resume/failure, and advisory diagnostics', () => {
+    const spec = makeSpec('/tmp/obs-edge-cases', {
+      target: { path: '/tmp/obs-edge-cases/target', language: 'rust', oracle: { command: 'echo ok' } },
+      checks: { review: 'none' },
+    });
+    using db = open(':memory:');
+    const writer = claim(db, spec);
+    const rev = { commit: '1'.repeat(40), tree: '2'.repeat(40) };
+    setRunHead(writer, rev, 'failed');
+
+    const failedInitSnap = projectFacts(readFacts(db)!, { active: false, status: null });
+    expect(failedInitSnap.setup.status).toBe('failed');
+
+    setRunHead(writer, rev, 'running');
+    recordCheckpoint(writer, { name: 'init', stage: 0, revision: rev });
+    const planId = startAttempt(writer, { scope: 'setup', kind: 'plan', role: 'planner', baseCommit: rev.commit });
+    finishAttempt(writer, planId, { status: 'passed' });
+    savePlan(writer, makeMultiUnitPlan());
+    recordCheckpoint(writer, { name: 'plan', stage: 1, revision: rev });
+
+    const failedScaf = startAttempt(writer, { scope: 'setup', kind: 'scaffold', role: 'worker', baseCommit: rev.commit });
+    finishAttempt(writer, failedScaf, { status: 'failed', diagnostics: 'scaffold failed' });
+    const resumedScafSnap = projectFacts(readFacts(db)!, {
+      active: true,
+      status: {
+        runId: writer.runId,
+        session: writer.session,
+        phase: 'scaffolding',
+        detail: 'Retrying scaffold',
+        started: 1,
+        updated: 2,
+        pid: 10,
+      },
+    });
+    expect(resumedScafSnap.setup.steps.find(s => s.id === 'setup:scaffold')?.status).toBe('running');
+
+    recordCheckpoint(writer, { name: 'skeleton', stage: 2, revision: rev });
+    const finCheck1 = startAttempt(writer, { scope: 'finalization', kind: 'check', baseCommit: rev.commit });
+    finishAttempt(writer, finCheck1, {
+      status: 'failed',
+      diagnostics: 'runner crashed after advisory lint',
+      checks: [
+        { name: 'lint', passed: false, severity: 'advisory', exitCode: 1, durationMs: 50, output: 'warn' },
+      ],
+    });
+    const finCheck2 = startAttempt(writer, { scope: 'finalization', kind: 'check', baseCommit: rev.commit });
+    finishAttempt(writer, finCheck2, {
+      status: 'passed',
+      checks: [
+        { name: 'oracle', passed: true, severity: 'hard', exitCode: 0, durationMs: 100, output: 'pass' },
+      ],
+    });
+    updateUnit(writer, 'alpha', { status: 'running' });
+    updateUnit(writer, 'beta', { status: 'done' });
+    updateUnit(writer, 'app', { status: 'done' });
+
+    const retrySnap = projectFacts(
+      readFacts(db)!,
+      { active: false, status: null },
+      { hasOracle: false, reviewMode: 'none' },
+    );
+    expect(retrySnap.finalization.oracleConfigured).toBe(true);
+    expect(retrySnap.finalization.status).toBe('pending');
+    expect(retrySnap.finalization.oracleStatus).toBe('pending');
+    expect(retrySnap.finalization.steps.find(s => s.id === 'fin:check:1')?.diagnostics).toBe('runner crashed after advisory lint');
+  });
 });

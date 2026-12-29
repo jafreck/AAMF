@@ -57,6 +57,18 @@ const viewLabels: Record<View, string> = {
 };
 
 const resumableRunStatuses = new Set(['init', 'planned', 'scaffolded', 'paused', 'failed', 'cancelled']);
+const resumeStops: readonly { readonly value: Stop; readonly label: string }[] = [
+  { value: 'final', label: 'until final' },
+  { value: 'skeleton', label: 'until skeleton' },
+  { value: 'plan', label: 'until plan' },
+];
+
+function selectionMatchesRetryTarget(selection: Selection, target: string): boolean {
+  if (!selection) return false;
+  if (selection.kind === 'unit') return target === `unit:${selection.id}` || target === selection.id;
+  if (selection.kind === 'task') return target === `task:${selection.id}` || target === selection.id;
+  return false;
+}
 
 function toggleSetItem<T>(prev: ReadonlySet<T>, item: T): ReadonlySet<T> {
   const next = new Set(prev);
@@ -91,11 +103,15 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
     status: initialControl.status,
   });
   const client = useMemo(() => createControlClient(initialControl.token), [initialControl.token]);
-  const hasLoreRef = useRef(Boolean(initialLore));
+  const loreRunIdRef = useRef<string | null>(initialLore ? (initialRun.run?.id ?? '') : null);
+  const loreLoadingRef = useRef(false);
+  const mountedRef = useRef(true);
   const refreshSeqRef = useRef(0);
+  const retryPreviewSeqRef = useRef(0);
   const [sseError, setSseError] = useState<string | null>(null);
   const [fetchError, setFetchError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [dismissedControlError, setDismissedControlError] = useState<string | null>(null);
   const [view, setView] = useState<View>('graph');
   const [loreMode, setLoreMode] = useState<LoreViewMode>('modules');
   const [search, setSearch] = useState('');
@@ -115,34 +131,52 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
     readonly error: string | null;
   }>({ target: null, preview: null, loading: false, error: null });
 
-  const refreshSnapshot = useCallback(async () => {
+  const refreshSnapshot = useCallback(async (): Promise<string | null> => {
     const seq = ++refreshSeqRef.current;
     try {
       const res = await fetch('/api/snapshot');
-      if (seq !== refreshSeqRef.current) return;
+      if (!mountedRef.current || seq !== refreshSeqRef.current) return null;
       if (!res.ok) {
         setFetchError(`Failed to refresh snapshot (HTTP ${res.status})`);
-        return;
+        return null;
       }
       const parsed: unknown = await res.json();
-      if (seq !== refreshSeqRef.current) return;
+      if (!mountedRef.current || seq !== refreshSeqRef.current) return null;
       if (!isDashboardSnapshot(parsed)) {
         setFetchError('Failed to refresh snapshot: invalid payload');
-        return;
+        return null;
       }
       setSnapshot(parsed);
       setExpansion(prev => reconcileContainerExpansion(prev, parsed));
       setFetchError(null);
+      return parsed.run?.id ?? null;
     } catch (error) {
-      if (seq === refreshSeqRef.current) {
+      if (mountedRef.current && seq === refreshSeqRef.current) {
         setFetchError(`Failed to refresh snapshot: ${error instanceof Error ? error.message : String(error)}`);
       }
+      return null;
     }
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     let cancelled = false;
-    const loadLore = async () => {
+    let hadDisconnect = false;
+    const loadControl = async () => {
+      try {
+        const res = await fetch('/api/control');
+        if (cancelled || !res.ok) return;
+        const parsed: unknown = await res.json();
+        if (!cancelled && isControlStateResponse(parsed)) setControl(parsed);
+      } catch (error) {
+        if (!cancelled) {
+          setFetchError(`Failed to refresh control state: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+    };
+    const loadLore = async (runId: string | null) => {
+      if (loreLoadingRef.current) return;
+      loreLoadingRef.current = true;
       try {
         const res = await fetch('/api/lore');
         if (cancelled) return;
@@ -151,48 +185,77 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
           return;
         }
         const parsed: unknown = await res.json();
-        if (cancelled || parsed === null) return;
+        if (cancelled) return;
+        if (parsed === null) {
+          setLore(null);
+          return;
+        }
         if (!isSourceOverview(parsed)) {
           setFetchError('Failed to load Lore overview: invalid payload');
           return;
         }
-        hasLoreRef.current = true;
+        loreRunIdRef.current = runId ?? '';
         setLore(parsed);
+        setFetchError(null);
       } catch (error) {
         if (!cancelled) {
           setFetchError(`Failed to load Lore overview: ${error instanceof Error ? error.message : String(error)}`);
         }
+      } finally {
+        loreLoadingRef.current = false;
       }
     };
-    if (!hasLoreRef.current) void loadLore();
+    if (loreRunIdRef.current === null) void loadLore(initialRun.run?.id ?? null);
     const events = new EventSource('/api/events');
     events.onopen = () => {
-      if (!cancelled) setSseError(null);
+      if (cancelled) return;
+      setSseError(null);
+      if (hadDisconnect) {
+        hadDisconnect = false;
+        void loadControl();
+      }
     };
     events.onerror = () => {
-      if (!cancelled) setSseError('Live updates disconnected; retrying...');
+      if (cancelled) return;
+      hadDisconnect = true;
+      setSseError('Live updates disconnected; retrying...');
     };
     events.addEventListener('invalidation', () => {
-      void refreshSnapshot();
-      if (!hasLoreRef.current) void loadLore();
+      void refreshSnapshot().then(nextRunId => {
+        if (cancelled) return;
+        if (nextRunId !== null && loreRunIdRef.current !== nextRunId) {
+          loreRunIdRef.current = null;
+          void loadLore(nextRunId);
+        } else if (loreRunIdRef.current === null) {
+          void loadLore(nextRunId);
+        }
+      });
     });
     events.addEventListener('control', event => {
       if (cancelled || !(event instanceof MessageEvent)) return;
       try {
         const parsed: unknown = JSON.parse(String(event.data));
         if (isControlStateResponse(parsed)) setControl(parsed);
-      } catch {
-        return;
+        else setFetchError('Failed to parse live control update: invalid payload');
+      } catch (error) {
+        setFetchError(`Failed to parse live control update: ${error instanceof Error ? error.message : String(error)}`);
       }
     });
     return () => {
+      mountedRef.current = false;
       cancelled = true;
       events.close();
     };
-  }, [refreshSnapshot]);
+  }, [initialRun.run?.id, refreshSnapshot]);
+
+  useEffect(() => {
+    setDismissedControlError(prev => (prev === control.status.lastError ? prev : null));
+  }, [control.status.lastError]);
 
   const workers = useMemo(() => activeWorkers(snapshot), [snapshot]);
-  const isRunning = snapshot.live.active || control.status.managedActive || workers.length > 0;
+  const hasActiveCheck = snapshot.live.active && snapshot.live.check !== null;
+  const activeWorkerCount = workers.length + (hasActiveCheck ? 1 : 0);
+  const isRunning = snapshot.live.active || control.status.managedActive;
 
   useEffect(() => {
     if (!isRunning) return;
@@ -214,7 +277,7 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
 
   const canMutate = control.status.writable && !isRunning && !controlBusy;
   const canResume = hasRun && canMutate && resumableRunStatuses.has(snapshot.run?.status ?? '');
-  const canExport = hasRun && control.status.writable && snapshot.checkpoints.length > 0;
+  const canExport = hasRun && canMutate && snapshot.checkpoints.length > 0;
   const externalCliRunning = snapshot.live.active && !control.status.managedActive;
 
   const toggleStatus = (status: string) => {
@@ -232,18 +295,36 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
   }, []);
 
   const handleCloseRetry = useCallback(() => {
+    retryPreviewSeqRef.current++;
     setRetryState({ target: null, preview: null, loading: false, error: null });
   }, []);
 
   const handleOpenRetry = useCallback((target: string) => {
+    const seq = ++retryPreviewSeqRef.current;
     setRetryState({ target, preview: null, loading: true, error: null });
     void client.previewRetry(target).then(
-      preview => setRetryState(prev => prev.target === target ? { target, preview, loading: false, error: null } : prev),
-      err => setRetryState(prev => prev.target === target
-        ? { target, preview: null, loading: false, error: err instanceof Error ? err.message : String(err) }
-        : prev),
+      preview => {
+        if (!mountedRef.current || seq !== retryPreviewSeqRef.current) return;
+        setRetryState({ target, preview, loading: false, error: null });
+      },
+      err => {
+        if (!mountedRef.current || seq !== retryPreviewSeqRef.current) return;
+        setRetryState({
+          target,
+          preview: null,
+          loading: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      },
     );
   }, [client]);
+
+  useEffect(() => {
+    if (!retryState.target) return;
+    if (!canMutate || !selectionMatchesRetryTarget(selection, retryState.target)) {
+      handleCloseRetry();
+    }
+  }, [canMutate, selection, retryState.target, handleCloseRetry]);
 
   const handleConfirmRetry = useCallback(async (
     target: string,
@@ -284,6 +365,16 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
     setActionError(null);
     await client.addGuidance(input);
     await refreshSnapshot();
+  }, [client, refreshSnapshot]);
+
+  const handleToggleGuidance = useCallback(async (id: number, active: boolean) => {
+    setActionError(null);
+    try {
+      await client.toggleGuidance(id, active);
+      await refreshSnapshot();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
   }, [client, refreshSnapshot]);
 
   const handleStart = useCallback(async (until: Stop) => {
@@ -328,6 +419,16 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
   const handleOpenTaskCode = useCallback((taskId: string, initialFile?: string) => {
     setTaskCodeState({ taskId, initialFile: initialFile ?? null });
   }, []);
+  const handleOpenTaskCodeSimple = useCallback((taskId: string) => {
+    setTaskCodeState({ taskId, initialFile: null });
+  }, []);
+  const handleCloseTaskCode = useCallback(() => setTaskCodeState(null), []);
+  const handleOpenExport = useCallback(() => setExportOpen(true), []);
+  const handleCloseExport = useCallback(() => setExportOpen(false), []);
+  const handleRetryTaskFromModal = useCallback((taskId: string) => {
+    setSelection({ kind: 'task', id: taskId });
+    handleOpenRetry(`task:${taskId}`);
+  }, [handleOpenRetry]);
 
   const loadTaskCode = useCallback((taskId: string) => client.taskCode(taskId), [client]);
   const loadTaskCodeFile = useCallback(
@@ -337,7 +438,9 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
 
   const inspectorActions: InspectorActions = useMemo(() => ({
     canMutate,
+    canExport,
     canReadCode: control.status.writable,
+    canWriteGuidance: control.status.writable,
     retryTarget: retryState.target,
     retryPreview: retryState.preview,
     retryPreviewLoading: retryState.loading,
@@ -348,9 +451,10 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
     onReplanUnit: handleReplanUnit,
     onAddGuidance: handleAddGuidance,
     onOpenTaskCode: handleOpenTaskCode,
-    onOpenExport: () => setExportOpen(true),
+    onOpenExport: handleOpenExport,
   }), [
     canMutate,
+    canExport,
     control.status.writable,
     retryState,
     handleOpenRetry,
@@ -359,9 +463,20 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
     handleReplanUnit,
     handleAddGuidance,
     handleOpenTaskCode,
+    handleOpenExport,
   ]);
 
-  const bannerError = actionError ?? control.status.lastError ?? fetchError ?? sseError;
+  const activeControlError = control.status.lastError && control.status.lastError !== dismissedControlError
+    ? control.status.lastError
+    : null;
+  const bannerError = actionError ?? activeControlError ?? fetchError ?? sseError;
+
+  const dismissBannerError = () => {
+    if (actionError) setActionError(null);
+    else if (activeControlError) setDismissedControlError(activeControlError);
+    else if (fetchError) setFetchError(null);
+    else setSseError(null);
+  };
 
   return (
     <div className="shell">
@@ -395,14 +510,14 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
                     </span>
                   </button>
                 ) : null}
-                {(workers.length > 0 || (snapshot.live.active && snapshot.live.check)) ? (
+                {activeWorkerCount > 0 ? (
                   <button
                     type="button"
                     className={`pill-btn workers-toggle${workersOpen ? ' on' : ''}`}
                     onClick={() => setWorkersOpen(prev => !prev)}
                   >
                     <span className="pill" data-status="running">
-                      <span className="status-dot" aria-hidden="true" /> Workers {workers.length}
+                      <span className="status-dot" aria-hidden="true" /> Workers {activeWorkerCount}
                     </span>
                   </button>
                 ) : null}
@@ -443,11 +558,14 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
                     className="control-select control-select-compact"
                     aria-label="Resume until"
                     value={resumeUntil}
-                    onChange={e => setResumeUntil(e.target.value as Stop)}
+                    onChange={e => {
+                      const matched = resumeStops.find(opt => opt.value === e.target.value);
+                      if (matched) setResumeUntil(matched.value);
+                    }}
                   >
-                    <option value="final">until final</option>
-                    <option value="skeleton">until skeleton</option>
-                    <option value="plan">until plan</option>
+                    {resumeStops.map(opt => (
+                      <option key={opt.value} value={opt.value}>{opt.label}</option>
+                    ))}
                   </select>
                   <button
                     type="button"
@@ -477,14 +595,7 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
       {bannerError ? (
         <div className="error-banner" role="alert">
           <span>{bannerError}</span>
-          <button
-            type="button"
-            onClick={() => {
-              setActionError(null);
-              if (fetchError) setFetchError(null);
-              else setSseError(null);
-            }}
-          >
+          <button type="button" onClick={dismissBannerError}>
             Dismiss
           </button>
         </div>
@@ -494,7 +605,16 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
         <div className="plan-banner">
           <span>Plan complete ({snapshot.units.length} units, {snapshot.tasks.length} tasks). Inspect the DAG or Index mapping, then continue.</span>
           <div className="plan-banner-actions">
-            <button type="button" className="btn-secondary" onClick={() => setView('lore')}>View Index Mapping</button>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => {
+                setLoreMode('mapping');
+                setView('lore');
+              }}
+            >
+              View Index Mapping
+            </button>
             <button type="button" className="btn-secondary" onClick={() => void handleResume('skeleton')}>Continue to Scaffold</button>
             <button type="button" className="btn-primary" onClick={() => void handleResume('final')}>Approve &amp; Run to Final</button>
           </div>
@@ -605,7 +725,7 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
                     retryPreview={retryState.preview}
                     onToggleContainer={toggleContainerExpanded}
                     onSelect={handleGraphSelect}
-                    onOpenTaskCode={control.status.writable ? taskId => handleOpenTaskCode(taskId) : undefined}
+                    onOpenTaskCode={control.status.writable ? handleOpenTaskCodeSimple : undefined}
                   />
                 ) : null}
                 {view === 'lore' ? (
@@ -614,6 +734,7 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
                     snapshot={snapshot}
                     mode={loreMode}
                     search={search}
+                    selectedUnitId={selection?.kind === 'unit' ? selection.id : null}
                     onSelectUnit={id => setSelection({ kind: 'unit', id })}
                   />
                 ) : null}
@@ -630,7 +751,9 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
                     snapshot={snapshot}
                     search={search}
                     selectedAttemptId={selection?.kind === 'attempt' ? selection.id : null}
+                    canToggleGuidance={control.status.writable}
                     onSelectAttempt={id => setSelection({ kind: 'attempt', id })}
+                    onToggleGuidance={handleToggleGuidance}
                   />
                 ) : null}
               </div>
@@ -647,15 +770,13 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
 
       {taskCodeState ? (
         <TaskCodeModal
+          key={taskCodeState.taskId}
           taskId={taskCodeState.taskId}
           initialFile={taskCodeState.initialFile}
           loadCode={loadTaskCode}
           loadFile={loadTaskCodeFile}
-          onClose={() => setTaskCodeState(null)}
-          onRetryTask={canMutate ? taskId => {
-            setSelection({ kind: 'task', id: taskId });
-            handleOpenRetry(`task:${taskId}`);
-          } : undefined}
+          onClose={handleCloseTaskCode}
+          onRetryTask={canMutate ? handleRetryTaskFromModal : undefined}
         />
       ) : null}
 
@@ -664,7 +785,7 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
           checkpoints={snapshot.checkpoints}
           defaultBranchName={snapshot.run?.name ?? control.config?.name ?? 'raa'}
           onExport={(source, ref, expected) => client.exportRef(source, ref, expected)}
-          onClose={() => setExportOpen(false)}
+          onClose={handleCloseExport}
         />
       ) : null}
     </div>

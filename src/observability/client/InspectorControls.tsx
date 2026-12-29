@@ -61,11 +61,15 @@ export function RetryPanel({
     }
   };
 
+  const stopOptions: readonly { readonly value: Stop; readonly label: string }[] = preview
+    ? [...retryStops, { value: `unit:${preview.unitId}`, label: `unit:${preview.unitId}` }]
+    : retryStops;
+
   return (
     <div className="action-panel">
       <div className="action-panel-head">
         <strong>Retry Preview · {label}</strong>
-        <button type="button" className="inspector-action" onClick={onCancel}>Cancel</button>
+        <button type="button" className="inspector-action" onClick={onCancel} disabled={submitting}>Cancel</button>
       </div>
       {loadingPreview ? (
         <p className="prose">Computing DAG impact...</p>
@@ -121,9 +125,15 @@ export function RetryPanel({
         </label>
         <label className="form-field">
           <span>Until</span>
-          <select className="control-select" value={until} onChange={e => setUntil(e.target.value as Stop)}>
-            {retryStops.map(s => <option key={s.value} value={s.value}>{s.label}</option>)}
-            {preview ? <option value={`unit:${preview.unitId}`}>unit:{preview.unitId}</option> : null}
+          <select
+            className="control-select"
+            value={until}
+            onChange={e => {
+              const matched = stopOptions.find(opt => opt.value === e.target.value);
+              if (matched) setUntil(matched.value);
+            }}
+          >
+            {stopOptions.map(s => <option key={s.value} value={s.value}>{s.label}</option>)}
           </select>
         </label>
       </div>
@@ -135,7 +145,7 @@ export function RetryPanel({
         <button
           type="button"
           className="btn-primary"
-          disabled={submitting || loadingPreview || Boolean(previewError)}
+          disabled={submitting || loadingPreview || !preview}
           onClick={() => void confirm()}
         >
           {submitting ? 'Starting retry...' : 'Confirm Retry'}
@@ -179,7 +189,7 @@ export function ReplanPanel({
     <div className="action-panel">
       <div className="action-panel-head">
         <strong>Replan Unit · {unitId}</strong>
-        <button type="button" className="inspector-action" onClick={onCancel}>Cancel</button>
+        <button type="button" className="inspector-action" onClick={onCancel} disabled={submitting}>Cancel</button>
       </div>
       <label className="form-field">
         <span>Reason</span>

@@ -15,7 +15,7 @@ export function StatusFilter({ options, selected, counts, onToggle, onClear }: S
   useEffect(() => {
     if (!open) return;
     const onPointerDown = (event: MouseEvent) => {
-      if (rootRef.current && !rootRef.current.contains(event.target as Node)) {
+      if (rootRef.current && event.target instanceof Node && !rootRef.current.contains(event.target)) {
         setOpen(false);
       }
     };
@@ -42,7 +42,6 @@ export function StatusFilter({ options, selected, counts, onToggle, onClear }: S
       <button
         type="button"
         className={`status-dropdown-trigger${count > 0 ? ' active' : ''}`}
-        aria-haspopup="listbox"
         aria-expanded={open}
         onClick={() => setOpen(prev => !prev)}
       >
@@ -51,7 +50,7 @@ export function StatusFilter({ options, selected, counts, onToggle, onClear }: S
       </button>
 
       {open ? (
-        <div className="status-dropdown-menu" role="listbox" aria-multiselectable="true" aria-label="Filter by status">
+        <div className="status-dropdown-menu" role="group" aria-label="Filter by status">
           <div className="status-dropdown-list">
             {options.map(status => {
               const checked = selected.has(status);

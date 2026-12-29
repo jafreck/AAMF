@@ -187,6 +187,20 @@ describe('observability timeline model', () => {
     expect(segments[0]?.ratio).toBeCloseTo(0.2, 5);
     expect(segments[1]?.ratio).toBeCloseTo(0.8, 5);
 
+    const zeroMsOracleSegments = attemptBarSegments(makeAttempt({
+      id: 4,
+      scope: 'finalization',
+      kind: 'check',
+      status: 'failed',
+      checks: [
+        { name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 1000, output: 'ok' },
+        { name: 'oracle', passed: false, severity: 'hard', exitCode: 1, durationMs: 0, output: 'instant fail' },
+      ],
+    }));
+    expect(zeroMsOracleSegments).toHaveLength(2);
+    expect(zeroMsOracleSegments[1]?.ratio).toBeGreaterThan(0);
+    expect(zeroMsOracleSegments[0]!.ratio + zeroMsOracleSegments[1]!.ratio).toBeCloseTo(1, 5);
+
     const oracleFiltered = buildTimelineModel(attempts, 'oracle');
     expect(oracleFiltered.lanes).toEqual(['finalization']);
 

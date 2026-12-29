@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, open as openFile, realpath, rename, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { Scheduler } from '@cadre-dev/framework/graph';
@@ -8,11 +8,16 @@ import type { Spec } from './config.ts';
 import {
   immutable,
   type CheckRunner,
+  type CodeFileContent,
   type Dispatch,
   type GuidanceRecord,
   type GuidanceScope,
   type Plan,
   type Stop,
+  type TaskCodeFileResponse,
+  type TaskCodePayload,
+  type TaskTargetEntry,
+  type UndoPreview,
   type VerifyMcpOptions,
   type VerifyMcpServer,
 } from './contracts.ts';
@@ -27,28 +32,25 @@ import {
 import { checkCapabilities } from './languages/index.ts';
 import { migrationLanes } from './migration/graph.ts';
 import { CommitQueue, FileLockManager } from './migration/locks.ts';
-import { previewUndo, replanUnit, rewindTarget, undoTarget, type RewindResult, type UndoPreview, type UndoResult } from './migration/recovery.ts';
+import { previewUndo, replanUnit, rewindTarget, undoTarget, type RewindResult, type UndoResult } from './migration/recovery.ts';
 import { execute } from './migration/runner.ts';
 import { MigrationPausedError, type RecoverySession, type Services, type UndoServices } from './migration/services.ts';
 import { checkPaths } from './preflight.ts';
 import { containsPath, errorCode } from './platform.ts';
 import { ReportGenerator } from './reporting/index.ts';
 import { openLiveSession } from './state/live.ts';
-import { readFacts, runAvailability } from './state/read-model.ts';
+import { queryRun, readFacts, readTaskContext, runAvailability } from './state/read-model.ts';
 import { claim, finish, open, snapshot } from './state/schema.ts';
 import {
   addGuidance,
   getCheckpoint,
   getRun,
-  getUnit,
   latestCheckpoint,
   listGuidance,
-  listTasks,
   recordEvent,
   resolveSelector,
   setGuidanceActive,
   type CheckpointRecord,
-  type TaskRecord,
 } from './state/store.ts';
 import { createChecker, createFormatter, createReconciler } from './verification/index.ts';
 import { startVerifyMcpServer } from './verification/mcp.ts';
@@ -146,6 +148,9 @@ export async function preview(
   return snapshot(db, () => {
     const run = getRun(db);
     if (action === 'run' && run) throw new Error('Run exists; use resume');
+    if (typeof action === 'object') {
+      previewUndo(db, action.retry);
+    }
     return {
       ...base,
       status: run?.status,
@@ -281,10 +286,11 @@ export async function migrate(
   const retry = typeof action === 'object' ? action : undefined;
   const spec = applyModelOverride(input, retry?.model);
   const mode = action === 'run' ? 'create' : 'existing';
-  return withExecutionServices(spec, mode, {}, signal, adapters, async (s, db) => {
+  return withExecutionServices(spec, mode, { preserveRunOnError: Boolean(retry) }, signal, adapters, async (s, db) => {
     if (retry) {
       s.onPhase?.('recovery', `Retrying ${retry.retry}`);
       const resolved = resolveSelector(db, retry.retry);
+      await undoTarget(s, retry.retry, signal);
       for (const line of retry.guidance ?? []) {
         addGuidance(db, {
           scope: resolved.kind === 'task' ? 'task' : 'unit',
@@ -293,7 +299,6 @@ export async function migrate(
           origin: 'operator',
         });
       }
-      await undoTarget(s, retry.retry, signal);
       recordEvent(db, {
         sessionId: s.writer.session,
         kind: 'retry',
@@ -342,12 +347,9 @@ export async function replan(
   signal: AbortSignal,
   adapters: Adapters = {},
 ): Promise<Plan> {
-  return withExecutionServices(spec, 'existing', { preserveRunOnError: true }, signal, adapters, async (s, db) => {
+  return withExecutionServices(spec, 'existing', { preserveRunOnError: true }, signal, adapters, async s => {
     s.onPhase?.('recovery', `Replanning ${unitId}`);
-    for (const line of options.guidance ?? []) {
-      addGuidance(db, { scope: 'unit', targetId: unitId, body: line, origin: 'operator' });
-    }
-    return replanUnit(s, unitId, options.reason ?? 'Operator requested replan', signal);
+    return replanUnit(s, unitId, options.reason ?? 'Operator requested replan', signal, options.guidance ?? []);
   });
 }
 
@@ -357,25 +359,15 @@ export async function addRunGuidance(
 ): Promise<GuidanceRecord> {
   const file = database(spec);
   if (!existsSync(file)) throw new Error('No run exists; start with run');
-  const release = await lock(spec);
-  try {
-    using db = open(file);
-    return addGuidance(db, { ...input, origin: 'operator' });
-  } finally {
-    await release();
-  }
+  using db = open(file);
+  return addGuidance(db, { ...input, origin: 'operator' });
 }
 
 export async function toggleRunGuidance(spec: Spec, guidanceId: number, active: boolean): Promise<GuidanceRecord> {
   const file = database(spec);
   if (!existsSync(file)) throw new Error('No run exists');
-  const release = await lock(spec);
-  try {
-    using db = open(file);
-    return setGuidanceActive(db, guidanceId, active);
-  } finally {
-    await release();
-  }
+  using db = open(file);
+  return setGuidanceActive(db, guidanceId, active);
 }
 
 export function listRunGuidance(spec: Spec, activeOnly = false): GuidanceRecord[] {
@@ -394,36 +386,7 @@ export function previewRetryTarget(spec: Spec, target: string): UndoPreview {
 
 const MAX_CODE_PREVIEW_BYTES = 256 * 1024;
 
-export interface ReadCodeFile {
-  readonly path: string;
-  readonly content: string | null;
-  readonly missing: boolean;
-  readonly binary: boolean;
-  readonly truncated: boolean;
-}
-
-export interface ReadTaskTargetEntry {
-  readonly path: string;
-  readonly change: 'added' | 'modified' | 'deleted' | 'planned';
-}
-
-export interface ReadTaskCodeResult {
-  readonly taskId: string;
-  readonly unitId: string;
-  readonly status: TaskRecord['status'];
-  readonly description: string;
-  readonly baseCommit: string | null;
-  readonly commitSha: string | null;
-  readonly sources: readonly string[];
-  readonly targets: readonly ReadTaskTargetEntry[];
-}
-
-export interface ReadTaskCodeFileResult {
-  readonly file: ReadCodeFile;
-  readonly diff: string | null;
-}
-
-function decodePreviewBuffer(filePath: string, raw: Buffer | null): ReadCodeFile {
+function decodePreviewBuffer(filePath: string, raw: Buffer | null): CodeFileContent {
   if (raw === null) {
     return { path: filePath, content: null, missing: true, binary: false, truncated: false };
   }
@@ -436,40 +399,48 @@ function decodePreviewBuffer(filePath: string, raw: Buffer | null): ReadCodeFile
   return { path: filePath, content: slice.toString('utf8'), missing: false, binary: false, truncated };
 }
 
-async function readSourcePreviewFile(sourceRoot: string, relPath: string): Promise<ReadCodeFile> {
+async function readSourcePreviewFile(sourceRoot: string, relPath: string): Promise<CodeFileContent> {
+  const missing: CodeFileContent = { path: relPath, content: null, missing: true, binary: false, truncated: false };
   const abs = resolve(sourceRoot, relPath);
-  if (!containsPath(sourceRoot, abs)) {
-    return { path: relPath, content: null, missing: true, binary: false, truncated: false };
-  }
+  if (!containsPath(sourceRoot, abs)) return missing;
+  let realRoot: string;
+  let realAbs: string;
   try {
-    const raw = await readFile(abs);
-    return decodePreviewBuffer(relPath, raw);
+    [realRoot, realAbs] = await Promise.all([realpath(sourceRoot), realpath(abs)]);
   } catch (error) {
-    if (errorCode(error) === 'ENOENT') {
-      return { path: relPath, content: null, missing: true, binary: false, truncated: false };
-    }
+    const code = errorCode(error);
+    if (code === 'ENOENT' || code === 'ENOTDIR') return missing;
     throw error;
+  }
+  if (!containsPath(realRoot, realAbs)) return missing;
+  let handle: Awaited<ReturnType<typeof openFile>> | null = null;
+  try {
+    handle = await openFile(realAbs, 'r');
+    const info = await handle.stat();
+    if (!info.isFile()) return missing;
+    const buffer = Buffer.allocUnsafe(MAX_CODE_PREVIEW_BYTES + 1);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    return decodePreviewBuffer(relPath, buffer.subarray(0, bytesRead));
+  } catch (error) {
+    const code = errorCode(error);
+    if (code === 'ENOENT' || code === 'EISDIR' || code === 'ENOTDIR') return missing;
+    throw error;
+  } finally {
+    await handle?.close();
   }
 }
 
 function loadTaskCodeRecord(spec: Spec, taskId: string) {
   const file = database(spec);
-  if (!existsSync(file)) throw new Error('No run exists');
-  using db = open(file, true);
-  return snapshot(db, () => {
-    const run = getRun(db);
-    if (!run) throw new Error('No run exists');
-    const task = listTasks(db).find(item => item.id === taskId);
-    if (!task) throw new Error(`Unknown task: ${taskId}`);
-    const unit = getUnit(db, task.unitId);
-    return { run, task, unit };
-  });
+  if (runAvailability(file) !== 'ready') throw new Error('No run exists');
+  const context = queryRun(file, db => readTaskContext(db, taskId));
+  if (!context) throw new Error(`Unknown task: ${taskId}`);
+  return context;
 }
 
-export async function readTaskCode(spec: Spec, taskId: string, adapters: Adapters = {}): Promise<ReadTaskCodeResult> {
+export async function readTaskCode(spec: Spec, taskId: string, adapters: Adapters = {}): Promise<TaskCodePayload> {
   const data = loadTaskCodeRecord(spec, taskId);
-  const commitSha = data.task.commitSha ?? data.unit?.branchCommit ?? data.unit?.mergedCommit ?? data.run.headCommit;
-  const baseCommit = data.task.baseCommit ?? data.unit?.baseCommit ?? null;
+  const commitSha = data.task.commitSha;
 
   if (!commitSha) {
     return {
@@ -477,16 +448,16 @@ export async function readTaskCode(spec: Spec, taskId: string, adapters: Adapter
       unitId: data.task.unitId,
       status: data.task.status,
       description: data.task.description,
-      baseCommit,
+      baseCommit: data.task.baseCommit,
       commitSha: null,
       sources: [...data.task.sources],
       targets: data.task.paths.map(filePath => ({ path: filePath, change: 'planned' })),
     };
   }
 
-  await using git = adapters.git ?? await openGit(spec, data.run.id);
+  await using git = adapters.git ?? await openGit(spec, data.run.id, { readOnly: true });
   const headRev = await git.resolveCommit(commitSha);
-  const baseRev = baseCommit ? await git.resolveCommit(baseCommit).catch(() => null) : null;
+  const baseRev = await git.parentCommit(headRev.commit);
   const [changedPaths, headFiles, baseFiles] = await Promise.all([
     baseRev ? git.changed(baseRev, headRev) : Promise.resolve<string[]>([]),
     git.listFiles(headRev),
@@ -496,11 +467,9 @@ export async function readTaskCode(spec: Spec, taskId: string, adapters: Adapter
   const baseSet = new Set(baseFiles);
   const changedSet = new Set(changedPaths);
   const targetPathSet = new Set<string>(data.task.paths);
-  if (data.task.commitSha) {
-    for (const item of changedPaths) targetPathSet.add(item);
-  }
+  for (const item of changedPaths) targetPathSet.add(item);
 
-  const targets: ReadTaskTargetEntry[] = [...targetPathSet].sort().map(filePath => {
+  const targets: TaskTargetEntry[] = [...targetPathSet].sort().map(filePath => {
     const inHead = headSet.has(filePath);
     const inBase = baseSet.has(filePath);
     if (changedSet.has(filePath)) {
@@ -529,7 +498,7 @@ export async function readTaskCodeFile(
   side: 'source' | 'target',
   filePath: string,
   adapters: Adapters = {},
-): Promise<ReadTaskCodeFileResult> {
+): Promise<TaskCodeFileResponse> {
   const data = loadTaskCodeRecord(spec, taskId);
   if (side === 'source') {
     if (!data.task.sources.includes(filePath)) {
@@ -538,8 +507,7 @@ export async function readTaskCodeFile(
     return { file: await readSourcePreviewFile(spec.source.path, filePath), diff: null };
   }
 
-  const commitSha = data.task.commitSha ?? data.unit?.branchCommit ?? data.unit?.mergedCommit ?? data.run.headCommit;
-  const baseCommit = data.task.baseCommit ?? data.unit?.baseCommit ?? null;
+  const commitSha = data.task.commitSha;
   if (!commitSha) {
     if (!data.task.paths.includes(filePath)) {
       throw new Error(`Unknown target file for task ${taskId}: ${filePath}`);
@@ -550,11 +518,11 @@ export async function readTaskCodeFile(
     };
   }
 
-  await using git = adapters.git ?? await openGit(spec, data.run.id);
+  await using git = adapters.git ?? await openGit(spec, data.run.id, { readOnly: true });
   const headRev = await git.resolveCommit(commitSha);
-  const baseRev = baseCommit ? await git.resolveCommit(baseCommit).catch(() => null) : null;
+  const baseRev = await git.parentCommit(headRev.commit);
   const allowed = new Set<string>(data.task.paths);
-  if (data.task.commitSha && baseRev) {
+  if (baseRev) {
     for (const changed of await git.changed(baseRev, headRev)) allowed.add(changed);
   }
   if (!allowed.has(filePath)) {
