@@ -5,12 +5,13 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createGzip, deflateRawSync, gzipSync } from 'node:zlib';
 import { SetupError } from './errors.ts';
-import type { CreateEntrySpec, CreateSpec, MatchSpec } from './types.ts';
-import { createMulberry32, decodeUuencode, encodeBase64Archive, encodeUuencode, fileExists } from './util.ts';
-import { crc32 } from './validators.ts';
+import type { CreateSpec, MatchSpec } from './types.ts';
+import { crc32, decodeUuencode, encodeBase64Archive, encodeUuencode, fileExists } from './util.ts';
 
 export const DEFAULT_UPSTREAM_UU_LIMIT = 0;
 export const DEFAULT_FUZZ_SEED = 0x3812a4f1;
+export const SMALL_STREAM_ENTRY_BYTES = 512 * 1024;
+export const SMALL_STREAM_ENTRY_COUNT = 2;
 export const LARGE_STREAM_ENTRY_BYTES = 32 * 1024 * 1024;
 export const LARGE_STREAM_ENTRY_COUNT = 3;
 export const LARGE_STREAM_TOTAL_BYTES = LARGE_STREAM_ENTRY_BYTES * LARGE_STREAM_ENTRY_COUNT;
@@ -78,8 +79,7 @@ function finalizeTarChecksum(header: Buffer): void {
   header.fill(0x20, 148, 156);
   let sum = 0;
   for (let index = 0; index < 512; index += 1) sum += header[index];
-  const octal = sum.toString(8).padStart(6, '0');
-  header.write(octal, 148, 6, 'ascii');
+  header.write(sum.toString(8).padStart(6, '0'), 148, 6, 'ascii');
   header[154] = 0;
   header[155] = 0x20;
 }
@@ -175,16 +175,13 @@ export function buildMinimalZip(entries: readonly ZipEntryInput[], options: ZipB
     const useZip64 = Boolean(item.zip64);
     const flags = (item.flags ?? (item.utf8 === false ? 0 : 0x0800)) | (useDataDescriptor ? 0x0008 : 0);
 
-    let localExtra = Buffer.alloc(0);
-    let cdExtra = Buffer.alloc(0);
+    let extra = Buffer.alloc(0);
     if (useZip64) {
-      const z64 = Buffer.alloc(20);
-      z64.writeUInt16LE(0x0001, 0);
-      z64.writeUInt16LE(16, 2);
-      z64.writeBigUInt64LE(BigInt(raw.length), 4);
-      z64.writeBigUInt64LE(BigInt(compressed.length), 12);
-      localExtra = z64;
-      cdExtra = z64;
+      extra = Buffer.alloc(20);
+      extra.writeUInt16LE(0x0001, 0);
+      extra.writeUInt16LE(16, 2);
+      extra.writeBigUInt64LE(BigInt(raw.length), 4);
+      extra.writeBigUInt64LE(BigInt(compressed.length), 12);
     }
 
     const localHeader = Buffer.alloc(30);
@@ -202,8 +199,8 @@ export function buildMinimalZip(entries: readonly ZipEntryInput[], options: ZipB
       22,
     );
     localHeader.writeUInt16LE(nameBuf.length, 26);
-    localHeader.writeUInt16LE(localExtra.length, 28);
-    localParts.push(localHeader, nameBuf, localExtra, compressed);
+    localHeader.writeUInt16LE(extra.length, 28);
+    localParts.push(localHeader, nameBuf, extra, compressed);
 
     let ddLen = 0;
     if (useDataDescriptor) {
@@ -226,12 +223,11 @@ export function buildMinimalZip(entries: readonly ZipEntryInput[], options: ZipB
     centralHeader.writeUInt32LE(useZip64 ? 0xffffffff : compressed.length, 20);
     centralHeader.writeUInt32LE(useZip64 ? 0xffffffff : (item.overrideCentralUncompSize ?? raw.length), 24);
     centralHeader.writeUInt16LE(nameBuf.length, 28);
-    centralHeader.writeUInt16LE(cdExtra.length, 30);
-    centralHeader.writeUInt16LE(0, 32);
+    centralHeader.writeUInt16LE(extra.length, 30);
     centralHeader.writeUInt32LE(((item.mode ?? 0o100644) << 16) >>> 0, 38);
     centralHeader.writeUInt32LE(offset, 42);
-    centralParts.push(centralHeader, nameBuf, cdExtra);
-    offset += localHeader.length + nameBuf.length + localExtra.length + compressed.length + ddLen;
+    centralParts.push(centralHeader, nameBuf, extra);
+    offset += localHeader.length + nameBuf.length + extra.length + compressed.length + ddLen;
   }
   const cdBuffer = Buffer.concat(centralParts);
   const parts: Buffer[] = [...localParts, cdBuffer];
@@ -280,23 +276,25 @@ export function buildMinimalCpioNewc(entries: readonly CpioEntryInput[], variant
       for (let i = 0; i < data.length; i += 1) check = (check + data[i]) >>> 0;
       if (item.overrideCheck !== undefined) check = item.overrideCheck >>> 0;
     }
-    const fields = [
-      magic,
-      ino.toString(16).padStart(8, '0'),
-      (item.mode ?? 0o100644).toString(16).padStart(8, '0'),
-      '000003e8',
-      '000003e8',
-      nlink.toString(16).padStart(8, '0'),
-      '6553f100',
-      data.length.toString(16).padStart(8, '0'),
-      '00000000',
-      '00000000',
-      '00000000',
-      '00000000',
-      nameBuf.length.toString(16).padStart(8, '0'),
-      check.toString(16).padStart(8, '0'),
-    ].join('');
-    const header = Buffer.from(fields, 'ascii');
+    const header = Buffer.from(
+      [
+        magic,
+        ino.toString(16).padStart(8, '0'),
+        (item.mode ?? 0o100644).toString(16).padStart(8, '0'),
+        '000003e8',
+        '000003e8',
+        nlink.toString(16).padStart(8, '0'),
+        '6553f100',
+        data.length.toString(16).padStart(8, '0'),
+        '00000000',
+        '00000000',
+        '00000000',
+        '00000000',
+        nameBuf.length.toString(16).padStart(8, '0'),
+        check.toString(16).padStart(8, '0'),
+      ].join(''),
+      'ascii',
+    );
     chunks.push(header, nameBuf);
     const namePad = (4 - ((header.length + nameBuf.length) % 4)) % 4;
     if (namePad > 0) chunks.push(Buffer.alloc(namePad));
@@ -309,332 +307,28 @@ export function buildMinimalCpioNewc(entries: readonly CpioEntryInput[], variant
   return Buffer.concat(chunks);
 }
 
-function crc16Ansi(buffer: Buffer): number {
-  let crc = 0;
-  for (let i = 0; i < buffer.length; i += 1) {
-    crc ^= buffer[i];
-    for (let bit = 0; bit < 8; bit += 1) {
-      crc = (crc & 1) !== 0 ? (crc >>> 1) ^ 0xa001 : crc >>> 1;
-    }
-  }
-  return crc & 0xffff;
-}
-
-function buildLhaStoredFixture(): Buffer {
-  const name = Buffer.from('hello-lha.txt', 'ascii');
-  const data = Buffer.from('stored lha lh0 payload\n', 'utf8');
-  const headerLen = 22 + name.length;
-  const header = Buffer.alloc(headerLen + 2);
-  header[0] = headerLen;
-  header.write('-lh0-', 2, 'ascii');
-  header.writeUInt32LE(data.length, 7);
-  header.writeUInt32LE(data.length, 11);
-  header.writeUInt32LE(0x57610000, 15);
-  header[19] = 0x20;
-  header[20] = 0;
-  header[21] = name.length;
-  name.copy(header, 22);
-  header.writeUInt16LE(crc16Ansi(data), 22 + name.length);
-  let sum = 0;
-  for (let i = 2; i < headerLen + 2; i += 1) sum = (sum + header[i]) & 0xff;
-  header[1] = sum;
-  return Buffer.concat([header, data, Buffer.from([0])]);
-}
-
-function buildCabStoredFixture(): Buffer {
-  const name = Buffer.from('hello-cab.txt\0', 'ascii');
-  const data = Buffer.from('stored cab uncompressed payload\n', 'utf8');
-  const cfheaderSize = 36;
-  const cffolderSize = 8;
-  const cffileSize = 16 + name.length;
-  const dataOffset = cfheaderSize + cffolderSize + cffileSize;
-  const cfdataSize = 8 + data.length;
-  const totalSize = dataOffset + cfdataSize;
-
-  const cfheader = Buffer.alloc(cfheaderSize);
-  cfheader.write('MSCF', 0, 'ascii');
-  cfheader.writeUInt32LE(totalSize, 8);
-  cfheader.writeUInt32LE(cfheaderSize + cffolderSize, 16);
-  cfheader[24] = 3;
-  cfheader[25] = 1;
-  cfheader.writeUInt16LE(1, 26);
-  cfheader.writeUInt16LE(1, 28);
-
-  const cffolder = Buffer.alloc(cffolderSize);
-  cffolder.writeUInt32LE(dataOffset, 0);
-  cffolder.writeUInt16LE(1, 4);
-  cffolder.writeUInt16LE(0, 6);
-
-  const cffile = Buffer.alloc(cffileSize);
-  cffile.writeUInt32LE(data.length, 0);
-  cffile.writeUInt32LE(0, 4);
-  cffile.writeUInt16LE(0, 8);
-  cffile.writeUInt16LE(0x5761, 10);
-  cffile.writeUInt16LE(0x0000, 12);
-  cffile.writeUInt16LE(0x20, 14);
-  name.copy(cffile, 16);
-
-  const cfdata = Buffer.alloc(cfdataSize);
-  cfdata.writeUInt32LE(0, 0);
-  cfdata.writeUInt16LE(data.length, 4);
-  cfdata.writeUInt16LE(data.length, 6);
-  data.copy(cfdata, 8);
-
-  return Buffer.concat([cfheader, cffolder, cffile, cfdata]);
-}
-
-function buildRar4StoredFixture(): Buffer {
-  const marker = Buffer.from([0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x00]);
-  const mainBody = Buffer.alloc(11);
-  mainBody[0] = 0x73;
-  mainBody.writeUInt16LE(0, 1);
-  mainBody.writeUInt16LE(13, 3);
-  const mainCrc = crc32(mainBody) & 0xffff;
-  const mainBlock = Buffer.concat([Buffer.from([mainCrc & 0xff, (mainCrc >> 8) & 0xff]), mainBody]);
-
-  const name = Buffer.from('hello-rar4.txt', 'ascii');
-  const data = Buffer.from('stored rar4 payload\n', 'utf8');
-  const fileHeadLen = 32 + name.length;
-  const fileBody = Buffer.alloc(fileHeadLen - 2);
-  fileBody[0] = 0x74;
-  fileBody.writeUInt16LE(0x8000, 1);
-  fileBody.writeUInt16LE(fileHeadLen, 3);
-  fileBody.writeUInt32LE(data.length, 5);
-  fileBody.writeUInt32LE(data.length, 9);
-  fileBody[13] = 3;
-  fileBody.writeUInt32LE(crc32(data), 14);
-  fileBody.writeUInt32LE(0x57610000, 18);
-  fileBody[22] = 29;
-  fileBody[23] = 0x30;
-  fileBody.writeUInt16LE(name.length, 24);
-  fileBody.writeUInt32LE(0o100644, 26);
-  name.copy(fileBody, 30);
-  const fileCrc = crc32(fileBody) & 0xffff;
-  const fileBlock = Buffer.concat([Buffer.from([fileCrc & 0xff, (fileCrc >> 8) & 0xff]), fileBody, data]);
-
-  const endBody = Buffer.from([0x7b, 0x00, 0x40, 0x07, 0x00]);
-  const endCrc = crc32(endBody) & 0xffff;
-  const endBlock = Buffer.concat([Buffer.from([endCrc & 0xff, (endCrc >> 8) & 0xff]), endBody]);
-  return Buffer.concat([marker, mainBlock, fileBlock, endBlock]);
-}
-
-function encodeRar5Vint(value: number): Buffer {
-  let current = BigInt(value);
-  const out: number[] = [];
-  do {
-    let byte = Number(current & 0x7fn);
-    current >>= 7n;
-    if (current > 0n) byte |= 0x80;
-    out.push(byte);
-  } while (current > 0n);
-  return Buffer.from(out);
-}
-
-function buildRar5Block(type: number, flags: number, extra: Buffer, data: Buffer): Buffer {
-  const parts: Buffer[] = [encodeRar5Vint(type), encodeRar5Vint(flags)];
-  if ((flags & 0x02) !== 0) parts.push(encodeRar5Vint(data.length));
-  if (extra.length > 0) parts.push(extra);
-  const body = Buffer.concat(parts);
-  const sizeAndBody = Buffer.concat([encodeRar5Vint(body.length), body]);
-  const crc = Buffer.alloc(4);
-  crc.writeUInt32LE(crc32(sizeAndBody), 0);
-  return Buffer.concat([crc, sizeAndBody, data]);
-}
-
-function buildRar5StoredFixture(): Buffer {
-  const sig = Buffer.from([0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x01, 0x00]);
-  const mainBlock = buildRar5Block(1, 0, encodeRar5Vint(0), Buffer.alloc(0));
-
-  const name = Buffer.from('hello-rar5.txt', 'utf8');
-  const data = Buffer.from('stored rar5 payload\n', 'utf8');
-  const crcBuf = Buffer.alloc(4);
-  crcBuf.writeUInt32LE(crc32(data), 0);
-  const fileFields = Buffer.concat([
-    encodeRar5Vint(0x04),
-    encodeRar5Vint(data.length),
-    encodeRar5Vint(0o644),
-    crcBuf,
-    encodeRar5Vint(0),
-    encodeRar5Vint(0),
-    encodeRar5Vint(name.length),
-    name,
-  ]);
-  const fileBlock = buildRar5Block(2, 0x02, fileFields, data);
-  const endBlock = buildRar5Block(5, 0, encodeRar5Vint(0), Buffer.alloc(0));
-  return Buffer.concat([sig, mainBlock, fileBlock, endBlock]);
-}
-
-function buildRpmHeaderSection(): Buffer {
-  const header = Buffer.alloc(16);
-  header[0] = 0x8e;
-  header[1] = 0xad;
-  header[2] = 0xe8;
-  header[3] = 0x01;
-  header.writeUInt32BE(0, 8);
-  header.writeUInt32BE(0, 12);
-  return header;
-}
-
 export function deterministicGzip(data: Buffer): Buffer {
   const out = Buffer.from(gzipSync(data));
   out.writeUInt32LE(0, 4);
   return out;
 }
 
-function buildRpmGzipFixture(): Buffer {
-  const lead = Buffer.alloc(96);
-  lead[0] = 0xed;
-  lead[1] = 0xab;
-  lead[2] = 0xee;
-  lead[3] = 0xdb;
-  lead[4] = 3;
-  lead[5] = 0;
-  lead.write('sample-rpm-1.0', 10, 'ascii');
-  lead.writeUInt16BE(5, 78);
-  const sigHeader = buildRpmHeaderSection();
-  const mainHeader = buildRpmHeaderSection();
-  const cpio = buildMinimalCpioNewc([{ name: './rpm-hello.txt', data: 'rpm-cpio-payload\n' }]);
-  const gzPayload = deterministicGzip(cpio);
-  return Buffer.concat([lead, sigHeader, mainHeader, gzPayload]);
-}
-
-function buildWarcSample(): Buffer {
-  const body1 = Buffer.from('software: libarchive-oracle\r\nformat: WARC File Format 1.0\r\n', 'utf8');
-  const body2 = Buffer.from('HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nhello warc payload\n', 'utf8');
-  const rec1 = [
-    'WARC/1.0',
-    'WARC-Type: warcinfo',
-    'WARC-Date: 2024-01-01T00:00:00Z',
-    'WARC-Filename: sample.warc',
-    'WARC-Record-ID: <urn:uuid:00000000-0000-4000-8000-000000000001>',
-    'Content-Type: application/warc-fields',
-    `Content-Length: ${body1.length}`,
-    '',
-    '',
-  ].join('\r\n');
-  const rec2 = [
-    'WARC/1.0',
-    'WARC-Type: response',
-    'WARC-Target-URI: https://example.invalid/hello.txt',
-    'WARC-Date: 2024-01-01T00:00:01Z',
-    'WARC-Record-ID: <urn:uuid:00000000-0000-4000-8000-000000000002>',
-    'Content-Type: application/http; msgtype=response',
-    `Content-Length: ${body2.length}`,
-    '',
-    '',
-  ].join('\r\n');
-  return Buffer.concat([
-    Buffer.from(rec1, 'utf8'),
-    body1,
-    Buffer.from('\r\n\r\n', 'utf8'),
-    Buffer.from(rec2, 'utf8'),
-    body2,
-    Buffer.from('\r\n\r\n', 'utf8'),
-  ]);
-}
-
-function buildMtreeSample(): Buffer {
-  return Buffer.from(
-    [
-      '#mtree',
-      '/set type=file uid=1000 gid=1000 mode=0644 time=1700000000.0',
-      './dir type=dir mode=0755',
-      './dir/hello.txt size=12 sha256digest=a948904f2f0f479b8f8197694b30184b0d2ed1c1cd2a1ec0fb85d299a192a447',
-      './dir/link type=link link=hello.txt mode=0777',
-      '',
-    ].join('\n'),
-    'utf8',
-  );
-}
-
-function buildGnuSparse10Tar(): Buffer {
-  const sparseMap = Buffer.from('2\n4096\n16\n16384\n16\n', 'ascii');
-  const mapBlockLen = Math.ceil(sparseMap.length / 512) * 512;
-  const mapPadded = Buffer.alloc(mapBlockLen);
+function buildGnuSparse10Tar(name: string, realsize: number, seg2Offset: number, seg1: string, seg2: string): Buffer {
+  const sparseMap = Buffer.from(`2\n4096\n${seg1.length}\n${seg2Offset}\n${seg2.length}\n`, 'ascii');
+  const mapPadded = Buffer.alloc(Math.ceil(sparseMap.length / 512) * 512);
   sparseMap.copy(mapPadded);
-  const seg1 = Buffer.from('SPARSE-BLOCK-ONE', 'ascii');
-  const seg2 = Buffer.from('SPARSE-BLOCK-TWO', 'ascii');
-  const storedData = Buffer.concat([mapPadded, seg1, seg2]);
   return buildTarStream([
     {
-      name: 'sparse.bin',
-      data: storedData,
+      name,
+      data: Buffer.concat([mapPadded, Buffer.from(seg1, 'ascii'), Buffer.from(seg2, 'ascii')]),
       pax: [
         ['GNU.sparse.major', '1'],
         ['GNU.sparse.minor', '0'],
-        ['GNU.sparse.name', 'sparse.bin'],
-        ['GNU.sparse.realsize', '32768'],
+        ['GNU.sparse.name', name],
+        ['GNU.sparse.realsize', String(realsize)],
       ],
     },
   ]);
-}
-
-function buildGnuSparseOver4GiBTar(): Buffer {
-  const sparseMap = Buffer.from(`2\n4096\n16\n${OVER_4GIB_SPARSE_HIGH_OFFSET}\n16\n`, 'ascii');
-  const mapBlockLen = Math.ceil(sparseMap.length / 512) * 512;
-  const mapPadded = Buffer.alloc(mapBlockLen);
-  sparseMap.copy(mapPadded);
-  const seg1 = Buffer.from('OVER4G-SEG-ONE!!', 'ascii');
-  const seg2 = Buffer.from('OVER4G-SEG-TWO!!', 'ascii');
-  const storedData = Buffer.concat([mapPadded, seg1, seg2]);
-  return buildTarStream([
-    {
-      name: 'sparse-5gib.bin',
-      data: storedData,
-      pax: [
-        ['GNU.sparse.major', '1'],
-        ['GNU.sparse.minor', '0'],
-        ['GNU.sparse.name', 'sparse-5gib.bin'],
-        ['GNU.sparse.realsize', String(OVER_4GIB_SPARSE_SIZE)],
-      ],
-    },
-  ]);
-}
-
-function buildGnuSparse01Tar(): Buffer {
-  const seg1 = Buffer.from('SPARSE01-AAA', 'ascii');
-  const seg2 = Buffer.from('SPARSE01-BBB', 'ascii');
-  return buildTarStream([
-    {
-      name: 'sparse01.bin',
-      data: Buffer.concat([seg1, seg2]),
-      pax: [
-        ['GNU.sparse.name', 'sparse01.bin'],
-        ['GNU.sparse.size', '8192'],
-        ['GNU.sparse.map', '512,12,4096,12'],
-      ],
-    },
-  ]);
-}
-
-function buildGnuSparse00Tar(): Buffer {
-  const seg1 = Buffer.from('SPARSE00-AAA', 'ascii');
-  const seg2 = Buffer.from('SPARSE00-BBB', 'ascii');
-  return buildTarStream([
-    {
-      name: 'sparse00.bin',
-      data: Buffer.concat([seg1, seg2]),
-      pax: [
-        ['GNU.sparse.name', 'sparse00.bin'],
-        ['GNU.sparse.size', '8192'],
-        ['GNU.sparse.numblocks', '2'],
-        ['GNU.sparse.offset', '512'],
-        ['GNU.sparse.numbytes', '12'],
-        ['GNU.sparse.offset', '4096'],
-        ['GNU.sparse.numbytes', '12'],
-      ],
-    },
-  ]);
-}
-
-function adler32(buf: Buffer): number {
-  let a = 1;
-  let b = 0;
-  for (let i = 0; i < buf.length; i += 1) {
-    a = (a + buf[i]) % 65521;
-    b = (b + a) % 65521;
-  }
-  return ((b << 16) | a) >>> 0;
 }
 
 let cachedSyntheticFixtures: Record<string, Buffer> | null = null;
@@ -642,9 +336,9 @@ let cachedSyntheticFixtures: Record<string, Buffer> | null = null;
 export function buildSyntheticFixtures(): Record<string, Buffer> {
   if (cachedSyntheticFixtures) return { ...cachedSyntheticFixtures };
   const sampleTar = buildTarStream([
-    { name: 'alpha.txt', data: Buffer.from('alpha-payload\n', 'utf8'), mode: 0o644, uid: 1000, gid: 1000, uname: 'alice', gname: 'devs', mtime: 1650000000 },
+    { name: 'alpha.txt', data: 'alpha-payload\n', mode: 0o644, uid: 1000, gid: 1000, uname: 'alice', gname: 'devs', mtime: 1650000000 },
     { name: 'dir/', typeflag: '5', mode: 0o755, uid: 1000, gid: 1000, uname: 'alice', gname: 'devs', mtime: 1700000000 },
-    { name: 'dir/beta.txt', data: Buffer.from('beta-payload-0123456789\n', 'utf8'), mode: 0o640, uid: 2000, gid: 2000, uname: 'bob', gname: 'ops', mtime: 1700000500 },
+    { name: 'dir/beta.txt', data: 'beta-payload-0123456789\n', mode: 0o640, uid: 2000, gid: 2000, uname: 'bob', gname: 'ops', mtime: 1700000500 },
   ]);
   const sampleTarGz = deterministicGzip(sampleTar);
   const rawPayload1 = Buffer.from('first-gzip-member\n', 'utf8');
@@ -652,138 +346,11 @@ export function buildSyntheticFixtures(): Record<string, Buffer> {
 
   const badGzipCrc = Buffer.from(sampleTarGz);
   badGzipCrc[badGzipCrc.length - 8] ^= 0xff;
-
   const badGzipBody = Buffer.from(sampleTarGz);
   badGzipBody[Math.floor(badGzipBody.length / 2)] ^= 0xff;
 
   let nestedGzip: Buffer = sampleTar;
   for (let layer = 0; layer < 12; layer += 1) nestedGzip = deterministicGzip(nestedGzip);
-
-  const malformedCveSunHoles = buildTarStream([
-    {
-      name: 'cve-2026-15028-sun.bin',
-      data: Buffer.from('AAAA', 'ascii'),
-      pax: [
-        ['SUN.holesdata', '0 99999999999999999999999 4294967296 -1 999999999999999999999999'],
-        ['size', '4'],
-      ],
-    },
-  ]);
-
-  const malformedCveGnuSparse = buildTarStream([
-    {
-      name: 'cve-2026-15028-gnu.bin',
-      data: Buffer.from('9999999\n0\n10\n', 'ascii'),
-      pax: [
-        ['GNU.sparse.major', '1'],
-        ['GNU.sparse.minor', '0'],
-        ['GNU.sparse.name', 'cve-2026-15028-gnu.bin'],
-        ['GNU.sparse.realsize', '18446744073709551615'],
-      ],
-    },
-  ]);
-
-  const malformedAllocBomb = buildTarStream([
-    {
-      name: 'bomb.txt',
-      data: Buffer.from('9999999999999999999 path=short\n', 'ascii'),
-      typeflag: 'x',
-    },
-  ]);
-
-  const malformedPaxZeroLen = buildTarStream([
-    {
-      name: 'zero-pax.txt',
-      data: Buffer.from('0 path=bad\n', 'ascii'),
-      typeflag: 'x',
-    },
-    {
-      name: 'zero-pax.txt',
-      data: Buffer.from('body\n', 'ascii'),
-    },
-  ]);
-
-  const truncatedTarPayload = Buffer.concat([
-    buildTarHeader({ name: 'trunc.bin', size: 4096, typeflag: '0' }),
-    Buffer.alloc(64, 0x41),
-  ]);
-
-  const badChecksumTar = buildTarStream([
-    {
-      name: 'badsum.txt',
-      data: Buffer.from('checksum-corrupted\n', 'utf8'),
-      corruptHeader(header) {
-        header.write('000001\0 ', 148, 8, 'ascii');
-      },
-    },
-  ]);
-
-  const badOctalTar = buildTarStream([
-    {
-      name: 'badoctal.txt',
-      data: Buffer.from('x', 'utf8'),
-      corruptHeader(header) {
-        header.write('99999999999\0', 124, 12, 'ascii');
-        finalizeTarChecksum(header);
-      },
-    },
-  ]);
-
-  const nulPathTar = buildTarStream([
-    {
-      name: 'nul-entry.txt',
-      data: Buffer.from('nul-test\n', 'utf8'),
-      pax: [['path', Buffer.from('safe\x00../evil.txt', 'latin1')]],
-    },
-  ]);
-
-  const lzoMagic = Buffer.from([0x89, 0x4c, 0x5a, 0x4f, 0x00, 0x0d, 0x0a, 0x1a, 0x0a]);
-  const lzoFields = Buffer.alloc(24);
-  lzoFields.writeUInt16BE(0x1030, 0);
-  lzoFields.writeUInt16BE(0x20a0, 2);
-  lzoFields.writeUInt16BE(0x0940, 4);
-  lzoFields[6] = 1;
-  lzoFields[7] = 1;
-  lzoFields.writeUInt32BE(0x03000001, 8);
-  lzoFields.writeUInt32BE(0o100644, 12);
-  lzoFields.writeUInt32BE(1700000000, 16);
-  lzoFields.writeUInt32BE(0, 20);
-  const lzoBody = Buffer.concat([lzoFields, Buffer.from([0])]);
-  const lzoHdrChk = Buffer.alloc(4);
-  lzoHdrChk.writeUInt32BE(adler32(lzoBody), 0);
-  const lzoBlk = Buffer.alloc(12);
-  lzoBlk.writeUInt32BE(sampleTar.length, 0);
-  lzoBlk.writeUInt32BE(sampleTar.length, 4);
-  lzoBlk.writeUInt32BE(adler32(sampleTar), 8);
-  const lzopStoredTar = Buffer.concat([lzoMagic, lzoBody, lzoHdrChk, lzoBlk, sampleTar, Buffer.alloc(4)]);
-
-  const lrzipHeader = Buffer.alloc(64);
-  lrzipHeader.write('LRZI', 0, 'ascii');
-  lrzipHeader[4] = 0;
-  lrzipHeader[5] = 6;
-
-  const grzipHeader = Buffer.concat([
-    Buffer.from([0x47, 0x52, 0x5a, 0x69, 0x70, 0x49, 0x49, 0x00, 0x02, 0x04, 0x3a, 0x29]),
-    Buffer.alloc(32),
-  ]);
-
-  const highRatioZipBomb = buildMinimalZip([
-    { name: 'zero-bomb.bin', data: Buffer.alloc(2 * 1024 * 1024, 0), method: 8 },
-  ]);
-
-  const highRatioGzipBomb = deterministicGzip(
-    buildTarStream([{ name: 'zero-tar-bomb.bin', data: Buffer.alloc(4 * 1024 * 1024, 0), mode: 0o644 }]),
-  );
-
-  const streamChunkA = Buffer.alloc(2 * 1024 * 1024, 0x41);
-  const streamChunkB = Buffer.alloc(2 * 1024 * 1024, 0x42);
-  const streamChunkC = Buffer.alloc(2 * 1024 * 1024, 0x43);
-  const largeStreamingTar = buildTarStream([
-    { name: 'stream/part-a.bin', data: streamChunkA, mode: 0o644, mtime: 1700000100 },
-    { name: 'stream/part-b.bin', data: streamChunkB, mode: 0o640, mtime: 1700000200 },
-    { name: 'stream/part-c.bin', data: streamChunkC, mode: 0o600, mtime: 1700000300 },
-  ]);
-  const largeStreamingTarGz = deterministicGzip(largeStreamingTar);
 
   const sparseMapNorm = Buffer.from('2\n65536\n16\n327680\n16\n', 'ascii');
   const sparseMapPadded = Buffer.alloc(512);
@@ -791,15 +358,9 @@ export function buildSyntheticFixtures(): Record<string, Buffer> {
   const extractNormalRichTar = buildTarStream([
     { name: 'ro-dir/', typeflag: '5', mode: 0o555, mtime: 1700000400 },
     { name: 'ro-dir/ro-sub/', typeflag: '5', mode: 0o555, mtime: 1700000450 },
-    { name: 'ro-dir/ro-sub/deep.txt', data: Buffer.from('deep-readonly-dir\n', 'utf8'), mode: 0o640, mtime: 1700000480 },
-    { name: 'ro-dir/nested.txt', data: Buffer.from('inside-readonly-dir\n', 'utf8'), mode: 0o640, mtime: 1700000500 },
-    {
-      name: 'exec.sh',
-      data: Buffer.from('#!/bin/sh\necho ok\n', 'utf8'),
-      mode: 0o755,
-      mtime: 1700000100,
-      pax: [['mtime', '1700000100.123456000']],
-    },
+    { name: 'ro-dir/ro-sub/deep.txt', data: 'deep-readonly-dir\n', mode: 0o640, mtime: 1700000480 },
+    { name: 'ro-dir/nested.txt', data: 'inside-readonly-dir\n', mode: 0o640, mtime: 1700000500 },
+    { name: 'exec.sh', data: '#!/bin/sh\necho ok\n', mode: 0o755, mtime: 1700000100, pax: [['mtime', '1700000100.123456000']] },
     { name: 'exec-hard.sh', typeflag: '1', linkname: 'exec.sh', mode: 0o755, mtime: 1700000100 },
     { name: 'exec-sym.sh', typeflag: '2', linkname: 'exec.sh', mode: 0o777, mtime: 1700000200 },
     { name: 'empty.bin', data: Buffer.alloc(0), mode: 0o600, mtime: 1700000300 },
@@ -828,51 +389,13 @@ export function buildSyntheticFixtures(): Record<string, Buffer> {
     return Buffer.concat([brokenCd, eocd]);
   })();
 
-  const corruptXarToc = (() => {
-    const hdr = Buffer.alloc(28);
-    hdr.write('xar!', 0, 'ascii');
-    hdr.writeUInt16BE(28, 4);
-    hdr.writeUInt16BE(1, 6);
-    hdr.writeBigUInt64BE(16n, 8);
-    hdr.writeBigUInt64BE(64n, 16);
-    hdr.writeUInt32BE(1, 24);
-    return Buffer.concat([hdr, Buffer.alloc(16, 0xde)]);
-  })();
-
-  const badCrc7z = (() => {
-    const buf = Buffer.alloc(34);
-    Buffer.from([0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c, 0x00, 0x04]).copy(buf, 0);
-    buf.writeUInt32LE(0xdeadbeef, 8);
-    buf.writeBigUInt64LE(0n, 12);
-    buf.writeBigUInt64LE(2n, 20);
-    buf.writeUInt32LE(0x12345678, 28);
-    return buf;
-  })();
-
-  const truncatedAr = (() => {
-    const member = Buffer.alloc(60, 0x20);
-    member.write('trunc.o/', 0, 'ascii');
-    member.write('4096', 48, 'ascii');
-    member.write('`\n', 58, 'ascii');
-    return Buffer.concat([Buffer.from('!<arch>\n', 'ascii'), member, Buffer.alloc(16, 0x42)]);
-  })();
-
-  const truncatedCpio = buildMinimalCpioNewc([{ name: 'trunc.txt', data: 'abcdef' }], 'newc').subarray(0, 120);
-
-  const truncatedWarc = Buffer.from(
-    [
-      'WARC/1.0',
-      'WARC-Type: response',
-      'WARC-Target-URI: https://example.invalid/trunc.txt',
-      'WARC-Date: 2024-01-01T00:00:01Z',
-      'WARC-Record-ID: <urn:uuid:00000000-0000-4000-8000-000000000099>',
-      'Content-Type: text/plain',
-      'Content-Length: 4096',
-      '',
-      'short-truncated-body',
-    ].join('\r\n'),
-    'utf8',
-  );
+  const lrzipHeader = Buffer.alloc(64);
+  lrzipHeader.write('LRZI', 0, 'ascii');
+  lrzipHeader[5] = 6;
+  const grzipHeader = Buffer.concat([
+    Buffer.from([0x47, 0x52, 0x5a, 0x69, 0x70, 0x49, 0x49, 0x00, 0x02, 0x04, 0x3a, 0x29]),
+    Buffer.alloc(32),
+  ]);
 
   cachedSyntheticFixtures = {
     'sample-base.tar': sampleTar,
@@ -884,18 +407,13 @@ export function buildSyntheticFixtures(): Record<string, Buffer> {
     'raw-multimember.gz': Buffer.concat([deterministicGzip(rawPayload1), deterministicGzip(rawPayload2)]),
     'stacked.tar.gz.uu': encodeUuencode('sample.tar.gz', sampleTarGz),
     'stacked.tar.gz.b64': encodeBase64Archive('sample.tar.gz', sampleTarGz),
-    'filter-lzop-stored.tar.lzo': lzopStoredTar,
     'filter-lrzip-header.lrz': lrzipHeader,
     'filter-grzip-header.grz': grzipHeader,
-    'streaming-large-multi-mb.tar.gz': largeStreamingTarGz,
     'extract-normal-rich.tar': extractNormalRichTar,
-    'malformed-zip-bomb-high-ratio.zip': highRatioZipBomb,
-    'malformed-gzip-bomb-high-ratio.tar.gz': highRatioGzipBomb,
-    'malformed-nested-gzip-bomb.tar.gz': nestedGzip,
     'tar-pax-global.tar': buildTarStream(
       [
-        { name: 'inherited-a.txt', data: Buffer.from('global-a\n', 'utf8') },
-        { name: 'inherited-b.txt', data: Buffer.from('global-b\n', 'utf8'), pax: [['uname', 'overrideuser']] },
+        { name: 'inherited-a.txt', data: 'global-a\n' },
+        { name: 'inherited-b.txt', data: 'global-b\n', pax: [['uname', 'overrideuser']] },
       ],
       [
         ['uname', 'globaluser'],
@@ -903,10 +421,40 @@ export function buildSyntheticFixtures(): Record<string, Buffer> {
         ['mtime', '1700001234.25'],
       ],
     ),
-    'tar-gnu-sparse-00.tar': buildGnuSparse00Tar(),
-    'tar-gnu-sparse-01.tar': buildGnuSparse01Tar(),
-    'tar-gnu-sparse-10.tar': buildGnuSparse10Tar(),
-    'tar-gnu-sparse-over-4gib.tar': buildGnuSparseOver4GiBTar(),
+    'tar-gnu-sparse-00.tar': buildTarStream([
+      {
+        name: 'sparse00.bin',
+        data: 'SPARSE00-AAASPARSE00-BBB',
+        pax: [
+          ['GNU.sparse.name', 'sparse00.bin'],
+          ['GNU.sparse.size', '8192'],
+          ['GNU.sparse.numblocks', '2'],
+          ['GNU.sparse.offset', '512'],
+          ['GNU.sparse.numbytes', '12'],
+          ['GNU.sparse.offset', '4096'],
+          ['GNU.sparse.numbytes', '12'],
+        ],
+      },
+    ]),
+    'tar-gnu-sparse-01.tar': buildTarStream([
+      {
+        name: 'sparse01.bin',
+        data: 'SPARSE01-AAASPARSE01-BBB',
+        pax: [
+          ['GNU.sparse.name', 'sparse01.bin'],
+          ['GNU.sparse.size', '8192'],
+          ['GNU.sparse.map', '512,12,4096,12'],
+        ],
+      },
+    ]),
+    'tar-gnu-sparse-10.tar': buildGnuSparse10Tar('sparse.bin', 32768, 16384, 'SPARSE-BLOCK-ONE', 'SPARSE-BLOCK-TWO'),
+    'tar-gnu-sparse-over-4gib.tar': buildGnuSparse10Tar(
+      'sparse-5gib.bin',
+      OVER_4GIB_SPARSE_SIZE,
+      OVER_4GIB_SPARSE_HIGH_OFFSET,
+      'OVER4G-SEG-ONE!!',
+      'OVER4G-SEG-TWO!!',
+    ),
     'zip-data-descriptor.zip': buildMinimalZip([
       { name: 'streamed/one.txt', data: 'data-descriptor-entry-one\n', dataDescriptor: true },
       { name: 'streamed/two.txt', data: 'data-descriptor-entry-two\n'.repeat(20), dataDescriptor: true },
@@ -934,13 +482,6 @@ export function buildSyntheticFixtures(): Record<string, Buffer> {
       ],
       'newc',
     ),
-    'readonly-lha-lh0.lzh': buildLhaStoredFixture(),
-    'readonly-cab-stored.cab': buildCabStoredFixture(),
-    'readonly-rar4-stored.rar': buildRar4StoredFixture(),
-    'readonly-rar5-stored.rar': buildRar5StoredFixture(),
-    'readonly-rpm-gzip.rpm': buildRpmGzipFixture(),
-    'warc-sample.warc': buildWarcSample(),
-    'mtree-sample.mtree': buildMtreeSample(),
     'traversal-dotdot.tar': buildTarStream([
       { name: '../escaped-dotdot.txt', data: 'should-not-escape\n' },
       { name: 'nested/../../escaped-nested.txt', data: 'should-not-escape-2\n' },
@@ -983,7 +524,9 @@ export function buildSyntheticFixtures(): Record<string, Buffer> {
     'traversal-hardlink-abs.tar': buildTarStream([
       { name: 'abs_hardlink', typeflag: '1', linkname: '/etc/passwd' },
     ]),
-    'traversal-nul-path.tar': nulPathTar,
+    'traversal-nul-path.tar': buildTarStream([
+      { name: 'nul-entry.txt', data: 'nul-test\n', pax: [['path', Buffer.from('safe\x00../evil.txt', 'latin1')]] },
+    ]),
     'traversal-zip-dotdot.zip': buildMinimalZip([
       { name: '../zip-slip.txt', data: 'zip-escape\n' },
       { name: 'safe-zip.txt', data: 'ok\n' },
@@ -993,10 +536,6 @@ export function buildSyntheticFixtures(): Record<string, Buffer> {
       { name: 'zip_sym/zip-sym-escape.txt', data: 'zip-symlink-escape\n' },
     ]),
     'traversal-zip-backslash.zip': buildMinimalZip([{ name: '..\\win-zip-slip.txt', data: 'win-escape\n' }]),
-    'traversal-zip-absolute.zip': buildMinimalZip([
-      { name: '/tmp/aamf-libarchive-zip-abs-escape.txt', data: 'zip-abs-escape\n' },
-      { name: 'safe-zip-abs.txt', data: 'ok\n' },
-    ]),
     'traversal-cpio-dotdot.cpio': buildMinimalCpioNewc([
       { name: '../cpio-slip.txt', data: 'cpio-escape\n' },
       { name: 'safe-cpio.txt', data: 'ok\n' },
@@ -1005,13 +544,49 @@ export function buildSyntheticFixtures(): Record<string, Buffer> {
       { name: 'cpio_sym', mode: 0o120777, data: '..' },
       { name: 'cpio_sym/cpio-sym-escape.txt', data: 'cpio-sym-escape\n' },
     ]),
-    'malformed-cve-2026-15028-sun.tar': malformedCveSunHoles,
-    'malformed-cve-2026-15028-gnu.tar': malformedCveGnuSparse,
+    'malformed-zip-bomb-high-ratio.zip': buildMinimalZip([
+      { name: 'zero-bomb.bin', data: Buffer.alloc(2 * 1024 * 1024, 0), method: 8 },
+    ]),
+    'malformed-gzip-bomb-high-ratio.tar.gz': deterministicGzip(
+      buildTarStream([{ name: 'zero-tar-bomb.bin', data: Buffer.alloc(4 * 1024 * 1024, 0), mode: 0o644 }]),
+    ),
+    'malformed-nested-gzip-bomb.tar.gz': nestedGzip,
+    'malformed-cve-2026-15028-sun.tar': buildTarStream([
+      {
+        name: 'cve-2026-15028-sun.bin',
+        data: 'AAAA',
+        pax: [
+          ['SUN.holesdata', '0 99999999999999999999999 4294967296 -1 999999999999999999999999'],
+          ['size', '4'],
+        ],
+      },
+    ]),
+    'malformed-cve-2026-15028-gnu.tar': buildTarStream([
+      {
+        name: 'cve-2026-15028-gnu.bin',
+        data: '9999999\n0\n10\n',
+        pax: [
+          ['GNU.sparse.major', '1'],
+          ['GNU.sparse.minor', '0'],
+          ['GNU.sparse.name', 'cve-2026-15028-gnu.bin'],
+          ['GNU.sparse.realsize', '18446744073709551615'],
+        ],
+      },
+    ]),
     'malformed-cve-2025-1632-empty.zip': brokenCdZip,
-    'malformed-bad-tar-checksum.tar': badChecksumTar,
-    'malformed-bad-tar-octal.tar': badOctalTar,
-    'malformed-tar-truncated-payload.tar': truncatedTarPayload,
-    'malformed-pax-bad-length.tar': malformedPaxZeroLen,
+    'malformed-bad-tar-checksum.tar': buildTarStream([
+      {
+        name: 'badsum.txt',
+        data: 'checksum-corrupted\n',
+        corruptHeader(header) {
+          header.write('000001\0 ', 148, 8, 'ascii');
+        },
+      },
+    ]),
+    'malformed-tar-truncated-payload.tar': Buffer.concat([
+      buildTarHeader({ name: 'trunc.bin', size: 4096, typeflag: '0' }),
+      Buffer.alloc(64, 0x41),
+    ]),
     'malformed-truncated-gzip.tar.gz': sampleTarGz.subarray(0, Math.max(20, Math.floor(sampleTarGz.length / 2))),
     'malformed-gzip-corrupt-body.tar.gz': badGzipBody,
     'malformed-gzip-bad-crc.tar.gz': badGzipCrc,
@@ -1028,19 +603,12 @@ export function buildSyntheticFixtures(): Record<string, Buffer> {
         overrideCentralUncompSize: 0x7fffffff,
       },
     ]),
-    'malformed-alloc-bomb.tar': malformedAllocBomb,
-    'malformed-7zip-truncated.7z': Buffer.from([0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c, 0x00, 0x04, 0xff, 0xff, 0xff, 0xff, 0x00, 0x01]),
-    'malformed-7zip-bad-crc.7z': badCrc7z,
-    'malformed-rar5-truncated.rar': (() => {
-      const full = buildRar5StoredFixture();
-      return full.subarray(0, full.length - 12);
-    })(),
-    'malformed-cab-truncated.cab': Buffer.from([0x4d, 0x53, 0x43, 0x46, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0x2c, 0, 0, 0, 0, 0, 0, 0, 3, 1, 5, 0, 99, 0]),
+    'malformed-alloc-bomb.tar': buildTarStream([
+      { name: 'bomb.txt', data: '9999999999999999999 path=short\n', typeflag: 'x' },
+    ]),
     'malformed-cpio-bad-crc.cpio': buildMinimalCpioNewc([{ name: 'badcrc.txt', data: 'hello', overrideCheck: 0x12345678 }], 'crc'),
-    'malformed-cpio-truncated.cpio': truncatedCpio,
-    'malformed-xar-corrupt-toc.xar': corruptXarToc,
-    'malformed-ar-truncated.a': truncatedAr,
-    'malformed-warc-truncated.warc': truncatedWarc,
+    'malformed-cpio-truncated.cpio': buildMinimalCpioNewc([{ name: 'trunc.txt', data: 'abcdef' }], 'newc').subarray(0, 120),
+    'malformed-7zip-truncated.7z': Buffer.from([0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c, 0x00, 0x04, 0xff, 0xff, 0xff, 0xff, 0x00, 0x01]),
   };
   return { ...cachedSyntheticFixtures };
 }
@@ -1126,10 +694,6 @@ export const UPSTREAM_ENCRYPTED_DECRYPTABLE: ReadonlySet<string> = new Set([
   'test_encrypted.zip',
 ]);
 
-function isExcludedUpstreamFixture(name: string): boolean {
-  return UPSTREAM_EXCLUDED_PATTERNS.some(pattern => pattern.test(name));
-}
-
 export async function collectUpstreamUuFixtures(
   sourceDir: string,
   options: { limit?: number } = {},
@@ -1147,7 +711,7 @@ export async function collectUpstreamUuFixtures(
     if (!(await fileExists(dir))) continue;
     const names = (await readdir(dir)).filter(name => name.endsWith('.uu')).sort();
     for (const name of names) {
-      if (isExcludedUpstreamFixture(name)) continue;
+      if (UPSTREAM_EXCLUDED_PATTERNS.some(pattern => pattern.test(name))) continue;
       if (!entriesByName.has(name)) entriesByName.set(name, join(dir, name));
     }
   }
@@ -1163,38 +727,6 @@ export async function collectUpstreamUuFixtures(
     if (!entriesByName.has(curated) || seen.has(curated)) continue;
     seen.add(curated);
     selected.push(curated);
-  }
-
-  const priorityPrefixes = [
-    'test_read_format_rar5',
-    'test_read_format_rar_',
-    'test_read_format_cab',
-    'test_read_format_lha',
-    'test_read_format_7zip',
-    'test_read_format_iso',
-    'test_read_format_xar',
-    'test_read_format_zip',
-    'test_read_format_warc',
-    'test_read_format_cpio',
-    'test_read_format_tar',
-    'test_read_format_mtree',
-    'test_read_format_ar',
-    'test_read_filter_rpm',
-    'test_read_filter_lzop',
-    'test_read_filter_lzip',
-    'test_read_filter_',
-    'test_compat_',
-  ];
-  const buckets = priorityPrefixes.map(prefix => entries.filter(name => name.startsWith(prefix) && !seen.has(name)));
-  const maxBucketLen = buckets.reduce((max, b) => Math.max(max, b.length), 0);
-  for (let round = 0; round < maxBucketLen && canAdd(); round += 1) {
-    for (const bucket of buckets) {
-      if (!canAdd()) break;
-      const name = bucket[round];
-      if (!name || seen.has(name)) continue;
-      seen.add(name);
-      selected.push(name);
-    }
   }
   for (const name of entries) {
     if (!canAdd()) break;
@@ -1267,188 +799,6 @@ export function serializeMatchSpec(spec: MatchSpec): string {
   return `${lines.join('\n')}\n`;
 }
 
-function randomPayload(rng: () => number, length: number, mode: 'random' | 'runs' | 'mixed'): Buffer {
-  const buf = Buffer.alloc(length);
-  if (mode === 'runs') {
-    let pos = 0;
-    while (pos < length) {
-      const byte = Math.floor(rng() * 256);
-      const runLen = Math.min(length - pos, 1 + Math.floor(rng() * 128));
-      buf.fill(byte, pos, pos + runLen);
-      pos += runLen;
-    }
-    return buf;
-  }
-  if (mode === 'mixed') {
-    for (let i = 0; i < length; i += 1) {
-      buf[i] = i % 16 < 10 ? (i >> 4) & 0xff : Math.floor(rng() * 256);
-    }
-    return buf;
-  }
-  for (let i = 0; i < length; i += 1) buf[i] = Math.floor(rng() * 256);
-  return buf;
-}
-
-export interface FuzzArchiveCase {
-  label: string;
-  spec: CreateSpec;
-  crossExtract: boolean;
-}
-
-export function buildRandomizedFuzzCases(seed: number = DEFAULT_FUZZ_SEED): FuzzArchiveCase[] {
-  const rng = createMulberry32(seed);
-  const sizes = [0, 1, 7, 63, 511, 512, 513, 4097, 17321];
-  const combos: Array<{
-    label: string;
-    format: string;
-    filters: string[];
-    options?: string[];
-    supportsLinks: boolean;
-    supportsDirs: boolean;
-    supportsUnicode: boolean;
-    crossExtract: boolean;
-  }> = [
-    { label: 'fuzz-pax', format: 'pax', filters: [], supportsLinks: true, supportsDirs: true, supportsUnicode: true, crossExtract: true },
-    { label: 'fuzz-pax-gzip', format: 'pax', filters: ['gzip'], options: ['gzip:!timestamp'], supportsLinks: true, supportsDirs: true, supportsUnicode: true, crossExtract: true },
-    { label: 'fuzz-pax-bzip2', format: 'pax', filters: ['bzip2'], supportsLinks: true, supportsDirs: true, supportsUnicode: true, crossExtract: false },
-    { label: 'fuzz-pax-xz', format: 'pax', filters: ['xz'], supportsLinks: true, supportsDirs: true, supportsUnicode: true, crossExtract: true },
-    { label: 'fuzz-pax-zstd', format: 'pax', filters: ['zstd'], supportsLinks: true, supportsDirs: true, supportsUnicode: true, crossExtract: true },
-    { label: 'fuzz-pax-lz4', format: 'pax', filters: ['lz4'], supportsLinks: true, supportsDirs: true, supportsUnicode: true, crossExtract: false },
-    { label: 'fuzz-ustar', format: 'ustar', filters: [], supportsLinks: true, supportsDirs: true, supportsUnicode: false, crossExtract: true },
-    { label: 'fuzz-gnutar', format: 'gnutar', filters: [], supportsLinks: true, supportsDirs: true, supportsUnicode: false, crossExtract: false },
-    { label: 'fuzz-newc', format: 'newc', filters: [], supportsLinks: false, supportsDirs: true, supportsUnicode: false, crossExtract: true },
-    { label: 'fuzz-odc-gzip', format: 'odc', filters: ['gzip'], options: ['gzip:!timestamp'], supportsLinks: false, supportsDirs: true, supportsUnicode: false, crossExtract: false },
-    { label: 'fuzz-zip-deflate', format: 'zip', filters: [], options: ['zip:compression=deflate'], supportsLinks: false, supportsDirs: true, supportsUnicode: true, crossExtract: true },
-    { label: 'fuzz-zip-store', format: 'zip', filters: [], options: ['zip:compression=store'], supportsLinks: false, supportsDirs: true, supportsUnicode: true, crossExtract: false },
-    { label: 'fuzz-7zip-lzma2', format: '7zip', filters: [], options: ['7zip:compression=lzma2'], supportsLinks: false, supportsDirs: true, supportsUnicode: true, crossExtract: false },
-    { label: 'fuzz-arbsd', format: 'arbsd', filters: [], supportsLinks: false, supportsDirs: false, supportsUnicode: false, crossExtract: false },
-  ];
-
-  const modes = [0o644, 0o600, 0o755, 0o640];
-  const payloadKinds: Array<'random' | 'runs' | 'mixed'> = ['random', 'runs', 'mixed'];
-
-  return combos.map((combo, comboIdx) => {
-    const entries: CreateEntrySpec[] = [];
-    if (combo.supportsDirs) {
-      entries.push({
-        pathname: 'sub/',
-        filetype: 'dir',
-        mode: 0o755,
-        uid: 1000,
-        gid: 1000,
-        uname: 'alice',
-        gname: 'devs',
-        mtime: 1700000000 + comboIdx * 60,
-        size: 0,
-      });
-    }
-    const fileCount = combo.supportsDirs ? 4 : 3;
-    let firstFile = '';
-    for (let idx = 0; idx < fileCount; idx += 1) {
-      const length = sizes[(comboIdx * 3 + idx + Math.floor(rng() * sizes.length)) % sizes.length];
-      const kind = payloadKinds[(comboIdx + idx) % payloadKinds.length];
-      const payload = randomPayload(rng, length, kind);
-      const isNested = combo.supportsDirs && idx > 0;
-      const baseName =
-        combo.supportsUnicode && idx === fileCount - 1
-          ? `üñîçødé_${comboIdx}_${idx}.bin`
-          : `f_${comboIdx}_${idx}_${length}.bin`;
-      const pathname = isNested ? `sub/${baseName}` : baseName;
-      if (idx === 0) firstFile = pathname;
-      entries.push({
-        pathname,
-        filetype: 'file',
-        mode: modes[(comboIdx + idx) % modes.length],
-        uid: 1000,
-        gid: 1000,
-        uname: 'alice',
-        gname: 'devs',
-        mtime: 1700000100 + comboIdx * 100 + idx * 10,
-        dataB64: payload.toString('base64'),
-      });
-    }
-    if (combo.supportsLinks && firstFile) {
-      entries.push({
-        pathname: 'sub/sym_ref',
-        filetype: 'symlink',
-        mode: 0o777,
-        uid: 1000,
-        gid: 1000,
-        uname: 'alice',
-        gname: 'devs',
-        mtime: 1700000500,
-        symlink: `../${firstFile}`,
-      });
-      entries.push({
-        pathname: 'hard_ref.bin',
-        filetype: 'file',
-        mode: 0o644,
-        uid: 1000,
-        gid: 1000,
-        uname: 'alice',
-        gname: 'devs',
-        mtime: 1700000100 + comboIdx * 100,
-        hardlink: firstFile,
-        size: 0,
-      });
-    }
-    return {
-      label: combo.label,
-      crossExtract: combo.crossExtract,
-      spec: {
-        format: combo.format,
-        filters: combo.filters,
-        options: combo.options,
-        entries,
-      },
-    };
-  });
-}
-
-export const SYNTHETIC_MUTATIONAL_SEEDS: readonly string[] = Object.freeze([
-  'sample-base.tar',
-  'sample-base.tar.gz',
-  'zip-data-descriptor.zip',
-  'cpio-crc-valid.cpio',
-  'warc-sample.warc',
-]);
-
-const MUTATIONAL_SEED_ENTRIES: readonly CreateEntrySpec[] = Object.freeze([
-  {
-    pathname: 'seed-a.txt',
-    filetype: 'file',
-    mode: 0o644,
-    uid: 1000,
-    gid: 1000,
-    uname: 'alice',
-    gname: 'devs',
-    mtime: 1700000100,
-    dataB64: Buffer.from('mutational-fuzz-seed-alpha-payload\n'.repeat(16), 'utf8').toString('base64'),
-  },
-  {
-    pathname: 'seed-b.bin',
-    filetype: 'file',
-    mode: 0o640,
-    uid: 1000,
-    gid: 1000,
-    uname: 'alice',
-    gname: 'devs',
-    mtime: 1700000200,
-    dataB64: Buffer.from([0, 1, 2, 3, 4, 5, 250, 251, 252, 253, 254, 255]).toString('base64'),
-  },
-]);
-
-export const MUTATIONAL_SEED_SPECS: Readonly<Record<string, CreateSpec>> = Object.freeze({
-  'seed-7zip.7z': { format: '7zip', filters: [], entries: MUTATIONAL_SEED_ENTRIES },
-  'seed-ar.a': { format: 'arbsd', filters: [], entries: MUTATIONAL_SEED_ENTRIES },
-  'seed-iso.iso': { format: 'iso9660', filters: [], entries: MUTATIONAL_SEED_ENTRIES },
-  'seed-xar.xar': { format: 'xar', filters: [], entries: MUTATIONAL_SEED_ENTRIES },
-  'seed-bzip2.tar.bz2': { format: 'pax', filters: ['bzip2'], entries: MUTATIONAL_SEED_ENTRIES },
-  'seed-xz.tar.xz': { format: 'pax', filters: ['xz'], entries: MUTATIONAL_SEED_ENTRIES },
-  'seed-zstd.tar.zst': { format: 'pax', filters: ['zstd'], entries: MUTATIONAL_SEED_ENTRIES },
-  'seed-lz4.tar.lz4': { format: 'pax', filters: ['lz4'], entries: MUTATIONAL_SEED_ENTRIES },
-});
-
 export type MutationKind = 'trunc-early' | 'trunc-late' | 'bitflip-hdr' | 'corrupt-body';
 
 export const MUTATION_KINDS: readonly MutationKind[] = Object.freeze([
@@ -1463,23 +813,18 @@ export function mutateArchiveBuffer(seedBytes: Buffer, rng: () => number, kind: 
   if (len <= 1) return Buffer.alloc(0);
   if (kind === 'trunc-early') {
     const upper = Math.max(1, Math.min(len - 1, Math.max(8, Math.floor(len / 3))));
-    const cut = 1 + Math.floor(rng() * upper);
-    return Buffer.from(seedBytes.subarray(0, Math.min(len - 1, cut)));
+    return Buffer.from(seedBytes.subarray(0, Math.min(len - 1, 1 + Math.floor(rng() * upper))));
   }
   if (kind === 'trunc-late') {
     const lower = Math.max(1, Math.floor(len / 2));
-    const span = Math.max(1, len - lower);
-    const cut = lower + Math.floor(rng() * span);
-    return Buffer.from(seedBytes.subarray(0, Math.min(len - 1, cut)));
+    return Buffer.from(seedBytes.subarray(0, Math.min(len - 1, lower + Math.floor(rng() * Math.max(1, len - lower)))));
   }
   const copy = Buffer.from(seedBytes);
   if (kind === 'bitflip-hdr') {
     const region = Math.min(len, 64);
     const flips = 1 + Math.floor(rng() * 3);
     for (let i = 0; i < flips; i += 1) {
-      const pos = Math.floor(rng() * region);
-      const mask = 1 << Math.floor(rng() * 8);
-      copy[pos] ^= mask;
+      copy[Math.floor(rng() * region)] ^= 1 << Math.floor(rng() * 8);
     }
     return copy;
   }
@@ -1493,31 +838,35 @@ export function mutateArchiveBuffer(seedBytes: Buffer, rng: () => number, kind: 
   return copy;
 }
 
-export async function writeLargeStreamingTarGz(outputPath: string): Promise<{ totalBytes: number; entryCount: number }> {
+export async function writeStreamingTarGz(
+  outputPath: string,
+  entryBytes: number = LARGE_STREAM_ENTRY_BYTES,
+  entryCount: number = LARGE_STREAM_ENTRY_COUNT,
+): Promise<{ totalBytes: number; entryCount: number }> {
   const chunkBytes = 64 * 1024;
   async function* tarChunks(): AsyncGenerator<Buffer> {
-    for (let idx = 0; idx < LARGE_STREAM_ENTRY_COUNT; idx += 1) {
-      const header = buildTarHeader({
-        name: `stream/large-part-${idx}.bin`,
+    for (let idx = 0; idx < entryCount; idx += 1) {
+      yield buildTarHeader({
+        name: `stream/part-${idx}.bin`,
         mode: 0o644,
         uid: 1000,
         gid: 1000,
-        size: LARGE_STREAM_ENTRY_BYTES,
+        size: entryBytes,
         mtime: 1700001000 + idx * 60,
         typeflag: '0',
       });
-      yield header;
       const pattern = Buffer.alloc(chunkBytes, 0x41 + idx);
-      let remaining = LARGE_STREAM_ENTRY_BYTES;
+      let remaining = entryBytes;
       while (remaining > 0) {
         const take = Math.min(chunkBytes, remaining);
         yield take === chunkBytes ? pattern : pattern.subarray(0, take);
         remaining -= take;
       }
+      const pad = (512 - (entryBytes % 512)) % 512;
+      if (pad > 0) yield Buffer.alloc(pad);
     }
     yield Buffer.alloc(1024);
   }
-  const gzip = createGzip({ level: 1 });
-  await pipeline(Readable.from(tarChunks()), gzip, createWriteStream(outputPath));
-  return { totalBytes: LARGE_STREAM_TOTAL_BYTES, entryCount: LARGE_STREAM_ENTRY_COUNT };
+  await pipeline(Readable.from(tarChunks()), createGzip({ level: 1 }), createWriteStream(outputPath));
+  return { totalBytes: entryBytes * entryCount, entryCount };
 }

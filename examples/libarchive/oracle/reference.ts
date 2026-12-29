@@ -7,7 +7,6 @@ import {
   REQUIRED_BINARIES,
   type BinarySet,
   type ExecFn,
-  type ProbeVersionResult,
   type ReferenceBuildHandle,
 } from './types.ts';
 import { asUtf8, executableExists, fileExists, isNonEmptyString, sha256 } from './util.ts';
@@ -242,34 +241,35 @@ export async function buildReferenceBinaries(
 }
 
 export function verifyReferenceIdentity(
-  versionParsed: ProbeVersionResult,
+  bsdtarBin: string,
   sourceDir: string | null,
   exec: ExecFn,
-): void {
-  const versionText = String(versionParsed.version ?? '');
-  if (!versionText.includes(PINNED_REFERENCE.version)) {
+): string {
+  const versionRes = exec(bsdtarBin, ['--version'], { isSetup: true });
+  if (versionRes.status !== 0) {
+    throw new SetupError(`Reference bsdtar --version failed (exit ${versionRes.status}): ${asUtf8(versionRes.stderr)}`);
+  }
+  const details = asUtf8(versionRes.stdout).trim();
+  if (!details.includes(PINNED_REFERENCE.version)) {
     throw new SetupError(
-      `Reference libarchive version mismatch: expected ${PINNED_REFERENCE.version}, got ${JSON.stringify(versionText)}`,
+      `Reference libarchive version mismatch: expected ${PINNED_REFERENCE.version}, got ${JSON.stringify(details)}`,
     );
   }
-  if (!isNonEmptyString(versionParsed.details)) {
-    throw new SetupError('Reference C libarchive probe did not report version details');
-  }
-  const lower = versionParsed.details.toLowerCase();
+  const lower = details.toLowerCase();
   const missing = REQUIRED_REFERENCE_LIBS.filter(lib => !lower.includes(lib));
   if (missing.length > 0) {
     throw new SetupError(
-      `Reference C libarchive build is missing required native libraries (${missing.join(', ')}): ${versionParsed.details}`,
+      `Reference C libarchive build is missing required native libraries (${missing.join(', ')}): ${details}`,
     );
   }
   if (!REQUIRED_REFERENCE_XML_LIBS.some(lib => lower.includes(lib))) {
     throw new SetupError(
-      `Reference C libarchive build is missing required XML library (${REQUIRED_REFERENCE_XML_LIBS.join(' or ')}): ${versionParsed.details}`,
+      `Reference C libarchive build is missing required XML library (${REQUIRED_REFERENCE_XML_LIBS.join(' or ')}): ${details}`,
     );
   }
   if (!REQUIRED_REFERENCE_CRYPTO_LIBS.some(lib => lower.includes(lib))) {
     throw new SetupError(
-      `Reference C libarchive build is missing required crypto library (${REQUIRED_REFERENCE_CRYPTO_LIBS.join(' or ')}): ${versionParsed.details}`,
+      `Reference C libarchive build is missing required crypto library (${REQUIRED_REFERENCE_CRYPTO_LIBS.join(' or ')}): ${details}`,
     );
   }
   if (sourceDir) {
@@ -281,4 +281,5 @@ export function verifyReferenceIdentity(
       }
     }
   }
+  return details;
 }
