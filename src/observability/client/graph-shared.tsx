@@ -172,11 +172,17 @@ export function GraphCanvas({
   onNodeClick,
   onNodeDoubleClick,
 }: GraphCanvasProps) {
+  const [dismissedLayoutError, setDismissedLayoutError] = useState<string | null>(null);
+  const visibleLayoutError = layoutError && layoutError !== dismissedLayoutError ? layoutError : null;
+
   return (
     <div className="flow-pane">
-      {layoutError ? (
+      {visibleLayoutError ? (
         <div className="error-banner flow-error-banner" role="alert">
-          <span>Graph layout failed: {layoutError}</span>
+          <span>Graph layout failed: {visibleLayoutError}</span>
+          <button type="button" onClick={() => setDismissedLayoutError(visibleLayoutError)}>
+            Dismiss
+          </button>
         </div>
       ) : null}
       <ReactFlow
