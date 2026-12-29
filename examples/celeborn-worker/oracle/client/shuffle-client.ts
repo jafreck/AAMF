@@ -139,6 +139,7 @@ async function createJvmShuffleClient(
   const props: Record<string, string> = {
     'celeborn.master.endpoints': masterList.map(m => `127.0.0.1:${m.ports.rpc}`).join(','),
     'celeborn.client.push.replicate.enabled': String(Boolean(options.replicate)),
+    'celeborn.client.shuffle.expired.checkInterval': '200ms',
     'celeborn.client.shuffle.compression.codec': codec,
     'celeborn.client.shuffle.rangeReadFilter.enabled': 'true',
     'celeborn.client.push.buffer.max.size': '8k',

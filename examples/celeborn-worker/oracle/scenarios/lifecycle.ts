@@ -34,6 +34,7 @@ import {
 import { allocateFreePorts, releasePorts } from '../harness/listeners.ts';
 import { buildBatch, deterministicPayload, parseBatches } from '../wire/batch.ts';
 import { STATUS_CODE, STORAGE_MASK, encodeChunkFetchRequestFrame, encodePushDataFrame } from '../wire/frame.ts';
+import { matchesShufflePath } from './storage-helpers.ts';
 import type { Scenario } from './types.ts';
 
 async function findActiveLeader(candidates: readonly LiveMasterNode[]): Promise<LiveMasterNode | null> {
@@ -378,7 +379,7 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
       await verifyStandardShuffleReads(client, written, { checkSubRange: true });
       await client.cleanupShuffle(written.shuffleId);
       await waitFor(
-        async () => !(await listFilesRecursive(worker.storage)).some(f => f.includes(shuffleKey)),
+        async () => !(await listFilesRecursive(worker.storage)).some(f => matchesShufflePath(f, client.appId, written.shuffleId)),
         { timeoutMs: Math.min(ctx.timeoutMs, 15000), intervalMs: 150, description: `On-disk file deletion for expired shuffle ${shuffleKey}`, checkAlive },
       );
       return `[${ctx.clientKind}] 3-node Ratis HA failover (node ${leader1.nodeId}->node ${activeLeader.nodeId}), post-failover heartbeat & read, and disk cleanup verified`;
