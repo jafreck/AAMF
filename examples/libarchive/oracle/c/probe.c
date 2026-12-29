@@ -7,7 +7,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -262,25 +261,10 @@ static int close_chunk_cb(struct archive *a, void *client_data) {
   return ARCHIVE_OK;
 }
 
-static int cmd_version(void) {
-  fputs("{\"version\":", stdout);
-  fprint_json_string(stdout, archive_version_string());
-  fputs(",\"details\":", stdout);
-  fprint_json_string(stdout, archive_version_details());
-  fputs("}\n", stdout);
-  return 0;
-}
-
-static void record_warning(FILE *warn_mem, int *warn_count, struct archive *a) {
-  if ((*warn_count)++ > 0) fputc(',', warn_mem);
-  fprint_json_string(warn_mem, archive_error_string(a) ? archive_error_string(a) : "warning");
-}
-
 static int cmd_inspect(int argc, char **argv) {
   int raw = 0;
   int skip_data = 0;
   int no_seek = 0;
-  int report_rusage = 0;
   size_t chunk_size = 16384;
   uint64_t max_expand_bytes = MAX_SPARSE_EXPAND_BYTES;
   const char *passphrases[16];
@@ -292,7 +276,6 @@ static int cmd_inspect(int argc, char **argv) {
     if (strcmp(argv[i], "--raw") == 0) raw = 1;
     else if (strcmp(argv[i], "--skip-data") == 0) skip_data = 1;
     else if (strcmp(argv[i], "--no-seek") == 0) no_seek = 1;
-    else if (strcmp(argv[i], "--report-rusage") == 0) report_rusage = 1;
     else if (strcmp(argv[i], "--chunk-size") == 0 && i + 1 < argc) {
       long v = strtol(argv[++i], NULL, 10);
       if (v <= 0) return 2;
@@ -318,7 +301,7 @@ static int cmd_inspect(int argc, char **argv) {
   else archive_read_support_format_all(a);
   for (int i = 0; i < passphrase_count; i++) {
     if (archive_read_add_passphrase(a, passphrases[i]) != ARCHIVE_OK) {
-      fputs("{\"status\":\"error\",\"warning_count\":0,\"warnings\":[],\"error\":", stdout);
+      fputs("{\"status\":\"error\",\"error\":", stdout);
       fprint_json_string(stdout, archive_error_string(a));
       fputs(",\"entries\":[]}\n", stdout);
       archive_read_free(a);
@@ -327,7 +310,7 @@ static int cmd_inspect(int argc, char **argv) {
   }
   for (int i = 0; i < option_count; i++) {
     if (archive_read_set_options(a, options[i]) != ARCHIVE_OK) {
-      fputs("{\"status\":\"error\",\"warning_count\":0,\"warnings\":[],\"error\":", stdout);
+      fputs("{\"status\":\"error\",\"error\":", stdout);
       fprint_json_string(stdout, archive_error_string(a));
       fputs(",\"entries\":[]}\n", stdout);
       archive_read_free(a);
@@ -363,22 +346,9 @@ static int cmd_inspect(int argc, char **argv) {
   archive_read_set_close_callback(a, close_chunk_cb);
   archive_read_set_callback_data(a, &reader);
 
-  char *warn_buf = NULL;
-  size_t warn_len = 0;
-  FILE *warn_mem = open_memstream(&warn_buf, &warn_len);
-  if (!warn_mem) {
-    archive_read_free(a);
-    return 2;
-  }
-  int warn_count = 0;
-
   int open_rc = archive_read_open1(a);
-  if (open_rc == ARCHIVE_WARN) {
-    record_warning(warn_mem, &warn_count, a);
-  } else if (open_rc != ARCHIVE_OK) {
-    fclose(warn_mem);
-    free(warn_buf);
-    fputs("{\"status\":\"error\",\"warning_count\":0,\"warnings\":[],\"error\":", stdout);
+  if (open_rc != ARCHIVE_OK && open_rc != ARCHIVE_WARN) {
+    fputs("{\"status\":\"error\",\"error\":", stdout);
     fprint_json_string(stdout, archive_error_string(a));
     fputs(",\"entries\":[]}\n", stdout);
     archive_read_free(a);
@@ -392,8 +362,6 @@ static int cmd_inspect(int argc, char **argv) {
   size_t entries_len = 0;
   FILE *mem = open_memstream(&entries_buf, &entries_len);
   if (!mem) {
-    fclose(warn_mem);
-    free(warn_buf);
     archive_read_free(a);
     return 2;
   }
@@ -401,8 +369,7 @@ static int cmd_inspect(int argc, char **argv) {
   while (1) {
     int rc = archive_read_next_header(a, &entry);
     if (rc == ARCHIVE_EOF) { final_rc = ARCHIVE_EOF; break; }
-    if (rc == ARCHIVE_WARN) record_warning(warn_mem, &warn_count, a);
-    else if (rc != ARCHIVE_OK) { final_rc = rc; break; }
+    if (rc != ARCHIVE_OK && rc != ARCHIVE_WARN) { final_rc = rc; break; }
     if (entry_index > 0) fputc(',', mem);
     entry_index++;
     fputc('{', mem);
@@ -485,9 +452,7 @@ static int cmd_inspect(int argc, char **argv) {
 
     if (skip_data) {
       int sk = archive_read_data_skip(a);
-      if (sk == ARCHIVE_WARN) {
-        record_warning(warn_mem, &warn_count, a);
-      } else if (sk != ARCHIVE_OK) {
+      if (sk != ARCHIVE_OK && sk != ARCHIVE_WARN) {
         final_rc = sk;
         fputs(",\"data_bytes\":null,\"sha256\":null}", mem);
         break;
@@ -508,8 +473,7 @@ static int cmd_inspect(int argc, char **argv) {
       while (1) {
         data_rc = archive_read_data_block(a, &block, &bsize, &boff);
         if (data_rc == ARCHIVE_EOF) break;
-        if (data_rc == ARCHIVE_WARN) record_warning(warn_mem, &warn_count, a);
-        else if (data_rc != ARCHIVE_OK) break;
+        if (data_rc != ARCHIVE_OK && data_rc != ARCHIVE_WARN) break;
         if (boff > cursor) {
           uint64_t gap_total = (uint64_t)(boff - cursor);
           if (total_bytes + gap_total > max_expand_bytes) {
@@ -586,16 +550,13 @@ static int cmd_inspect(int argc, char **argv) {
   const char *prior_err = archive_error_string(a);
   char *err_copy = prior_err ? strdup(prior_err) : NULL;
   int close_rc = archive_read_close(a);
-  if (close_rc == ARCHIVE_WARN) {
-    record_warning(warn_mem, &warn_count, a);
-  } else if (close_rc != ARCHIVE_OK && (final_rc == ARCHIVE_EOF || final_rc == ARCHIVE_OK)) {
+  if (close_rc != ARCHIVE_OK && close_rc != ARCHIVE_WARN && (final_rc == ARCHIVE_EOF || final_rc == ARCHIVE_OK)) {
     final_rc = close_rc;
     if (archive_error_string(a)) {
       free(err_copy);
       err_copy = strdup(archive_error_string(a));
     }
   }
-  fclose(warn_mem);
 
   int ok = (final_rc == ARCHIVE_EOF || final_rc == ARCHIVE_OK);
   fputs("{\"status\":", stdout);
@@ -604,29 +565,14 @@ static int cmd_inspect(int argc, char **argv) {
   fprint_json_string(stdout, fmt_name);
   printf(",\"format_code\":%d,\"filters\":[", fmt_code);
   if (filters_buf) fwrite(filters_buf, 1, filters_len, stdout);
-  printf("],\"warning_count\":%d,\"warnings\":[", warn_count);
-  fwrite(warn_buf, 1, warn_len, stdout);
   fputs("],\"error\":", stdout);
   fprint_json_string(stdout, ok ? NULL : err_copy);
   fputs(",\"entries\":", stdout);
   fwrite(entries_buf, 1, entries_len, stdout);
-  if (report_rusage) {
-    struct rusage ru;
-    uint64_t max_rss_bytes = 0;
-    if (getrusage(RUSAGE_SELF, &ru) == 0) {
-#ifdef __APPLE__
-      max_rss_bytes = (uint64_t)ru.ru_maxrss;
-#else
-      max_rss_bytes = (uint64_t)ru.ru_maxrss * 1024u;
-#endif
-    }
-    printf(",\"max_rss_bytes\":%llu", (unsigned long long)max_rss_bytes);
-  }
   fputs("}\n", stdout);
   free(fmt_name);
   free(filters_buf);
   free(err_copy);
-  free(warn_buf);
   free(entries_buf);
   archive_read_free(a);
   return ok ? 0 : 1;
@@ -966,173 +912,6 @@ static int cmd_match(int argc, char **argv) {
   return 0;
 }
 
-static int parse_extract_flags(const char *csv) {
-  if (!csv || !csv[0]) {
-    return ARCHIVE_EXTRACT_TIME | ARCHIVE_EXTRACT_PERM | ARCHIVE_EXTRACT_SECURE_NODOTDOT |
-           ARCHIVE_EXTRACT_SECURE_SYMLINKS | ARCHIVE_EXTRACT_SECURE_NOABSOLUTEPATHS;
-  }
-  int flags = 0;
-  char *copy = strdup(csv);
-  if (!copy) return 0;
-  for (char *tok = strtok(copy, ","); tok; tok = strtok(NULL, ",")) {
-    if (strcmp(tok, "time") == 0) flags |= ARCHIVE_EXTRACT_TIME;
-    else if (strcmp(tok, "perm") == 0) flags |= ARCHIVE_EXTRACT_PERM;
-    else if (strcmp(tok, "no_overwrite") == 0) flags |= ARCHIVE_EXTRACT_NO_OVERWRITE;
-    else if (strcmp(tok, "unlink") == 0) flags |= ARCHIVE_EXTRACT_UNLINK;
-    else if (strcmp(tok, "no_overwrite_newer") == 0) flags |= ARCHIVE_EXTRACT_NO_OVERWRITE_NEWER;
-    else if (strcmp(tok, "owner") == 0) flags |= ARCHIVE_EXTRACT_OWNER;
-    else if (strcmp(tok, "xattr") == 0) flags |= ARCHIVE_EXTRACT_XATTR;
-    else if (strcmp(tok, "fflags") == 0) flags |= ARCHIVE_EXTRACT_FFLAGS;
-    else if (strcmp(tok, "acl") == 0) flags |= ARCHIVE_EXTRACT_ACL;
-    else if (strcmp(tok, "secure_symlinks") == 0) flags |= ARCHIVE_EXTRACT_SECURE_SYMLINKS;
-    else if (strcmp(tok, "secure_nodotdot") == 0) flags |= ARCHIVE_EXTRACT_SECURE_NODOTDOT;
-    else if (strcmp(tok, "secure_noabsolutepaths") == 0) flags |= ARCHIVE_EXTRACT_SECURE_NOABSOLUTEPATHS;
-    else if (strcmp(tok, "sparse") == 0) flags |= ARCHIVE_EXTRACT_SPARSE;
-  }
-  free(copy);
-  return flags;
-}
-
-static int cmd_extract(int argc, char **argv) {
-  const char *input_path = NULL;
-  const char *dest_dir = NULL;
-  const char *flags_csv = NULL;
-  const char *passphrases[16];
-  int passphrase_count = 0;
-  for (int i = 0; i < argc; i++) {
-    if (strcmp(argv[i], "--input") == 0 && i + 1 < argc) input_path = argv[++i];
-    else if (strcmp(argv[i], "--dest") == 0 && i + 1 < argc) dest_dir = argv[++i];
-    else if (strcmp(argv[i], "--flags") == 0 && i + 1 < argc) flags_csv = argv[++i];
-    else if (strcmp(argv[i], "--passphrase") == 0 && i + 1 < argc) {
-      if (passphrase_count < 16) passphrases[passphrase_count++] = argv[++i];
-    }
-  }
-  if (!input_path || !dest_dir) return 2;
-
-  struct archive *a = archive_read_new();
-  struct archive *ext = archive_write_disk_new();
-  if (!a || !ext) return 2;
-  archive_read_support_filter_all(a);
-  archive_read_support_format_all(a);
-  for (int i = 0; i < passphrase_count; i++) archive_read_add_passphrase(a, passphrases[i]);
-  archive_write_disk_set_options(ext, parse_extract_flags(flags_csv));
-  archive_write_disk_set_standard_lookup(ext);
-
-  if (archive_read_open_filename(a, input_path, 16384) < ARCHIVE_WARN) {
-    fputs("{\"status\":\"error\",\"extracted\":0,\"warning_count\":0,\"warnings\":[],\"errors\":[", stdout);
-    fprint_json_string(stdout, archive_error_string(a));
-    fputs("]}\n", stdout);
-    archive_read_free(a);
-    archive_write_free(ext);
-    return 1;
-  }
-
-  int extracted = 0;
-  int had_error = 0;
-  char *err_buf = NULL;
-  size_t err_len = 0;
-  FILE *err_mem = open_memstream(&err_buf, &err_len);
-  int err_count = 0;
-  char *warn_buf = NULL;
-  size_t warn_len = 0;
-  FILE *warn_mem = open_memstream(&warn_buf, &warn_len);
-  int warn_count = 0;
-
-  char cwd_before[4096];
-  if (!getcwd(cwd_before, sizeof(cwd_before))) cwd_before[0] = '\0';
-  if (chdir(dest_dir) != 0) {
-    fclose(err_mem);
-    fclose(warn_mem);
-    free(err_buf);
-    free(warn_buf);
-    archive_read_free(a);
-    archive_write_free(ext);
-    return 2;
-  }
-
-  struct archive_entry *entry = NULL;
-  while (1) {
-    int rc = archive_read_next_header(a, &entry);
-    if (rc == ARCHIVE_EOF) break;
-    if (rc == ARCHIVE_WARN) record_warning(warn_mem, &warn_count, a);
-    else if (rc != ARCHIVE_OK) {
-      had_error = 1;
-      if (err_count++ > 0) fputc(',', err_mem);
-      fprint_json_string(err_mem, archive_error_string(a));
-      break;
-    }
-    int wrc = archive_write_header(ext, entry);
-    if (wrc == ARCHIVE_WARN) {
-      record_warning(warn_mem, &warn_count, ext);
-    } else if (wrc < ARCHIVE_WARN) {
-      had_error = 1;
-      if (err_count++ > 0) fputc(',', err_mem);
-      fprint_json_string(err_mem, archive_error_string(ext));
-      archive_read_data_skip(a);
-      continue;
-    }
-    const void *buff = NULL;
-    size_t size = 0;
-    la_int64_t offset = 0;
-    int entry_failed = 0;
-    while (1) {
-      int drc = archive_read_data_block(a, &buff, &size, &offset);
-      if (drc == ARCHIVE_EOF) break;
-      if (drc == ARCHIVE_WARN) record_warning(warn_mem, &warn_count, a);
-      else if (drc != ARCHIVE_OK) {
-        had_error = 1;
-        entry_failed = 1;
-        if (err_count++ > 0) fputc(',', err_mem);
-        fprint_json_string(err_mem, archive_error_string(a));
-        break;
-      }
-      int wdrc = archive_write_data_block(ext, buff, size, offset);
-      if (wdrc == ARCHIVE_WARN) {
-        record_warning(warn_mem, &warn_count, ext);
-      } else if (wdrc < ARCHIVE_WARN) {
-        had_error = 1;
-        entry_failed = 1;
-        if (err_count++ > 0) fputc(',', err_mem);
-        fprint_json_string(err_mem, archive_error_string(ext));
-        break;
-      }
-    }
-    int frc = archive_write_finish_entry(ext);
-    if (frc == ARCHIVE_WARN) {
-      record_warning(warn_mem, &warn_count, ext);
-      if (!entry_failed) extracted++;
-    } else if (frc < ARCHIVE_WARN) {
-      had_error = 1;
-      if (err_count++ > 0) fputc(',', err_mem);
-      fprint_json_string(err_mem, archive_error_string(ext));
-    } else if (!entry_failed) {
-      extracted++;
-    }
-  }
-
-  if (archive_write_close(ext) < ARCHIVE_WARN) {
-    had_error = 1;
-    if (err_count++ > 0) fputc(',', err_mem);
-    fprint_json_string(err_mem, archive_error_string(ext));
-  }
-
-  if (cwd_before[0] != '\0') (void)chdir(cwd_before);
-  fclose(err_mem);
-  fclose(warn_mem);
-  fputs("{\"status\":", stdout);
-  fprint_json_string(stdout, had_error ? "error" : "ok");
-  printf(",\"extracted\":%d,\"warning_count\":%d,\"warnings\":[", extracted, warn_count);
-  fwrite(warn_buf, 1, warn_len, stdout);
-  fputs("],\"errors\":[", stdout);
-  fwrite(err_buf, 1, err_len, stdout);
-  fputs("]}\n", stdout);
-  free(err_buf);
-  free(warn_buf);
-  archive_read_free(a);
-  archive_write_free(ext);
-  return had_error ? 1 : 0;
-}
-
 static int parse_format_code(const char *name) {
   if (!name) return ARCHIVE_FORMAT_TAR_PAX_INTERCHANGE;
   if (strcmp(name, "tar") == 0 || strcmp(name, "pax") == 0) return ARCHIVE_FORMAT_TAR_PAX_INTERCHANGE;
@@ -1316,11 +1095,9 @@ int main(int argc, char **argv) {
     if (!setlocale(LC_ALL, "en_US.UTF-8")) setlocale(LC_ALL, "");
   }
   if (argc < 2) return 2;
-  if (strcmp(argv[1], "version") == 0) return cmd_version();
   if (strcmp(argv[1], "inspect") == 0) return cmd_inspect(argc - 2, argv + 2);
   if (strcmp(argv[1], "create") == 0) return cmd_create(argc - 2, argv + 2);
   if (strcmp(argv[1], "match") == 0) return cmd_match(argc - 2, argv + 2);
-  if (strcmp(argv[1], "extract") == 0) return cmd_extract(argc - 2, argv + 2);
   if (strcmp(argv[1], "linkresolver") == 0) return cmd_linkresolver(argc - 2, argv + 2);
   if (strcmp(argv[1], "read-disk") == 0) return cmd_read_disk(argc - 2, argv + 2);
   return 2;

@@ -82,52 +82,6 @@ export const TRANSITIVE_PROHIBITED_CRATES: readonly string[] = Object.freeze([
   'cxx',
 ]);
 
-const FORBIDDEN_SHELLOUT_TOOLS = new Set([
-  'tar',
-  'bsdtar',
-  'gtar',
-  'gnutar',
-  'cpio',
-  'bsdcpio',
-  'unzip',
-  'bsdunzip',
-  'zip',
-  'gzip',
-  'gunzip',
-  'zcat',
-  'bzip2',
-  'bunzip2',
-  'bzcat',
-  'xz',
-  'unxz',
-  'xzcat',
-  'lzma',
-  'unlzma',
-  'zstd',
-  'unzstd',
-  'zstdcat',
-  'lz4',
-  'unlz4',
-  'lzip',
-  'lzop',
-  'unrar',
-  'rar',
-  '7z',
-  '7za',
-  '7zr',
-  'ar',
-  'compress',
-  'uncompress',
-  'uuencode',
-  'uudecode',
-  'lrzip',
-  'grzip',
-  'sh',
-  'bash',
-  'zsh',
-  'cmd',
-]);
-
 function normalizeCrateName(name: string): string {
   return name.toLowerCase().replaceAll('_', '-');
 }
@@ -138,22 +92,6 @@ function normalizeRepoPath(value: string): string | null {
   const parts = normalized.split('/');
   if (parts.some(part => part === '' || part === '.' || part === '..')) return null;
   return normalized;
-}
-
-function stripTomlComment(line: string): string {
-  let quote: string | null = null;
-  for (let index = 0; index < line.length; index += 1) {
-    const char = line[index];
-    if (quote) {
-      if (char === '\\' && quote === '"') index += 1;
-      else if (char === quote) quote = null;
-    } else if (char === '"' || char === "'") {
-      quote = char;
-    } else if (char === '#') {
-      return line.slice(0, index);
-    }
-  }
-  return line;
 }
 
 function charLiteralEnd(source: string, index: number): number {
@@ -175,79 +113,6 @@ function charLiteralEnd(source: string, index: number): number {
 }
 
 export function maskRust(source: string): string {
-  const characters = source.split('');
-  const blank = (start: number, end: number): void => {
-    for (let index = start; index < end; index += 1) {
-      if (characters[index] !== '\n') characters[index] = ' ';
-    }
-  };
-  let index = 0;
-  while (index < source.length) {
-    const char = source[index];
-    if (char === '/' && source[index + 1] === '/') {
-      let end = source.indexOf('\n', index);
-      if (end === -1) end = source.length;
-      blank(index, end);
-      index = end;
-      continue;
-    }
-    if (char === '/' && source[index + 1] === '*') {
-      let depth = 1;
-      let end = index + 2;
-      while (end < source.length && depth > 0) {
-        if (source[end] === '/' && source[end + 1] === '*') {
-          depth += 1;
-          end += 2;
-        } else if (source[end] === '*' && source[end + 1] === '/') {
-          depth -= 1;
-          end += 2;
-        } else {
-          end += 1;
-        }
-      }
-      blank(index, end);
-      index = end;
-      continue;
-    }
-    const previous = index === 0 ? '' : source[index - 1];
-    if (!/[a-zA-Z0-9_]/.test(previous)) {
-      const raw = /^(?:b|c)?r(#*)"/.exec(source.slice(index, index + 24));
-      if (raw) {
-        const terminator = `"${'#'.repeat(raw[1].length)}`;
-        const closing = source.indexOf(terminator, index + raw[0].length);
-        const end = closing === -1 ? source.length : closing + terminator.length;
-        blank(index, end);
-        index = end;
-        continue;
-      }
-    }
-    if (char === '"') {
-      let end = index + 1;
-      while (end < source.length) {
-        if (source[end] === '\\') end += 2;
-        else if (source[end] === '"') {
-          end += 1;
-          break;
-        } else {
-          end += 1;
-        }
-      }
-      blank(index, end);
-      index = end;
-      continue;
-    }
-    const charEnd = charLiteralEnd(source, index);
-    if (charEnd !== -1) {
-      blank(index, charEnd);
-      index = charEnd;
-      continue;
-    }
-    index += 1;
-  }
-  return characters.join('');
-}
-
-function stripRustCommentsOnly(source: string): string {
   const chars = source.split('');
   const blank = (start: number, end: number): void => {
     for (let i = start; i < end; i += 1) {
@@ -258,10 +123,9 @@ function stripRustCommentsOnly(source: string): string {
   while (i < source.length) {
     const ch = source[i];
     if (ch === '/' && source[i + 1] === '/') {
-      let end = source.indexOf('\n', i);
-      if (end === -1) end = source.length;
-      blank(i, end);
-      i = end;
+      const end = source.indexOf('\n', i);
+      blank(i, end === -1 ? source.length : end);
+      i = end === -1 ? source.length : end;
       continue;
     }
     if (ch === '/' && source[i + 1] === '*') {
@@ -288,25 +152,30 @@ function stripRustCommentsOnly(source: string): string {
       if (raw) {
         const term = `"${'#'.repeat(raw[1].length)}`;
         const closing = source.indexOf(term, i + raw[0].length);
-        i = closing === -1 ? source.length : closing + term.length;
+        const end = closing === -1 ? source.length : closing + term.length;
+        blank(i, end);
+        i = end;
         continue;
       }
     }
     if (ch === '"') {
-      i += 1;
-      while (i < source.length) {
-        if (source[i] === '\\') i += 2;
-        else if (source[i] === '"') {
-          i += 1;
+      let end = i + 1;
+      while (end < source.length) {
+        if (source[end] === '\\') end += 2;
+        else if (source[end] === '"') {
+          end += 1;
           break;
         } else {
-          i += 1;
+          end += 1;
         }
       }
+      blank(i, end);
+      i = end;
       continue;
     }
     const charEnd = charLiteralEnd(source, i);
     if (charEnd !== -1) {
+      blank(i, charEnd);
       i = charEnd;
       continue;
     }
@@ -315,32 +184,29 @@ function stripRustCommentsOnly(source: string): string {
   return chars.join('');
 }
 
-function stripCfgTestBlocks(commentFree: string, masked: string): string {
-  const chars = commentFree.split('');
+function stripCfgTestBlocks(masked: string): string {
+  const chars = masked.split('');
   const pattern = /#\[\s*cfg\s*\(\s*test\s*\)\s*\]/g;
   let match: RegExpExecArray | null;
   while ((match = pattern.exec(masked)) !== null) {
     let cursor = match.index + match[0].length;
     while (cursor < masked.length && masked[cursor] !== '{' && masked[cursor] !== ';') cursor += 1;
     if (cursor >= masked.length) break;
-    if (masked[cursor] === ';') {
-      for (let i = match.index; i <= cursor; i += 1) {
-        if (chars[i] !== '\n') chars[i] = ' ';
-      }
-      continue;
-    }
-    let depth = 0;
-    let end = cursor;
-    while (end < masked.length) {
-      if (masked[end] === '{') depth += 1;
-      else if (masked[end] === '}') {
-        depth -= 1;
-        if (depth === 0) {
-          end += 1;
-          break;
+    let end = cursor + 1;
+    if (masked[cursor] === '{') {
+      let depth = 0;
+      end = cursor;
+      while (end < masked.length) {
+        if (masked[end] === '{') depth += 1;
+        else if (masked[end] === '}') {
+          depth -= 1;
+          if (depth === 0) {
+            end += 1;
+            break;
+          }
         }
+        end += 1;
       }
-      end += 1;
     }
     for (let i = match.index; i < end; i += 1) {
       if (chars[i] !== '\n') chars[i] = ' ';
@@ -354,7 +220,7 @@ function declaredCrateRootPaths(manifest: string): string[] {
   const paths: string[] = [];
   let section = '';
   for (const raw of manifest.split(/\r?\n/)) {
-    const line = stripTomlComment(raw);
+    const line = raw.replace(/#.*$/, '');
     const header = /^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*$/.exec(line);
     if (header) {
       section = header[1].trim();
@@ -368,29 +234,19 @@ function declaredCrateRootPaths(manifest: string): string[] {
 }
 
 function isCrateRootRelative(rel: string): boolean {
-  return (
-    /(?:^|\/)src\/lib\.rs$/.test(rel) ||
-    /(?:^|\/)src\/main\.rs$/.test(rel) ||
-    /(?:^|\/)src\/bin\/[^/]+\.rs$/.test(rel) ||
-    /(?:^|\/)src\/bin\/[^/]+\/main\.rs$/.test(rel)
-  );
+  return /(?:^|\/)src\/(?:lib\.rs|main\.rs|bin\/[^/]+\.rs|bin\/[^/]+\/main\.rs)$/.test(rel);
 }
 
 function isProductionSourceRelative(rel: string, crateRoots: ReadonlySet<string>): boolean {
   if (crateRoots.has(rel)) return true;
-  return (
-    rel.endsWith('.rs') &&
-    !/(?:^|\/)tests\//.test(rel) &&
-    !/(?:^|\/)benches\//.test(rel) &&
-    !/(?:^|\/)examples\//.test(rel)
-  );
+  return rel.endsWith('.rs') && !/(?:^|\/)(?:tests|benches|examples)\//.test(rel);
 }
 
 function parseCargoLockPackages(content: string): string[] {
   const names: string[] = [];
   let inPackage = false;
   for (const raw of content.split(/\r?\n/)) {
-    const line = stripTomlComment(raw).trim();
+    const line = raw.replace(/#.*$/, '').trim();
     if (line === '[[package]]') {
       inPackage = true;
       continue;
@@ -427,8 +283,7 @@ export async function auditCandidateWorkspace(target: string): Promise<AuditSumm
     for (const entry of entries) {
       const child = rel ? `${rel}/${entry.name}` : entry.name;
       if (entry.isDirectory()) {
-        if (IGNORED_DIRECTORIES.has(entry.name)) continue;
-        queue.push(child);
+        if (!IGNORED_DIRECTORIES.has(entry.name)) queue.push(child);
       } else if (entry.isFile()) {
         allFiles.push(child);
       }
@@ -492,29 +347,7 @@ export async function auditCandidateWorkspace(target: string): Promise<AuditSumm
       });
     }
     if (isProductionSourceRelative(rel, crateRoots)) {
-      const prodSource = stripCfgTestBlocks(stripRustCommentsOnly(source), masked);
-      const commandPattern = /\bCommand\s*::\s*new\s*\(\s*"([^"]+)"\s*\)/g;
-      let cmdMatch: RegExpExecArray | null;
-      while ((cmdMatch = commandPattern.exec(prodSource)) !== null) {
-        const invoked = cmdMatch[1].split(/[\\/]/).pop()?.toLowerCase() ?? '';
-        if (FORBIDDEN_SHELLOUT_TOOLS.has(invoked)) {
-          throw new MismatchError(`First-party source ${rel} shells out to forbidden external binary ${cmdMatch[1]}`, {
-            caseId: 'workspace-safety-and-policy',
-            phaseId: 'no-shellout',
-          });
-        }
-      }
-      const includePattern = /\binclude!\s*\(\s*"([^"]+)"\s*\)/g;
-      let incMatch: RegExpExecArray | null;
-      while ((incMatch = includePattern.exec(prodSource)) !== null) {
-        if (/(?:^|\/)(?:\.\.|tests|benches|examples)(?:\/|$)/.test(incMatch[1])) {
-          throw new MismatchError(`First-party production source ${rel} includes non-production file ${incMatch[1]}`, {
-            caseId: 'workspace-safety-and-policy',
-            phaseId: 'no-nonprod-include',
-          });
-        }
-      }
-      const prodMasked = stripCfgTestBlocks(masked, masked);
+      const prodMasked = stripCfgTestBlocks(masked);
       if (
         /\bprocess\s*::\s*(?:Command|\*|\{[^}]*\bCommand\b[^}]*\})/.test(prodMasked) ||
         /\bCommand\s*::\s*new\s*\(/.test(prodMasked)
@@ -523,6 +356,15 @@ export async function auditCandidateWorkspace(target: string): Promise<AuditSumm
           caseId: 'workspace-safety-and-policy',
           phaseId: 'no-shellout',
         });
+      }
+      if (/\binclude!\s*\(/.test(prodMasked)) {
+        const includeMatch = /\binclude!\s*\(\s*"([^"]+)"\s*\)/.exec(source);
+        if (includeMatch && /(?:^|\/)(?:\.\.|tests|benches|examples)(?:\/|$)/.test(includeMatch[1])) {
+          throw new MismatchError(`First-party production source ${rel} includes non-production file ${includeMatch[1]}`, {
+            caseId: 'workspace-safety-and-policy',
+            phaseId: 'no-nonprod-include',
+          });
+        }
       }
     }
   }
@@ -535,8 +377,7 @@ export async function auditCandidateWorkspace(target: string): Promise<AuditSumm
       phaseId: 'missing-lockfile',
     });
   }
-  const lockContent = await readFile(lockPath, 'utf8');
-  const lockPackages = parseCargoLockPackages(lockContent);
+  const lockPackages = parseCargoLockPackages(await readFile(lockPath, 'utf8'));
   for (const pkgName of lockPackages) {
     const normalized = normalizeCrateName(pkgName);
     if (prohibitedSet.has(normalized)) {

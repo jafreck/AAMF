@@ -12,7 +12,25 @@ import {
   type ExecOptions,
   type ExecResult,
   type SnapshotEntry,
+  type ZipWireExpectation,
 } from './types.ts';
+
+const CRC32_TABLE = new Uint32Array(256);
+for (let index = 0; index < 256; index += 1) {
+  let value = index;
+  for (let bit = 0; bit < 8; bit += 1) {
+    value = (value & 1) !== 0 ? 0xedb88320 ^ (value >>> 1) : value >>> 1;
+  }
+  CRC32_TABLE[index] = value >>> 0;
+}
+
+export function crc32(buffer: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (let index = 0; index < buffer.length; index += 1) {
+    crc = CRC32_TABLE[(crc ^ buffer[index]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
 
 export function sha256(value: string | Uint8Array): string {
   return createHash('sha256').update(value).digest('hex');
@@ -24,19 +42,6 @@ export function isPlainObject(value: unknown): value is Record<string, unknown> 
 
 export function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0;
-}
-
-export function canonicalJson(value: unknown): string {
-  if (value === null || typeof value === 'string' || typeof value === 'boolean') return JSON.stringify(value);
-  if (typeof value === 'number') return Number.isFinite(value) ? JSON.stringify(value) : JSON.stringify(String(value));
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
-  if (isPlainObject(value)) {
-    const keys = Object.keys(value)
-      .filter(key => value[key] !== undefined)
-      .sort();
-    return `{${keys.map(key => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(',')}}`;
-  }
-  throw new TypeError(`Unsupported value for canonical JSON: ${typeof value}`);
 }
 
 export function firstDiff(expected: unknown, actual: unknown, path = '$'): string | null {
@@ -150,6 +155,90 @@ export function assertNoCrash(result: ExecResult, label: string, caseId?: string
       caseId,
       phaseId,
     });
+  }
+}
+
+export function mustExec(
+  exec: (command: string, args: string[], options?: ExecOptions) => ExecResult,
+  command: string,
+  args: string[],
+  meta: { label: string; caseId?: string; phaseId?: string; options?: ExecOptions },
+): ExecResult {
+  const res = exec(command, args, meta.options);
+  assertNoCrash(res, meta.label, meta.caseId, meta.phaseId);
+  if (res.status !== 0) {
+    throw new MismatchError(`${meta.label} failed (exit ${res.status}): ${asUtf8(res.stderr).slice(0, 400)}`, {
+      caseId: meta.caseId,
+      phaseId: meta.phaseId,
+    });
+  }
+  return res;
+}
+
+export function assertZipWireMetadata(
+  buffer: Buffer,
+  expected: ZipWireExpectation,
+  caseId?: string,
+  phaseId?: string,
+): void {
+  let eocdOffset = -1;
+  const searchStart = Math.max(0, buffer.length - 65557);
+  for (let cursor = buffer.length - 22; cursor >= searchStart; cursor -= 1) {
+    if (buffer.readUInt32LE(cursor) === 0x06054b50 && cursor + 22 + buffer.readUInt16LE(cursor + 20) === buffer.length) {
+      eocdOffset = cursor;
+      break;
+    }
+  }
+  if (eocdOffset < 0) {
+    throw new MismatchError('ZIP archive missing End of Central Directory', { caseId, phaseId });
+  }
+  let sawZip64 = false;
+  let totalEntries = buffer.readUInt16LE(eocdOffset + 10);
+  let cdOffset = buffer.readUInt32LE(eocdOffset + 16);
+  if (eocdOffset >= 20 && buffer.readUInt32LE(eocdOffset - 20) === 0x07064b50) {
+    sawZip64 = true;
+    const z64 = Number(buffer.readBigUInt64LE(eocdOffset - 12));
+    if (z64 < 0 || z64 + 56 > buffer.length || buffer.readUInt32LE(z64) !== 0x06064b50) {
+      throw new MismatchError('Invalid ZIP64 EOCD record', { caseId, phaseId });
+    }
+    totalEntries = Number(buffer.readBigUInt64LE(z64 + 32));
+    cdOffset = Number(buffer.readBigUInt64LE(z64 + 48));
+  }
+  const methods = new Set<number>();
+  const aesStrengths = new Set<number>();
+  let cursor = cdOffset;
+  for (let index = 0; index < totalEntries && cursor + 46 <= eocdOffset; index += 1) {
+    if (buffer.readUInt32LE(cursor) !== 0x02014b50) break;
+    methods.add(buffer.readUInt16LE(cursor + 10));
+    const nameLen = buffer.readUInt16LE(cursor + 28);
+    const extraLen = buffer.readUInt16LE(cursor + 30);
+    const commentLen = buffer.readUInt16LE(cursor + 32);
+    const extra = buffer.subarray(cursor + 46 + nameLen, cursor + 46 + nameLen + extraLen);
+    for (let pos = 0; pos + 4 <= extra.length; ) {
+      const tag = extra.readUInt16LE(pos);
+      const size = extra.readUInt16LE(pos + 2);
+      if (tag === 0x0001) sawZip64 = true;
+      if (tag === 0x9901 && size >= 7 && pos + 4 + size <= extra.length) {
+        if (extra.subarray(pos + 6, pos + 8).toString('ascii') === 'AE') aesStrengths.add(extra[pos + 8]);
+      }
+      pos += 4 + size;
+    }
+    cursor += 46 + nameLen + extraLen + commentLen;
+  }
+  if (expected.requireZip64 && !sawZip64) {
+    throw new MismatchError('Expected ZIP64 structures in ZIP output', { caseId, phaseId });
+  }
+  if (expected.expectedMethod !== undefined && !methods.has(expected.expectedMethod)) {
+    throw new MismatchError(
+      `Expected ZIP compression method ${expected.expectedMethod}, saw [${[...methods].join(',')}]`,
+      { caseId, phaseId },
+    );
+  }
+  if (expected.expectedAesStrength !== undefined && !aesStrengths.has(expected.expectedAesStrength)) {
+    throw new MismatchError(
+      `Expected WinZip AES strength ${expected.expectedAesStrength}, saw [${[...aesStrengths].join(',')}]`,
+      { caseId, phaseId },
+    );
   }
 }
 

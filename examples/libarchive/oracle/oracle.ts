@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { availableParallelism, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { auditCandidateWorkspace } from './audit.ts';
@@ -8,26 +8,21 @@ import { MismatchError, SetupError } from './errors.ts';
 import {
   DEFAULT_FUZZ_SEED,
   DEFAULT_UPSTREAM_UU_LIMIT,
-  MUTATIONAL_SEED_SPECS,
   buildSyntheticFixtures,
   collectUpstreamUuFixtures,
-  serializeCreateSpec,
 } from './fixtures.ts';
 import { PINNED_REFERENCE, buildReferenceBinaries, verifyReferenceIdentity } from './reference.ts';
 import {
   SCENARIO_CATALOG,
   type Scenario,
-  parseJsonOutput,
-  runScenario,
   selectScenarios,
   verifyBidirectionalInterop,
-} from './scenarios.ts';
+} from './scenarios/index.ts';
 import type {
   BinarySet,
   CargoProfile,
   DifferentialReport,
   ExecFn,
-  ProbeVersionResult,
   ReferenceBuildHandle,
   ScenarioOutcome,
 } from './types.ts';
@@ -38,6 +33,7 @@ import {
   firstDiff,
   isNonEmptyString,
   makeWritableRecursive,
+  mustExec,
   resolveBinariesFromDir,
   resolveCandidateBinaries,
 } from './util.ts';
@@ -51,6 +47,7 @@ const FLAGS = {
   case: { type: 'string' },
   unit: { type: 'string' },
   category: { type: 'string' },
+  concurrency: { type: 'string' },
   'skip-upstream-uu': { type: 'boolean', default: false },
   'upstream-uu-limit': { type: 'string' },
   seed: { type: 'string' },
@@ -67,6 +64,7 @@ export interface OracleCliOptions {
   case?: string;
   unit?: string;
   category?: string;
+  concurrency?: string;
   'skip-upstream-uu'?: boolean;
   'upstream-uu-limit'?: string;
   seed?: string;
@@ -85,11 +83,22 @@ export interface OracleDeps {
   logError?: (line: string) => void;
 }
 
+const MUTATIONAL_CLI_SEEDS: ReadonlyArray<readonly [string, readonly string[]]> = [
+  ['seed.7z', ['--format', '7zip']],
+  ['seed.a', ['--format', 'arbsd']],
+  ['seed.iso', ['--format', 'iso9660']],
+  ['seed.xar', ['--format', 'xar']],
+  ['seed.tar.bz2', ['--format', 'pax', '--bzip2']],
+  ['seed.tar.xz', ['--format', 'pax', '--xz']],
+  ['seed.tar.zst', ['--format', 'pax', '--zstd']],
+  ['seed.tar.lz4', ['--format', 'pax', '--lz4']],
+];
+
 function usage(): string {
   return [
     'oracle.ts <differential|certify-reference|build-reference|list> [options]',
-    '  differential --target <dir> (--source <dir> | --reference-dir <dir>) [--case <id>] [--unit <id>] [--category <cat>] [--profile <debug|release>] [--ref-cache-dir <dir>] [--skip-upstream-uu] [--upstream-uu-limit <n>] [--seed <n>] [--fail-fast]',
-    '  certify-reference (--source <dir> | --reference-dir <dir>) [--case <id>] [--unit <id>] [--category <cat>] [--ref-cache-dir <dir>] [--skip-upstream-uu] [--upstream-uu-limit <n>] [--seed <n>] [--fail-fast]',
+    '  differential --target <dir> (--source <dir> | --reference-dir <dir>) [--case <id>] [--unit <id>] [--category <cat>] [--profile <debug|release>] [--concurrency <n>] [--ref-cache-dir <dir>] [--skip-upstream-uu] [--upstream-uu-limit <n>] [--seed <n>] [--fail-fast]',
+    '  certify-reference (--source <dir> | --reference-dir <dir>) [--case <id>] [--unit <id>] [--category <cat>] [--concurrency <n>] [--ref-cache-dir <dir>] [--skip-upstream-uu] [--upstream-uu-limit <n>] [--seed <n>] [--fail-fast]',
     '  build-reference --source <dir> [--ref-cache-dir <dir>]',
     '  list [--unit <id>] [--category <cat>]',
   ].join('\n');
@@ -108,10 +117,10 @@ function parseProfile(raw: string | undefined): CargoProfile | null {
   return raw;
 }
 
-function parseOptionalInt(raw: string | undefined, name: string, fallback: number): number {
+function parseOptionalInt(raw: string | undefined, name: string, fallback: number, min = 0): number {
   if (raw === undefined) return fallback;
   const parsed = Number.parseInt(raw, 10);
-  if (!Number.isFinite(parsed) || parsed < 0) throw new SetupError(`Invalid --${name}: ${raw}`);
+  if (!Number.isFinite(parsed) || parsed < min) throw new SetupError(`Invalid --${name}: ${raw}`);
   return parsed;
 }
 
@@ -162,14 +171,14 @@ async function resolveReference(
 async function materializeFixtures(
   fixturesDir: string,
   sourceDir: string | null,
-  refProbeBin: string,
+  refBsdtarBin: string,
   exec: ExecFn,
   selected: readonly Scenario[],
   options: OracleCliOptions,
 ): Promise<number> {
   const fixtures = buildSyntheticFixtures();
-  const needsUpstream = selected.some(item => item.kind === 'upstream-uu-corpus');
-  const needsMutationalSeeds = selected.some(item => item.kind === 'mutational-fuzz');
+  const needsUpstream = selected.some(item => item.id === 'corpus-upstream-uu');
+  const needsMutationalSeeds = selected.some(item => item.id === 'security-mutational-fuzz');
   if (needsUpstream && sourceDir && !options['skip-upstream-uu']) {
     const limit = parseOptionalInt(options['upstream-uu-limit'], 'upstream-uu-limit', DEFAULT_UPSTREAM_UU_LIMIT);
     Object.assign(fixtures, await collectUpstreamUuFixtures(sourceDir, { limit }));
@@ -181,20 +190,48 @@ async function materializeFixtures(
   }
   let seedCount = 0;
   if (needsMutationalSeeds) {
+    const seedSrc = join(fixturesDir, '_seed-src');
     const seedDir = join(fixturesDir, 'mutational-seeds');
+    await mkdir(seedSrc, { recursive: true });
     await mkdir(seedDir, { recursive: true });
-    for (const [seedName, spec] of Object.entries(MUTATIONAL_SEED_SPECS)) {
-      const specPath = join(seedDir, `${seedName}.spec`);
-      const outPath = join(seedDir, seedName);
-      await writeFile(specPath, serializeCreateSpec(spec), 'utf8');
-      const created = exec(refProbeBin, ['create', '--spec', specPath, '--output', outPath]);
-      if (created.status !== 0) {
-        throw new SetupError(`Failed to build mutational seed ${seedName} with reference probe (exit ${created.status})`);
-      }
+    await writeFile(join(seedSrc, 'seed-a.txt'), 'mutational-fuzz-seed-alpha-payload\n'.repeat(16));
+    await writeFile(join(seedSrc, 'seed-b.bin'), Buffer.from([0, 1, 2, 3, 250, 251, 254, 255]));
+    for (const [name, formatArgs] of MUTATIONAL_CLI_SEEDS) {
+      const outPath = join(seedDir, name);
+      mustExec(exec, refBsdtarBin, ['-cf', outPath, ...formatArgs, '-C', seedSrc, 'seed-a.txt', 'seed-b.bin'], {
+        label: `reference mutational seed ${name}`,
+        options: { isSetup: true },
+      });
       seedCount += 1;
     }
+    await rm(seedSrc, { recursive: true, force: true });
   }
   return Object.keys(fixtures).length + seedCount;
+}
+
+async function runWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  failFast: boolean,
+  worker: (item: T) => Promise<{ result: R; failed: boolean }>,
+): Promise<R[]> {
+  const results: Array<R | undefined> = Array.from({ length: items.length });
+  const effective = failFast ? 1 : Math.max(1, Math.min(concurrency, items.length));
+  let nextIndex = 0;
+  let stopped = false;
+
+  async function loop(): Promise<void> {
+    while (!stopped) {
+      const idx = nextIndex++;
+      if (idx >= items.length) return;
+      const { result, failed } = await worker(items[idx]);
+      results[idx] = result;
+      if (failed && failFast) stopped = true;
+    }
+  }
+
+  await Promise.all(Array.from({ length: effective }, () => loop()));
+  return results.filter((item): item is R => item !== undefined);
 }
 
 async function writeReportIfConfigured(env: NodeJS.ProcessEnv, report: DifferentialReport): Promise<void> {
@@ -219,17 +256,8 @@ export async function buildReference(options: OracleCliOptions, deps: OracleDeps
     cacheDir: options['ref-cache-dir'],
     env,
   });
-  const versionRes = exec(handle.binaries['libarchive-probe'], ['version']);
-  const versionParsed = parseJsonOutput<ProbeVersionResult>(
-    versionRes,
-    'reference libarchive-probe version',
-    'build-reference',
-    'version',
-  );
-  verifyReferenceIdentity(versionParsed, sourceDir, exec);
-  log(
-    `Reference C libarchive ${handle.cached ? 'cached' : 'built'} at ${handle.cacheDir ?? dirname(handle.binaries['libarchive-probe'])} (${versionParsed.details ?? versionParsed.version ?? ''})`,
-  );
+  const details = verifyReferenceIdentity(handle.binaries.bsdtar, sourceDir, exec);
+  log(`Reference C libarchive ${handle.cached ? 'cached' : 'built'} at ${handle.cacheDir ?? dirname(handle.binaries.bsdtar)} (${details})`);
   return handle;
 }
 
@@ -241,6 +269,8 @@ export async function differential(options: OracleCliOptions, deps: OracleDeps =
   const target = resolve(requireOption(options.target, 'target'));
   const profile = parseProfile(options.profile);
   const seed = parseOptionalInt(options.seed, 'seed', DEFAULT_FUZZ_SEED);
+  const defaultConcurrency = Math.max(1, Math.min(4, availableParallelism()));
+  const concurrency = parseOptionalInt(options.concurrency, 'concurrency', defaultConcurrency, 1);
 
   const audit = deps.skipAudit ? undefined : await auditCandidateWorkspace(target);
   const candidateBinaries = deps.candidateBinaries ?? (await resolveCandidateBinaries(target, env, profile));
@@ -248,15 +278,7 @@ export async function differential(options: OracleCliOptions, deps: OracleDeps =
 
   const work = await realpath(await mkdtemp(join(tmpdir(), 'libarchive-oracle-diff-')));
   try {
-    const versionRes = exec(ref.binaries['libarchive-probe'], ['version']);
-    const versionParsed = parseJsonOutput<ProbeVersionResult>(
-      versionRes,
-      'reference libarchive-probe version',
-      'differential',
-      'version',
-    );
-    verifyReferenceIdentity(versionParsed, ref.sourceDir, exec);
-
+    const runtimeDetails = verifyReferenceIdentity(ref.binaries.bsdtar, ref.sourceDir, exec);
     const selected = selectScenarios({
       caseId: options.case,
       unitId: options.unit,
@@ -265,28 +287,40 @@ export async function differential(options: OracleCliOptions, deps: OracleDeps =
     });
 
     const fixturesDir = join(work, 'fixtures');
-    await materializeFixtures(fixturesDir, ref.sourceDir, ref.binaries['libarchive-probe'], exec, selected, options);
+    await materializeFixtures(fixturesDir, ref.sourceDir, ref.binaries.bsdtar, exec, selected, options);
+    const requireUpstreamUu = Boolean(ref.sourceDir && !options['skip-upstream-uu']);
 
-    const outcomes: ScenarioOutcome[] = [];
-    for (const scenario of selected) {
+    const outcomes = await runWithConcurrency(selected, concurrency, Boolean(options['fail-fast']), async scenario => {
       const start = Date.now();
       const refWork = join(work, scenario.id, 'ref');
       const candWork = join(work, scenario.id, 'cand');
       const interopWork = join(work, scenario.id, 'interop');
-      await mkdir(refWork, { recursive: true });
-      await mkdir(candWork, { recursive: true });
-      await mkdir(interopWork, { recursive: true });
+      await Promise.all([
+        mkdir(refWork, { recursive: true }),
+        mkdir(candWork, { recursive: true }),
+        mkdir(interopWork, { recursive: true }),
+      ]);
 
       try {
-        const refOut = await runScenario(scenario, ref.binaries, fixturesDir, refWork, exec, {
+        const refOut = await scenario.run({
+          binaries: ref.binaries,
+          fixturesDir,
+          workDir: refWork,
+          exec,
           seed,
           rusageExec: ref.rusageExec,
+          requireUpstreamUu,
         });
-        const candOut = await runScenario(scenario, candidateBinaries, fixturesDir, candWork, exec, {
+        const candOut = await scenario.run({
+          binaries: candidateBinaries,
+          fixturesDir,
+          workDir: candWork,
+          exec,
           seed,
           rusageExec: ref.rusageExec,
+          requireUpstreamUu,
         });
-        const diff = firstDiff(refOut.result, candOut.result);
+        const diff = scenario.compare ? scenario.compare(refOut.result, candOut.result) : firstDiff(refOut.result, candOut.result);
         if (diff) {
           throw new MismatchError(`Differential parity mismatch in ${scenario.id}: ${diff}`, {
             caseId: scenario.id,
@@ -294,7 +328,7 @@ export async function differential(options: OracleCliOptions, deps: OracleDeps =
           });
         }
         const interopChecks = await verifyBidirectionalInterop(
-          scenario,
+          scenario.id,
           ref.binaries,
           candidateBinaries,
           refOut,
@@ -303,23 +337,23 @@ export async function differential(options: OracleCliOptions, deps: OracleDeps =
           exec,
         );
         const elapsedMs = Date.now() - start;
-        const detail =
-          interopChecks > 0 ? `parity ok + ${interopChecks} bidirectional C<->Rust checks` : 'live C parity ok';
-        outcomes.push({
+        const detail = interopChecks > 0 ? `parity ok + ${interopChecks} bidirectional C<->Rust checks` : 'live C parity ok';
+        const outcome: ScenarioOutcome = {
           id: scenario.id,
           category: scenario.category,
           unit: scenario.unit,
           status: 'pass',
           elapsedMs,
           detail,
-        });
+        };
         log(`PASS [${scenario.id}] (${elapsedMs}ms): ${detail}`);
+        return { result: outcome, failed: false };
       } catch (error) {
         const elapsedMs = Date.now() - start;
         const message = error instanceof Error ? error.message : String(error);
         const phaseId = error instanceof MismatchError ? error.phaseId : undefined;
         const isSetup = error instanceof SetupError;
-        outcomes.push({
+        const outcome: ScenarioOutcome = {
           id: scenario.id,
           category: scenario.category,
           unit: scenario.unit,
@@ -328,11 +362,11 @@ export async function differential(options: OracleCliOptions, deps: OracleDeps =
           error: message,
           phaseId,
           isSetup,
-        });
+        };
         logError(`FAIL [${scenario.id}] (${elapsedMs}ms): ${message}`);
-        if (options['fail-fast']) break;
+        return { result: outcome, failed: true };
       }
-    }
+    });
 
     const passed = outcomes.filter(item => item.status === 'pass').length;
     const failedItems = outcomes.filter(item => item.status === 'fail');
@@ -342,8 +376,7 @@ export async function differential(options: OracleCliOptions, deps: OracleDeps =
         project: PINNED_REFERENCE.project,
         version: PINNED_REFERENCE.version,
         commit: PINNED_REFERENCE.commit,
-        runtimeVersion: versionParsed.version ?? null,
-        runtimeDetails: versionParsed.details ?? null,
+        runtimeDetails,
       },
       seed,
       selected: selected.length,
@@ -381,19 +414,13 @@ export async function certifyReference(
   const log = deps.log ?? ((line: string) => console.log(line));
   const logError = deps.logError ?? ((line: string) => console.error(line));
   const seed = parseOptionalInt(options.seed, 'seed', DEFAULT_FUZZ_SEED);
+  const defaultConcurrency = Math.max(1, Math.min(4, availableParallelism()));
+  const concurrency = parseOptionalInt(options.concurrency, 'concurrency', defaultConcurrency, 1);
   const ref = await resolveReference(options, exec, env, deps.referenceBinaries, deps.rusageExec);
 
   const work = await realpath(await mkdtemp(join(tmpdir(), 'libarchive-oracle-certify-')));
   try {
-    const versionRes = exec(ref.binaries['libarchive-probe'], ['version']);
-    const versionParsed = parseJsonOutput<ProbeVersionResult>(
-      versionRes,
-      'reference libarchive-probe version',
-      'certify-reference',
-      'version',
-    );
-    verifyReferenceIdentity(versionParsed, ref.sourceDir, exec);
-
+    const runtimeDetails = verifyReferenceIdentity(ref.binaries.bsdtar, ref.sourceDir, exec);
     const selected = selectScenarios({
       caseId: options.case,
       unitId: options.unit,
@@ -402,57 +429,65 @@ export async function certifyReference(
     });
 
     const fixturesDir = join(work, 'fixtures');
-    await materializeFixtures(fixturesDir, ref.sourceDir, ref.binaries['libarchive-probe'], exec, selected, options);
+    await materializeFixtures(fixturesDir, ref.sourceDir, ref.binaries.bsdtar, exec, selected, options);
+    const requireUpstreamUu = Boolean(ref.sourceDir && !options['skip-upstream-uu']);
 
-    const outcomes: ScenarioOutcome[] = [];
-    for (const scenario of selected) {
+    const outcomes = await runWithConcurrency(selected, concurrency, Boolean(options['fail-fast']), async scenario => {
       const start = Date.now();
       const run1Work = join(work, scenario.id, 'run1');
       const run2Work = join(work, scenario.id, 'run2');
-      await mkdir(run1Work, { recursive: true });
-      await mkdir(run2Work, { recursive: true });
+      await Promise.all([mkdir(run1Work, { recursive: true }), mkdir(run2Work, { recursive: true })]);
 
       try {
-        const out1 = await runScenario(scenario, ref.binaries, fixturesDir, run1Work, exec, {
+        const out1 = await scenario.run({
+          binaries: ref.binaries,
+          fixturesDir,
+          workDir: run1Work,
+          exec,
           seed,
           rusageExec: ref.rusageExec,
+          requireUpstreamUu,
         });
-        const out2 = await runScenario(scenario, ref.binaries, fixturesDir, run2Work, exec, {
+        const out2 = await scenario.run({
+          binaries: ref.binaries,
+          fixturesDir,
+          workDir: run2Work,
+          exec,
           seed,
           rusageExec: ref.rusageExec,
+          requireUpstreamUu,
         });
         const diff = firstDiff(out1.result, out2.result);
         if (diff) {
           throw new SetupError(`Non-deterministic C reference behavior in ${scenario.id}: ${diff}`);
         }
         const elapsedMs = Date.now() - start;
-        const detail = 'two-run C reference deterministic ok';
-        outcomes.push({
+        const outcome: ScenarioOutcome = {
           id: scenario.id,
           category: scenario.category,
           unit: scenario.unit,
           status: 'pass',
           elapsedMs,
-          detail,
-        });
-        log(`PASS [${scenario.id}] (${elapsedMs}ms): ${detail}`);
+          detail: 'two-run C reference deterministic ok',
+        };
+        log(`PASS [${scenario.id}] (${elapsedMs}ms): two-run C reference deterministic ok`);
+        return { result: outcome, failed: false };
       } catch (error) {
         const elapsedMs = Date.now() - start;
         const message = error instanceof Error ? error.message : String(error);
-        const isSetup = error instanceof SetupError;
-        outcomes.push({
+        const outcome: ScenarioOutcome = {
           id: scenario.id,
           category: scenario.category,
           unit: scenario.unit,
           status: 'fail',
           elapsedMs,
           error: message,
-          isSetup,
-        });
+          isSetup: error instanceof SetupError,
+        };
         logError(`FAIL [${scenario.id}] (${elapsedMs}ms): ${message}`);
-        if (options['fail-fast']) break;
+        return { result: outcome, failed: true };
       }
-    }
+    });
 
     const passed = outcomes.filter(item => item.status === 'pass').length;
     const failedItems = outcomes.filter(item => item.status === 'fail');
@@ -462,8 +497,7 @@ export async function certifyReference(
         project: PINNED_REFERENCE.project,
         version: PINNED_REFERENCE.version,
         commit: PINNED_REFERENCE.commit,
-        runtimeVersion: versionParsed.version ?? null,
-        runtimeDetails: versionParsed.details ?? null,
+        runtimeDetails,
       },
       seed,
       selected: selected.length,
@@ -475,8 +509,7 @@ export async function certifyReference(
     log(`\nReference certification summary: ${passed} passed, ${failedItems.length} failed (of ${selected.length} selected)`);
 
     if (failedItems.length > 0) {
-      const summary = failedItems.map(item => `[${item.id}] ${item.error}`).join('\n\n');
-      throw new SetupError(summary);
+      throw new SetupError(failedItems.map(item => `[${item.id}] ${item.error}`).join('\n\n'));
     }
     return report;
   } finally {

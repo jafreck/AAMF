@@ -1,0 +1,149 @@
+{
+  "protocol": "libarchive-probe-v2",
+  "binary": "target/debug/libarchive-probe",
+  "exitCodes": {
+    "0": "Operation succeeded",
+    "1": "Archive, filter, decryption, or expansion-limit error",
+    "2": "Invalid CLI arguments or host I/O setup failure"
+  },
+  "conventions": {
+    "utf8Escaping": "Emit valid UTF-8 bytes directly in JSON strings; escape invalid UTF-8 bytes as \\u00xx.",
+    "sparseHashing": "Hash sparse holes as zero bytes up to max_expand_bytes; fail with status=error and exit 1 if expanded bytes exceed max_expand_bytes.",
+    "libraryRouting": "Route all subcommands through the production Rust library crates without bypassing parsers, codecs, writers, matchers, link resolvers, or disk readers."
+  },
+  "subcommands": {
+    "inspect": {
+      "usage": "inspect [--raw] [--skip-data] [--no-seek] [--chunk-size N] [--max-expand-bytes N (default 67108864)] [--passphrase P]... [--option OPT]... <path>",
+      "stdout": {
+        "status": "'ok' | 'error'",
+        "format": "string | null (libarchive format name or canonical family)",
+        "format_code": "number",
+        "filters": "string[] (outer-to-inner active filter names, omitting 'none')",
+        "error": "string | null",
+        "entries": [
+          {
+            "pathname": "string | null",
+            "filetype": "'file' | 'dir' | 'symlink' | 'char' | 'block' | 'fifo' | 'socket' | 'other'",
+            "mode": "number (permission bits & 0o7777)",
+            "nlink": "number",
+            "size": "number | null",
+            "uid": "number",
+            "gid": "number",
+            "uname": "string | null",
+            "gname": "string | null",
+            "mtime": "number | null",
+            "mtime_nsec": "number",
+            "atime": "number | null",
+            "atime_nsec": "number",
+            "ctime": "number | null",
+            "ctime_nsec": "number",
+            "symlink": "string | null",
+            "hardlink": "string | null",
+            "rdevmajor": "number",
+            "rdevminor": "number",
+            "is_encrypted": "boolean",
+            "is_metadata_encrypted": "boolean",
+            "fflags": "string | null",
+            "acl": "string | null",
+            "acl_default": "string | null",
+            "xattrs": [{ "name": "string", "hex": "string" }],
+            "sparse": [{ "offset": "number", "length": "number" }],
+            "data_bytes": "number | null",
+            "sha256": "string | null"
+          }
+        ]
+      }
+    },
+    "create": {
+      "usage": "create --spec <tsv> --output <path>",
+      "tsvKeys": {
+        "archive": ["format", "filter", "option", "passphrase", "bytes_per_block", "bytes_in_last_block"],
+        "entry": [
+          "entry",
+          "filetype",
+          "mode (octal)",
+          "uid",
+          "gid",
+          "uname",
+          "gname",
+          "ino",
+          "nlink",
+          "dev",
+          "mtime (sec:nsec)",
+          "atime (sec:nsec)",
+          "ctime (sec:nsec)",
+          "symlink",
+          "hardlink",
+          "rdev (maj:min)",
+          "size",
+          "fflags",
+          "acl",
+          "acl_default",
+          "xattr (name=hex)",
+          "sparse (offset:length)",
+          "data_b64",
+          "commit (1)"
+        ]
+      },
+      "stdout": { "status": "'ok'" }
+    },
+    "match": {
+      "usage": "match --spec <tsv> --input <archive>",
+      "tsvKeys": [
+        "include_pattern",
+        "exclude_pattern",
+        "include_mtime_newer",
+        "include_mtime_older",
+        "include_uid",
+        "include_gid",
+        "include_uname",
+        "include_gname"
+      ],
+      "stdout": {
+        "matched": "string[]",
+        "excluded": "string[]",
+        "unmatched_inclusions": "string[]"
+      }
+    },
+    "linkresolver": {
+      "usage": "linkresolver --format <tar|pax|newc|cpio_newc|odc> --spec <tsv>",
+      "tsvRow": "pathname\\tdev\\tino\\tnlink\\tsize (flushing EOF pending entries)",
+      "stdout": {
+        "entries": [
+          {
+            "pathname": "string | null",
+            "hardlink": "string | null",
+            "size": "number",
+            "nlink": "number"
+          }
+        ]
+      }
+    },
+    "read-disk": {
+      "usage": "read-disk [--physical|--logical] --path <dir>",
+      "stdout": {
+        "entries": [
+          {
+            "pathname": "string",
+            "filetype": "string",
+            "mode": "number",
+            "size": "number",
+            "nlink": "number",
+            "uid": "number",
+            "gid": "number",
+            "uname": "string | null",
+            "gname": "string | null",
+            "mtime": "number | null",
+            "mtime_nsec": "number",
+            "symlink": "string | null",
+            "rdevmajor": "number",
+            "rdevminor": "number",
+            "fflags": "string | null",
+            "xattrs": [{ "name": "string", "hex": "string" }],
+            "sparse": [{ "offset": "number", "length": "number" }]
+          }
+        ]
+      }
+    }
+  }
+}

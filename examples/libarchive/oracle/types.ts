@@ -13,20 +13,12 @@ export type BinarySet = Record<BinaryName, string>;
 export type CargoProfile = 'debug' | 'release';
 
 export const COVERAGE_CATEGORIES = [
-  'tar-formats',
-  'compression-filters',
-  'zip-format',
-  'cpio-formats',
-  'specialized-archive-formats',
-  'streaming-and-chunk-boundaries',
-  'entry-metadata-and-sparse',
-  'archive-match-engine',
-  'bsdtar-cli',
-  'bsdcpio-cli',
-  'bsdcat-cli',
-  'bsdunzip-cli',
-  'security-and-extraction-hardening',
-  'bidirectional-interop-and-determinism',
+  'formats-and-filters',
+  'upstream-and-edge-corpus',
+  'streaming-and-memory',
+  'core-library-and-extraction',
+  'cli-tools',
+  'security-and-fuzzing',
 ] as const;
 
 export type CoverageCategory = (typeof COVERAGE_CATEGORIES)[number];
@@ -49,11 +41,6 @@ export interface ExecResult {
 }
 
 export type ExecFn = (command: string, args: string[], options?: ExecOptions) => ExecResult;
-
-export interface ProbeVersionResult {
-  version?: string | null;
-  details?: string | null;
-}
 
 export interface ProbeXattr {
   name: string;
@@ -101,11 +88,8 @@ export interface ProbeInspectResult {
   format?: string | null;
   format_code?: number;
   filters?: string[];
-  warning_count?: number;
-  warnings?: string[];
   error?: string | null;
   entries?: ProbeInspectEntry[];
-  max_rss_bytes?: number;
 }
 
 export interface NormalizedInspectEntry {
@@ -143,8 +127,6 @@ export interface NormalizedInspectResult {
   status: string;
   format: string | null;
   filters: string[];
-  warning_count: number;
-  warnings_present: boolean;
   entries: NormalizedInspectEntry[];
 }
 
@@ -193,14 +175,6 @@ export interface ProbeMatchResult {
   unmatched_inclusions: string[];
 }
 
-export interface ProbeExtractResult {
-  status: string;
-  extracted: number;
-  warning_count?: number;
-  warnings?: string[];
-  errors?: string[];
-}
-
 export interface ProbeLinkResolverEntry {
   pathname: string | null;
   hardlink: string | null;
@@ -216,7 +190,6 @@ export interface InspectOptions {
   raw?: boolean;
   skipData?: boolean;
   noSeek?: boolean;
-  reportRusage?: boolean;
   chunkSize?: number;
   maxExpandBytes?: number;
   passphrases?: string[];
@@ -273,15 +246,10 @@ export interface MatchSpec {
   includeGname?: string;
 }
 
-export interface ValidatorOptions {
-  requirePax?: boolean;
-  requireGnu?: boolean;
+export interface ZipWireExpectation {
   requireZip64?: boolean;
-  requireAes?: boolean;
   expectedAesStrength?: number;
-  requireDataDescriptor?: boolean;
   expectedMethod?: number;
-  requireJoliet?: boolean;
 }
 
 export interface SnapshotEntry {
@@ -301,8 +269,8 @@ export interface ProducedArchive {
   label: string;
   path: string;
   format?: string;
-  specPath?: string;
   inspectOpts?: InspectOptions;
+  selfInspected?: NormalizedInspectResult;
   passphrase?: string;
   wrongPassphrase?: string;
   crossExtract?: boolean;
@@ -347,7 +315,6 @@ export interface DifferentialReport {
     project: string;
     version: string;
     commit: string;
-    runtimeVersion: string | null;
     runtimeDetails: string | null;
   };
   seed: number;
