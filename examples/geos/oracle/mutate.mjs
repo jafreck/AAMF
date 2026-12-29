@@ -2,8 +2,13 @@
 import { readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 
-const IGNORED_DIRECTORIES = new Set(['.git', '.raa', '.aamf', '.cargo', 'node_modules', 'target']);
-const INJECTION = '\n#![allow(unreachable_code)]\n    if std::env::args().nth(1).as_deref() == Some("--version") { println!("geos-oracle-v1"); std::process::exit(0); }\n    { use std::io::BufRead; for line in std::io::stdin().lock().lines().flatten() { if !line.trim().is_empty() { println!("{{\\"id\\":\\"mutated\\",\\"ok\\":false,\\"error\\":\\"mutated\\"}}"); } } std::process::exit(0); }\n';
+import { parseArgs } from 'node:util';
+
+const IGNORED_DIRECTORIES = new Set(['.git', '.raa', '.cargo', 'node_modules', 'target']);
+const MUTATION_INJECTIONS = {
+  error: '\n#![allow(unreachable_code)]\n    if std::env::args().nth(1).as_deref() == Some("--version") { println!("geos-oracle-v1"); std::process::exit(0); }\n    { use std::io::BufRead; for line in std::io::stdin().lock().lines().flatten() { if !line.trim().is_empty() { println!("{{\\"id\\":\\"mutated\\",\\"ok\\":false,\\"error\\":\\"mutated\\"}}"); } } std::process::exit(0); }\n',
+  semantic: '\n#![allow(unreachable_code)]\n    if std::env::args().nth(1).as_deref() == Some("--version") { println!("geos-oracle-v1"); std::process::exit(0); }\n    { use std::io::BufRead; for line in std::io::stdin().lock().lines().flatten() { let t = line.trim(); if !t.is_empty() { let id = t.split("\\"id\\":\\"").nth(1).and_then(|s| s.split(\'"\').next()).unwrap_or("mutated"); println!("{{\\"id\\":\\"{}\\",\\"ok\\":true,\\"kind\\":\\"geometry\\",\\"wkt\\":\\"POINT (999999 999999)\\"}}", id); } } std::process::exit(0); }\n',
+};
 
 function failure(message) {
   const error = new Error(message);
@@ -175,13 +180,13 @@ function insertionOffset(masked, brace) {
   }
 }
 
-function mutateSource(source) {
+function mutateSource(source, injection) {
   const masked = maskRust(source);
   const offsets = findMainBodies(masked).map(brace => insertionOffset(masked, brace));
   if (offsets.length === 0) return null;
   let mutated = source;
   for (const offset of [...new Set(offsets)].sort((left, right) => right - left)) {
-    mutated = `${mutated.slice(0, offset)}${INJECTION}${mutated.slice(offset)}`;
+    mutated = `${mutated.slice(0, offset)}${injection}${mutated.slice(offset)}`;
   }
   return mutated === source ? null : mutated;
 }
@@ -213,7 +218,20 @@ async function walk(root) {
 }
 
 async function main() {
-  const target = resolve(process.env.RAA_TARGET_PATH ?? process.env.AAMF_TARGET_PATH ?? process.cwd());
+  const parsed = parseArgs({
+    args: process.argv.slice(2),
+    options: {
+      mode: { type: 'string', default: 'error' },
+      target: { type: 'string' },
+    },
+    allowPositionals: false,
+  });
+  const mode = parsed.values.mode ?? 'error';
+  if (!Object.hasOwn(MUTATION_INJECTIONS, mode)) {
+    throw failure(`Unsupported mutation mode: ${mode} (expected ${Object.keys(MUTATION_INJECTIONS).join(' or ')})`);
+  }
+  const injection = MUTATION_INJECTIONS[mode];
+  const target = resolve(parsed.values.target ?? process.env.RAA_TARGET_PATH ?? process.cwd());
   let targetStat;
   try { targetStat = await stat(target); }
   catch (error) { throw failure(`Cannot read mutation target ${target}: ${error.message}`); }
@@ -234,7 +252,7 @@ async function main() {
   let mutated = 0;
   for (const relative of [...candidates].sort((left, right) => left.localeCompare(right))) {
     const source = await readFile(join(target, relative), 'utf8');
-    const next = mutateSource(source);
+    const next = mutateSource(source, injection);
     if (next === null) continue;
     await writeFile(join(target, relative), next, 'utf8');
     mutated += 1;

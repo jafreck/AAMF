@@ -177,9 +177,9 @@ async function main() {
     run('cmake', ['--build', buildDir, '--target', 'geos', 'geos_c', '-j8'], { stdio: 'inherit' });
   }
 
+  const cxx = process.env.CXX || (hasCommand('clang++') ? 'clang++' : 'g++');
   if (!args.skipBuild || !existsSync(controlBin)) {
     console.log('Compiling GeosControl.cpp reference harness...');
-    const cxx = process.env.CXX || (hasCommand('clang++') ? 'clang++' : 'g++');
     const rpath = `-Wl,-rpath,${join(buildDir, 'lib')}`;
     run(cxx, [
       '-std=c++17', '-O2', '-ffp-contract=off', '-DUSE_UNSTABLE_GEOS_CPP_API',
@@ -216,7 +216,9 @@ async function main() {
       const rawEntries = isXml ? xmlSuites.get(meta.id) : capiSuites.get(meta.id);
       const requests = isXml ? rawEntries.map(e => e.req) : rawEntries;
 
+      const startedA = Date.now();
       const runA = runControlBatch(controlBin, requests, 1);
+      const controlElapsedMs = Date.now() - startedA;
       const runB = runControlBatch(controlBin, requests, meta.threads);
 
       const records = [];
@@ -279,6 +281,7 @@ async function main() {
         units: meta.units,
         file: relFile,
         checks: records.length,
+        controlElapsedMs,
         sha256: sha256(gz),
       });
       console.log(`Captured ${meta.id}: ${records.length} checks (${(gz.length / 1024).toFixed(1)} KiB gz)`);
@@ -300,6 +303,11 @@ async function main() {
         kind: 'cpp-control',
         controlRuns: 2,
         deterministic: true,
+        host: {
+          platform: process.platform,
+          arch: process.arch,
+          compiler: cxx,
+        },
         totalChecks,
         skippedXmlParseCases: skippedXmlInputs,
       },

@@ -5,7 +5,7 @@ import { parseConfig } from '../../src/config.ts';
 import { language } from '../../src/languages/index.ts';
 import {
   GEOS_PINNED_COMMIT, PROTOCOL_VERSION,
-  canonicalizeGeometry, compareGeometries, compareNumbers, compareResponse, geometryStats, parseWkt,
+  canonicalizeGeometry, compareGeometries, compareNumbers, compareResponse, geometryStats, parseWkt, readTarArchive,
 } from '../../examples/geos/oracle/lib.mjs';
 import {
   SUITE_METADATA, UNIT_MAP, buildCapiSuites, parseXmlTestFile,
@@ -21,6 +21,7 @@ it('validates the GEOS migration configuration, source scope, and policy', () =>
   expect(language(spec, 'cpp').id).toBe('cpp');
   expect(language(spec, 'rust').id).toBe('rust');
   expect(spec.policy.allowExternalDependencies).toBe(false);
+  expect(spec.checks.offline).toBe(false);
   expect(spec.source.exclude).not.toContain('include/geos/vend');
   expect(spec.source.exclude).not.toContain('src/deps');
   expect(spec.source.include).not.toContain('include/geos/**');
@@ -37,6 +38,8 @@ it('validates the GEOS migration configuration, source scope, and policy', () =>
   expect(guidanceText).toContain(GEOS_PINNED_COMMIT);
   expect(guidanceText).toContain(PROTOCOL_VERSION);
   expect(guidanceText).toContain('do not emit extern "C"');
+  expect(guidanceText).toContain('prepared_batch');
+  expect(guidanceText.length).toBeLessThan(9500);
 });
 
 it('keeps protocol.json aligned with every C-API suite operation', () => {
@@ -77,8 +80,10 @@ it('parses OGC, 3D/ZM, EMPTY, curved arcs, and nested EMPTY WKT accurately', () 
 
   const curvePoly = geometryStats(parseWkt('CURVEPOLYGON (CIRCULARSTRING (0 0, 4 0, 4 4, 0 4, 0 0))'));
   expect(curvePoly.hasCurved).toBe(true);
-  expect(curvePoly.area).toBeGreaterThan(24.5);
-  expect(curvePoly.area).toBeLessThan(25.3);
+  expect(curvePoly.area).toBeCloseTo(8 * Math.PI, 10);
+  expect(curvePoly.length).toBeCloseTo(4 * Math.PI * Math.SQRT2, 10);
+  expect(curvePoly.bbox?.[0]).toBeCloseTo(2 - 2 * Math.SQRT2, 10);
+  expect(curvePoly.bbox?.[2]).toBeCloseTo(2 + 2 * Math.SQRT2, 10);
 
   expect(geometryStats(parseWkt('COMPOUNDCURVE (CIRCULARSTRING (0 0, 1 1, 2 0), EMPTY)')).hasCurved).toBe(true);
   expect(geometryStats(parseWkt('CURVEPOLYGON (CIRCULARSTRING (0 0, 4 0, 4 4, 0 4, 0 0), EMPTY)')).hasCurved).toBe(true);
@@ -146,6 +151,26 @@ it('rejects forged nearest_points, overlayareatest, MIC/LEC, MST, clusters, orde
   expect(compareResponse(npReq, { id: 'np1', ok: true, kind: 'number_array', value: [10, 5, 15, 5] }, npExp).ok).toBe(true);
   expect(compareResponse(npReq, { id: 'np1', ok: true, kind: 'number_array', value: [0, 0, 5, 0] }, npExp).ok).toBe(false);
 
+  const r = 2 * Math.SQRT2;
+  const ang = (11.25 * Math.PI) / 180;
+  const arcX = 2 + r * Math.cos(ang);
+  const arcY = 2 + r * Math.sin(ang);
+  const farX = 2 + (r + 5) * Math.cos(ang);
+  const farY = 2 + (r + 5) * Math.sin(ang);
+  const npCurveReq = {
+    id: 'np-curve',
+    op: 'nearest_points',
+    a: 'CURVEPOLYGON (CIRCULARSTRING (0 0, 4 0, 4 4, 0 4, 0 0))',
+    b: `POINT (${farX} ${farY})`,
+  };
+  const npCurveExp = { id: 'np-curve', ok: true, kind: 'number_array', value: [arcX, arcY, farX, farY] };
+  expect(compareResponse(npCurveReq, npCurveExp, npCurveExp).ok).toBe(true);
+  expect(compareResponse(npCurveReq, { id: 'np-curve', ok: true, kind: 'number_array', value: [arcX + 0.05, arcY, farX + 0.05, farY] }, npCurveExp).ok).toBe(false);
+
+  const micZeroReq = { id: 'mic0', op: 'maximum_inscribed_circle', a: 'POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))', params: { tolerance: 0.0 } };
+  const micZeroExp = { id: 'mic0', ok: true, kind: 'geometry', wkt: 'LINESTRING (5 5, 5 0)' };
+  expect(compareResponse(micZeroReq, { id: 'mic0', ok: true, kind: 'geometry', wkt: 'LINESTRING (5.004 5.004, 5.004 0)' }, micZeroExp).ok).toBe(true);
+
   const oaReq = { id: 'oa1', op: 'overlayareatest', checkValidOutput: true };
   const oaExp = { id: 'oa1', ok: true, kind: 'json', outputValid: true, value: { valid: true, score: 0, areaU: 15, areaI: 5, areaDab: 5, areaDba: 5, areaSD: 10 } };
   expect(compareResponse(oaReq, oaExp, oaExp).ok).toBe(true);
@@ -195,6 +220,31 @@ it('rejects forged nearest_points, overlayareatest, MIC/LEC, MST, clusters, orde
     'LINESTRING Z (0 0 10, 5 0 15, 10 0 20)',
     'overlay',
   ).ok).toBe(false);
+  expect(compareGeometries(
+    'LINESTRING Z (0 0 10, 3 0 99, 10 0 20)',
+    'LINESTRING Z (0 0 10, 10 0 20)',
+    'overlay',
+  ).ok).toBe(false);
+  expect(compareGeometries(
+    'LINESTRING Z (0 0 10, 3 0 13, 10 0 20)',
+    'LINESTRING Z (0 0 10, 10 0 20)',
+    'overlay',
+  ).ok).toBe(true);
+  expect(compareGeometries(
+    'GEOMETRYCOLLECTION (POINT (1 2), LINESTRING Z (0 0 10, 10 0 20))',
+    'GEOMETRYCOLLECTION (POINT (1 2), LINESTRING Z (0 0 10, 5 0 15, 10 0 20))',
+    'overlay',
+  ).ok).toBe(true);
+  expect(compareGeometries(
+    'MULTILINESTRING ((0 0, 10 0), (45 0, 55 0), (90 0, 100 0), (0 0, 10 0), (0 0, 10 0), (0 0, 10 0), (0 0, 10 0), (0 0, 10 0), (0 0, 10 0), (0 0, 10 0))',
+    'MULTILINESTRING ((0 0, 100 0))',
+    'overlay',
+  ).ok).toBe(false);
+  expect(compareGeometries(
+    'POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (0 0, 12 0, 12 12, 0 12, 0 0))',
+    'POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))',
+    'overlay',
+  ).ok).toBe(false);
 
   const mstReq = {
     id: 'm1',
@@ -205,6 +255,21 @@ it('rejects forged nearest_points, overlayareatest, MIC/LEC, MST, clusters, orde
   expect(compareResponse(mstReq, mstExp, mstExp).ok).toBe(true);
   expect(compareResponse(mstReq, { id: 'm1', ok: true, kind: 'json', value: { selectedCount: 3, selected: [0, 1, 2], componentGroups: [[0, 1, 2]], totalLength: 3.0 } }, mstExp).ok).toBe(false);
   expect(compareResponse(mstReq, { id: 'm1', ok: true, kind: 'json', value: { selectedCount: 3, selected: [0, 1, 3], componentGroups: [[0, 1], [3]], totalLength: 9.0 } }, mstExp).ok).toBe(false);
+  expect(compareResponse(mstReq, { id: 'm1', ok: true, kind: 'json', value: { selectedCount: 3, selected: [0, 1, 3], componentGroups: [[0, 3], [1]], totalLength: 3.0 } }, mstExp).ok).toBe(false);
+
+  const mbcReq = { id: 'mbc1', op: 'minimum_bounding_circle' };
+  const mbcExp = {
+    id: 'mbc1',
+    ok: true,
+    kind: 'json',
+    value: {
+      radius: 10,
+      center: 'POINT (0 0)',
+      circle: 'POLYGON ((10 0, 0 10, -10 0, 0 -10, 10 0))',
+    },
+  };
+  const fakeSquare = 'POLYGON ((-8.86227 -8.86227, 8.86227 -8.86227, 8.86227 8.86227, -8.86227 8.86227, -8.86227 -8.86227))';
+  expect(compareResponse(mbcReq, { ...mbcExp, value: { ...mbcExp.value, circle: fakeSquare } }, mbcExp).ok).toBe(false);
 
   const clusterReq = { id: 'c1', op: 'cluster_dbscan' };
   const clusterExp = { id: 'c1', ok: true, kind: 'json', value: { numClusters: 2, assignments: [0, 0, 1, 1, -1], clusters: [[0, 1], [2, 3]] } };
@@ -222,8 +287,14 @@ it('rejects forged nearest_points, overlayareatest, MIC/LEC, MST, clusters, orde
   expect(compareResponse(vorReq, vorSwapped, vorExp).ok).toBe(false);
 
   const gjReq = { id: 'g1', op: 'geojson_roundtrip', params: { indent: 2 } };
-  const gjExp = { id: 'g1', ok: true, kind: 'json', value: { geojson: { type: 'Point', coordinates: [1, 2] }, wkt: 'POINT (1 2)', raw: '{\n  "type": "Point"\n}' } };
-  expect(compareResponse(gjReq, { id: 'g1', ok: true, kind: 'json', value: { geojson: { type: 'Point', coordinates: [1, 2] }, wkt: 'POINT (1 2)', raw: '{"type":"Point"}' } }, gjExp).ok).toBe(false);
+  const gjExp = { id: 'g1', ok: true, kind: 'json', value: { geojson: { type: 'Point', coordinates: [1, 2] }, wkt: 'POINT (1 2)', raw: '{\n  "type": "Point",\n  "coordinates": [1, 2]\n}' } };
+  expect(compareResponse(gjReq, { id: 'g1', ok: true, kind: 'json', value: { geojson: { type: 'Point', coordinates: [1, 2] }, wkt: 'POINT (1 2)', raw: '{"type":"Point","coordinates":[1,2]}' } }, gjExp).ok).toBe(false);
+  expect(compareResponse(gjReq, { id: 'g1', ok: true, kind: 'json', value: { geojson: { type: 'Point', coordinates: [1, 2] }, wkt: 'POINT (1 2)', raw: '{\n    "type": "Point",\n    "coordinates": [1, 2]\n}' } }, gjExp).ok).toBe(false);
+  expect(compareResponse(gjReq, gjExp, gjExp).ok).toBe(true);
+
+  const pbReq = { id: 'pb1', op: 'prepared_batch' };
+  const pbExp = { id: 'pb1', ok: true, kind: 'json', value: { intersects: [true], contains: [true], covers: [true], disjoint: [false] } };
+  expect(compareResponse(pbReq, { id: 'pb1', ok: true, kind: 'json', value: { ...pbExp.value, extra: 1 } }, pbExp).ok).toBe(false);
 
   const vdReq = { id: 'vd1', op: 'is_valid_detail' };
   const vdValidExp = { id: 'vd1', ok: true, kind: 'json', value: { valid: true, reason: '', location: '' } };
@@ -233,26 +304,34 @@ it('rejects forged nearest_points, overlayareatest, MIC/LEC, MST, clusters, orde
 
   const errExp = { id: 'e1', ok: false, error: 'ParseException' };
   expect(compareResponse({ id: 'e1', op: 'wkt_roundtrip' }, { id: 'e1', ok: false, error: '' }, errExp).ok).toBe(false);
+  expect(compareResponse({ id: 'e1', op: 'wkt_roundtrip' }, { id: 'e1', ok: false, error: 'not implemented' }, errExp).ok).toBe(false);
+  expect(compareResponse({ id: 'e1', op: 'wkt_roundtrip' }, { id: 'e1', ok: false, error: 'Unknown C-API op: wkt_roundtrip' }, errExp).ok).toBe(false);
   expect(compareResponse({ id: 'e1', op: 'wkt_roundtrip' }, { id: 'e1', ok: false, error: 'invalid wkt' }, errExp).ok).toBe(true);
 });
 
 it('parses XMLTester cases including reversed binary union and maintains coherent 19-suite definitions', () => {
   const xml = `<run>
-    <precisionModel scale="10.0" />
+    <precisionModel scale="10.0" offsetx="1.5" offsety="-2.5" />
     <geometryOperation>com.vividsolutions.jtstest.geomop.PreparedGeometryOperation</geometryOperation>
+    <!-- ignored comment -->
     <case>
+      <desc>sample</desc>
       <a>POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))</a>
       <b>POLYGON ((5 0, 15 0, 15 10, 5 10, 5 0))</b>
       <test><op name="union" arg1="B" arg2="A">POLYGON ((0 0, 15 0, 15 10, 0 10, 0 0))</op></test>
       <test><op name="union" arg1="A">POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))</op></test>
+      <test><op name="equalsExact" arg1="A" arg2="B" arg3="0.01">false</op></test>
+      <test><op name="line_dissolve" arg1="A">LINESTRING (0 0, 10 0)</op></test>
     </case>
   </run>`;
   const parsed = parseXmlTestFile(xml, 'xml-general-overlay', 'general/sample.xml');
-  expect(parsed).toHaveLength(2);
-  expect(parsed[0].req.precision).toEqual({ type: 'FIXED', scale: 10 });
+  expect(parsed).toHaveLength(4);
+  expect(parsed[0].req.precision).toEqual({ type: 'FIXED', scale: 10, offsetX: 1.5, offsetY: -2.5 });
   expect(parsed[0].req.prepared).toBe(true);
   expect(Object.hasOwn(parsed[0].req, 'b')).toBe(true);
   expect(Object.hasOwn(parsed[1].req, 'b')).toBe(false);
+  expect(parsed[2].req.params).toEqual({ tolerance: 0.01 });
+  expect(Object.hasOwn(parsed[3].req, 'b')).toBe(false);
 
   expect(SUITE_METADATA).toHaveLength(19);
   const capiSuites = buildCapiSuites();
@@ -273,6 +352,50 @@ it('parses XMLTester cases including reversed binary union and maintains coheren
   const polyCurved = capiSuites.get('capi-curved-geometries')?.find(entry => entry.id === 'capi-curved-geometries:polygonize-curved');
   expect(polyCurved?.op).toBe('polygonize_capi');
   const scalingIds = new Set((capiSuites.get('scaling-and-stress') ?? []).map(entry => entry.id));
-  expect(scalingIds.has('scaling-and-stress:strtree-2000-query-remove')).toBe(true);
-  expect(scalingIds.has('scaling-and-stress:strtree-2000-nearest')).toBe(true);
+  expect(scalingIds.has('scaling-and-stress:strtree-5000-query-remove')).toBe(true);
+  expect(scalingIds.has('scaling-and-stress:strtree-5000-nearest')).toBe(true);
+  expect(scalingIds.has('scaling-and-stress:prepared-2000v-5holes-batch-1000')).toBe(true);
+
+  const robustIds = new Set((capiSuites.get('robust-dd-and-adversarial') ?? []).map(entry => entry.id));
+  expect(robustIds.has('robust-dd-and-adversarial:malformed-wkt-deep-nesting')).toBe(true);
+  expect(robustIds.has('robust-dd-and-adversarial:malformed-wkb-deep-nesting')).toBe(true);
+});
+
+it('reads USTAR tar archives in memory and rejects path traversal entries', () => {
+  const buildTar = (entries: Array<[string, Buffer]>) => {
+    const chunks: Buffer[] = [];
+    for (const [name, payload] of entries) {
+      const header = Buffer.alloc(512, 0);
+      header.write(name, 0, 100, 'utf8');
+      header.write('0000644\0', 100, 8, 'ascii');
+      header.write('0000000\0', 108, 8, 'ascii');
+      header.write('0000000\0', 116, 8, 'ascii');
+      header.write(`${payload.length.toString(8).padStart(11, '0')}\0`, 124, 12, 'ascii');
+      header.write('00000000000\0', 136, 12, 'ascii');
+      header.fill(0x20, 148, 156);
+      header[156] = 0x30;
+      header.write('ustar\0', 257, 6, 'ascii');
+      header.write('00', 263, 2, 'ascii');
+      let sum = 0;
+      for (let i = 0; i < 512; i += 1) sum += header[i];
+      header.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 8, 'ascii');
+      chunks.push(header);
+      chunks.push(payload);
+      const pad = (512 - (payload.length % 512)) % 512;
+      if (pad > 0) chunks.push(Buffer.alloc(pad, 0));
+    }
+    chunks.push(Buffer.alloc(1024, 0));
+    return Buffer.concat(chunks);
+  };
+
+  const validTar = buildTar([
+    ['manifest.json', Buffer.from('{"ok":true}')],
+    ['cases/sample.ndjson.gz', Buffer.from([1, 2, 3, 4])],
+  ]);
+  const extracted = readTarArchive(validTar);
+  expect(extracted.get('manifest.json')?.toString('utf8')).toBe('{"ok":true}');
+  expect([...(extracted.get('cases/sample.ndjson.gz') ?? [])]).toEqual([1, 2, 3, 4]);
+
+  const badTar = buildTar([['../escape.txt', Buffer.from('nope')]]);
+  expect(() => readTarArchive(badTar)).toThrow(/Unsafe tar entry path/);
 });

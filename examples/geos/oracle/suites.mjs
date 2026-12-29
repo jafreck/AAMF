@@ -1,88 +1,117 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { join, relative, sep } from 'node:path';
+import { SaxesParser } from 'saxes';
 
-function decodeXmlEntities(text) {
-  return text
-    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&amp;/g, '&');
-}
-
-function stripXmlComments(xml) {
-  return xml.replace(/<!--[\s\S]*?-->/g, '');
-}
-
-function parseAttributes(attrText) {
-  const attrs = {};
-  const pattern = /([A-Za-z_][A-Za-z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
-  let match;
-  while ((match = pattern.exec(attrText)) !== null) {
-    attrs[match[1]] = decodeXmlEntities(match[2] ?? match[3] ?? '');
-  }
-  return attrs;
-}
-
-function extractTagContent(block, tag) {
-  const match = new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tag}>`, 'i').exec(block);
-  if (!match) return null;
-  return decodeXmlEntities(match[1]).trim();
-}
+const UNARY_XML_OPS = new Set([
+  'isvalid', 'issimple', 'getboundary', 'getcentroid', 'getinteriorpoint',
+  'convexhull', 'buffer', 'buffermitredjoin', 'buffersinglesided', 'densify', 'polygonize',
+  'linemerge', 'line_dissolve', 'unionlength', 'unionarea', 'minclearance', 'minclearanceline',
+  'buildarea', 'makevalid', 'simplifydp', 'simplifytp',
+]);
 
 export function parseXmlTestFile(xmlText, suiteId, relativeFile) {
-  const cleaned = stripXmlComments(xmlText);
   let precision = { type: 'FLOATING' };
-  const pmMatch = /<precisionModel\b([^>]*?)\/?\s*>/i.exec(cleaned);
-  if (pmMatch) {
-    const attrs = parseAttributes(pmMatch[1]);
-    if (attrs.scale !== undefined) {
-      precision = { type: 'FIXED', scale: Number(attrs.scale) };
-    } else if ((attrs.type ?? '').toUpperCase() === 'FLOATING_SINGLE') {
-      precision = { type: 'FLOATING_SINGLE' };
-    }
-  }
-  const geomOpText = extractTagContent(cleaned, 'geometryOperation') ?? '';
-  const prepared = geomOpText.toLowerCase().includes('prepared');
-
+  let prepared = false;
   const requests = [];
-  const casePattern = /<case\b[^>]*>([\s\S]*?)<\/case>/gi;
-  let caseMatch;
+
+  const parser = new SaxesParser({ xmlns: false });
+  const stack = [];
   let caseIndex = 0;
-  while ((caseMatch = casePattern.exec(cleaned)) !== null) {
-    caseIndex += 1;
-    const caseBody = caseMatch[1];
-    const geomA = extractTagContent(caseBody, 'a');
-    if (geomA === null) continue;
-    const geomB = extractTagContent(caseBody, 'b');
-    const testPattern = /<test\b[^>]*>([\s\S]*?)<\/test>/gi;
-    let testMatch;
-    let testIndex = 0;
-    while ((testMatch = testPattern.exec(caseBody)) !== null) {
-      testIndex += 1;
-      const testBody = testMatch[1];
-      const opMatch = /<op\b([^>]*)>([\s\S]*?)<\/op>/i.exec(testBody);
-      if (!opMatch) continue;
-      const attrs = parseAttributes(opMatch[1]);
+  let currentCase = null;
+  let currentTest = null;
+  let currentOp = null;
+  let textBuf = '';
+
+  parser.on('opentag', tag => {
+    const name = tag.name.toLowerCase();
+    stack.push(name);
+    if (name === 'precisionmodel') {
+      const attrs = {};
+      for (const [k, v] of Object.entries(tag.attributes)) {
+        attrs[k.toLowerCase()] = String(v);
+      }
+      if (attrs.scale !== undefined) {
+        precision = { type: 'FIXED', scale: Number(attrs.scale) };
+        if (attrs.offsetx !== undefined) precision.offsetX = Number(attrs.offsetx);
+        if (attrs.offsety !== undefined) precision.offsetY = Number(attrs.offsety);
+      } else if ((attrs.type ?? '').toUpperCase() === 'FLOATING_SINGLE') {
+        precision = { type: 'FLOATING_SINGLE' };
+      }
+    } else if (name === 'geometryoperation') {
+      textBuf = '';
+    } else if (name === 'case') {
+      caseIndex += 1;
+      currentCase = { index: caseIndex, a: null, b: null, testIndex: 0 };
+    } else if (currentCase && (name === 'a' || name === 'b')) {
+      textBuf = '';
+    } else if (currentCase && name === 'test') {
+      currentCase.testIndex += 1;
+      currentTest = { index: currentCase.testIndex };
+    } else if (currentTest && name === 'op') {
+      const attrs = {};
+      for (const [k, v] of Object.entries(tag.attributes)) {
+        attrs[k.toLowerCase()] = String(v);
+      }
+      currentOp = { attrs, text: '' };
+    }
+  });
+
+  parser.on('text', chunk => {
+    const top = stack[stack.length - 1];
+    if (currentOp && top === 'op') {
+      currentOp.text += chunk;
+    } else if (top === 'geometryoperation' || (currentCase && (top === 'a' || top === 'b'))) {
+      textBuf += chunk;
+    }
+  });
+
+  parser.on('cdata', chunk => {
+    const top = stack[stack.length - 1];
+    if (currentOp && top === 'op') {
+      currentOp.text += chunk;
+    } else if (top === 'geometryoperation' || (currentCase && (top === 'a' || top === 'b'))) {
+      textBuf += chunk;
+    }
+  });
+
+  parser.on('closetag', tag => {
+    const name = tag.name.toLowerCase();
+    stack.pop();
+    if (name === 'geometryoperation') {
+      if (textBuf.toLowerCase().includes('prepared')) prepared = true;
+      textBuf = '';
+    } else if (currentCase && name === 'a') {
+      currentCase.a = textBuf.trim();
+      textBuf = '';
+    } else if (currentCase && name === 'b') {
+      currentCase.b = textBuf.trim();
+      textBuf = '';
+    } else if (currentOp && name === 'op') {
+      const attrs = currentOp.attrs;
       const opName = (attrs.name ?? '').trim().toLowerCase();
-      if (!opName) continue;
+      const expectedText = currentOp.text.trim();
+      currentOp = null;
+      if (!opName || currentCase.a === null) return;
+
       const arg1 = (attrs.arg1 ?? '').trim().toUpperCase();
       const arg2 = (attrs.arg2 ?? '').trim();
       const arg2Upper = arg2.toUpperCase();
       const arg3 = (attrs.arg3 ?? '').trim();
       const arg4 = (attrs.arg4 ?? '').trim();
-      const expectedText = decodeXmlEntities(opMatch[2]).trim();
 
-      let a = geomA;
-      let b = geomB;
+      let a = currentCase.a;
+      let b = currentCase.b;
       if (arg1 === 'B') {
-        a = geomB;
-        b = geomA;
+        a = currentCase.b;
+        b = currentCase.a;
       }
+      if (a === null) return;
+
       const params = {};
       if (opName === 'relate') {
         params.pattern = arg3;
+      } else if (opName === 'equalsexact') {
+        if (arg3) params.tolerance = Number(arg3);
       } else if (opName === 'intersectionsr' || opName === 'differencesr' || opName === 'symdifferencesr') {
         params.scale = arg3 ? Number(arg3) : 1.0;
       } else if (opName === 'unionsr') {
@@ -106,15 +135,12 @@ export function parseXmlTestFile(xmlText, suiteId, relativeFile) {
         params.toleratedDiff = Number(expectedText);
       }
 
-      const needsB = !['isvalid', 'issimple', 'getboundary', 'getcentroid', 'getinteriorpoint',
-        'convexhull', 'buffer', 'buffermitredjoin', 'buffersinglesided', 'densify', 'polygonize',
-        'linemerge', 'unionlength', 'unionarea', 'minclearance', 'minclearanceline', 'buildarea',
-        'makevalid', 'simplifydp', 'simplifytp'].includes(opName);
+      const needsB = !UNARY_XML_OPS.has(opName);
       const isUnaryUnion = (opName === 'union' || opName === 'unionng' || opName === 'unionsr') &&
         ((arg2Upper !== 'B' && arg2Upper !== 'A') || b === null);
 
       const req = {
-        id: `${suiteId}:${relativeFile}:c${caseIndex}:t${testIndex}`,
+        id: `${suiteId}:${relativeFile}:c${currentCase.index}:t${currentTest.index}`,
         op: opName,
         a,
         formatA: 'auto',
@@ -128,8 +154,14 @@ export function parseXmlTestFile(xmlText, suiteId, relativeFile) {
         req.formatB = 'auto';
       }
       requests.push({ req, xmlExpected: expectedText });
+    } else if (name === 'test') {
+      currentTest = null;
+    } else if (name === 'case') {
+      currentCase = null;
     }
-  }
+  });
+
+  parser.write(xmlText).close();
   return requests;
 }
 
@@ -252,7 +284,7 @@ function buildGridMultiPolygonWkt(nx, ny) {
 function buildScalingSuite() {
   const rng = mulberry32(20250315);
   const treeGeoms = [];
-  for (let i = 0; i < 2000; i += 1) {
+  for (let i = 0; i < 5000; i += 1) {
     const x = Number((rng() * 1000).toFixed(3));
     const y = Number((rng() * 1000).toFixed(3));
     const w = Number((1 + rng() * 15).toFixed(3));
@@ -260,74 +292,93 @@ function buildScalingSuite() {
     treeGeoms.push(`POLYGON ((${x} ${y}, ${Number((x + w).toFixed(3))} ${y}, ${Number((x + w).toFixed(3))} ${Number((y + h).toFixed(3))}, ${x} ${Number((y + h).toFixed(3))}, ${x} ${y}))`);
   }
   const treeQueries = [];
-  for (let i = 0; i < 200; i += 1) {
+  for (let i = 0; i < 500; i += 1) {
     const x = Number((rng() * 950).toFixed(3));
     const y = Number((rng() * 950).toFixed(3));
     treeQueries.push(`POLYGON ((${x} ${y}, ${Number((x + 50).toFixed(3))} ${y}, ${Number((x + 50).toFixed(3))} ${Number((y + 50).toFixed(3))}, ${x} ${Number((y + 50).toFixed(3))}, ${x} ${y}))`);
   }
   const treeNearest = [];
-  for (let i = 0; i < 50; i += 1) {
+  for (let i = 0; i < 100; i += 1) {
     const x = Number((rng() * 1000).toFixed(3));
     const y = Number((rng() * 1000).toFixed(3));
     treeNearest.push(`POINT (${x} ${y})`);
   }
   const treeRemoves = [];
-  for (let i = 0; i < 200; i += 1) {
+  for (let i = 0; i < 500; i += 1) {
     treeRemoves.push(i * 10);
   }
 
-  const bigPolyWith5Holes = buildWavyPolygonWkt(800, 500, 500, 400, 25, 11, [
-    { n: 40, x: 350, y: 350, r: 45, a: 4, f: 5 },
-    { n: 40, x: 650, y: 350, r: 45, a: 4, f: 5 },
-    { n: 40, x: 350, y: 650, r: 45, a: 4, f: 5 },
-    { n: 40, x: 650, y: 650, r: 45, a: 4, f: 5 },
-    { n: 40, x: 500, y: 500, r: 50, a: 5, f: 7 },
+  const bigPolyWith5Holes = buildWavyPolygonWkt(1600, 500, 500, 400, 25, 11, [
+    { n: 80, x: 350, y: 350, r: 45, a: 4, f: 5 },
+    { n: 80, x: 650, y: 350, r: 45, a: 4, f: 5 },
+    { n: 80, x: 350, y: 650, r: 45, a: 4, f: 5 },
+    { n: 80, x: 650, y: 650, r: 45, a: 4, f: 5 },
+    { n: 80, x: 500, y: 500, r: 50, a: 5, f: 7 },
   ]);
+
+  const preparedBatchGeoms = [];
+  const preparedBatchXy = [];
+  for (let i = 0; i < 1000; i += 1) {
+    const x = Number((rng() * 1000).toFixed(3));
+    const y = Number((rng() * 1000).toFixed(3));
+    preparedBatchXy.push([x, y]);
+    if (i % 4 === 0) {
+      preparedBatchGeoms.push(`LINESTRING (${x} ${y}, ${Number((x + 30).toFixed(3))} ${Number((y + 20).toFixed(3))})`);
+    } else if (i % 4 === 1) {
+      preparedBatchGeoms.push(`POLYGON ((${x} ${y}, ${Number((x + 15).toFixed(3))} ${y}, ${Number((x + 15).toFixed(3))} ${Number((y + 15).toFixed(3))}, ${x} ${Number((y + 15).toFixed(3))}, ${x} ${y}))`);
+    } else {
+      preparedBatchGeoms.push(`POINT (${x} ${y})`);
+    }
+  }
 
   const wavyPoly1000 = buildWavyPolygonWkt(1000, 0, 0, 100, 12, 17);
   const gridMultiPoly = buildGridMultiPolygonWkt(20, 20);
   const gridValidCoverage = buildGridCoverageWkt(20, 20, 0);
   const gridOverlapCoverage = buildGridCoverageWkt(12, 12, 0.2);
 
-  const pts500 = [];
-  const gcPts500 = [];
-  for (let i = 0; i < 500; i += 1) {
-    const cluster = i % 10;
+  const pts1500 = [];
+  const gcPts1500 = [];
+  for (let i = 0; i < 1500; i += 1) {
+    const cluster = i % 15;
     const bx = (cluster % 5) * 40;
     const by = Math.floor(cluster / 5) * 40;
     const x = Number((bx + rng() * 12).toFixed(3));
     const y = Number((by + rng() * 12).toFixed(3));
-    pts500.push(`(${x} ${y})`);
-    gcPts500.push(`POINT (${x} ${y})`);
+    pts1500.push(`(${x} ${y})`);
+    gcPts1500.push(`POINT (${x} ${y})`);
   }
-  const multiPoint500 = `MULTIPOINT (${pts500.join(', ')})`;
-  const gcPoint500 = `GEOMETRYCOLLECTION (${gcPts500.join(', ')})`;
+  const multiPoint1500 = `MULTIPOINT (${pts1500.join(', ')})`;
+  const gcPoint1500 = `GEOMETRYCOLLECTION (${gcPts1500.join(', ')})`;
 
   return [
-    item('scaling-and-stress', 'strtree-2000-query-remove', 'strtree_scenario', {
+    item('scaling-and-stress', 'strtree-5000-query-remove', 'strtree_scenario', {
       geoms: treeGeoms,
       params: { nodeCapacity: 10, removes: treeRemoves, queries: treeQueries },
     }),
-    item('scaling-and-stress', 'strtree-2000-nearest', 'strtree_scenario', {
+    item('scaling-and-stress', 'strtree-5000-nearest', 'strtree_scenario', {
       geoms: treeGeoms,
       params: { nodeCapacity: 10, nearestQueries: treeNearest },
     }),
-    item('scaling-and-stress', 'prepared-1000v-5holes-interior', 'prepared_suite', {
+    item('scaling-and-stress', 'prepared-2000v-5holes-batch-1000', 'prepared_batch', {
+      a: bigPolyWith5Holes,
+      params: { queries: preparedBatchGeoms, xyQueries: preparedBatchXy },
+    }),
+    item('scaling-and-stress', 'prepared-2000v-5holes-interior', 'prepared_suite', {
       a: bigPolyWith5Holes,
       b: 'POINT (500 250)',
       params: { x: 500, y: 250, distance: 10.0, pattern: '0F2FF1FF2' },
     }),
-    item('scaling-and-stress', 'prepared-1000v-5holes-in-hole', 'prepared_suite', {
+    item('scaling-and-stress', 'prepared-2000v-5holes-in-hole', 'prepared_suite', {
       a: bigPolyWith5Holes,
       b: 'POINT (500 500)',
       params: { x: 500, y: 500, distance: 60.0, pattern: 'FF2FF10F2' },
     }),
-    item('scaling-and-stress', 'prepared-1000v-5holes-crossing-line', 'prepared_suite', {
+    item('scaling-and-stress', 'prepared-2000v-5holes-crossing-line', 'prepared_suite', {
       a: bigPolyWith5Holes,
       b: 'LINESTRING (0 500, 1000 500)',
       params: { x: 200, y: 500, distance: 0.0, pattern: '1020F1102' },
     }),
-    item('scaling-and-stress', 'prepared-1000v-5holes-overlap-poly', 'prepared_suite', {
+    item('scaling-and-stress', 'prepared-2000v-5holes-overlap-poly', 'prepared_suite', {
       a: bigPolyWith5Holes,
       b: 'POLYGON ((480 480, 950 480, 950 950, 480 950, 480 480))',
       params: { x: 600, y: 600, distance: 0.0, pattern: '212101212' },
@@ -336,9 +387,9 @@ function buildScalingSuite() {
     item('scaling-and-stress', 'grid-400-coverage-union', 'coverage_union', { a: gridValidCoverage, checkValidOutput: true }),
     item('scaling-and-stress', 'grid-400-coverage-simplify', 'coverage_simplify_vw', { a: gridValidCoverage, params: { tolerance: 0.5, preserveBoundary: false }, checkValidOutput: true }),
     item('scaling-and-stress', 'grid-144-coverage-clean', 'coverage_clean', { a: gridOverlapCoverage, params: { snappingDistance: 0.0, gapMaximumWidth: 0.0, overlapMergeStrategy: 'longest_border' }, checkValidOutput: true }),
-    item('scaling-and-stress', 'points-500-delaunay', 'delaunay_triangulation', { a: multiPoint500, params: { tolerance: 0.0, onlyEdges: false }, checkValidOutput: true }),
-    item('scaling-and-stress', 'points-500-voronoi', 'voronoi_diagram', { a: multiPoint500, b: 'POLYGON ((-10 -10, 220 -10, 220 100, -10 100, -10 -10))', params: { tolerance: 0.0, onlyEdges: false }, checkValidOutput: true }),
-    item('scaling-and-stress', 'points-500-dbscan', 'cluster_dbscan', { a: gcPoint500, params: { eps: 4.5, minPoints: 4 } }),
+    item('scaling-and-stress', 'points-1500-delaunay', 'delaunay_triangulation', { a: multiPoint1500, params: { tolerance: 0.0, onlyEdges: false }, checkValidOutput: true }),
+    item('scaling-and-stress', 'points-1500-voronoi', 'voronoi_diagram', { a: multiPoint1500, b: 'POLYGON ((-10 -10, 220 -10, 220 140, -10 140, -10 -10))', params: { tolerance: 0.0, onlyEdges: false }, checkValidOutput: true }),
+    item('scaling-and-stress', 'points-1500-dbscan', 'cluster_dbscan', { a: gcPoint1500, params: { eps: 4.5, minPoints: 4 } }),
     item('scaling-and-stress', 'poly-1000v-distance-indexed', 'distance_indexed', { a: wavyPoly1000, b: 'POLYGON ((150 -20, 180 -20, 180 20, 150 20, 150 -20))' }),
     item('scaling-and-stress', 'poly-1000v-buffer', 'buffer_params', { a: wavyPoly1000, params: { distance: 5.0, quadrantSegments: 8 }, checkValidOutput: true }),
     item('scaling-and-stress', 'poly-1000v-simplifytp', 'simplifytp', { a: wavyPoly1000, params: { tolerance: 1.5 }, checkValidOutput: true }),
@@ -638,6 +689,11 @@ export function buildCapiSuites() {
     item('capi-zm-preservation', 'wkb-z-trunc-2d', 'wkb_roundtrip', { a: 'LINESTRING Z (0 0 10, 5 5 20)', params: { byteOrder: 1, flavor: 2, outputDim: 2 } }),
     item('capi-zm-preservation', 'wkb-zm-trunc-3d-iso', 'wkb_roundtrip', { a: 'POINT ZM (1 2 3 4)', params: { byteOrder: 1, flavor: 2, outputDim: 3 } }),
     item('capi-zm-preservation', 'wkb-zm-trunc-3d-ewkb', 'wkb_roundtrip', { a: 'POINT ZM (1 2 3 4)', params: { byteOrder: 1, flavor: 1, outputDim: 3 } }),
+    item('capi-zm-preservation', 'equals-identical-m-nan', 'equals_identical', { a: 'POINT M (1 2 NaN)', b: 'POINT M (1 2 NaN)' }),
+    item('capi-zm-preservation', 'equals-identical-zm-diff-m', 'equals_identical', { a: 'POINT ZM (1 2 3 4)', b: 'POINT ZM (1 2 3 5)' }),
+    item('capi-zm-preservation', 'clip-by-rect-poly-z', 'clip_by_rect', { a: 'POLYGON Z ((0 0 10, 10 0 10, 10 10 10, 0 10 10, 0 0 10))', params: { xmin: 2, ymin: 2, xmax: 8, ymax: 8 }, checkValidOutput: true }),
+    item('capi-zm-preservation', 'make-valid-poly-z', 'make_valid_params', { a: 'POLYGON Z ((0 0 5, 10 10 5, 10 0 5, 0 10 5, 0 0 5))', params: { method: 'structure', keepCollapsed: false } }),
+    item('capi-zm-preservation', 'geom-info-empty-zm', 'geom_info', { a: 'LINESTRING ZM EMPTY' }),
   ];
 
   const curvedCases = [
@@ -690,6 +746,12 @@ export function buildCapiSuites() {
     }),
     item('capi-curved-geometries', 'error-relate-curved', 'relate_matrix', { a: 'CIRCULARSTRING (0 0, 1 1, 2 0)', b: 'POINT (1 1)' }),
     item('capi-curved-geometries', 'error-buffer-curved', 'buffer_params', { a: 'CIRCULARSTRING (0 0, 1 1, 2 0)', params: { distance: 1.0 } }),
+    item('capi-curved-geometries', 'info-circularstring-multi-arc', 'geom_info', { a: 'CIRCULARSTRING (0 0, 1 1, 2 0, 3 -1, 4 0)' }),
+    item('capi-curved-geometries', 'info-curvepolygon-curved-hole', 'geom_info', { a: 'CURVEPOLYGON (CIRCULARSTRING (0 0, 10 0, 10 10, 0 10, 0 0), CIRCULARSTRING (4 4, 6 4, 6 6, 4 6, 4 4))' }),
+    item('capi-curved-geometries', 'curve-to-line-compoundcurve', 'curve_to_line', { a: 'COMPOUNDCURVE (CIRCULARSTRING (0 0, 2 2, 4 0), (4 0, 8 0))', params: { maxStepDegrees: 30.0 } }),
+    item('capi-curved-geometries', 'curve-to-line-multicurve', 'curve_to_line', { a: 'MULTICURVE ((0 0, 5 5), CIRCULARSTRING (4 0, 4 4, 8 4))', params: { maxStepDegrees: 45.0 } }),
+    item('capi-curved-geometries', 'curve-to-line-multisurface', 'curve_to_line', { a: 'MULTISURFACE (CURVEPOLYGON (CIRCULARSTRING (0 0, 4 0, 4 4, 0 4, 0 0)), ((10 10, 14 10, 14 14, 10 14, 10 10)))', params: { maxStepDegrees: 45.0 }, checkValidOutput: true }),
+    item('capi-curved-geometries', 'wkb-multicurve-xdr-ewkb-srid', 'wkb_roundtrip', { a: 'MULTICURVE ((0 0, 5 5), CIRCULARSTRING (4 0, 4 4, 8 4))', params: { byteOrder: 0, flavor: 1, includeSrid: true, srid: 3857, outputDim: 2 } }),
   ];
 
   const deepJson = `${'['.repeat(600)}0,0${']'.repeat(600)}`;
@@ -782,8 +844,20 @@ export function buildCapiSuites() {
     item('capi-edge-cases-and-errors', 'error-mic-empty-poly', 'maximum_inscribed_circle', { a: 'POLYGON EMPTY', params: { tolerance: 0.1 } }),
     item('capi-edge-cases-and-errors', 'error-mic-non-areal', 'maximum_inscribed_circle', { a: 'LINESTRING (0 0, 10 0)', params: { tolerance: 0.1 } }),
     item('capi-edge-cases-and-errors', 'lec-poly-obstacles-null-bound', 'largest_empty_circle', { a: 'MULTIPOLYGON (((0 0, 2 0, 2 2, 0 2, 0 0)), ((8 0, 10 0, 10 2, 8 2, 8 0)), ((4 8, 6 8, 6 10, 4 10, 4 8)))', params: { tolerance: 0.01 } }),
+    item('capi-edge-cases-and-errors', 'prepared-batch-basic', 'prepared_batch', {
+      a: polyWithHole,
+      params: {
+        queries: ['POINT (2 2)', 'POINT (10 10)', 'POINT (25 25)', 'LINESTRING (-2 10, 22 10)', 'POLYGON ((1 1, 4 1, 4 4, 1 4, 1 1))'],
+        xyQueries: [[2, 2], [10, 10], [5, 10], [25, 25]],
+      },
+    }),
+    item('capi-edge-cases-and-errors', 'intersection-prec-zero-grid', 'intersection_prec', { a: 'POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))', b: 'POLYGON ((5 5, 15 5, 15 15, 5 15, 5 5))', params: { gridSize: 0.0 }, checkValidOutput: true }),
+    item('capi-edge-cases-and-errors', 'wkb-xdr-multipoint-with-empty', 'wkb_roundtrip', { a: 'MULTIPOINT ((1 2), EMPTY)', params: { byteOrder: 0, flavor: 2, outputDim: 2 } }),
+    item('capi-edge-cases-and-errors', 'wkt-negative-zero', 'wkt_roundtrip', { a: 'POINT (-0.0 0.0)', params: { trim: true } }),
   ];
 
+  const deepWkt = `${'GEOMETRYCOLLECTION ('.repeat(150)}POINT (0 0)${')'.repeat(150)}`;
+  const deepWkb = `${'010700000001000000'.repeat(150)}010100000000000000000000000000000000000000`;
   const robustDdCases = [
     item('robust-dd-and-adversarial', 'dd-orient-collinear', 'orientation_index', { params: { ax: 0, ay: 0, bx: 1, by: 1, px: 0.5, py: 0.5 } }),
     item('robust-dd-and-adversarial', 'dd-orient-shewchuk-ccw', 'orientation_index', { params: { ax: 0.5, ay: 0.5, bx: 12, by: 12, px: 24, py: 24.000000000000004 } }),
@@ -816,6 +890,8 @@ export function buildCapiSuites() {
     item('robust-dd-and-adversarial', 'malformed-wkb-odd-len', 'wkb_roundtrip', { a: '0101000', formatA: 'hexwkb' }),
     item('robust-dd-and-adversarial', 'malformed-geojson-syntax', 'geojson_roundtrip', { a: '{"type": "Point", "coordinates": [1, ', formatA: 'geojson' }),
     item('robust-dd-and-adversarial', 'malformed-geojson-bad-type', 'geojson_roundtrip', { a: '{"type":"Circle","coordinates":[0,0]}', formatA: 'geojson' }),
+    item('robust-dd-and-adversarial', 'malformed-wkt-deep-nesting', 'wkt_roundtrip', { a: deepWkt }),
+    item('robust-dd-and-adversarial', 'malformed-wkb-deep-nesting', 'wkb_roundtrip', { a: deepWkb, formatA: 'hexwkb' }),
   ];
 
   const scalingCases = buildScalingSuite();
@@ -870,7 +946,7 @@ export const SUITE_METADATA = [
   { id: 'capi-zm-preservation', category: 'zm-dimensions', threads: 1, units: ['geom', 'io', 'overlay', 'simplify', 'linearref', 'polygonize', 'linemerge', 'coverage', 'capi'] },
   { id: 'capi-curved-geometries', category: 'curved', threads: 1, units: ['curves', 'geom', 'io', 'distance', 'relate', 'noding', 'precision', 'polygonize', 'capi'] },
   { id: 'capi-edge-cases-and-errors', category: 'edge-errors', threads: 1, units: ['geom', 'io', 'algo', 'relate', 'overlay', 'buffer', 'distance', 'linearref', 'valid', 'simplify', 'polygonize', 'cluster', 'index', 'capi'] },
-  { id: 'scaling-and-stress', category: 'scaling', threads: 1, timeoutMs: 60000, units: ['index', 'relate', 'overlay', 'coverage', 'triangulate', 'cluster', 'distance', 'buffer', 'simplify', 'valid', 'capi'] },
+  { id: 'scaling-and-stress', category: 'scaling', threads: 1, timeoutMs: 30000, units: ['index', 'relate', 'overlay', 'coverage', 'triangulate', 'cluster', 'distance', 'buffer', 'simplify', 'valid', 'capi'] },
   { id: 'robust-dd-and-adversarial', category: 'dd-adversarial', threads: 1, units: ['algo', 'io', 'overlay', 'capi'] },
   { id: 'concurrency-and-determinism', category: 'concurrency', threads: 4, units: ['capi', 'geom', 'overlay', 'relate', 'buffer', 'curves', 'io'] },
 ];

@@ -7,10 +7,123 @@ export const GEOS_PINNED_COMMIT = '355bdf141fbe22ba87d80c8324fc23213bfe7bcd';
 const MAX_BUFFER_RELATIVE_AREA_DIFF = 1.2e-2;
 const MAX_BUFFER_HAUSDORFF_FACTOR = 100.0;
 const MIN_BUFFER_DISTANCE_TOLERANCE = 1.0e-8;
-const ARC_DISCRETIZATION_STEPS = 16;
+const ARC_DISCRETIZATION_STEPS = 32;
+const STUB_ERROR_PATTERN = /\b(?:not implemented|unimplemented|todo|unknown (?:xml |c-api )?op|unsupported op)\b/i;
 
 export function sha256(data) {
   return createHash('sha256').update(data).digest('hex');
+}
+
+function parseTarOctal(buf, start, length) {
+  if ((buf[start] & 0x80) !== 0) {
+    let val = 0;
+    for (let i = start + 1; i < start + length; i += 1) {
+      val = val * 256 + buf[i];
+    }
+    return val;
+  }
+  const raw = buf.subarray(start, start + length).toString('ascii').replace(/\0.*$/, '').trim();
+  if (!raw) return 0;
+  const parsed = Number.parseInt(raw, 8);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    throw new Error(`Invalid tar numeric field: ${raw}`);
+  }
+  return parsed;
+}
+
+function parseTarString(buf, start, length) {
+  const slice = buf.subarray(start, start + length);
+  const nul = slice.indexOf(0);
+  return (nul >= 0 ? slice.subarray(0, nul) : slice).toString('utf8');
+}
+
+function parsePaxHeaders(buf) {
+  const headers = {};
+  let offset = 0;
+  while (offset < buf.length) {
+    const space = buf.indexOf(0x20, offset);
+    if (space === -1) break;
+    const len = Number.parseInt(buf.subarray(offset, space).toString('ascii'), 10);
+    if (!Number.isFinite(len) || len <= 0 || offset + len > buf.length) break;
+    const record = buf.subarray(space + 1, offset + len - 1).toString('utf8');
+    const eq = record.indexOf('=');
+    if (eq > 0) {
+      headers[record.slice(0, eq)] = record.slice(eq + 1);
+    }
+    offset += len;
+  }
+  return headers;
+}
+
+function normalizeTarPath(rawPath) {
+  const cleaned = rawPath.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+  if (!cleaned || cleaned.startsWith('/') || cleaned.includes('\0')) {
+    throw new Error(`Unsafe tar entry path: ${rawPath}`);
+  }
+  const parts = cleaned.split('/');
+  if (parts.some(p => p === '' || p === '.' || p === '..')) {
+    throw new Error(`Unsafe tar entry path: ${rawPath}`);
+  }
+  return cleaned;
+}
+
+export function readTarArchive(buffer) {
+  const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
+  const entries = new Map();
+  let offset = 0;
+  let nextPax = null;
+  let nextLongName = null;
+
+  while (offset + 512 <= buf.length) {
+    const header = buf.subarray(offset, offset + 512);
+    let allZero = true;
+    for (let i = 0; i < 512; i += 1) {
+      if (header[i] !== 0) { allZero = false; break; }
+    }
+    if (allZero) break;
+
+    const rawName = parseTarString(header, 0, 100);
+    const size = parseTarOctal(header, 124, 12);
+    const typeFlag = header[156];
+    const prefix = parseTarString(header, 345, 155);
+    const dataStart = offset + 512;
+    const dataEnd = dataStart + size;
+    if (dataEnd > buf.length) {
+      throw new Error(`Truncated tar entry: ${rawName}`);
+    }
+    const payload = buf.subarray(dataStart, dataEnd);
+    const nextOffset = dataStart + Math.ceil(size / 512) * 512;
+
+    if (typeFlag === 0x78) {
+      nextPax = parsePaxHeaders(payload);
+      offset = nextOffset;
+      continue;
+    }
+    if (typeFlag === 0x67) {
+      offset = nextOffset;
+      continue;
+    }
+    if (typeFlag === 0x4c) {
+      nextLongName = payload.toString('utf8').replace(/\0+$/, '');
+      offset = nextOffset;
+      continue;
+    }
+
+    let fullName = nextPax?.path ?? nextLongName ?? (prefix ? `${prefix}/${rawName}` : rawName);
+    const effectiveSize = nextPax?.size !== undefined ? Number(nextPax.size) : size;
+    nextPax = null;
+    nextLongName = null;
+
+    if (typeFlag === 0x30 || typeFlag === 0x00) {
+      const normalized = normalizeTarPath(fullName);
+      if (dataStart + effectiveSize > buf.length) {
+        throw new Error(`Truncated tar payload for ${normalized}`);
+      }
+      entries.set(normalized, Buffer.from(buf.subarray(dataStart, dataStart + effectiveSize)));
+    }
+    offset = dataStart + Math.ceil(effectiveSize / 512) * 512;
+  }
+  return entries;
 }
 
 function tokenizeWkt(text) {
@@ -298,6 +411,195 @@ function circularArcSpec(p0, p1, p2) {
   return { kind: 'arc', cx: ux, cy: uy, radius, startAngle: a0, sweep, isCcw };
 }
 
+function angleInArcSweep(angle, startAngle, sweep) {
+  const twoPi = 2 * Math.PI;
+  const norm = a => ((a % twoPi) + twoPi) % twoPi;
+  if (sweep >= 0) {
+    return norm(angle - startAngle) <= sweep + 1e-12;
+  }
+  return norm(startAngle - angle) <= (-sweep) + 1e-12;
+}
+
+function circularArcLength(p0, p1, p2) {
+  const spec = circularArcSpec(p0, p1, p2);
+  if (spec.kind === 'linear') {
+    return Math.hypot(p1[0] - p0[0], p1[1] - p0[1]) + Math.hypot(p2[0] - p1[0], p2[1] - p1[1]);
+  }
+  if (spec.kind === 'full-circle') return 2 * Math.PI * spec.radius;
+  return spec.radius * Math.abs(spec.sweep);
+}
+
+function circularArcSignedAreaContribution(p0, p1, p2) {
+  const spec = circularArcSpec(p0, p1, p2);
+  if (spec.kind === 'linear') {
+    return 0.5 * ((p0[0] * p1[1] - p1[0] * p0[1]) + (p1[0] * p2[1] - p2[0] * p1[1]));
+  }
+  if (spec.kind === 'full-circle') {
+    return Math.PI * spec.radius * spec.radius;
+  }
+  const chordArea = 0.5 * (p0[0] * p2[1] - p2[0] * p0[1]);
+  const segArea = 0.5 * spec.radius * spec.radius * (spec.sweep - Math.sin(spec.sweep));
+  return chordArea + segArea;
+}
+
+function updateBboxWithArc(bbox, p0, p1, p2) {
+  const spec = circularArcSpec(p0, p1, p2);
+  updateBbox(bbox, p0);
+  updateBbox(bbox, p1);
+  updateBbox(bbox, p2);
+  if (spec.kind === 'linear') return;
+  if (spec.kind === 'full-circle') {
+    updateBbox(bbox, [spec.cx - spec.radius, spec.cy - spec.radius]);
+    updateBbox(bbox, [spec.cx + spec.radius, spec.cy + spec.radius]);
+    return;
+  }
+  const cardinals = [
+    [0, spec.cx + spec.radius, spec.cy],
+    [Math.PI / 2, spec.cx, spec.cy + spec.radius],
+    [Math.PI, spec.cx - spec.radius, spec.cy],
+    [-Math.PI / 2, spec.cx, spec.cy - spec.radius],
+  ];
+  for (const [ang, x, y] of cardinals) {
+    if (angleInArcSweep(ang, spec.startAngle, spec.sweep)) {
+      updateBbox(bbox, [x, y]);
+    }
+  }
+}
+
+function pointToArcDistSq(px, py, p0, p1, p2) {
+  const spec = circularArcSpec(p0, p1, p2);
+  if (spec.kind === 'linear') {
+    return Math.min(
+      pointToSegmentDistSq(px, py, p0[0], p0[1], p1[0], p1[1]),
+      pointToSegmentDistSq(px, py, p1[0], p1[1], p2[0], p2[1]),
+    );
+  }
+  const distToCenter = Math.hypot(px - spec.cx, py - spec.cy);
+  if (spec.kind === 'full-circle') {
+    const diff = distToCenter - spec.radius;
+    return diff * diff;
+  }
+  const ang = Math.atan2(py - spec.cy, px - spec.cx);
+  if (distToCenter > 0 && angleInArcSweep(ang, spec.startAngle, spec.sweep)) {
+    const diff = distToCenter - spec.radius;
+    return diff * diff;
+  }
+  const d0 = (px - p0[0]) ** 2 + (py - p0[1]) ** 2;
+  const d2 = (px - p2[0]) ** 2 + (py - p2[1]) ** 2;
+  return Math.min(d0, d2);
+}
+
+function minorArcWindingContribution(px, py, p0, p2, spec, subSweep) {
+  const vx0 = p0[0] - px;
+  const vy0 = p0[1] - py;
+  const vx2 = p2[0] - px;
+  const vy2 = p2[1] - py;
+  const cross = vx0 * vy2 - vy0 * vx2;
+  const dot = vx0 * vx2 + vy0 * vy2;
+  const alpha = Math.atan2(cross, dot);
+  const dx = px - spec.cx;
+  const dy = py - spec.cy;
+  if (dx * dx + dy * dy < spec.radius * spec.radius) {
+    const side = (p2[0] - p0[0]) * (py - p0[1]) - (p2[1] - p0[1]) * (px - p0[0]);
+    if (subSweep > 0) {
+      if (side < 0) return alpha + 2 * Math.PI;
+      if (side === 0 && dot < 0) return Math.PI;
+    } else {
+      if (side > 0) return alpha - 2 * Math.PI;
+      if (side === 0 && dot < 0) return -Math.PI;
+    }
+  }
+  return alpha;
+}
+
+function arcWindingContribution(px, py, p0, p1, p2) {
+  const spec = circularArcSpec(p0, p1, p2);
+  if (spec.kind === 'linear') {
+    const a1 = Math.atan2(
+      (p0[0] - px) * (p1[1] - py) - (p0[1] - py) * (p1[0] - px),
+      (p0[0] - px) * (p1[0] - px) + (p0[1] - py) * (p1[1] - py),
+    );
+    const a2 = Math.atan2(
+      (p1[0] - px) * (p2[1] - py) - (p1[1] - py) * (p2[0] - px),
+      (p1[0] - px) * (p2[0] - px) + (p1[1] - py) * (p2[1] - py),
+    );
+    return a1 + a2;
+  }
+  if (spec.kind === 'full-circle') {
+    const dx = px - spec.cx;
+    const dy = py - spec.cy;
+    return dx * dx + dy * dy < spec.radius * spec.radius ? 2 * Math.PI : 0;
+  }
+  if (Math.abs(spec.sweep) < Math.PI - 1e-9) {
+    return minorArcWindingContribution(px, py, p0, p2, spec, spec.sweep);
+  }
+  const midAngle = spec.startAngle + 0.5 * spec.sweep;
+  const mid = [spec.cx + spec.radius * Math.cos(midAngle), spec.cy + spec.radius * Math.sin(midAngle)];
+  return minorArcWindingContribution(px, py, p0, mid, spec, 0.5 * spec.sweep) +
+    minorArcWindingContribution(px, py, mid, p2, spec, 0.5 * spec.sweep);
+}
+
+function curveRingSignedArea(g) {
+  if (g.empty) return 0;
+  if (g.type === 'LINESTRING' || g.type === 'LINEARRING') return signedRingArea(g.coords);
+  if (g.type === 'CIRCULARSTRING') {
+    let sum = 0;
+    for (let i = 0; i + 2 < g.coords.length; i += 2) {
+      sum += circularArcSignedAreaContribution(g.coords[i], g.coords[i + 1], g.coords[i + 2]);
+    }
+    return sum;
+  }
+  if (g.type === 'COMPOUNDCURVE') {
+    let sum = 0;
+    for (const part of g.geometries ?? []) sum += curveRingSignedArea(part);
+    return sum;
+  }
+  return 0;
+}
+
+function curveLengthExact(g) {
+  if (g.empty) return 0;
+  if (g.type === 'LINESTRING' || g.type === 'LINEARRING') return seqLength(g.coords);
+  if (g.type === 'CIRCULARSTRING') {
+    let total = 0;
+    for (let i = 0; i + 2 < g.coords.length; i += 2) {
+      total += circularArcLength(g.coords[i], g.coords[i + 1], g.coords[i + 2]);
+    }
+    return total;
+  }
+  if (g.type === 'COMPOUNDCURVE') {
+    let total = 0;
+    for (const part of g.geometries ?? []) total += curveLengthExact(part);
+    return total;
+  }
+  return 0;
+}
+
+function pointInCurveRingExact(px, py, g) {
+  let totalAngle = 0;
+  function visitRingPart(part) {
+    if (part.empty) return;
+    if (part.type === 'LINESTRING' || part.type === 'LINEARRING') {
+      const seq = part.coords;
+      for (let i = 0; i + 1 < seq.length; i += 1) {
+        const ax = seq[i][0] - px;
+        const ay = seq[i][1] - py;
+        const bx = seq[i + 1][0] - px;
+        const by = seq[i + 1][1] - py;
+        totalAngle += Math.atan2(ax * by - ay * bx, ax * bx + ay * by);
+      }
+    } else if (part.type === 'CIRCULARSTRING') {
+      for (let i = 0; i + 2 < part.coords.length; i += 2) {
+        totalAngle += arcWindingContribution(px, py, part.coords[i], part.coords[i + 1], part.coords[i + 2]);
+      }
+    } else if (part.type === 'COMPOUNDCURVE') {
+      for (const child of part.geometries ?? []) visitRingPart(child);
+    }
+  }
+  visitRingPart(g);
+  return Math.abs(Math.round(totalAngle / (2 * Math.PI))) > 0;
+}
+
 function sampleCircularArc(p0, p1, p2, steps = ARC_DISCRETIZATION_STEPS) {
   const spec = circularArcSpec(p0, p1, p2);
   if (spec.kind === 'linear') return [p0, p1, p2];
@@ -405,6 +707,7 @@ export function geometryStats(geom) {
   let hasCurved = false;
   let finite = true;
   let ringsClosed = true;
+  let invalidHoleArea = false;
 
   function checkCoord(c) {
     coordCount += 1;
@@ -413,6 +716,22 @@ export function geometryStats(geom) {
       if (!Number.isFinite(v)) finite = false;
     }
     if (Number.isFinite(c[0]) && Number.isFinite(c[1])) updateBbox(bbox, c);
+  }
+
+  function visitCurveCoordsAndBbox(g) {
+    if (g.empty) return;
+    if (g.type === 'LINESTRING' || g.type === 'LINEARRING') {
+      for (const c of g.coords) checkCoord(c);
+    } else if (g.type === 'CIRCULARSTRING') {
+      for (const c of g.coords) checkCoord(c);
+      for (let i = 0; i + 2 < g.coords.length; i += 2) {
+        if (Number.isFinite(g.coords[i][0]) && Number.isFinite(g.coords[i + 1][0]) && Number.isFinite(g.coords[i + 2][0])) {
+          updateBboxWithArc(bbox, g.coords[i], g.coords[i + 1], g.coords[i + 2]);
+        }
+      }
+    } else if (g.type === 'COMPOUNDCURVE') {
+      for (const child of g.geometries ?? []) visitCurveCoordsAndBbox(child);
+    }
   }
 
   function visit(g) {
@@ -429,24 +748,28 @@ export function geometryStats(geom) {
         if (a[0] !== b[0] || a[1] !== b[1]) ringsClosed = false;
       }
     } else if (g.type === 'CIRCULARSTRING') {
-      const lin = linearizeCircularString(g.coords);
-      for (const c of lin) checkCoord(c);
-      length += seqLength(lin);
+      visitCurveCoordsAndBbox(g);
+      length += curveLengthExact(g);
     } else if (g.type === 'COMPOUNDCURVE') {
-      const lin = linearizeCurveRing(g);
-      for (const c of lin) checkCoord(c);
-      length += seqLength(lin);
+      visitCurveCoordsAndBbox(g);
+      length += curveLengthExact(g);
     } else if (g.type === 'CURVEPOLYGON') {
       const rings = g.geometries ?? [];
+      let shellArea = 0;
+      let holesArea = 0;
       for (let r = 0; r < rings.length; r += 1) {
-        const lin = linearizeCurveRing(rings[r]);
-        if (lin.length === 0) continue;
-        for (const c of lin) checkCoord(c);
-        length += seqLength(lin);
-        const a = Math.abs(signedRingArea(lin));
-        area += r === 0 ? a : -a;
+        if (rings[r].empty) continue;
+        visitCurveCoordsAndBbox(rings[r]);
+        length += curveLengthExact(rings[r]);
+        const a = Math.abs(curveRingSignedArea(rings[r]));
+        if (r === 0) shellArea = a;
+        else holesArea += a;
       }
+      if (holesArea > shellArea + 1e-9) invalidHoleArea = true;
+      area += shellArea - holesArea;
     } else if (g.type === 'POLYGON') {
+      let shellArea = 0;
+      let holesArea = 0;
       for (let r = 0; r < g.rings.length; r += 1) {
         const ring = g.rings[r];
         if (ring.length === 0) continue;
@@ -456,8 +779,11 @@ export function geometryStats(geom) {
           ringsClosed = false;
         }
         const a = Math.abs(signedRingArea(ring));
-        area += r === 0 ? a : -a;
+        if (r === 0) shellArea = a;
+        else holesArea += a;
       }
+      if (holesArea > shellArea + 1e-9) invalidHoleArea = true;
+      area += shellArea - holesArea;
     } else if (g.geometries) {
       for (const child of g.geometries) visit(child);
     }
@@ -476,6 +802,7 @@ export function geometryStats(geom) {
     hasCurved,
     finite,
     ringsClosed,
+    invalidHoleArea,
     bbox: Number.isFinite(bbox[0]) ? bbox : null,
   };
 }
@@ -701,51 +1028,69 @@ function pointToSegmentDistSq(px, py, ax, ay, bx, by) {
   return ex * ex + ey * ey;
 }
 
-function buildSegmentGrid(segs) {
-  if (segs.length < 64) return null;
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  for (let i = 0; i < segs.length; i += 1) {
-    const [ax, ay, bx, by] = segs[i];
-    if (ax < minX) minX = ax;
-    if (bx < minX) minX = bx;
-    if (ax > maxX) maxX = ax;
-    if (bx > maxX) maxX = bx;
-    if (ay < minY) minY = ay;
-    if (by < minY) minY = by;
-    if (ay > maxY) maxY = ay;
-    if (by > maxY) maxY = by;
-  }
-  const spanX = maxX - minX;
-  const spanY = maxY - minY;
-  if (spanX === 0 && spanY === 0) return null;
-  const side = Math.min(128, Math.max(8, Math.floor(Math.sqrt(segs.length))));
-  const cellX = spanX > 0 ? spanX / side : 1;
-  const cellY = spanY > 0 ? spanY / side : 1;
-  const buckets = new Map();
-  const clamp = (v, hi) => (v < 0 ? 0 : v >= hi ? hi - 1 : v);
-  for (let i = 0; i < segs.length; i += 1) {
-    const [ax, ay, bx, by] = segs[i];
-    const x0 = clamp(Math.floor((Math.min(ax, bx) - minX) / cellX), side);
-    const x1 = clamp(Math.floor((Math.max(ax, bx) - minX) / cellX), side);
-    const y0 = clamp(Math.floor((Math.min(ay, by) - minY) / cellY), side);
-    const y1 = clamp(Math.floor((Math.max(ay, by) - minY) / cellY), side);
-    for (let gx = x0; gx <= x1; gx += 1) {
-      for (let gy = y0; gy <= y1; gy += 1) {
-        const key = gx * side + gy;
-        let list = buckets.get(key);
-        if (!list) { list = []; buckets.set(key, list); }
-        list.push(i);
-      }
-    }
-  }
-  return { segs, minX, minY, cellX, cellY, side, buckets };
+function pointToAabbDistSq(px, py, minX, minY, maxX, maxY) {
+  let dx = 0;
+  if (px < minX) dx = minX - px;
+  else if (px > maxX) dx = px - maxX;
+  let dy = 0;
+  if (py < minY) dy = minY - py;
+  else if (py > maxY) dy = py - maxY;
+  return dx * dx + dy * dy;
 }
 
-function nearestSegDistSq(px, py, segs, grid, pruneSq) {
-  if (!grid) {
+function buildSegmentBvh(segs) {
+  if (segs.length < 32) return null;
+  const items = Array.from({ length: segs.length });
+  for (let i = 0; i < segs.length; i += 1) {
+    const [ax, ay, bx, by] = segs[i];
+    items[i] = {
+      index: i,
+      minX: ax < bx ? ax : bx,
+      minY: ay < by ? ay : by,
+      maxX: ax > bx ? ax : bx,
+      maxY: ay > by ? ay : by,
+      cx: 0.5 * (ax + bx),
+      cy: 0.5 * (ay + by),
+    };
+  }
+  function build(slice) {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    let cMinX = Infinity;
+    let cMinY = Infinity;
+    let cMaxX = -Infinity;
+    let cMaxY = -Infinity;
+    for (let i = 0; i < slice.length; i += 1) {
+      const it = slice[i];
+      if (it.minX < minX) minX = it.minX;
+      if (it.minY < minY) minY = it.minY;
+      if (it.maxX > maxX) maxX = it.maxX;
+      if (it.maxY > maxY) maxY = it.maxY;
+      if (it.cx < cMinX) cMinX = it.cx;
+      if (it.cy < cMinY) cMinY = it.cy;
+      if (it.cx > cMaxX) cMaxX = it.cx;
+      if (it.cy > cMaxY) cMaxY = it.cy;
+    }
+    if (slice.length <= 8) {
+      return { minX, minY, maxX, maxY, indices: slice.map(it => it.index), left: null, right: null };
+    }
+    const splitX = (cMaxX - cMinX) >= (cMaxY - cMinY);
+    slice.sort((a, b) => (splitX ? a.cx - b.cx : a.cy - b.cy));
+    const mid = slice.length >> 1;
+    return {
+      minX, minY, maxX, maxY,
+      indices: null,
+      left: build(slice.slice(0, mid)),
+      right: build(slice.slice(mid)),
+    };
+  }
+  return build(items);
+}
+
+function nearestSegDistSq(px, py, segs, bvh, pruneSq) {
+  if (!bvh) {
     let minSq = Infinity;
     for (let j = 0; j < segs.length; j += 1) {
       const [cx, cy, dx, dy] = segs[j];
@@ -757,35 +1102,29 @@ function nearestSegDistSq(px, py, segs, grid, pruneSq) {
     }
     return minSq;
   }
-  const { minX, minY, cellX, cellY, side, buckets } = grid;
-  const gx0 = Math.min(side - 1, Math.max(0, Math.floor((px - minX) / cellX)));
-  const gy0 = Math.min(side - 1, Math.max(0, Math.floor((py - minY) / cellY)));
   let minSq = Infinity;
-  const maxRing = Math.max(gx0, side - 1 - gx0, gy0, side - 1 - gy0);
-  for (let ring = 0; ring <= maxRing; ring += 1) {
-    if (ring > 1 && Number.isFinite(minSq)) {
-      const minCellDistX = Math.max(0, (ring - 1) * cellX);
-      const minCellDistY = Math.max(0, (ring - 1) * cellY);
-      const lowerBound = Math.min(minCellDistX, minCellDistY);
-      if (lowerBound * lowerBound > minSq) break;
-    }
-    const xLo = Math.max(0, gx0 - ring);
-    const xHi = Math.min(side - 1, gx0 + ring);
-    const yLo = Math.max(0, gy0 - ring);
-    const yHi = Math.min(side - 1, gy0 + ring);
-    for (let gx = xLo; gx <= xHi; gx += 1) {
-      for (let gy = yLo; gy <= yHi; gy += 1) {
-        if (ring > 0 && gx > xLo && gx < xHi && gy > yLo && gy < yHi) continue;
-        const list = buckets.get(gx * side + gy);
-        if (!list) continue;
-        for (let k = 0; k < list.length; k += 1) {
-          const [cx, cy, dx, dy] = segs[list[k]];
-          const dSq = pointToSegmentDistSq(px, py, cx, cy, dx, dy);
-          if (dSq < minSq) {
-            minSq = dSq;
-            if (minSq <= pruneSq) return minSq;
-          }
+  const stack = [bvh];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (pointToAabbDistSq(px, py, node.minX, node.minY, node.maxX, node.maxY) >= minSq) continue;
+    if (node.indices) {
+      for (let k = 0; k < node.indices.length; k += 1) {
+        const [cx, cy, dx, dy] = segs[node.indices[k]];
+        const dSq = pointToSegmentDistSq(px, py, cx, cy, dx, dy);
+        if (dSq < minSq) {
+          minSq = dSq;
+          if (minSq <= pruneSq) return minSq;
         }
+      }
+    } else {
+      const dLeft = pointToAabbDistSq(px, py, node.left.minX, node.left.minY, node.left.maxX, node.left.maxY);
+      const dRight = pointToAabbDistSq(px, py, node.right.minX, node.right.minY, node.right.maxX, node.right.maxY);
+      if (dLeft <= dRight) {
+        if (dRight < minSq) stack.push(node.right);
+        if (dLeft < minSq) stack.push(node.left);
+      } else {
+        if (dLeft < minSq) stack.push(node.left);
+        if (dRight < minSq) stack.push(node.right);
       }
     }
   }
@@ -795,16 +1134,16 @@ function nearestSegDistSq(px, py, segs, grid, pruneSq) {
 function orientedDensifiedHausdorff(srcSegs, dstSegs, densifyFraction) {
   if (srcSegs.length === 0 && dstSegs.length === 0) return 0;
   if (srcSegs.length === 0 || dstSegs.length === 0) return Infinity;
-  const grid = buildSegmentGrid(dstSegs);
-  const steps = Math.max(1, Math.round(1 / densifyFraction));
+  const bvh = buildSegmentBvh(dstSegs);
+  const baseSteps = Math.max(8, Math.round(1 / densifyFraction));
   let maxMinSq = 0;
   for (let i = 0; i < srcSegs.length; i += 1) {
     const [ax, ay, bx, by] = srcSegs[i];
-    for (let s = 0; s <= steps; s += 1) {
-      const f = s / steps;
+    for (let s = 0; s <= baseSteps; s += 1) {
+      const f = s / baseSteps;
       const px = ax + (bx - ax) * f;
       const py = ay + (by - ay) * f;
-      const minSq = nearestSegDistSq(px, py, dstSegs, grid, maxMinSq);
+      const minSq = nearestSegDistSq(px, py, dstSegs, bvh, maxMinSq);
       if (minSq > maxMinSq) maxMinSq = minSq;
     }
   }
@@ -834,29 +1173,77 @@ function pointInPolygonRings(px, py, rings) {
   return true;
 }
 
+function pointInCurvePolygonExact(px, py, rings) {
+  if (!rings.length || rings[0].empty) return false;
+  if (!pointInCurveRingExact(px, py, rings[0])) return false;
+  for (let r = 1; r < rings.length; r += 1) {
+    if (!rings[r].empty && pointInCurveRingExact(px, py, rings[r])) return false;
+  }
+  return true;
+}
+
 function pointInGeometry(px, py, geom) {
   if (geom.empty) return false;
   if (geom.type === 'POLYGON') return pointInPolygonRings(px, py, geom.rings);
   if (geom.type === 'CURVEPOLYGON') {
-    const rings = (geom.geometries ?? []).map(linearizeCurveRing);
-    return pointInPolygonRings(px, py, rings);
+    return pointInCurvePolygonExact(px, py, geom.geometries ?? []);
   }
   if (geom.geometries) return geom.geometries.some(child => pointInGeometry(px, py, child));
   return false;
 }
 
+function pointToCurveBoundaryDistSq(px, py, g) {
+  if (g.empty) return Infinity;
+  let minSq = Infinity;
+  function visit(node) {
+    if (node.empty) return;
+    if (node.type === 'POINT') {
+      const dx = px - node.coords[0];
+      const dy = py - node.coords[1];
+      const d = dx * dx + dy * dy;
+      if (d < minSq) minSq = d;
+    } else if (node.type === 'LINESTRING' || node.type === 'LINEARRING') {
+      for (let i = 0; i + 1 < node.coords.length; i += 1) {
+        const d = pointToSegmentDistSq(
+          px, py,
+          node.coords[i][0], node.coords[i][1],
+          node.coords[i + 1][0], node.coords[i + 1][1],
+        );
+        if (d < minSq) minSq = d;
+      }
+    } else if (node.type === 'CIRCULARSTRING') {
+      for (let i = 0; i + 2 < node.coords.length; i += 2) {
+        const d = pointToArcDistSq(px, py, node.coords[i], node.coords[i + 1], node.coords[i + 2]);
+        if (d < minSq) minSq = d;
+      }
+    } else if (node.type === 'POLYGON') {
+      for (const ring of node.rings) {
+        for (let i = 0; i + 1 < ring.length; i += 1) {
+          const d = pointToSegmentDistSq(px, py, ring[i][0], ring[i][1], ring[i + 1][0], ring[i + 1][1]);
+          if (d < minSq) minSq = d;
+        }
+      }
+    } else if (node.geometries) {
+      for (const child of node.geometries) visit(child);
+    }
+  }
+  visit(g);
+  return minSq;
+}
+
 function pointToGeometryDist(px, py, geom) {
   if (geom.empty) return Infinity;
   if (pointInGeometry(px, py, geom)) return 0;
-  const segs = extractBoundarySegments(geom);
-  if (segs.length === 0) return Infinity;
-  return Math.sqrt(nearestSegDistSq(px, py, segs, buildSegmentGrid(segs), 0));
+  return pointToBoundaryDist(px, py, geom);
 }
 
 function pointToBoundaryDist(px, py, geom) {
+  if (geometryStats(geom).hasCurved) {
+    return Math.sqrt(pointToCurveBoundaryDistSq(px, py, geom));
+  }
   const segs = extractBoundarySegments(geom);
   if (segs.length === 0) return Infinity;
-  return Math.sqrt(nearestSegDistSq(px, py, segs, buildSegmentGrid(segs), 0));
+  return Math.sqrt(nearestSegDistSq(px, py, segs, buildSegmentBvh(segs), 0));
 }
 
 function sizeBasedSnapTolerance(stats) {
@@ -980,30 +1367,107 @@ function collectComponentsByDim(geom) {
   return byDim;
 }
 
-function verifyHigherDimsOneWay(srcCoords, dstCoords, tol) {
-  const ordTol = Math.max(tol, 1e-4);
+function extractFullDimSegments(geom) {
+  const segs = [];
+  function addSeq(seq) {
+    for (let i = 0; i + 1 < seq.length; i += 1) {
+      segs.push([seq[i], seq[i + 1]]);
+    }
+  }
+  function visit(g) {
+    if (g.empty) return;
+    if (g.type === 'POINT') segs.push([g.coords, g.coords]);
+    else if (g.type === 'LINESTRING' || g.type === 'LINEARRING') addSeq(g.coords);
+    else if (g.type === 'CIRCULARSTRING') addSeq(linearizeCircularString(g.coords));
+    else if (g.type === 'COMPOUNDCURVE') addSeq(linearizeCurveRing(g));
+    else if (g.type === 'CURVEPOLYGON') {
+      for (const ring of g.geometries ?? []) addSeq(linearizeCurveRing(ring));
+    } else if (g.type === 'POLYGON') {
+      for (const ring of g.rings) addSeq(ring);
+    } else if (g.geometries) {
+      for (const child of g.geometries) visit(child);
+    }
+  }
+  visit(geom);
+  return segs;
+}
+
+function ordinatesMatch(a, b, ordTol) {
+  if (a.length !== b.length) return false;
+  for (let k = 2; k < a.length; k += 1) {
+    if (Number.isNaN(a[k]) && Number.isNaN(b[k])) continue;
+    if (Number.isNaN(a[k]) || Number.isNaN(b[k]) || Math.abs(a[k] - b[k]) > ordTol) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function verifyHigherDimsOneWay(srcCoords, dstCoords, dstSegs, dstBvh, dstSegs2d, tol, requireAllHigherDim) {
+  const ordTol = Math.max(tol, 1e-5);
+  const tolSq = tol * tol;
   for (const sc of srcCoords) {
-    if (sc.length < 3) return 'Candidate dropped Z/M ordinates';
-    const matches = [];
-    for (const dc of dstCoords) {
+    if (sc.length < 3) {
+      if (requireAllHigherDim) return 'Candidate dropped Z/M ordinates';
+      continue;
+    }
+    let matchedVertex = false;
+    let foundNearVertex = false;
+    let sampleMismatch = null;
+    for (let i = 0; i < dstCoords.length; i += 1) {
+      const dc = dstCoords[i];
       const dx = sc[0] - dc[0];
       const dy = sc[1] - dc[1];
-      if (dx * dx + dy * dy <= tol * tol) matches.push(dc);
-    }
-    if (matches.length === 0) continue;
-    const anyOk = matches.some(dc => {
-      if (sc.length !== dc.length) return false;
-      for (let k = 2; k < dc.length; k += 1) {
-        if (Number.isNaN(dc[k]) && Number.isNaN(sc[k])) continue;
-        if (Number.isNaN(dc[k]) || Number.isNaN(sc[k]) || Math.abs(sc[k] - dc[k]) > ordTol) {
-          return false;
+      if (dx * dx + dy * dy <= tolSq) {
+        foundNearVertex = true;
+        if (ordinatesMatch(sc, dc, ordTol)) {
+          matchedVertex = true;
+          break;
         }
+        if (!sampleMismatch) sampleMismatch = dc;
       }
-      return true;
-    });
-    if (!anyOk) {
-      const dc = matches[0];
-      return `Z/M ordinate mismatch at (${sc[0]}, ${sc[1]}): ${JSON.stringify(sc.slice(2))} vs ${JSON.stringify(dc.slice(2))}`;
+    }
+    if (matchedVertex) continue;
+    if (foundNearVertex) {
+      return `Z/M ordinate mismatch at (${sc[0]}, ${sc[1]}): ${JSON.stringify(sc.slice(2))} vs ${JSON.stringify(sampleMismatch.slice(2))}`;
+    }
+    if (dstSegs.length === 0) continue;
+    let matchedSegment = false;
+    let nearSegmentMismatch = null;
+    const minSq = nearestSegDistSq(sc[0], sc[1], dstSegs2d, dstBvh, 0);
+    if (minSq <= tolSq) {
+      for (let i = 0; i < dstSegs.length; i += 1) {
+        const [a, b] = dstSegs[i];
+        if (a.length !== sc.length || b.length !== sc.length) continue;
+        const dSq = pointToSegmentDistSq(sc[0], sc[1], a[0], a[1], b[0], b[1]);
+        if (dSq > tolSq) continue;
+        const dx = b[0] - a[0];
+        const dy = b[1] - a[1];
+        const lenSq = dx * dx + dy * dy;
+        const t = lenSq === 0 ? 0 : Math.min(1, Math.max(0, ((sc[0] - a[0]) * dx + (sc[1] - a[1]) * dy) / lenSq));
+        const interp = [sc[0], sc[1]];
+        let allFinite = true;
+        for (let k = 2; k < a.length; k += 1) {
+          if (Number.isNaN(a[k]) || Number.isNaN(b[k])) {
+            allFinite = false;
+            interp.push(Number.NaN);
+          } else {
+            interp.push(a[k] + (b[k] - a[k]) * t);
+          }
+        }
+        if (!allFinite) {
+          matchedSegment = true;
+          break;
+        }
+        if (ordinatesMatch(sc, interp, Math.max(ordTol, 1e-4))) {
+          matchedSegment = true;
+          break;
+        }
+        if (!nearSegmentMismatch) nearSegmentMismatch = interp;
+      }
+      if (!matchedSegment && nearSegmentMismatch) {
+        return `Interpolated Z/M ordinate mismatch at (${sc[0]}, ${sc[1]}): ${JSON.stringify(sc.slice(2))} vs ${JSON.stringify(nearSegmentMismatch.slice(2))}`;
+      }
     }
   }
   return null;
@@ -1012,9 +1476,16 @@ function verifyHigherDimsOneWay(srcCoords, dstCoords, tol) {
 function verifyHigherDimsMatch(actualGeom, expectedGeom, tol) {
   const aCoords = extractAllCoords(actualGeom);
   const eCoords = extractAllCoords(expectedGeom);
-  const fwd = verifyHigherDimsOneWay(aCoords, eCoords, tol);
+  const allExpectedHigherDim = eCoords.length > 0 && eCoords.every(c => c.length >= 3);
+  const eSegs = extractFullDimSegments(expectedGeom);
+  const eSegs2d = eSegs.map(([a, b]) => [a[0], a[1], b[0], b[1]]);
+  const eBvh = buildSegmentBvh(eSegs2d);
+  const fwd = verifyHigherDimsOneWay(aCoords, eCoords, eSegs, eBvh, eSegs2d, tol, allExpectedHigherDim);
   if (fwd) return fwd;
-  return verifyHigherDimsOneWay(eCoords, aCoords, tol);
+  const aSegs = extractFullDimSegments(actualGeom);
+  const aSegs2d = aSegs.map(([a, b]) => [a[0], a[1], b[0], b[1]]);
+  const aBvh = buildSegmentBvh(aSegs2d);
+  return verifyHigherDimsOneWay(eCoords, aCoords, aSegs, aBvh, aSegs2d, tol, allExpectedHigherDim);
 }
 
 function compareCircularArcGeoms(actual, expected, tol) {
@@ -1072,6 +1543,9 @@ export function compareGeometries(actualWkt, expectedWkt, mode = 'exact', option
   }
   if (!actualStats.ringsClosed && expectedStats.ringsClosed) {
     return { ok: false, reason: 'Candidate WKT contains an unclosed polygon ring' };
+  }
+  if (actualStats.invalidHoleArea && !expectedStats.invalidHoleArea) {
+    return { ok: false, reason: 'Candidate WKT polygon hole area exceeds exterior ring area' };
   }
 
   const sizeTol = sizeBasedSnapTolerance(expectedStats);
@@ -1227,10 +1701,24 @@ export function compareGeometries(actualWkt, expectedWkt, mode = 'exact', option
         return { ok: false, reason: `Linear length mismatch (${actualStats.length} vs ${expectedStats.length})` };
       }
     }
-    if (options.expectedMeta?.area !== undefined && expectedStats.hasCurved) {
-      const refArea = decodeNumber(options.expectedMeta.area);
-      if (refArea > 0 && Math.abs(actualStats.area - refArea) / refArea > 5e-3) {
-        return { ok: false, reason: `Curved area diverges from C++ reference (${actualStats.area} vs ${refArea})` };
+    if (options.expectedMeta && expectedStats.hasCurved) {
+      if (options.expectedMeta.area !== undefined) {
+        const refArea = decodeNumber(options.expectedMeta.area);
+        if (refArea > 0 && Math.abs(actualStats.area - refArea) / refArea > 1e-3) {
+          return { ok: false, reason: `Curved area diverges from C++ reference (${actualStats.area} vs ${refArea})` };
+        }
+      }
+      if (!options.allowLengthDiff && options.expectedMeta.length !== undefined && expectedStats.topoDim === 1) {
+        const refLen = decodeNumber(options.expectedMeta.length);
+        if (refLen > 0 && Math.abs(actualStats.length - refLen) / refLen > 1e-3) {
+          return { ok: false, reason: `Curved length diverges from C++ reference (${actualStats.length} vs ${refLen})` };
+        }
+      }
+      if (Array.isArray(options.expectedMeta.bbox) && options.expectedMeta.bbox.length === 4) {
+        const refBbox = options.expectedMeta.bbox.map(decodeNumber);
+        if (!bboxEqual(actualStats.bbox, refBbox, tol)) {
+          return { ok: false, reason: `Curved bbox diverges from C++ reference` };
+        }
       }
     }
     if (!bboxEqual(actualStats.bbox, expectedStats.bbox, tol)) {
@@ -1350,8 +1838,12 @@ function deepCompareJson(actual, expected, path = '$', relTol = 1e-6, absTol = 1
     if (typeof actual !== 'object' || Array.isArray(actual)) {
       return `${path}: expected object, got ${typeof actual}`;
     }
-    const keys = Object.keys(expected).sort();
-    for (const key of keys) {
+    const expectedKeys = Object.keys(expected).sort();
+    const actualKeys = Object.keys(actual).sort();
+    for (const key of actualKeys) {
+      if (!Object.hasOwn(expected, key)) return `${path}.${key}: unexpected extra key`;
+    }
+    for (const key of expectedKeys) {
       if (!Object.hasOwn(actual, key)) return `${path}.${key}: missing key`;
       const diff = deepCompareJson(actual[key], expected[key], `${path}.${key}`, relTol, absTol);
       if (diff) return diff;
@@ -1377,16 +1869,21 @@ function validateNearestPointsPair(req, actualArr, expectedArr) {
   if (!compareNumbers(dA, dE, 1e-6, 1e-7)) {
     return { ok: false, reason: `nearest_points distance mismatch (${dA} vs ${dE})` };
   }
-  if (req.a && req.b && (req.formatA ?? 'auto') !== 'hexwkb' && (req.formatB ?? 'auto') !== 'hexwkb') {
-    try {
-      const gA = parseWkt(req.a);
-      const gB = parseWkt(req.b);
-      const tol = Math.max(sizeBasedSnapTolerance(geometryStats(gA)), sizeBasedSnapTolerance(geometryStats(gB)), 1e-5);
-      const da = pointToGeometryDist(ax, ay, gA);
-      const db = pointToGeometryDist(bx, by, gB);
-      if (da > tol) return { ok: false, reason: `nearest_points[0] not on/in A (dist=${da})` };
-      if (db > tol) return { ok: false, reason: `nearest_points[1] not on/in B (dist=${db})` };
-    } catch { return { ok: true }; }
+  const isWktInput = (raw, fmt) => {
+    if (typeof raw !== 'string' || !raw.trim()) return false;
+    const f = fmt ?? 'auto';
+    if (f === 'hexwkb' || f === 'geojson') return false;
+    if (f === 'auto' && raw.trim().startsWith('0')) return false;
+    return true;
+  };
+  if (isWktInput(req.a, req.formatA) && isWktInput(req.b, req.formatB)) {
+    const gA = parseWkt(req.a);
+    const gB = parseWkt(req.b);
+    const tol = Math.max(sizeBasedSnapTolerance(geometryStats(gA)), sizeBasedSnapTolerance(geometryStats(gB)), 1e-5);
+    const da = pointToGeometryDist(ax, ay, gA);
+    const db = pointToGeometryDist(bx, by, gB);
+    if (da > tol) return { ok: false, reason: `nearest_points[0] not on/in A (dist=${da})` };
+    if (db > tol) return { ok: false, reason: `nearest_points[1] not on/in B (dist=${db})` };
   }
   return { ok: true };
 }
@@ -1479,6 +1976,20 @@ function validateSpanningForest(req, actualVal, expectedVal) {
   if (groups.length !== (expectedVal?.componentGroups?.length ?? 0)) {
     return { ok: false, reason: `MST component count mismatch: ${groups.length} vs ${expectedVal?.componentGroups?.length}` };
   }
+  const actualCompPartition = new Map();
+  for (const idx of selected) {
+    const coords = parsedEdges[idx].coords;
+    if (!coords || coords.length < 2) continue;
+    const root = find(keyOf(coords[0]));
+    let list = actualCompPartition.get(root);
+    if (!list) { list = []; actualCompPartition.set(root, list); }
+    list.push(idx);
+  }
+  const expectedFromForest = canonicalPartition([...actualCompPartition.values()]);
+  const reportedGroups = canonicalPartition(groups);
+  if (JSON.stringify(reportedGroups) !== JSON.stringify(expectedFromForest)) {
+    return { ok: false, reason: 'MST componentGroups does not match connected components of selected edges' };
+  }
   return { ok: true };
 }
 
@@ -1532,6 +2043,9 @@ export function compareResponse(req, actual, expected) {
     if (typeof actual.error !== 'string' || actual.error.trim().length === 0) {
       return { ok: false, reason: 'Error response must include a non-empty error string' };
     }
+    if (STUB_ERROR_PATTERN.test(actual.error)) {
+      return { ok: false, reason: `Error response indicates unimplemented/unknown op: ${actual.error}` };
+    }
     return { ok: true };
   }
   if (actual.kind !== expected.kind) {
@@ -1562,8 +2076,8 @@ export function compareResponse(req, actual, expected) {
       : { ok: false, reason: `String mismatch: actual=${JSON.stringify(actual.value)} expected=${JSON.stringify(expected.value)}` };
   }
   if (expected.kind === 'number') {
-    const relTol = op === 'distance' || op === 'unionarea' || op === 'unionlength' || op === 'minclearance' ? 1e-4 : 1e-6;
-    const absTol = op === 'distance' || op === 'unionarea' || op === 'unionlength' ? 1e-7 : 1e-9;
+    const relTol = op === 'unionarea' || op === 'unionlength' || op === 'minclearance' ? 1e-4 : 1e-6;
+    const absTol = op === 'unionarea' || op === 'unionlength' ? 1e-7 : 1e-9;
     return compareNumbers(actual.value, expected.value, relTol, absTol)
       ? { ok: true }
       : { ok: false, reason: `Numeric mismatch: actual=${actual.value} expected=${expected.value}` };
@@ -1585,7 +2099,16 @@ export function compareResponse(req, actual, expected) {
       catch (err) { return { ok: false, reason: `Invalid candidate circle WKT: ${err.message}` }; }
       try { eGeom = parseWkt(expected.wkt); }
       catch (err) { return { ok: false, reason: `Invalid baseline circle WKT: ${err.message}` }; }
-      const tol = Math.max(Number(req.params?.tolerance ?? 1e-3), 1e-4);
+      const rawTol = Number(req.params?.tolerance ?? 1e-3);
+      let effectiveTol = rawTol;
+      if (!(effectiveTol > 0) && req.a) {
+        const srcStats = geometryStats(parseWkt(req.a));
+        if (srcStats.bbox) {
+          const span = Math.max(srcStats.bbox[2] - srcStats.bbox[0], srcStats.bbox[3] - srcStats.bbox[1]);
+          effectiveTol = span / 1000;
+        }
+      }
+      const tol = Math.max(effectiveTol, 1e-4);
       if (aGeom.type !== eGeom.type || aGeom.empty !== eGeom.empty) {
         return { ok: false, reason: `${op} type/emptiness mismatch` };
       }
@@ -1751,6 +2274,19 @@ export function compareResponse(req, actual, expected) {
         if (typeof actual.value?.raw !== 'string' || !actual.value.raw.includes('\n')) {
           return { ok: false, reason: 'GeoJSON indented output missing multiline formatting in raw field' };
         }
+        let parsedRaw;
+        try { parsedRaw = JSON.parse(actual.value.raw); }
+        catch (err) { return { ok: false, reason: `GeoJSON raw field is invalid JSON: ${err.message}` }; }
+        const rawDiff = deepCompareJson(parsedRaw, expected.value.geojson, '$.raw', 1e-7, 1e-9);
+        if (rawDiff) return { ok: false, reason: rawDiff };
+        const indent = Number(req.params?.indent ?? -1);
+        if (indent > 0) {
+          const lines = actual.value.raw.split('\n');
+          const expectedPrefix = ' '.repeat(indent);
+          if (!lines.some(line => line.startsWith(expectedPrefix) && line[indent] !== ' ')) {
+            return { ok: false, reason: `GeoJSON raw field does not match indent=${indent}` };
+          }
+        }
       }
       return compareGeometries(actual.value?.wkt, expected.value?.wkt, 'exact-unnormalized');
     }
@@ -1788,7 +2324,11 @@ export function compareResponse(req, actual, expected) {
     }
     if (op === 'polygonize_full') {
       for (const field of ['polygons', 'cuts', 'dangles', 'invalidRings']) {
-        if (expected.value?.[field]) {
+        if (expected.value?.[field] === '') {
+          if ((actual.value?.[field] ?? '') !== '') {
+            return { ok: false, reason: `polygonize_full.${field}: expected empty string` };
+          }
+        } else if (expected.value?.[field]) {
           const cmp = compareGeometries(actual.value?.[field], expected.value?.[field], 'exact');
           if (!cmp.ok) return { ok: false, reason: `polygonize_full.${field}: ${cmp.reason}` };
         }
@@ -1828,6 +2368,14 @@ export function compareResponse(req, actual, expected) {
           if (!bboxEqual(stats.bbox, [cx - r, cy - r, cx + r, cy + r], Math.max(r * 0.03, 1e-4))) {
             return { ok: false, reason: 'minimum_bounding_circle polygon bbox mismatch' };
           }
+          const ring = circ.rings?.[0] ?? [];
+          const radTol = Math.max(r * 0.02, 1e-4);
+          for (const pt of ring) {
+            const dist = Math.hypot(pt[0] - cx, pt[1] - cy);
+            if (Math.abs(dist - r) > radTol) {
+              return { ok: false, reason: `minimum_bounding_circle vertex radius ${dist} deviates from ${r}` };
+            }
+          }
         } else {
           const cmp = compareGeometries(actual.value?.circle, expected.value?.circle, 'exact');
           if (!cmp.ok) return cmp;
@@ -1836,6 +2384,12 @@ export function compareResponse(req, actual, expected) {
       return { ok: true };
     }
     if (op === 'prepared_suite') {
+      const actualKeys = Object.keys(actual.value ?? {});
+      for (const key of actualKeys) {
+        if (!Object.hasOwn(expected.value ?? {}, key)) {
+          return { ok: false, reason: `prepared_suite.$.${key}: unexpected extra key` };
+        }
+      }
       for (const key of Object.keys(expected.value ?? {})) {
         if (key === 'nearestPoints') {
           const aNp = actual.value?.nearestPoints;
@@ -1849,6 +2403,10 @@ export function compareResponse(req, actual, expected) {
         if (diff) return { ok: false, reason: `prepared_suite ${diff}` };
       }
       return { ok: true };
+    }
+    if (op === 'prepared_batch') {
+      const diff = deepCompareJson(actual.value, expected.value, '$', 1e-6, 1e-9);
+      return diff ? { ok: false, reason: `prepared_batch ${diff}` } : { ok: true };
     }
     const diff = deepCompareJson(actual.value, expected.value, '$', 1e-6, 1e-9);
     return diff ? { ok: false, reason: diff } : { ok: true };

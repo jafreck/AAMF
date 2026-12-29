@@ -6,7 +6,7 @@ export interface OracleRequest {
   geoms?: string[];
   formatA?: string;
   formatB?: string;
-  precision?: { type: string; scale?: number };
+  precision?: { type: string; scale?: number; offsetX?: number; offsetY?: number };
   prepared?: boolean;
   checkValidOutput?: boolean;
   params?: Record<string, unknown>;

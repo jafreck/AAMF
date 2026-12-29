@@ -212,12 +212,18 @@ bool hasCurvedComponentC(GEOSContextHandle_t h, const GEOSGeometry* g) {
     return false;
 }
 
-bool checkCValid(GEOSContextHandle_t h, const GEOSGeometry* g) {
-    if (hasCurvedComponentC(h, g)) {
+bool checkTriBool(ContextState& ctx, char rc, const char* op) {
+    if (rc == 2) {
+        throw std::runtime_error(ctx.takeError(op));
+    }
+    return rc == 1;
+}
+
+bool checkCValid(ContextState& ctx, const GEOSGeometry* g) {
+    if (hasCurvedComponentC(ctx.handle, g)) {
         return true;
     }
-    char valid = GEOSisValid_r(h, g);
-    return valid == 1;
+    return checkTriBool(ctx, GEOSisValid_r(ctx.handle, g), "GEOSisValid_r failed");
 }
 
 std::unique_ptr<PrecisionModel> buildPrecisionModel(const json& req) {
@@ -362,7 +368,7 @@ json makeGeomResponseC(ContextState& ctx, const std::string& id, const GEOSGeome
         {"meta", geometryMetaC(ctx.handle, result)},
     };
     if (checkValid) {
-        resp["outputValid"] = checkCValid(ctx.handle, result);
+        resp["outputValid"] = checkCValid(ctx, result);
     }
     return resp;
 }
@@ -458,7 +464,10 @@ json executeXmlOp(const json& req) {
         return {{"id", id}, {"ok", true}, {"kind", "bool"}, {"value", gA->equals(gB.get())}};
     }
     if (op == "equalsexact") {
-        return {{"id", id}, {"ok", true}, {"kind", "bool"}, {"value", gA->equalsExact(gB.get())}};
+        bool v = params.contains("tolerance")
+            ? gA->equalsExact(gB.get(), params["tolerance"].get<double>())
+            : gA->equalsExact(gB.get());
+        return {{"id", id}, {"ok", true}, {"kind", "bool"}, {"value", v}};
     }
     if (op == "equalsnorm") {
         gA->normalize();
@@ -1142,6 +1151,7 @@ json executeCapiOp(ContextState& ctx, const json& req) {
         double xmin = 0.0, ymin = 0.0, xmax = 0.0, ymax = 0.0;
         int hasExt = GEOSGeom_getExtent_r(h, gA.get(), &xmin, &ymin, &xmax, &ymax);
         int typeId = GEOSGeomTypeId_r(h, gA.get());
+        bool isEmpty = checkTriBool(ctx, GEOSisEmpty_r(h, gA.get()), "isEmpty failed");
         json info = {
             {"typeId", typeId},
             {"typeName", takeCString(h, GEOSGeomType_r(h, gA.get()))},
@@ -1149,26 +1159,26 @@ json executeCapiOp(ContextState& ctx, const json& req) {
             {"coordDim", GEOSGeom_getCoordinateDimension_r(h, gA.get())},
             {"hasZ", GEOSHasZ_r(h, gA.get()) == 1},
             {"hasM", GEOSHasM_r(h, gA.get()) == 1},
-            {"isEmpty", GEOSisEmpty_r(h, gA.get()) == 1},
+            {"isEmpty", isEmpty},
             {"numCoords", GEOSGetNumCoordinates_r(h, gA.get())},
             {"numGeometries", GEOSGetNumGeometries_r(h, gA.get())},
             {"srid", GEOSGetSRID_r(h, gA.get())},
             {"area", jsonNumber(area)},
             {"length", jsonNumber(length)},
         };
-        if (hasExt == 1 && GEOSisEmpty_r(h, gA.get()) == 0) {
+        if (hasExt == 1 && !isEmpty) {
             info["extent"] = {jsonNumber(xmin), jsonNumber(ymin), jsonNumber(xmax), jsonNumber(ymax)};
         } else {
             info["extent"] = nullptr;
         }
         if (typeId == GEOS_LINESTRING || typeId == GEOS_LINEARRING || typeId == GEOS_MULTILINESTRING ||
             typeId == GEOS_CIRCULARSTRING || typeId == GEOS_COMPOUNDCURVE || typeId == GEOS_MULTICURVE) {
-            info["isClosed"] = GEOSisClosed_r(h, gA.get()) == 1;
+            info["isClosed"] = checkTriBool(ctx, GEOSisClosed_r(h, gA.get()), "isClosed failed");
         }
         if (typeId == GEOS_LINESTRING || typeId == GEOS_LINEARRING) {
-            info["isRing"] = GEOSisRing_r(h, gA.get()) == 1;
+            info["isRing"] = checkTriBool(ctx, GEOSisRing_r(h, gA.get()), "isRing failed");
             const GEOSCoordSequence* cs = GEOSGeom_getCoordSeq_r(h, gA.get());
-            if (cs && GEOSGetNumCoordinates_r(h, gA.get()) >= 4 && GEOSisClosed_r(h, gA.get()) == 1) {
+            if (cs && GEOSGetNumCoordinates_r(h, gA.get()) >= 4 && checkTriBool(ctx, GEOSisClosed_r(h, gA.get()), "isClosed failed")) {
                 char ccw = 0;
                 if (GEOSCoordSeq_isCCW_r(h, cs, &ccw) == 1) {
                     info["isCcw"] = ccw == 1;
@@ -1228,12 +1238,12 @@ json executeCapiOp(ContextState& ctx, const json& req) {
         return makeGeomResponseC(ctx, id, res.get(), false, checkValid);
     }
     if (op == "equals_exact") {
-        char res = GEOSEqualsExact_r(h, gA.get(), gB.get(), params.value("tolerance", 0.0));
-        return {{"id", id}, {"ok", true}, {"kind", "bool"}, {"value", res == 1}};
+        bool res = checkTriBool(ctx, GEOSEqualsExact_r(h, gA.get(), gB.get(), params.value("tolerance", 0.0)), "EqualsExact failed");
+        return {{"id", id}, {"ok", true}, {"kind", "bool"}, {"value", res}};
     }
     if (op == "equals_identical") {
-        char res = GEOSEqualsIdentical_r(h, gA.get(), gB.get());
-        return {{"id", id}, {"ok", true}, {"kind", "bool"}, {"value", res == 1}};
+        bool res = checkTriBool(ctx, GEOSEqualsIdentical_r(h, gA.get(), gB.get()), "EqualsIdentical failed");
+        return {{"id", id}, {"ok", true}, {"kind", "bool"}, {"value", res}};
     }
     if (op == "distance_within") {
         char res = GEOSDistanceWithin_r(h, gA.get(), gB.get(), params.at("distance").get<double>());
@@ -1278,27 +1288,68 @@ json executeCapiOp(ContextState& ctx, const json& req) {
             npVal = {jsonNumber(x0), jsonNumber(y0), jsonNumber(x1), jsonNumber(y1)};
         }
         json val = {
-            {"contains", GEOSPreparedContains_r(h, pg.get(), gB.get()) == 1},
-            {"containsProperly", GEOSPreparedContainsProperly_r(h, pg.get(), gB.get()) == 1},
-            {"coveredBy", GEOSPreparedCoveredBy_r(h, pg.get(), gB.get()) == 1},
-            {"covers", GEOSPreparedCovers_r(h, pg.get(), gB.get()) == 1},
-            {"crosses", GEOSPreparedCrosses_r(h, pg.get(), gB.get()) == 1},
-            {"disjoint", GEOSPreparedDisjoint_r(h, pg.get(), gB.get()) == 1},
-            {"intersects", GEOSPreparedIntersects_r(h, pg.get(), gB.get()) == 1},
-            {"overlaps", GEOSPreparedOverlaps_r(h, pg.get(), gB.get()) == 1},
-            {"touches", GEOSPreparedTouches_r(h, pg.get(), gB.get()) == 1},
-            {"within", GEOSPreparedWithin_r(h, pg.get(), gB.get()) == 1},
+            {"contains", checkTriBool(ctx, GEOSPreparedContains_r(h, pg.get(), gB.get()), "PreparedContains failed")},
+            {"containsProperly", checkTriBool(ctx, GEOSPreparedContainsProperly_r(h, pg.get(), gB.get()), "PreparedContainsProperly failed")},
+            {"coveredBy", checkTriBool(ctx, GEOSPreparedCoveredBy_r(h, pg.get(), gB.get()), "PreparedCoveredBy failed")},
+            {"covers", checkTriBool(ctx, GEOSPreparedCovers_r(h, pg.get(), gB.get()), "PreparedCovers failed")},
+            {"crosses", checkTriBool(ctx, GEOSPreparedCrosses_r(h, pg.get(), gB.get()), "PreparedCrosses failed")},
+            {"disjoint", checkTriBool(ctx, GEOSPreparedDisjoint_r(h, pg.get(), gB.get()), "PreparedDisjoint failed")},
+            {"intersects", checkTriBool(ctx, GEOSPreparedIntersects_r(h, pg.get(), gB.get()), "PreparedIntersects failed")},
+            {"overlaps", checkTriBool(ctx, GEOSPreparedOverlaps_r(h, pg.get(), gB.get()), "PreparedOverlaps failed")},
+            {"touches", checkTriBool(ctx, GEOSPreparedTouches_r(h, pg.get(), gB.get()), "PreparedTouches failed")},
+            {"within", checkTriBool(ctx, GEOSPreparedWithin_r(h, pg.get(), gB.get()), "PreparedWithin failed")},
             {"relate", takeCString(h, GEOSPreparedRelate_r(h, pg.get(), gB.get()))},
-            {"relatePattern", GEOSPreparedRelatePattern_r(h, pg.get(), gB.get(), pattern.c_str()) == 1},
+            {"relatePattern", checkTriBool(ctx, GEOSPreparedRelatePattern_r(h, pg.get(), gB.get(), pattern.c_str()), "PreparedRelatePattern failed")},
             {"distance", jsonNumber(dist)},
-            {"distanceWithin", GEOSPreparedDistanceWithin_r(h, pg.get(), gB.get(), dWithinTol) == 1},
+            {"distanceWithin", checkTriBool(ctx, GEOSPreparedDistanceWithin_r(h, pg.get(), gB.get(), dWithinTol), "PreparedDistanceWithin failed")},
             {"nearestPoints", npVal},
         };
         if (params.contains("x") && params.contains("y")) {
             double x = params["x"].get<double>();
             double y = params["y"].get<double>();
-            val["containsXY"] = GEOSPreparedContainsXY_r(h, pg.get(), x, y) == 1;
-            val["intersectsXY"] = GEOSPreparedIntersectsXY_r(h, pg.get(), x, y) == 1;
+            val["containsXY"] = checkTriBool(ctx, GEOSPreparedContainsXY_r(h, pg.get(), x, y), "PreparedContainsXY failed");
+            val["intersectsXY"] = checkTriBool(ctx, GEOSPreparedIntersectsXY_r(h, pg.get(), x, y), "PreparedIntersectsXY failed");
+        }
+        return {{"id", id}, {"ok", true}, {"kind", "json"}, {"value", val}};
+    }
+    if (op == "prepared_batch") {
+        CPrepPtr pg(GEOSPrepare_r(h, gA.get()), CPrepDeleter{h});
+        if (!pg) {
+            return {{"id", id}, {"ok", false}, {"error", ctx.takeError("Prepare failed")}};
+        }
+        json intersectsArr = json::array();
+        json containsArr = json::array();
+        json coversArr = json::array();
+        json disjointArr = json::array();
+        if (params.contains("queries")) {
+            for (const auto& qRaw : params["queries"]) {
+                CGeomPtr qg = parseCGeom(ctx, qRaw.get<std::string>(), "wkt", false);
+                if (!qg) {
+                    return {{"id", id}, {"ok", false}, {"error", ctx.takeError("prepared_batch query parse failed")}};
+                }
+                intersectsArr.push_back(checkTriBool(ctx, GEOSPreparedIntersects_r(h, pg.get(), qg.get()), "PreparedIntersects failed"));
+                containsArr.push_back(checkTriBool(ctx, GEOSPreparedContains_r(h, pg.get(), qg.get()), "PreparedContains failed"));
+                coversArr.push_back(checkTriBool(ctx, GEOSPreparedCovers_r(h, pg.get(), qg.get()), "PreparedCovers failed"));
+                disjointArr.push_back(checkTriBool(ctx, GEOSPreparedDisjoint_r(h, pg.get(), qg.get()), "PreparedDisjoint failed"));
+            }
+        }
+        json val = {
+            {"intersects", intersectsArr},
+            {"contains", containsArr},
+            {"covers", coversArr},
+            {"disjoint", disjointArr},
+        };
+        if (params.contains("xyQueries")) {
+            json containsXy = json::array();
+            json intersectsXy = json::array();
+            for (const auto& pair : params["xyQueries"]) {
+                double x = pair.at(0).get<double>();
+                double y = pair.at(1).get<double>();
+                containsXy.push_back(checkTriBool(ctx, GEOSPreparedContainsXY_r(h, pg.get(), x, y), "PreparedContainsXY failed"));
+                intersectsXy.push_back(checkTriBool(ctx, GEOSPreparedIntersectsXY_r(h, pg.get(), x, y), "PreparedIntersectsXY failed"));
+            }
+            val["containsXY"] = containsXy;
+            val["intersectsXY"] = intersectsXy;
         }
         return {{"id", id}, {"ok", true}, {"kind", "json"}, {"value", val}};
     }
@@ -1539,14 +1590,14 @@ json executeCapiOp(ContextState& ctx, const json& req) {
     }
     if (op == "project") {
         double d = GEOSProject_r(h, gA.get(), gB.get());
-        if (d < 0.0) {
+        if (d < 0.0 || std::isnan(d)) {
             return {{"id", id}, {"ok", false}, {"error", ctx.takeError("Project failed")}};
         }
         return {{"id", id}, {"ok", true}, {"kind", "number"}, {"value", jsonNumber(d)}};
     }
     if (op == "project_normalized") {
         double d = GEOSProjectNormalized_r(h, gA.get(), gB.get());
-        if (d < 0.0) {
+        if (d < 0.0 || std::isnan(d)) {
             return {{"id", id}, {"ok", false}, {"error", ctx.takeError("ProjectNormalized failed")}};
         }
         return {{"id", id}, {"ok", true}, {"kind", "number"}, {"value", jsonNumber(d)}};
@@ -1573,11 +1624,11 @@ json executeCapiOp(ContextState& ctx, const json& req) {
             ? GEOSVALID_ALLOW_SELFTOUCHING_RING_FORMING_HOLE : 0;
         char* reason = nullptr;
         GEOSGeometry* location = nullptr;
-        char valid = GEOSisValidDetail_r(h, gA.get(), flags, &reason, &location);
+        bool isValid = checkTriBool(ctx, GEOSisValidDetail_r(h, gA.get(), flags, &reason, &location), "isValidDetail failed");
         std::string reasonStr = takeCString(h, reason);
         CGeomPtr locPtr = wrapCGeom(h, location);
         return {{"id", id}, {"ok", true}, {"kind", "json"}, {"value", {
-            {"valid", valid == 1},
+            {"valid", isValid},
             {"reason", reasonStr},
             {"location", locPtr ? formatCGeom(h, locPtr.get(), false) : ""},
         }}};
@@ -1585,10 +1636,10 @@ json executeCapiOp(ContextState& ctx, const json& req) {
     if (op == "is_simple_detail") {
         int findAll = params.value("findAllLocations", true) ? 1 : 0;
         GEOSGeometry* loc = nullptr;
-        char simple = GEOSisSimpleDetail_r(h, gA.get(), findAll, &loc);
+        bool isSimple = checkTriBool(ctx, GEOSisSimpleDetail_r(h, gA.get(), findAll, &loc), "isSimpleDetail failed");
         CGeomPtr locPtr = wrapCGeom(h, loc);
         return {{"id", id}, {"ok", true}, {"kind", "json"}, {"value", {
-            {"simple", simple == 1},
+            {"simple", isSimple},
             {"location", locPtr ? formatCGeom(h, locPtr.get(), true) : ""},
         }}};
     }
