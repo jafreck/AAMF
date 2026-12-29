@@ -141,12 +141,10 @@ async function startOneService(
     readonly cwd: string;
     readonly env: Readonly<Record<string, string | undefined>>;
     readonly signal: AbortSignal;
-    readonly directCommand: (command: string) => { command: string; args: string[] } | undefined;
   },
 ): Promise<StartedService> {
   options.signal.throwIfAborted();
-  const direct = options.directCommand(service.command);
-  const resolved = direct ?? resolveShellCommand(service.command);
+  const resolved = resolveShellCommand(service.command);
   const useProcessGroup = process.platform !== 'win32';
   const child = spawn(resolved.command, [...resolved.args], {
     cwd: options.cwd,
@@ -294,7 +292,6 @@ export async function startOracleServices(
     readonly cwd: string;
     readonly env: Readonly<Record<string, string | undefined>>;
     readonly signal: AbortSignal;
-    readonly directCommand: (command: string) => { command: string; args: string[] } | undefined;
   },
 ): Promise<OracleServiceCluster> {
   if (services.length === 0) {
