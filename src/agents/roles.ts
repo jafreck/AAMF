@@ -87,6 +87,7 @@ export const ROLES: Record<Role, RoleDefinition> = {
     grants: { write: false, shell: false },
     duties: [
       'Independently inspect source and target code for semantic parity, edge cases, error handling, and missing behavior.',
+      'When details.mode is "workspace-integration", perform a cross-unit integration and boundary seam review focused on dependencyBreaks, transitive-dep re-exports/manifests, public unit contracts, entry-point wiring, and verification/oracle coverage rather than a line-by-line whole-repo audit.',
       'Do not modify files or run mutating commands.',
       'Report only concrete, actionable gaps in findings with affected paths and severity.',
     ].join('\n'),
@@ -121,7 +122,7 @@ export function jobInstruction(job: AgentJob): string {
     case 'conflict':
       return 'Resolve every 3-way merge conflict marker in the listed files, preserving valid changes from both sides.';
     case 'review':
-      return 'Review the target implementation against the source code, contract, and active guidance; report actionable gaps.';
+      return 'Review the target implementation against the source code, contract, and active guidance; report actionable gaps. For details.mode "workspace-integration", focus on cross-unit boundary seams (including transitive-dep wiring), explicit dependencyBreaks, public unit contracts, entry points, and verification/oracle coverage gaps across units.';
   }
 }
 

@@ -890,6 +890,181 @@ export async function validateInboundRefsForSkips(params: {
   }
 }
 
+export interface CrossUnitSeamSample {
+  readonly from: string;
+  readonly to: string;
+  readonly kind: string;
+  readonly name: string;
+  readonly line: number;
+}
+
+export type CrossUnitSeamRelation = 'direct-dep' | 'transitive-dep' | 'dependency-break' | 'unacknowledged';
+
+export interface CrossUnitSeam {
+  readonly fromUnit: string;
+  readonly toUnit: string;
+  readonly relation: CrossUnitSeamRelation;
+  readonly edgeCount: number;
+  readonly topSymbols: readonly string[];
+  readonly sampleEdges: readonly CrossUnitSeamSample[];
+}
+
+export interface CrossUnitSeamAnalysis {
+  readonly seams: readonly CrossUnitSeam[];
+  readonly referencedSkippedFiles: ReadonlyMap<string, number>;
+}
+
+function compareSampleEdge(a: CrossUnitSeamSample, b: CrossUnitSeamSample): number {
+  return compareText(a.from, b.from)
+    || a.line - b.line
+    || compareText(a.to, b.to)
+    || compareText(a.kind, b.kind)
+    || compareText(a.name, b.name);
+}
+
+export async function collectCrossUnitSeams(params: {
+  readonly units: readonly Pick<Unit, 'id' | 'dependsOn' | 'sources' | 'sourceSymbols'>[];
+  readonly dependencyBreaks: readonly DependencyBreak[];
+  readonly skippedFiles?: ReadonlySet<string>;
+  readonly skippedSymbols?: readonly SkippedSymbol[];
+  readonly source: Source;
+  readonly preloadedDecls?: ReadonlyMap<string, readonly SourceDeclaration[]>;
+  readonly maxTopSymbols?: number;
+  readonly maxSampleEdges?: number;
+}): Promise<CrossUnitSeamAnalysis> {
+  const {
+    units,
+    dependencyBreaks,
+    skippedFiles,
+    skippedSymbols,
+    source,
+    preloadedDecls = new Map<string, readonly SourceDeclaration[]>(),
+    maxTopSymbols = 5,
+    maxSampleEdges = 5,
+  } = params;
+
+  const slicedFiles = collectSlicedFiles(units);
+  const crossEdges = await source.crossFileEdges();
+  const sameFileEdges = slicedFiles.length ? await source.sameFileEdgesFor(slicedFiles) : [];
+  const referencedSkippedFiles = new Map<string, number>();
+  if (!crossEdges.length && !sameFileEdges.length) {
+    return { seams: [], referencedSkippedFiles };
+  }
+  const edges = sameFileEdges.length ? [...crossEdges, ...sameFileEdges] : crossEdges;
+
+  const activeSkippedFiles = skippedFiles ?? new Set<string>();
+  const activeSkippedSymbols = skippedSymbols ?? [];
+
+  const missingDeclSet = new Set<string>();
+  for (const file of slicedFiles) {
+    if (!preloadedDecls.has(file)) missingDeclSet.add(file);
+  }
+  for (const sym of activeSkippedSymbols) {
+    if (!preloadedDecls.has(sym.path)) missingDeclSet.add(sym.path);
+  }
+  const missingDeclFiles = [...missingDeclSet].sort(compareText);
+  const extraDecls = missingDeclFiles.length
+    ? await source.declarationsFor(missingDeclFiles)
+    : new Map<string, readonly SourceDeclaration[]>();
+  const declsByFile = new Map<string, readonly SourceDeclaration[]>([...preloadedDecls, ...extraDecls]);
+
+  const { wholeOwners, slicedOwners } = buildOwnershipIndex(units, declsByFile);
+  const resolvedSkippedByFile = resolveSkippedSymbolsByFile(declsByFile, activeSkippedSymbols);
+
+  const directDeps = new Map(units.map(unit => [unit.id, new Set(unit.dependsOn)]));
+  const ancestors = buildAncestorsMap(units);
+  const breakSet = new Set(dependencyBreaks.map(item => `${item.fromUnit}->${item.toUnit}`));
+
+  const buckets = new Map<string, {
+    fromUnit: string;
+    toUnit: string;
+    relation: CrossUnitSeamRelation;
+    count: number;
+    symbols: Map<string, number>;
+    earliestBySymbol: Map<string, CrossUnitSeamSample>;
+  }>();
+
+  for (const edge of edges) {
+    if (edgeOriginatesInSkipped(edge, activeSkippedFiles, resolvedSkippedByFile)) continue;
+    const fromUnits = resolveEdgeSourceUnits(edge, wholeOwners, slicedOwners);
+    if (!fromUnits.length) continue;
+    if (activeSkippedFiles.has(edge.to)) {
+      referencedSkippedFiles.set(edge.to, (referencedSkippedFiles.get(edge.to) ?? 0) + 1);
+      continue;
+    }
+    if (edgeTargetsSkipped(edge, activeSkippedFiles, resolvedSkippedByFile, declsByFile)) continue;
+    const toUnits = resolveEdgeTargetUnits(edge, wholeOwners, slicedOwners, declsByFile);
+    if (!toUnits.length) continue;
+    const candidateSample: CrossUnitSeamSample = {
+      from: edge.from,
+      to: edge.to,
+      kind: edge.kind,
+      name: edge.name,
+      line: edge.line,
+    };
+    for (const fromUnit of fromUnits) {
+      const direct = directDeps.get(fromUnit);
+      const allowedDeps = ancestors.get(fromUnit);
+      for (const toUnit of toUnits) {
+        if (fromUnit === toUnit) continue;
+        const pairKey = `${fromUnit}->${toUnit}`;
+        let bucket = buckets.get(pairKey);
+        if (!bucket) {
+          const relation: CrossUnitSeamRelation = direct?.has(toUnit)
+            ? 'direct-dep'
+            : allowedDeps?.has(toUnit)
+              ? 'transitive-dep'
+              : breakSet.has(pairKey)
+                ? 'dependency-break'
+                : 'unacknowledged';
+          bucket = {
+            fromUnit,
+            toUnit,
+            relation,
+            count: 0,
+            symbols: new Map(),
+            earliestBySymbol: new Map(),
+          };
+          buckets.set(pairKey, bucket);
+        }
+        bucket.count += 1;
+        bucket.symbols.set(edge.name, (bucket.symbols.get(edge.name) ?? 0) + 1);
+        if (maxSampleEdges > 0) {
+          const prior = bucket.earliestBySymbol.get(edge.name);
+          if (!prior || compareSampleEdge(candidateSample, prior) < 0) {
+            bucket.earliestBySymbol.set(edge.name, candidateSample);
+          }
+        }
+      }
+    }
+  }
+
+  const seams = [...buckets.values()]
+    .map(bucket => {
+      const rankedSymbols = [...bucket.symbols.entries()]
+        .sort((a, b) => b[1] - a[1] || compareText(a[0], b[0]))
+        .map(([name]) => name);
+      const topSymbols = rankedSymbols.slice(0, maxTopSymbols);
+      const sampleEdges: CrossUnitSeamSample[] = [];
+      for (const symbol of rankedSymbols) {
+        if (sampleEdges.length >= maxSampleEdges) break;
+        const sample = bucket.earliestBySymbol.get(symbol);
+        if (sample) sampleEdges.push(sample);
+      }
+      return {
+        fromUnit: bucket.fromUnit,
+        toUnit: bucket.toUnit,
+        relation: bucket.relation,
+        edgeCount: bucket.count,
+        topSymbols,
+        sampleEdges,
+      };
+    })
+    .sort((a, b) => b.edgeCount - a.edgeCount || compareText(a.fromUnit, b.fromUnit) || compareText(a.toUnit, b.toUnit));
+
+  return { seams, referencedSkippedFiles };
+}
+
 export async function validateCrossUnitEdges(params: {
   readonly units: readonly Pick<Unit, 'id' | 'dependsOn' | 'sources' | 'sourceSymbols'>[];
   readonly dependencyBreaks: readonly DependencyBreak[];
@@ -919,62 +1094,21 @@ export async function validateCrossUnitEdges(params: {
     breakSet.add(key);
   }
 
-  const slicedFiles = collectSlicedFiles(units);
-  const crossEdges = await source.crossFileEdges();
-  const sameFileEdges = slicedFiles.length ? await source.sameFileEdgesFor(slicedFiles) : [];
-  if (!crossEdges.length && !sameFileEdges.length) return;
-  const edges = sameFileEdges.length ? [...crossEdges, ...sameFileEdges] : crossEdges;
-
-  const activeSkippedFiles = skippedFiles ?? new Set<string>();
-  const activeSkippedSymbols = skippedSymbols ?? [];
-
-  const missingDeclFiles: string[] = [];
-  for (const file of slicedFiles) {
-    if (!preloadedDecls.has(file)) missingDeclFiles.push(file);
-  }
-  for (const sym of activeSkippedSymbols) {
-    if (!preloadedDecls.has(sym.path) && !missingDeclFiles.includes(sym.path)) missingDeclFiles.push(sym.path);
-  }
-  const extraDecls = missingDeclFiles.length
-    ? await source.declarationsFor(missingDeclFiles)
-    : new Map<string, readonly SourceDeclaration[]>();
-  const declsByFile = new Map<string, readonly SourceDeclaration[]>([...preloadedDecls, ...extraDecls]);
-
-  const { wholeOwners, slicedOwners } = buildOwnershipIndex(units, declsByFile);
-  const resolvedSkippedByFile = resolveSkippedSymbolsByFile(declsByFile, activeSkippedSymbols);
-
-  const ancestors = buildAncestorsMap(units);
-  const violations = new Map<string, { count: number; symbols: Set<string> }>();
-  for (const edge of edges) {
-    if (edgeOriginatesInSkipped(edge, activeSkippedFiles, resolvedSkippedByFile)) continue;
-    if (edgeTargetsSkipped(edge, activeSkippedFiles, resolvedSkippedByFile, declsByFile)) continue;
-    const fromUnits = resolveEdgeSourceUnits(edge, wholeOwners, slicedOwners);
-    if (!fromUnits.length) continue;
-    const toUnits = resolveEdgeTargetUnits(edge, wholeOwners, slicedOwners, declsByFile);
-    if (!toUnits.length) continue;
-    for (const fromUnit of fromUnits) {
-      const allowedDeps = ancestors.get(fromUnit);
-      for (const toUnit of toUnits) {
-        if (fromUnit === toUnit) continue;
-        if (allowedDeps?.has(toUnit)) continue;
-        const pairKey = `${fromUnit}->${toUnit}`;
-        if (breakSet.has(pairKey)) continue;
-        let bucket = violations.get(pairKey);
-        if (!bucket) {
-          bucket = { count: 0, symbols: new Set() };
-          violations.set(pairKey, bucket);
-        }
-        bucket.count += 1;
-        if (bucket.symbols.size < 5) bucket.symbols.add(edge.name);
-      }
-    }
-  }
-
-  if (violations.size > 0) {
-    const entries = [...violations.entries()]
-      .sort((a, b) => b[1].count - a[1].count || compareText(a[0], b[0]))
+  const { seams } = await collectCrossUnitSeams({
+    units,
+    dependencyBreaks,
+    skippedFiles,
+    skippedSymbols,
+    source,
+    preloadedDecls,
+    maxTopSymbols: 5,
+    maxSampleEdges: 0,
+  });
+  const violations = seams.filter(seam => seam.relation === 'unacknowledged');
+  if (violations.length > 0) {
+    const entries = violations
       .slice(0, 15)
-      .map(([pair, info]) => `${pair} (${info.count} refs: ${[...info.symbols].sort(compareText).join(', ')})`)
+      .map(seam => `${seam.fromUnit}->${seam.toUnit} (${seam.edgeCount} refs: ${[...seam.topSymbols].sort(compareText).join(', ')})`)
       .join('; ');
     problems.push(
       `Unacknowledged cross-unit Lore edges not covered by unit.dependsOn or dependencyBreaks: ${entries}`,

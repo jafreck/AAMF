@@ -22,12 +22,20 @@ import {
   finishAttempt,
   getUnit,
   setAttemptCommit,
+  setRunHead,
   startAttempt,
   updateTask,
   updateUnit,
 } from '../state/store.ts';
 import { dependencyBreaksFor, dispatchAttempt, toTaskRef, toUnitRef, upstreamContractsFor } from './dispatch.ts';
 import { MigrationPausedError, type Services } from './services.ts';
+import {
+  buildWorkspaceFixContext,
+  compactWorkspaceRepairDetails,
+  formatWorkspaceDiffSummary,
+  prepareWorkspaceIntegrationBrief,
+  summarizeWorkspaceChecks,
+} from './workspace-review.ts';
 
 function formatCheckDiagnostics(checks: readonly CheckResult[]): string {
   return checks
@@ -41,6 +49,11 @@ const MAX_INLINE_CONTEXT_LINES = 2_000;
 const MAX_INLINE_DIFF_FILES = 50;
 const DIFF_SUMMARY_SAMPLE_FILES = 100;
 const DIFF_SUMMARY_TOP_DIRS = 30;
+
+async function persistWorkspaceHead(s: Services, revision: Revision): Promise<void> {
+  await s.git.setRef(`${s.git.runPrefix}/head`, revision);
+  setRunHead(s.writer, revision, 'running');
+}
 
 async function unitSourceContext(source: Source, plan: Plan, unit: Unit): Promise<string | undefined> {
   const skipped = new Set(plan.skippedSources.map(item => item.path));
@@ -114,6 +127,7 @@ async function boundedTargetDiff(
   base: Revision,
   head: Revision,
   paths?: readonly string[],
+  plan?: Plan,
 ): Promise<string> {
   if (base.tree === head.tree) return '';
   const allChanged = await s.git.changed(base, head);
@@ -123,6 +137,15 @@ async function boundedTargetDiff(
   if (!scopedChanged.length) return '';
   if (scopedChanged.length <= MAX_INLINE_DIFF_FILES) {
     return s.git.diff(base, head, paths);
+  }
+  if (!paths?.length && plan) {
+    const workspaceSummary = formatWorkspaceDiffSummary(
+      scopedChanged,
+      plan,
+      MAX_INLINE_DIFF_FILES,
+      DIFF_SUMMARY_TOP_DIRS,
+    );
+    if (workspaceSummary) return workspaceSummary;
   }
   const byDir = new Map<string, number>();
   for (const file of scopedChanged) {
@@ -166,6 +189,7 @@ export async function runCheckAndRepair(
     readonly name: string;
     readonly base: Revision;
     readonly subject: Revision;
+    readonly formatBase?: Revision;
     readonly plan: Plan;
     readonly unit?: Unit;
     readonly includeLint?: boolean;
@@ -182,13 +206,14 @@ export async function runCheckAndRepair(
   const repairKind = params.scope === 'workspace' ? 'finalize' : 'repair';
   const priorRepairs = params.unit ? (getUnit(s.writer.db, params.unit.id)?.repairAttempts ?? 0) : 0;
   let current = params.subject;
-  let lastFormatted = params.scope === 'workspace' || pauseMode !== 'branch' ? params.subject : params.base;
+  let lastFormatted = params.formatBase
+    ?? (params.scope === 'workspace' || pauseMode !== 'branch' ? params.subject : params.base);
 
   for (let round = 0; round <= maxRepairs; round++) {
     signal.throwIfAborted();
     const changed = await s.git.changed(lastFormatted, current);
     if (changed.length) {
-      current = await formatAndReconcile(
+      const formatted = await formatAndReconcile(
         s,
         current,
         changed,
@@ -197,6 +222,10 @@ export async function runCheckAndRepair(
         params.unit?.id,
         formatKind,
       );
+      if (params.scope === 'workspace' && formatted.commit !== current.commit) {
+        await persistWorkspaceHead(s, formatted);
+      }
+      current = formatted;
       lastFormatted = current;
     }
 
@@ -245,6 +274,9 @@ export async function runCheckAndRepair(
 
     if (round >= maxRepairs) {
       if (s.spec.budgets.onExhausted === 'pause') {
+        if (params.scope === 'workspace' && current.commit !== params.subject.commit) {
+          await persistWorkspaceHead(s, current);
+        }
         if (params.unit) {
           const totalRepairs = priorRepairs + round;
           if (pauseMode === 'reverify') {
@@ -282,11 +314,22 @@ export async function runCheckAndRepair(
     }
 
     const guidance = activeGuidanceFor(s.writer.db, params.unit?.id);
-    const diff = await boundedTargetDiff(s, params.base, current, params.unit ? [params.unit.root] : undefined);
+    const diff = await boundedTargetDiff(
+      s,
+      params.base,
+      current,
+      params.unit ? [params.unit.root] : undefined,
+      params.scope === 'workspace' ? params.plan : undefined,
+    );
     const sourceContext = params.unit ? await unitSourceContext(s.source, params.plan, params.unit) : undefined;
     const relevantBreaks = params.unit ? dependencyBreaksFor(params.plan, params.unit.id) : [];
+    const repairDetails = params.unit
+      ? (relevantBreaks.length ? { dependencyBreaks: relevantBreaks } : undefined)
+      : params.scope === 'workspace'
+        ? compactWorkspaceRepairDetails(params.plan)
+        : undefined;
 
-    current = await s.git.checkout(current, async cwd => {
+    const repaired = await s.git.checkout(current, async cwd => {
       const { attemptId } = await dispatchAttempt(s, {
         kind: 'repair',
         unitId: params.unit?.id ?? null,
@@ -307,7 +350,7 @@ export async function runCheckAndRepair(
           sourceContext,
           targetDiff: diff,
           diagnostics,
-          ...(relevantBreaks.length ? { details: { dependencyBreaks: relevantBreaks } } : {}),
+          ...(repairDetails ? { details: repairDetails } : {}),
         },
       });
       const { revision } = await s.git.commitWorktree(cwd, current, `${params.name}:repair:${round + 1}`, {
@@ -318,6 +361,10 @@ export async function runCheckAndRepair(
       if (revision.commit !== current.commit) setAttemptCommit(s.writer, attemptId, revision.commit);
       return revision;
     });
+    if (params.scope === 'workspace' && repaired.commit !== current.commit) {
+      await persistWorkspaceHead(s, repaired);
+    }
+    current = repaired;
   }
   throw new Error(`Unreachable check loop exit for ${params.name}`);
 }
@@ -333,6 +380,10 @@ export async function runReviewLoop(
     readonly unit?: Unit;
     readonly task?: Task;
     readonly priority?: number;
+    readonly checks?: readonly CheckResult[];
+    readonly includeLint?: boolean;
+    readonly includeFormatCheck?: boolean;
+    readonly includeOracle?: boolean;
   },
   signal: AbortSignal,
 ): Promise<{ readonly passed: boolean; readonly revision: Revision; readonly openFindings: readonly Issue[] }> {
@@ -341,6 +392,12 @@ export async function runReviewLoop(
     ? (getUnit(s.writer.db, params.unit.id)?.reviewRounds ?? 0)
     : 0;
   let current = params.subject;
+  let latestChecks = params.checks;
+  let previousRoundRevision: Revision | undefined;
+  let previousFindings: readonly Issue[] | undefined;
+  const workspaceBrief = params.scope === 'workspace'
+    ? await prepareWorkspaceIntegrationBrief(s.spec, s.source, params.plan)
+    : undefined;
 
   for (let round = 0; round <= maxRounds; round++) {
     signal.throwIfAborted();
@@ -354,17 +411,38 @@ export async function runReviewLoop(
       : params.unit
         ? [params.unit.root]
         : undefined;
-    const diff = await boundedTargetDiff(s, params.base, current, diffPaths);
+    const diffBase = previousRoundRevision ?? params.base;
+    const diff = await boundedTargetDiff(
+      s,
+      diffBase,
+      current,
+      diffPaths,
+      params.scope === 'workspace' ? params.plan : undefined,
+    );
     const sourceContext = params.task
       ? await s.source.context(params.task.sources, await resolveTaskSourceRanges(s.source, params.unit, params.task))
       : params.unit
         ? (await unitSourceContext(s.source, params.plan, params.unit)) ?? JSON.stringify(await s.source.clusterGraph())
-        : JSON.stringify(await s.source.clusterGraph());
+        : workspaceBrief
+          ? workspaceBrief.sourceContext
+          : JSON.stringify(await s.source.clusterGraph());
     const guidance = activeGuidanceFor(s.writer.db, params.unit?.id, params.task?.id);
     const unitRef = params.unit ? toUnitRef(params.unit) : undefined;
     const taskRef = params.task ? toTaskRef(params.task) : undefined;
     const upstreamContracts = params.unit ? upstreamContractsFor(params.plan, params.unit) : undefined;
     const relevantBreaks = params.unit ? dependencyBreaksFor(params.plan, params.unit.id) : [];
+    const reviewDetails: Record<string, unknown> | undefined = workspaceBrief
+      ? {
+          ...workspaceBrief.inlineDetails,
+          ...summarizeWorkspaceChecks(s.spec, latestChecks),
+          ...(previousFindings?.length ? { previousFindings } : {}),
+        }
+      : relevantBreaks.length || previousFindings?.length
+        ? {
+            ...(relevantBreaks.length ? { dependencyBreaks: relevantBreaks } : {}),
+            ...(previousFindings?.length ? { previousFindings } : {}),
+          }
+        : undefined;
 
     const { output } = await s.git.checkout(current, cwd => dispatchAttempt(s, {
       kind: 'review',
@@ -387,7 +465,7 @@ export async function runReviewLoop(
         guidance,
         sourceContext,
         targetDiff: diff,
-        ...(relevantBreaks.length ? { details: { dependencyBreaks: relevantBreaks } } : {}),
+        ...(reviewDetails ? { details: reviewDetails } : {}),
       },
     }));
 
@@ -408,6 +486,9 @@ export async function runReviewLoop(
     if (round >= maxRounds) {
       if (s.spec.budgets.onExhausted === 'pause') {
         const detail = actionable.map(item => item.message).join('; ').slice(0, 500);
+        if (params.scope === 'workspace' && current.commit !== params.subject.commit) {
+          await persistWorkspaceHead(s, current);
+        }
         if (params.scope === 'task' && params.task) {
           updateTask(s.writer, params.task.id, { status: 'paused' });
           if (params.unit) updateUnit(s.writer, params.unit.id, { status: 'paused' });
@@ -431,6 +512,7 @@ export async function runReviewLoop(
       updateUnit(s.writer, params.unit.id, { reviewRounds: priorReviews + round + 1, branch: current });
     }
 
+    const preFixRevision = current;
     const fixScope = params.scope === 'task'
       ? scopePaths
       : [...new Set(actionable.flatMap(item => item.paths))];
@@ -442,6 +524,12 @@ export async function runReviewLoop(
       : params.scope === 'task'
         ? 'task'
         : 'repair';
+    const fixContext = workspaceBrief
+      ? buildWorkspaceFixContext(workspaceBrief, fixScope)
+      : {
+          sourceContext,
+          ...(relevantBreaks.length ? { details: { dependencyBreaks: relevantBreaks } } : {}),
+        };
 
     current = await s.git.checkout(current, async cwd => {
       const { attemptId } = await dispatchAttempt(s, {
@@ -463,10 +551,10 @@ export async function runReviewLoop(
           task: taskRef,
           scope: fixScope,
           guidance,
-          sourceContext,
+          sourceContext: fixContext.sourceContext,
           targetDiff: diff,
           findings: actionable,
-          ...(relevantBreaks.length ? { details: { dependencyBreaks: relevantBreaks } } : {}),
+          ...(fixContext.details ? { details: fixContext.details } : {}),
         },
       });
       const { revision } = await s.git.commitWorktree(cwd, current, commitMessage, {
@@ -478,8 +566,14 @@ export async function runReviewLoop(
       if (revision.commit !== current.commit) setAttemptCommit(s.writer, attemptId, revision.commit);
       return revision;
     });
+    if (params.scope === 'workspace' && current.commit !== preFixRevision.commit) {
+      await persistWorkspaceHead(s, current);
+    }
 
-    if (params.scope !== 'task') {
+    previousRoundRevision = preFixRevision;
+    previousFindings = actionable;
+
+    if (params.scope !== 'task' && (current.tree !== preFixRevision.tree || latestChecks === undefined)) {
       const verified = await runCheckAndRepair(
         s,
         {
@@ -487,13 +581,21 @@ export async function runReviewLoop(
           name: `${params.name}:recheck:${round + 1}`,
           base: params.base,
           subject: current,
+          formatBase: preFixRevision,
           plan: params.plan,
           unit: params.unit,
+          includeLint: params.includeLint,
+          includeFormatCheck: params.includeFormatCheck,
+          includeOracle: params.includeOracle,
           priority: params.priority,
         },
         signal,
       );
       current = verified.revision;
+      latestChecks = verified.checks;
+      if (params.scope === 'workspace' && current.commit !== preFixRevision.commit) {
+        await persistWorkspaceHead(s, current);
+      }
       if (!verified.passed) {
         return { passed: false, revision: current, openFindings: actionable };
       }

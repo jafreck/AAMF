@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ArchitecturePlan, CrossFileEdge, SourceDeclaration } from '../../../src/contracts.ts';
-import { isOversizedUnit, leafDeclarations } from '../../../src/knowledge/plan-audit.ts';
+import { collectCrossUnitSeams, isOversizedUnit, leafDeclarations } from '../../../src/knowledge/plan-audit.ts';
 import { validateAndSpliceSplit } from '../../../src/knowledge/plan-split.ts';
 import {
   expandSkippedScopes,
@@ -1179,5 +1179,102 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
     ]);
     expect([...skipped.byFile.keys()].sort()).toEqual(['pkg/b.ts', 'pkg2/d.ts']);
     expect(skipped.unmatched).toEqual([]);
+  });
+
+  it('collects cross-unit seams with sourceSymbols slices, symbol-diverse sampleEdges, and referencedSkippedFiles', async () => {
+    const sharedLines = Array.from({ length: 40 }, (_, i) => `export const line${i + 1} = ${i + 1};`).join('\n') + '\n';
+    const seamSource = makeSource(
+      '/tmp/seam-audit',
+      {
+        'core/a.ts': 'export function helper() {}\nexport function second() {}\n',
+        'mid/m.ts': sharedLines,
+        'app/main.ts': 'export function entry() {}\n',
+        'core/dead.ts': 'export function dropped() {}\n',
+      },
+      {
+        declarations: {
+          'core/a.ts': [
+            decl('h1', 'helper', 'function', 1, 1),
+            decl('s1', 'second', 'function', 2, 2),
+          ],
+          'mid/m.ts': [
+            decl('m_top', 'midTop', 'function', 1, 15),
+            decl('m_bot', 'midBot', 'function', 20, 35),
+          ],
+          'app/main.ts': [decl('e1', 'entry', 'function', 1, 1)],
+        },
+        edges: [
+          { from: 'mid/m.ts', to: 'core/a.ts', kind: 'call', name: 'helper', line: 3 },
+          { from: 'mid/m.ts', to: 'core/a.ts', kind: 'call', name: 'helper', line: 1 },
+          { from: 'mid/m.ts', to: 'core/a.ts', kind: 'call', name: 'second', line: 5 },
+          { from: 'mid/m.ts', to: 'mid/m.ts', kind: 'call', name: 'midTop', line: 25, targetId: 'm_top' },
+          { from: 'app/main.ts', to: 'core/a.ts', kind: 'call', name: 'helper', line: 4 },
+          { from: 'core/a.ts', to: 'app/main.ts', kind: 'call', name: 'entry', line: 5 },
+          { from: 'app/main.ts', to: 'core/dead.ts', kind: 'call', name: 'dropped', line: 7 },
+        ],
+      },
+    );
+    const { seams, referencedSkippedFiles } = await collectCrossUnitSeams({
+      units: [
+        { id: 'core', dependsOn: [], sources: ['core/a.ts'] },
+        {
+          id: 'mid-top',
+          dependsOn: ['core'],
+          sources: ['mid/m.ts'],
+          sourceSymbols: [{ path: 'mid/m.ts', symbols: ['midTop'] }],
+        },
+        {
+          id: 'mid-bot',
+          dependsOn: ['mid-top'],
+          sources: ['mid/m.ts'],
+          sourceSymbols: [{ path: 'mid/m.ts', symbols: ['midBot'] }],
+        },
+        { id: 'app', dependsOn: ['mid-bot'], sources: ['app/main.ts'] },
+      ],
+      dependencyBreaks: [{ fromUnit: 'core', toUnit: 'app', reason: 'Callback inversion' }],
+      skippedFiles: new Set(['core/dead.ts']),
+      source: seamSource,
+      maxTopSymbols: 5,
+      maxSampleEdges: 2,
+    });
+
+    expect(referencedSkippedFiles.get('core/dead.ts')).toBe(1);
+    expect(seams).toEqual([
+      {
+        fromUnit: 'mid-top',
+        toUnit: 'core',
+        relation: 'direct-dep',
+        edgeCount: 3,
+        topSymbols: ['helper', 'second'],
+        sampleEdges: [
+          { from: 'mid/m.ts', to: 'core/a.ts', kind: 'call', name: 'helper', line: 1 },
+          { from: 'mid/m.ts', to: 'core/a.ts', kind: 'call', name: 'second', line: 5 },
+        ],
+      },
+      {
+        fromUnit: 'app',
+        toUnit: 'core',
+        relation: 'transitive-dep',
+        edgeCount: 1,
+        topSymbols: ['helper'],
+        sampleEdges: [{ from: 'app/main.ts', to: 'core/a.ts', kind: 'call', name: 'helper', line: 4 }],
+      },
+      {
+        fromUnit: 'core',
+        toUnit: 'app',
+        relation: 'dependency-break',
+        edgeCount: 1,
+        topSymbols: ['entry'],
+        sampleEdges: [{ from: 'core/a.ts', to: 'app/main.ts', kind: 'call', name: 'entry', line: 5 }],
+      },
+      {
+        fromUnit: 'mid-bot',
+        toUnit: 'mid-top',
+        relation: 'direct-dep',
+        edgeCount: 1,
+        topSymbols: ['midTop'],
+        sampleEdges: [{ from: 'mid/m.ts', to: 'mid/m.ts', kind: 'call', name: 'midTop', line: 25 }],
+      },
+    ]);
   });
 });

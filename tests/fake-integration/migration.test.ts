@@ -3179,4 +3179,333 @@ describe('end-to-end vNext migration engine', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it('runs workspace finalize review as a cross-unit boundary seam review with inline metadata, incremental round diffs, recheck formatting, and head persistence', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-workspace-seam-review-'));
+    try {
+      const spec = makeSpec(root, {
+        source: {
+          path: join(root, 'src'),
+          languages: ['typescript'],
+          entryPoints: ['b/main.ts'],
+        },
+        target: {
+          path: join(root, 'out'),
+          language: 'javascript',
+          oracle: { command: 'node oracle.mjs' },
+        },
+        checks: { review: 'unit' },
+        budgets: { maxRepairAttempts: 1, maxReviewRounds: 2, onExhausted: 'pause' },
+      });
+      const source = makeSource(
+        root,
+        {
+          'a/core.ts': 'export function coreApi() { return 1; }\n',
+          'b/main.ts': 'export function mainEntry() { return 2; }\n',
+          'c/unused.ts': 'export function deadCode() { return 0; }\n',
+          'c/referenced-skip.ts': 'export function stdlibReplaced() { return 9; }\n',
+        },
+        {
+          edges: [
+            { from: 'b/main.ts', to: 'a/core.ts', kind: 'call', name: 'coreApi', line: 1 },
+            { from: 'a/core.ts', to: 'b/main.ts', kind: 'call', name: 'mainEntry', line: 1 },
+            { from: 'b/main.ts', to: 'c/referenced-skip.ts', kind: 'call', name: 'stdlibReplaced', line: 1 },
+          ],
+        },
+      );
+      const git = new FakeGit('workspace-seam-review');
+      const workspaceReviewPayloads: Array<{
+        sourceContext?: string;
+        targetDiff?: string;
+        details?: Record<string, unknown>;
+      }> = [];
+      const workspaceFixPayloads: Array<{
+        sourceContext?: string;
+        details?: Record<string, unknown>;
+      }> = [];
+      const workspaceCheckRequests: Array<Pick<CheckRequest, 'includeLint' | 'includeFormatCheck' | 'includeOracle'>> = [];
+      const formattedPaths: string[][] = [];
+      let workspaceReviewRound = 0;
+
+      const dispatch: Dispatch = async (assignment, env) => {
+        if (assignment.job === 'plan-architecture') {
+          return {
+            status: 'pass',
+            summary: 'Two units with dependencyBreak and skipped files',
+            findings: [],
+            architecturePlan: {
+              architecture: 'unit-b depends on unit-a; legacy callback inverted',
+              units: [
+                {
+                  id: 'unit-a',
+                  root: 'src/a',
+                  contract: 'Core API exports coreApi()',
+                  dependsOn: [],
+                  sourceScopes: [{ include: ['a/**'], exclude: [] }],
+                  tasks: [{ id: 'a-t1', description: 'Port core', sources: ['a/core.ts'], paths: ['src/a/core.js'], dependsOn: [] }],
+                },
+                {
+                  id: 'unit-b',
+                  root: 'src/b',
+                  contract: 'Entry point wires mainEntry() with coreApi()',
+                  dependsOn: ['unit-a'],
+                  sourceScopes: [{ include: ['b/**'], exclude: [] }],
+                  tasks: [{ id: 'b-t1', description: 'Port main', sources: ['b/main.ts'], paths: ['src/b/main.js'], dependsOn: [] }],
+                },
+              ],
+              skippedScopes: [{ pattern: 'c/**', reason: 'Stdlib replaced or dead' }],
+              skippedSymbols: [],
+              dependencyBreaks: [{ fromUnit: 'unit-a', toUnit: 'unit-b', reason: 'Inject callback instead of direct import' }],
+            },
+          };
+        }
+        if (assignment.job === 'scaffold') {
+          await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
+          return { status: 'pass', summary: 'Scaffolded', findings: [] };
+        }
+        if (assignment.job === 'task') {
+          for (const file of assignment.scope) {
+            await writeTargetFile(env.cwd, file, 'export const ok = true;\n');
+          }
+          for (let i = 0; i < 30; i++) {
+            await writeTargetFile(env.cwd, `${assignment.unit!.root}/extra-${i}.js`, `export const n = ${i};\n`);
+          }
+          if (assignment.unit!.id === 'unit-b') {
+            await writeTargetFile(env.cwd, 'deep/nested/shared.js', 'export const nested = true;\n');
+            await writeTargetFile(env.cwd, 'workspace-wire.js', 'export const wired = false;\n');
+          }
+          return { status: 'pass', summary: 'Task done', findings: [] };
+        }
+        if (assignment.job === 'review' && assignment.workId.startsWith('workspace:review')) {
+          workspaceReviewRound += 1;
+          workspaceReviewPayloads.push({
+            sourceContext: assignment.sourceContext,
+            targetDiff: assignment.targetDiff,
+            details: assignment.details,
+          });
+          if (workspaceReviewRound === 1) {
+            return {
+              status: 'pass',
+              summary: 'Callback wiring mismatch across unit-a/unit-b boundary',
+              findings: [{ id: 'seam-1', message: 'Wire callback in workspace-wire.js', paths: ['workspace-wire.js'], severity: 'major' }],
+            };
+          }
+          if (workspaceReviewRound === 2) {
+            return {
+              status: 'pass',
+              summary: 'Confirm no-op fix skips redundant recheck',
+              findings: [{ id: 'seam-2', message: 'Double check export', paths: ['src/b/main.js'], severity: 'major' }],
+            };
+          }
+          return { status: 'pass', summary: 'All seams aligned', findings: [] };
+        }
+        if (assignment.job === 'repair' && assignment.workId.startsWith('workspace:review-fix')) {
+          workspaceFixPayloads.push({
+            sourceContext: assignment.sourceContext,
+            details: assignment.details,
+          });
+          if (assignment.workId === 'workspace:review-fix:1') {
+            await writeTargetFile(env.cwd, 'workspace-wire.js', 'export const wired = true;\n');
+          }
+          return { status: 'pass', summary: 'Handled workspace review finding', findings: [] };
+        }
+        return { status: 'pass', summary: 'OK', findings: [] };
+      };
+
+      let oracleCall = 0;
+      const longOracleOutput = `HEADER ${'A'.repeat(2_000)}\nTAIL SUMMARY: 42/42 oracle checks green`;
+      const check = async (req: CheckRequest): Promise<CheckResult[]> => {
+        if (req.scope === 'workspace') {
+          workspaceCheckRequests.push({
+            includeLint: req.includeLint,
+            includeFormatCheck: req.includeFormatCheck,
+            includeOracle: req.includeOracle,
+          });
+          oracleCall += 1;
+          return [
+            { name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'build ok' },
+            { name: 'test', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: '12 passed (12)' },
+            ...(req.includeOracle
+              ? [{ name: 'oracle' as const, passed: true, severity: 'hard' as const, exitCode: 0, durationMs: 12, output: `${longOracleOutput} #${oracleCall}` }]
+              : []),
+          ];
+        }
+        return [{ name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' }];
+      };
+
+      const finalCp = await migrate(spec, 'run', 'final', new AbortController().signal, {
+        index: async () => source,
+        dispatch,
+        check,
+        git,
+        format: async (_cwd, paths) => {
+          formattedPaths.push([...paths]);
+        },
+      });
+      expect(finalCp.name).toBe('final');
+      expect(workspaceReviewPayloads).toHaveLength(3);
+      expect(workspaceCheckRequests).toEqual([
+        { includeLint: true, includeFormatCheck: true, includeOracle: true },
+        { includeLint: true, includeFormatCheck: true, includeOracle: true },
+      ]);
+      expect(formattedPaths).toContainEqual(['workspace-wire.js']);
+
+      const first = workspaceReviewPayloads[0]!;
+      expect(first.details?.mode).toBe('workspace-integration');
+      expect(first.details?.totalUnits).toBe(2);
+      expect(first.details?.totalDependencyBreaks).toBe(1);
+      expect(first.details?.totalBoundarySeams).toBe(1);
+      expect(first.details?.unitContracts).toBeUndefined();
+      const firstOracle = first.details?.oracleCoverage as { configured: boolean; status: string; outputExcerpt?: string };
+      expect(firstOracle.configured).toBe(true);
+      expect(firstOracle.status).toBe('passed');
+      expect(firstOracle.outputExcerpt).toContain('HEADER');
+      expect(firstOracle.outputExcerpt).toContain('TAIL SUMMARY: 42/42 oracle checks green #1');
+      const firstChecks = first.details?.checks as Array<{ name: string; outputExcerpt?: string }>;
+      expect(firstChecks.find(c => c.name === 'oracle')?.outputExcerpt).toBeUndefined();
+      expect(firstChecks.find(c => c.name === 'test')?.outputExcerpt).toBe('12 passed (12)');
+
+      expect(first.targetDiff).toContain('Changed files by unit: unit-a: 31 file(s), unit-b: 31 file(s)');
+      expect(first.targetDiff).toContain('Workspace-root/shared changed files (2 total):\nworkspace-wire.js\ndeep/nested/shared.js');
+
+      const parsedSourceContext = JSON.parse(first.sourceContext!) as {
+        totalFiles: number;
+        entryPoints: Array<{ source: string; units: Array<{ id: string; root: string }> }>;
+        unitContracts: Array<{ id: string; root: string; hasEntryPoint?: boolean }>;
+        dependencyBreaks: Array<{ fromUnit: string; toUnit: string; edgeCount: number; topSymbols: string[] }>;
+        boundarySeams: Array<{ fromUnit: string; toUnit: string; relation: string; edgeCount: number; topSymbols: string[] }>;
+        skippedSummary: {
+          skippedFilesCount: number;
+          referencedSkippedFilesCount: number;
+          sampleSkippedFiles: Array<{ path: string; inboundRefs?: number }>;
+        };
+      };
+      expect(parsedSourceContext.totalFiles).toBe(4);
+      expect(parsedSourceContext.entryPoints).toEqual([
+        { source: 'b/main.ts', units: [{ id: 'unit-b', root: 'src/b' }] },
+      ]);
+      expect(parsedSourceContext.unitContracts.map(u => u.id)).toEqual(['unit-a', 'unit-b']);
+      expect(parsedSourceContext.dependencyBreaks).toEqual([
+        expect.objectContaining({ fromUnit: 'unit-a', toUnit: 'unit-b', edgeCount: 1, topSymbols: ['mainEntry'] }),
+      ]);
+      expect(parsedSourceContext.boundarySeams).toEqual([
+        { fromUnit: 'unit-b', toUnit: 'unit-a', relation: 'direct-dep', edgeCount: 1, topSymbols: ['coreApi'] },
+      ]);
+      expect(parsedSourceContext.skippedSummary.referencedSkippedFilesCount).toBe(1);
+      expect(parsedSourceContext.skippedSummary.sampleSkippedFiles[0]).toEqual(
+        expect.objectContaining({ path: 'c/referenced-skip.ts', inboundRefs: 1 }),
+      );
+
+      expect(workspaceFixPayloads[0]?.details?.mode).toBeUndefined();
+      expect(workspaceFixPayloads[0]?.details?.dependencyBreaks).toHaveLength(1);
+      expect(workspaceFixPayloads[0]?.sourceContext).toContain('unit-a');
+      expect(workspaceFixPayloads[0]?.sourceContext).toContain('unit-b');
+      expect(workspaceFixPayloads[1]?.sourceContext).toContain('unit-b');
+
+      const second = workspaceReviewPayloads[1]!;
+      expect(second.targetDiff).toContain('workspace-wire.js');
+      expect(second.targetDiff).toContain('wired = true');
+      expect(second.details?.previousFindings).toEqual([
+        { id: 'seam-1', message: 'Wire callback in workspace-wire.js', paths: ['workspace-wire.js'], severity: 'major' },
+      ]);
+      expect((second.details?.oracleCoverage as { outputExcerpt?: string })?.outputExcerpt).toContain('#2');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('persists workspace review-fix head across pause/resume and falls back to directory summary for root-"." plans', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-workspace-pause-dot-'));
+    try {
+      const spec = makeSpec(root, {
+        checks: { review: 'unit' },
+        budgets: { maxRepairAttempts: 0, maxReviewRounds: 1, onExhausted: 'pause' },
+      });
+      const source = makeSource(root, { 'app.ts': 'export const app = 1;\n' });
+      const git = new FakeGit('workspace-pause-dot');
+      let seenDotDiff = '';
+      let allowPass = false;
+
+      const dispatch: Dispatch = async (assignment, env) => {
+        if (assignment.job === 'plan-architecture') {
+          return {
+            status: 'pass',
+            summary: 'Single root-. unit',
+            findings: [],
+            architecturePlan: {
+              architecture: 'Single root unit',
+              units: [{
+                id: 'app',
+                root: '.',
+                contract: 'App',
+                dependsOn: [],
+                sourceScopes: [{ include: ['app.ts'], exclude: [] }],
+                tasks: [{ id: 'app-t1', description: 'Port app', sources: ['app.ts'], paths: ['src/app.js'], dependsOn: [] }],
+              }],
+              skippedScopes: [],
+              skippedSymbols: [],
+              dependencyBreaks: [],
+            },
+          };
+        }
+        if (assignment.job === 'scaffold') {
+          await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
+          return { status: 'pass', summary: 'Scaffolded', findings: [] };
+        }
+        if (assignment.job === 'task') {
+          await writeTargetFile(env.cwd, 'src/app.js', 'export const app = 1;\n');
+          for (let i = 0; i < 55; i++) {
+            await writeTargetFile(env.cwd, `src/gen/f-${i}.js`, `export const f = ${i};\n`);
+          }
+          return { status: 'pass', summary: 'Task done', findings: [] };
+        }
+        if (assignment.job === 'review' && assignment.workId.startsWith('workspace:review')) {
+          if (!seenDotDiff) seenDotDiff = assignment.targetDiff ?? '';
+          if (allowPass) return { status: 'pass', summary: 'Approved after resume', findings: [] };
+          return {
+            status: 'pass',
+            summary: 'Needs marker',
+            findings: [{ id: 'w1', message: 'Add persisted marker', paths: ['src/app.js'], severity: 'major' }],
+          };
+        }
+        if (assignment.job === 'repair' && assignment.workId.startsWith('workspace:review-fix')) {
+          await writeTargetFile(env.cwd, 'src/app.js', 'export const app = 2;\nexport const persisted = true;\n');
+          return { status: 'pass', summary: 'Added marker', findings: [] };
+        }
+        return { status: 'pass', summary: 'OK', findings: [] };
+      };
+
+      const check = async (): Promise<CheckResult[]> => [
+        { name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' },
+      ];
+
+      await expect(
+        migrate(spec, 'run', 'final', new AbortController().signal, {
+          index: async () => source,
+          dispatch,
+          check,
+          git,
+        }),
+      ).rejects.toThrow(MigrationPausedError);
+
+      expect(seenDotDiff).toContain('Changed directories: src/gen: 55 file(s)');
+      expect(seenDotDiff).not.toContain('Workspace-root/shared changed files');
+
+      const headBeforeResume = await git.getRef(`${git.runPrefix}/head`);
+      expect(headBeforeResume).not.toBeNull();
+      expect(git.readFiles(headBeforeResume!.commit)['src/app.js']).toContain('persisted = true');
+
+      allowPass = true;
+      const resumed = await migrate(spec, 'resume', 'final', new AbortController().signal, {
+        index: async () => source,
+        dispatch,
+        check,
+        git,
+      });
+      expect(resumed.name).toBe('final');
+      expect(git.readFiles(resumed.commit)['src/app.js']).toContain('persisted = true');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

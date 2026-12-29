@@ -905,7 +905,17 @@ export async function finalize(s: Services, signal: AbortSignal): Promise<void> 
   if (s.spec.checks.review !== 'none') {
     const reviewed = await runReviewLoop(
       s,
-      { scope: 'workspace', name: 'workspace', base: diffBase, subject: headRev, plan },
+      {
+        scope: 'workspace',
+        name: 'workspace',
+        base: diffBase,
+        subject: headRev,
+        plan,
+        checks: workspaceChecked.checks,
+        includeLint: true,
+        includeFormatCheck: true,
+        includeOracle: true,
+      },
       signal,
     );
     headRev = reviewed.revision;

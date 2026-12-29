@@ -311,4 +311,41 @@ describe('3-role agents and prompt builder', () => {
     expect(isProgressAgentEvent({ type: 'text', text: 'working' })).toBe(true);
     expect(isProgressAgentEvent({ type: 'raw', stream: 'stderr', text: 'debug' })).toBe(false);
   });
+
+  it('keeps workspace-integration details inline even when large unit catalogs spill sourceContext to attachment', () => {
+    const bigCatalog = JSON.stringify({
+      unitContracts: Array.from({ length: 200 }, (_, i) => ({
+        id: `unit-${i}`,
+        root: `src/u-${i}`,
+        contract: `Public contract for unit ${i}: ${'x'.repeat(300)}`,
+        dependsOn: [],
+        sourceCount: 50,
+        sourceLines: 10_000,
+      })),
+    });
+    const built = buildPrompt(spec, {
+      role: 'reviewer',
+      job: 'review',
+      workId: 'workspace:review:1',
+      attempt: 1,
+      architecture: 'Modular workspace',
+      scope: ['.'],
+      guidance: [],
+      sourceContext: bigCatalog,
+      details: {
+        mode: 'workspace-integration',
+        totalUnits: 200,
+        totalDependencyBreaks: 3,
+        totalBoundarySeams: 80,
+        oracleCoverage: { configured: true, status: 'passed', exitCode: 0 },
+        checks: [{ name: 'build', passed: true, severity: 'hard', exitCode: 0 }],
+      },
+    });
+    expect(built.system).toContain('workspace-integration');
+    expect(built.system).toContain('transitive-dep');
+    expect(built.prompt).toContain('"mode":"workspace-integration"');
+    expect(built.prompt).toContain('"oracleCoverage"');
+    expect(built.prompt).toContain('$RAA_INPUT_PATH/source-context-');
+    expect(built.attachments).toHaveLength(1);
+  });
 });
