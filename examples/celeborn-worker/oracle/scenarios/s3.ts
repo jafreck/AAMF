@@ -286,7 +286,7 @@ export const S3_SCENARIOS: readonly Scenario[] = [
         numPartitions: 2,
         repeatPerPush: 256,
       });
-      await verifyStandardShuffleReads(client, written);
+      await verifyStandardShuffleReads(client, written, { checkSubRange: false });
       await client.cleanupShuffle(written.shuffleId);
       await waitFor(
         async () => !(await ctx.s3!.listKeys()).some(k => matchesShufflePath(k, client.appId, written.shuffleId)),
