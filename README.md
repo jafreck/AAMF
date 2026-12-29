@@ -35,7 +35,7 @@
 | [GEOS](https://libgeos.org/) 3.15.1 | C++ | Rust (100% safe) | [jafreck/geos-rs](https://github.com/jafreck/geos-rs) |
 | [SQLite](https://www.sqlite.org/) 3.55.0 | C | Rust | [jafreck/sqlite-rs](https://github.com/jafreck/sqlite-rs) |
 | [zstd](https://github.com/facebook/zstd) 1.5.7 | C | Rust (100% safe) | [jafreck/zstdr](https://github.com/jafreck/zstdr) |
-| [lz4](https://github.com/lz4/lz4) | C | Rust | [jafreck/lz4r](https://github.com/jafreck/lz4r) |
+| [lz4](https://github.com/lz4/lz4) 1.10.0 | C | Rust | [jafreck/lz4r](https://github.com/jafreck/lz4r) |
 
 <details>
 <summary>GEOS (geos-rs) migration details</summary>
@@ -49,22 +49,33 @@
 </details>
 
 <details>
-<summary>Previous migration stats &amp; highlights (SQLite, zstd, lz4)</summary>
+<summary>SQLite (sqlite-rs) migration details</summary>
 
-**SQLite**
+- **Model:** -
+- **Tokens spent:** -
+- **Migration time:** -
+- **Scale &amp; safety:** 13 crates, 259 Rust files (~348k lines), zero external dependencies; 12 crates forbid `unsafe`, `capi` isolates it.
+- **Compatibility &amp; verification:** 343 exported `sqlite3_*` symbols; bidirectional on-disk compatibility (B-tree, WAL, `WITHOUT ROWID`, `VACUUM`); FTS3/4/5, R-tree, JSON/JSONB, and session support; 2,070 tests. [SQLite port architecture](https://github.com/jafreck/sqlite-rs/blob/main/docs/architecture.md)
 
-- **Scale:** 13 crates, 259 Rust files (~348k lines), and zero external dependencies.
-- **Safety:** 12 crates forbid `unsafe`; the `capi` crate isolates it.
-- **Compatibility:** 343 exported `sqlite3_*` symbols; bidirectional on-disk compatibility (B-tree, WAL, `WITHOUT ROWID`, `VACUUM`); FTS3/4/5, R-tree, JSON/JSONB, and session support.
-- **Verification:** 2,070 tests. [SQLite port architecture](https://github.com/jafreck/sqlite-rs/blob/main/docs/architecture.md)
+</details>
 
-**zstd**
+<details>
+<summary>zstd (zstdr) migration details</summary>
 
-- **Scale:** 114 C files ported to 5 crates and 91 Rust files (75.5k lines), with no `unsafe` code.
+- **Model:** -
+- **Tokens spent:** -
+- **Migration time:** -
+- **Scale &amp; safety:** 114 C files ported to 5 crates and 91 Rust files (75.5k lines), 100% safe Rust (`0` `unsafe`), 140/140 migration tasks.
 - **Verification:** 734 tests and bit-for-bit output parity for levels `-1` through `-19`, multithreading (`-T4`), long-distance matching (`--long`), and dictionaries (`--train`/`-D`). [Benchmarks](https://github.com/jafreck/zstdr/blob/main/docs/benchmarks.md)
 
-**lz4**
+</details>
 
+<details>
+<summary>lz4 (lz4r) migration details</summary>
+
+- **Model:** -
+- **Tokens spent:** -
+- **Migration time:** -
 - **Verification:** Bit-for-bit compressed-output parity across block, high-compression (HC), and frame modes.
 
 </details>
