@@ -13,7 +13,7 @@ import {
   sendBufferStreamEnd,
 } from '../client/worker-client.ts';
 import { assert, assertBytesEqual, assertStatus, listFilesRecursive, requireOpenStream, waitFor } from '../harness/assert.ts';
-import { assertNoMasterValidationErrors, createClusterHarness, makePartitionLocation } from '../harness/cluster.ts';
+import { createClusterHarness, makePartitionLocation } from '../harness/cluster.ts';
 import {
   buildBatch,
   decodeCelebornLz4Block,
@@ -198,7 +198,6 @@ export const REDUCE_SCENARIOS: readonly Scenario[] = [
         STATUS_CODE.SUCCESS,
         'DestroyWorkerSlots',
       );
-      assertNoMasterValidationErrors(ctx);
       return 'ReserveSlots, PushData, PushMergedData, CommitFiles, OpenStream, BatchOpenStream, partial ChunkFetch, DestroyWorkerSlots verified';
     },
   },
@@ -259,7 +258,6 @@ export const REDUCE_SCENARIOS: readonly Scenario[] = [
         assert(zstdBatches.length === 1, `Expected 1 ZSTD batch, got ${zstdBatches.length}`);
         assertBytesEqual(plainZstd, decodeCelebornZstdBlock(zstdBatches[0].payload), 'ZSTD decompressed payload');
       }
-      assertNoMasterValidationErrors(ctx);
       return 'LZ4Block and ZSTDBlock push, commit, fetch, and checksum/decompression round-trip verified';
     },
   },
@@ -398,7 +396,6 @@ export const REDUCE_SCENARIOS: readonly Scenario[] = [
         );
         sendBufferStreamEnd(fc, { streamType: StreamType.ChunkStream, streamId: localOpen.streamId });
       }
-      assertNoMasterValidationErrors(ctx);
       return 'multi-chunk sort, RoaringBitmap mapIdBitmap, empty [5,6), readLocalShuffle, and late MAP_ENDED verified';
     },
   },
@@ -560,7 +557,6 @@ export const REDUCE_SCENARIOS: readonly Scenario[] = [
           assertBytesEqual(expected, await readAllChunks(fc, opened, ctx.timeoutMs), label);
         }
       }
-      assertNoMasterValidationErrors(ctx);
       return 'HARD_SPLIT rotation, SOFT_SPLIT persistence, and PushMergedData PbPushMergedDataSplitPartitionInfo verified';
     },
   },
@@ -671,7 +667,6 @@ export const REDUCE_SCENARIOS: readonly Scenario[] = [
         const batches3 = parseBatches(h3Bytes);
         assert(batches3.length === 8 && batches3.every(b => b.mapId === 1 || b.mapId === 2), 'Concurrent [1,3) filter mismatch');
       }
-      assertNoMasterValidationErrors(ctx);
       return 'multiplexed pipelined PushData (16 concurrent writes), concurrent single-flight sort, and pipelined ChunkFetch verified';
     },
   },
@@ -726,7 +721,6 @@ export const REDUCE_SCENARIOS: readonly Scenario[] = [
         const attempts = batches.map(b => b.attemptId).sort((a, b) => a - b);
         assert(JSON.stringify(attempts) === JSON.stringify([0, 1]), `Expected preserved attemptIds [0,1] for map 0, got [${attempts.join(',')}]`);
       }
-      assertNoMasterValidationErrors(ctx);
       return 'multi-attempt attemptId [0,1] preservation under sorted range read verified';
     },
   },
@@ -817,7 +811,6 @@ export const REDUCE_SCENARIOS: readonly Scenario[] = [
           'Late push for mapId=1 after epoch 2 commit',
         );
       }
-      assertNoMasterValidationErrors(ctx);
       return 'CommitFiles mockFailure, PARTIAL_SUCCESS, and incremental mapAttempts MAP_ENDED vs HARD_SPLIT verified';
     },
   },
@@ -887,7 +880,6 @@ export const REDUCE_SCENARIOS: readonly Scenario[] = [
       assert((byName.get('metrics_OpenStreamFailCount_Count') ?? 0) >= 1, 'Expected metrics_OpenStreamFailCount_Count >= 1 after failed OpenStream');
       const regShuffles = byName.get('metrics_RegisteredShuffleCount_Value');
       assert(regShuffles !== undefined && regShuffles >= 1, `Expected Grafana gauge metrics_RegisteredShuffleCount_Value >= 1, got ${regShuffles}`);
-      assertNoMasterValidationErrors(ctx);
       return 'mixed BatchOpenStream partial failure, out-of-range ChunkFetchFailure, post-BufferStreamEnd rejection, and fail/registered metrics verified';
     },
   },

@@ -12,7 +12,7 @@ import {
 import { httpRequest, openSession } from '../client/session.ts';
 import { commitFiles, openStream, pushData, readAllChunks, reserveSlots } from '../client/worker-client.ts';
 import { assert, assertStatus, requireOpenStream } from '../harness/assert.ts';
-import { assertNoMasterValidationErrors, createClusterHarness, makePartitionLocation } from '../harness/cluster.ts';
+import { createClusterHarness, makePartitionLocation } from '../harness/cluster.ts';
 import { buildBatch, deterministicPayload, parsePrometheusMetrics } from '../wire/batch.ts';
 import { STATUS_CODE } from '../wire/frame.ts';
 import type { Scenario } from './types.ts';
@@ -141,7 +141,6 @@ export const OBSERVABILITY_SCENARIOS: readonly Scenario[] = [
         const val = byName.get(zeroExpected);
         assert(val !== undefined && val === 0, `Prometheus metric ${zeroExpected} expected 0, got ${val}`);
       }
-      assertNoMasterValidationErrors(ctx);
       return 'OpenAPI /api/v1/* JSON schemas, active partitions, legacy routes, and Prometheus invariants verified';
     },
   },

@@ -17,7 +17,7 @@ import {
   sendReadAddCredit,
 } from '../client/worker-client.ts';
 import { assert, assertStatus, requireOpenStream } from '../harness/assert.ts';
-import { assertNoMasterValidationErrors, createClusterHarness, makePartitionLocation } from '../harness/cluster.ts';
+import { createClusterHarness, makePartitionLocation } from '../harness/cluster.ts';
 import { buildMapRecord, deterministicPayload } from '../wire/batch.ts';
 import { PARTITION_TYPE, STATUS_CODE } from '../wire/frame.ts';
 import type { Scenario } from './types.ts';
@@ -98,7 +98,6 @@ export const MAP_SCENARIOS: readonly Scenario[] = [
         assert(!data.includes(r0), 'Credit stream for subpartition [1,1] leaked subpartition 0 payload');
         assert(creditsAdded >= 2, 'Credit flow did not exercise subsequent ReadAddCredit');
       }
-      assertNoMasterValidationErrors(ctx);
       return 'map partition subpartition [1,1] filtering, broadcast delivery, initialCredit=0 block, and strict credit=1 step-pause backpressure verified';
     },
   },
@@ -194,7 +193,6 @@ export const MAP_SCENARIOS: readonly Scenario[] = [
         const sub1All = multi.bySub.get(1) ?? Buffer.alloc(0);
         assert(sub1All.includes(seg0Sub1) && sub1All.includes(seg1Sub1), 'Multi-subpartition [0,1] missing subPartitionId=1 payloads');
       }
-      assertNoMasterValidationErrors(ctx);
       return 'segment-granular map partition (SegmentStart, NotifyRequiredSegment 0->1 gating, single & multi-subpartition SUBPARTITION_READ_DATA) verified';
     },
   },

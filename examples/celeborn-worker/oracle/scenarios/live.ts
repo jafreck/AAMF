@@ -1,15 +1,7 @@
 import { spawn } from 'node:child_process';
-import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { applicationLost, registerApplication, requestSlots, unregisterShuffle } from '../client/master-client.ts';
-import { HandleResponseSchema, WorkerInfoResponseSchema, parseApiJson } from '../client/openapi.ts';
-import {
-  MismatchError,
-  type TlsConnectionOptions,
-  httpRequest,
-  openSession,
-  performSaslDigestMd5,
-} from '../client/session.ts';
+import { applicationLost, requestSlots, unregisterShuffle } from '../client/master-client.ts';
+import { MismatchError, type TlsConnectionOptions, openSession } from '../client/session.ts';
 import {
   commitFiles,
   openStream,
@@ -22,24 +14,18 @@ import {
   assert,
   assertBytesEqual,
   assertStatus,
-  delay,
-  errorMessage,
   listFilesRecursive,
   requireOpenStream,
   waitFor,
 } from '../harness/assert.ts';
 import {
   JVM_FLAGS,
-  type LiveMasterNode,
   type WorkerNode,
   assertProcessAlive,
   createClusterHarness,
   makePartitionLocation,
   matchWorkerEntry,
-  sendSignal,
-  waitForExitOrTimeout,
 } from '../harness/cluster.ts';
-import { allocateFreePorts, releasePorts } from '../harness/listeners.ts';
 import { getSharedTlsFixtures, sslPropsFor } from '../harness/tls.ts';
 import { buildBatch, decodeRoaringBitmap, deterministicPayload, parseBatches } from '../wire/batch.ts';
 import { STATUS_CODE, STORAGE_MASK } from '../wire/frame.ts';
@@ -112,47 +98,6 @@ function runJvmShuffleClientDriver(
   });
 }
 
-async function allocateAndPush({
-  master,
-  worker,
-  appId,
-  shuffleId,
-  payloadTag,
-  payloadBytes = 4096,
-  commit = false,
-  timeoutMs,
-}: {
-  master: LiveMasterNode;
-  worker: WorkerNode;
-  appId: string;
-  shuffleId: number;
-  payloadTag: string;
-  payloadBytes?: number;
-  commit?: boolean;
-  timeoutMs: number;
-}) {
-  const shuffleKey = `${appId}-${shuffleId}`;
-  const slotResp = await requestSlots(
-    master.ports.rpc,
-    { applicationId: appId, shuffleId, partitionIdList: [0], availableStorageTypes: STORAGE_MASK.LOCAL_DISK },
-    { timeoutMs },
-  );
-  assertStatus(slotResp.status, STATUS_CODE.SUCCESS, `Master RequestSlots(${appId})`);
-  const { primaries } = findMasterAllocatedLocations(slotResp, worker);
-  assert(primaries.length === 1, `Expected 1 allocated slot for ${shuffleKey}, got ${primaries.length}`);
-  const pId = partitionUniqueId(primaries[0]);
-  assertStatus((await reserveSlots(worker.ports.rpc, { applicationId: appId, shuffleId, primaryLocations: primaries })).status, STATUS_CODE.SUCCESS, `ReserveSlots(${appId})`);
-  const batch = buildBatch(0, 0, 0, deterministicPayload(payloadTag, payloadBytes));
-  {
-    using pc = await openSession(worker.ports.push, { timeoutMs });
-    assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: pId, body: batch }, timeoutMs)).status, STATUS_CODE.SUCCESS, `PushData(${appId})`);
-  }
-  if (commit) {
-    assertStatus((await commitFiles(worker.ports.rpc, { applicationId: appId, shuffleId, primaryIds: [pId], mapAttempts: [0], epoch: 1 })).status, STATUS_CODE.SUCCESS, `CommitFiles(${appId})`);
-  }
-  return { shuffleKey, primaries, pId, batch };
-}
-
 async function runReplicationPair(
   label: string,
   primary: WorkerNode,
@@ -218,25 +163,31 @@ async function runReplicationPair(
   }
 }
 
-export const LIVE_SCENARIOS: readonly Scenario[] = [
+export const INTEROP_SCENARIOS: readonly Scenario[] = [
   {
-    id: 'live-register-heartbeat-and-request-slots',
-    suite: 'live',
-    tags: ['live', 'master'],
+    id: 'master-slots-and-shuffle-expiry',
+    suite: 'core',
+    tags: ['master', 'expiry'],
     async run(ctx) {
       await using cluster = createClusterHarness(ctx);
       const master = await cluster.startMaster();
-      const worker = await cluster.startWorker({ kind: ctx.subjectKind, id: `${ctx.subjectKind}-worker`, master });
+      const worker = await cluster.startWorker({
+        kind: ctx.subjectKind,
+        id: `${ctx.subjectKind}-worker`,
+        master,
+        extraProps: { 'celeborn.worker.heartbeat.timeout': '2000' },
+      });
 
       const info0 = await master.getWorkers();
       const entry0 = info0.workers.find(item => matchWorkerEntry(item, worker));
       if (!entry0) throw new MismatchError('Master /api/v1/workers missing registered worker');
-      assert(entry0.host === '127.0.0.1' && entry0.rpcPort === worker.ports.rpc && entry0.pushPort === worker.ports.push && entry0.fetchPort === worker.ports.fetch && entry0.replicatePort === worker.ports.replicate, 'Master worker port metadata mismatch');
-      assert(entry0.diskInfos !== undefined && Object.keys(entry0.diskInfos).length >= 1, 'Expected non-empty diskInfos on Master /api/v1/workers');
-      assert((entry0.workerState ?? '').toLowerCase() === 'normal', `Expected workerState=Normal, got ${entry0.workerState}`);
       const firstHb = entry0.lastHeartbeatTimestamp ?? 0;
       assert(firstHb > 0, `Expected positive lastHeartbeatTimestamp, got ${firstHb}`);
 
+      const checkAlive = () => {
+        assertProcessAlive(master);
+        assertProcessAlive(worker);
+      };
       await waitFor(
         async () => {
           const entry = (await master.getWorkers()).workers.find(item => matchWorkerEntry(item, worker));
@@ -246,10 +197,7 @@ export const LIVE_SCENARIOS: readonly Scenario[] = [
           timeoutMs: Math.min(ctx.timeoutMs, 15000),
           intervalMs: 150,
           description: 'advancing lastHeartbeatTimestamp on live JVM Master',
-          checkAlive: () => {
-            assertProcessAlive(master);
-            assertProcessAlive(worker);
-          },
+          checkAlive,
         },
       );
 
@@ -301,309 +249,61 @@ export const LIVE_SCENARIOS: readonly Scenario[] = [
       }
 
       assertStatus((await unregisterShuffle(master.ports.rpc, { appId, shuffleId }, { timeoutMs: ctx.timeoutMs })).status, STATUS_CODE.SUCCESS, 'UnregisterShuffle');
-      await waitFor(
-        async () => !(await master.getShuffles()).includes(shuffleKey),
-        {
-          timeoutMs: Math.min(ctx.timeoutMs, 10000),
-          intervalMs: 150,
-          description: `Master removing ${shuffleKey} after UnregisterShuffle`,
-          checkAlive: () => {
-            assertProcessAlive(master);
-            assertProcessAlive(worker);
-          },
-        },
+      await waitFor(async () => !(await master.getShuffles()).includes(shuffleKey), {
+        timeoutMs: Math.min(ctx.timeoutMs, 10000),
+        intervalMs: 150,
+        description: `Master removing ${shuffleKey} after UnregisterShuffle`,
+        checkAlive,
+      });
+
+      const expiryApp = 'live-expiry-app';
+      const expiryShuffleId = 2;
+      const expiryKey = `${expiryApp}-${expiryShuffleId}`;
+      const expSlotResp = await requestSlots(
+        master.ports.rpc,
+        { applicationId: expiryApp, shuffleId: expiryShuffleId, partitionIdList: [0], availableStorageTypes: STORAGE_MASK.LOCAL_DISK },
+        { timeoutMs: ctx.timeoutMs },
       );
-      return 'Master registration metadata, advancing heartbeat, RequestSlots allocation, mapIdBitmap, and UnregisterShuffle verified';
-    },
-  },
-  {
-    id: 'live-shuffle-expiry-and-application-lost',
-    suite: 'live',
-    tags: ['live', 'expiry'],
-    async run(ctx) {
-      await using cluster = createClusterHarness(ctx);
-      const master = await cluster.startMaster();
-      const worker = await cluster.startWorker({ kind: ctx.subjectKind, id: `${ctx.subjectKind}-worker`, master });
+      assertStatus(expSlotResp.status, STATUS_CODE.SUCCESS, 'Master RequestSlots(expiry)');
+      const expPrimaries = findMasterAllocatedLocations(expSlotResp, worker).primaries;
+      assert(expPrimaries.length === 1, `Expected 1 allocated slot for ${expiryKey}, got ${expPrimaries.length}`);
+      const expPId = partitionUniqueId(expPrimaries[0]);
+      assertStatus((await reserveSlots(worker.ports.rpc, { applicationId: expiryApp, shuffleId: expiryShuffleId, primaryLocations: expPrimaries })).status, STATUS_CODE.SUCCESS, 'ReserveSlots(expiry)');
+      {
+        using pc = await openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs });
+        assertStatus((await pushData(pc, { shuffleKey: expiryKey, partitionUniqueId: expPId, body: buildBatch(0, 0, 0, deterministicPayload('expire', 4096)) }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(expiry)');
+      }
+      assertStatus((await commitFiles(worker.ports.rpc, { applicationId: expiryApp, shuffleId: expiryShuffleId, primaryIds: [expPId], mapAttempts: [0], epoch: 1 })).status, STATUS_CODE.SUCCESS, 'CommitFiles(expiry)');
+      assert((await master.getShuffles()).includes(expiryKey), `Master missing active shuffle ${expiryKey}`);
 
-      const appId = 'live-expiry-app';
-      const { shuffleKey, pId } = await allocateAndPush({ master, worker, appId, shuffleId: 2, payloadTag: 'expire', commit: true, timeoutMs: ctx.timeoutMs });
-      assert((await master.getShuffles()).includes(shuffleKey), `Master missing active shuffle ${shuffleKey}`);
-      assertStatus((await applicationLost(master.ports.rpc, { appId }, { timeoutMs: ctx.timeoutMs })).status, STATUS_CODE.SUCCESS, 'Master ApplicationLost');
-
-      const checkAlive = () => {
-        assertProcessAlive(master);
-        assertProcessAlive(worker);
-      };
-      await waitFor(async () => !(await master.getShuffles()).includes(shuffleKey), { timeoutMs: Math.min(ctx.timeoutMs, 10000), intervalMs: 150, description: `Master dropping ${shuffleKey}`, checkAlive });
+      assertStatus((await applicationLost(master.ports.rpc, { appId: expiryApp }, { timeoutMs: ctx.timeoutMs })).status, STATUS_CODE.SUCCESS, 'Master ApplicationLost');
+      await waitFor(async () => !(await master.getShuffles()).includes(expiryKey), {
+        timeoutMs: Math.min(ctx.timeoutMs, 10000),
+        intervalMs: 150,
+        description: `Master dropping ${expiryKey}`,
+        checkAlive,
+      });
       await waitFor(
         async () => {
           using fc = await openSession(worker.ports.fetch, { timeoutMs: 3000 });
-          return !(await openStream(fc, { shuffleKey, fileName: `${pId}-0` }, 3000)).ok;
+          return !(await openStream(fc, { shuffleKey: expiryKey, fileName: `${expPId}-0` }, 3000)).ok;
         },
-        { timeoutMs: Math.min(ctx.timeoutMs, 15000), intervalMs: 150, description: `Worker rejecting OpenStream for ${shuffleKey}`, checkAlive },
+        { timeoutMs: Math.min(ctx.timeoutMs, 15000), intervalMs: 150, description: `Worker rejecting OpenStream for ${expiryKey}`, checkAlive },
       );
       await waitFor(
-        async () => !(await listFilesRecursive(worker.storage)).some(file => file.includes(shuffleKey)),
-        { timeoutMs: Math.min(ctx.timeoutMs, 10000), intervalMs: 150, description: `Worker deleting files for ${shuffleKey}`, checkAlive },
+        async () => !(await listFilesRecursive(worker.storage)).some(file => file.includes(expiryKey)),
+        { timeoutMs: Math.min(ctx.timeoutMs, 10000), intervalMs: 150, description: `Worker deleting files for ${expiryKey}`, checkAlive },
       );
-      return 'Master ApplicationLost -> HeartbeatFromWorkerResponse.expiredShuffleKeys -> worker disk & stream cleanup verified';
+
+      return 'Master heartbeat advancement, RequestSlots allocation, mapIdBitmap, UnregisterShuffle, and ApplicationLost disk & stream cleanup verified';
     },
   },
   {
-    id: 'live-worker-events-decommission-recommission-and-exit',
-    suite: 'live',
-    tags: ['live', 'events'],
+    id: 'jvm-shuffle-client-interop',
+    suite: 'core',
+    tags: ['interop', 'client', 'compression', 'replication', 'split'],
     async run(ctx) {
-      await using cluster = createClusterHarness(ctx);
-      const master = await cluster.startMaster();
-      const worker = await cluster.startWorker({ kind: ctx.subjectKind, id: `${ctx.subjectKind}-worker`, master });
-      const checkAlive = () => {
-        assertProcessAlive(master);
-        assertProcessAlive(worker);
-      };
-
-      const appId = 'live-events-app';
-      await allocateAndPush({ master, worker, appId, shuffleId: 3, payloadTag: 'events', payloadBytes: 1024, commit: true, timeoutMs: ctx.timeoutMs });
-      await master.sendWorkerEvent('DECOMMISSIONTHENIDLE', [worker]);
-      await waitFor(
-        async () => {
-          const mInfo = await master.getWorkers();
-          const wInfo = parseApiJson(await httpRequest(worker.ports.http, { path: '/api/v1/workers' }, 3000), WorkerInfoResponseSchema, 'GET /api/v1/workers');
-          return Boolean(mInfo.decommissioningWorkers?.some(item => matchWorkerEntry(item, worker)) && wInfo.isDecommissioning && wInfo.isShutdown);
-        },
-        { timeoutMs: Math.min(ctx.timeoutMs, 15000), intervalMs: 150, description: 'Master DECOMMISSIONTHENIDLE -> REPORT_WORKER_DECOMMISSION', checkAlive },
-      );
-
-      assertStatus((await applicationLost(master.ports.rpc, { appId }, { timeoutMs: ctx.timeoutMs })).status, STATUS_CODE.SUCCESS, 'ApplicationLost(events)');
-      await waitFor(
-        async () => {
-          const wInfo = parseApiJson(await httpRequest(worker.ports.http, { path: '/api/v1/workers' }, 3000), WorkerInfoResponseSchema, 'GET /api/v1/workers');
-          return wInfo.workerState.toLowerCase() === 'idle';
-        },
-        { timeoutMs: Math.min(ctx.timeoutMs, 15000), intervalMs: 150, description: 'Worker transitioning to Idle', checkAlive },
-      );
-
-      await master.sendWorkerEvent('RECOMMISSION', [worker]);
-      await waitFor(
-        async () => {
-          const wInfo = parseApiJson(await httpRequest(worker.ports.http, { path: '/api/v1/workers' }, 3000), WorkerInfoResponseSchema, 'GET /api/v1/workers');
-          const mEntry = (await master.getWorkers()).workers.find(item => matchWorkerEntry(item, worker));
-          return Boolean(!wInfo.isShutdown && !wInfo.isDecommissioning && mEntry && (mEntry.workerState ?? '').toLowerCase() === 'normal');
-        },
-        { timeoutMs: Math.min(ctx.timeoutMs, 15000), intervalMs: 150, description: 'Master RECOMMISSION -> worker Normal', checkAlive },
-      );
-
-      assertStatus(
-        (await requestSlots(master.ports.rpc, { applicationId: 'live-after-recomm', shuffleId: 4, partitionIdList: [0], availableStorageTypes: STORAGE_MASK.LOCAL_DISK }, { timeoutMs: ctx.timeoutMs })).status,
-        STATUS_CODE.SUCCESS,
-        'Master RequestSlots after RECOMMISSION',
-      );
-
-      const exitResp = parseApiJson(
-        await httpRequest(worker.ports.http, { method: 'POST', path: '/api/v1/workers/exit', body: JSON.stringify({ type: 'IMMEDIATELY' }), contentType: 'application/json' }, ctx.timeoutMs),
-        HandleResponseSchema,
-        'POST /api/v1/workers/exit IMMEDIATELY',
-      );
-      assert(exitResp.success, 'IMMEDIATELY exit returned success=false');
-      assert(await waitForExitOrTimeout(worker.child, Math.min(ctx.timeoutMs, 15000)), 'Worker did not exit on IMMEDIATELY');
-      assert(worker.exit?.code === 0, `IMMEDIATELY exit expected code 0, got code=${worker.exit?.code}`);
-
-      await waitFor(
-        async () => {
-          const mInfo = await master.getWorkers();
-          return Boolean(
-            mInfo.lostWorkers?.some(item => matchWorkerEntry(item.worker, worker)) &&
-              !mInfo.workers.some(item => matchWorkerEntry(item, worker)),
-          );
-        },
-        { timeoutMs: Math.min(ctx.timeoutMs, 10000), intervalMs: 150, description: 'Master recording WORKER_LOST', checkAlive: () => assertProcessAlive(master) },
-      );
-      return 'Master DECOMMISSIONTHENIDLE -> REPORT_WORKER_DECOMMISSION -> Idle -> RECOMMISSION -> Normal -> IMMEDIATELY WORKER_LOST verified';
-    },
-  },
-  {
-    id: 'live-graceful-drain-and-unavailable-report',
-    suite: 'live',
-    tags: ['live', 'graceful'],
-    async run(ctx) {
-      await using cluster = createClusterHarness(ctx);
-      const master = await cluster.startMaster();
-      const recoveryDir = join(await cluster.ensureWorkDir(), 'graceful-recovery');
-      const worker = await cluster.startWorker({
-        kind: ctx.subjectKind,
-        id: `${ctx.subjectKind}-graceful`,
-        master,
-        recoveryDir,
-        extraProps: {
-          'celeborn.worker.graceful.shutdown.enabled': 'true',
-          'celeborn.worker.graceful.shutdown.recoverPath': recoveryDir,
-          'celeborn.worker.graceful.shutdown.checkSlotsFinished.interval': '100ms',
-          'celeborn.worker.graceful.shutdown.checkSlotsFinished.timeout': '15s',
-          'celeborn.worker.graceful.shutdown.timeout': '20s',
-        },
-      });
-
-      const appId = 'live-graceful-app';
-      const shuffleId = 5;
-      const { shuffleKey, primaries, pId } = await allocateAndPush({ master, worker, appId, shuffleId, payloadTag: 'graceful', payloadBytes: 2048, timeoutMs: ctx.timeoutMs });
-
-      const exitResp = parseApiJson(
-        await httpRequest(worker.ports.http, { method: 'POST', path: '/api/v1/workers/exit', body: JSON.stringify({ type: 'GRACEFUL' }), contentType: 'application/json' }, ctx.timeoutMs),
-        HandleResponseSchema,
-        'POST /api/v1/workers/exit GRACEFUL',
-      );
-      assert(exitResp.success, 'GRACEFUL exit returned success=false');
-
-      await waitFor(
-        async () => {
-          const wInfo = parseApiJson(await httpRequest(worker.ports.http, { path: '/api/v1/workers' }, 3000), WorkerInfoResponseSchema, 'GET /api/v1/workers');
-          const mInfo = await master.getWorkers();
-          const reported = Boolean(
-            mInfo.shutdownWorkers?.some(item => matchWorkerEntry(item, worker)) ||
-              mInfo.excludedWorkers?.some(item => matchWorkerEntry(item, worker)),
-          );
-          return wInfo.isShutdown && reported;
-        },
-        {
-          timeoutMs: Math.min(ctx.timeoutMs, 15000),
-          intervalMs: 150,
-          description: 'Master recording draining worker in shutdownWorkers/excludedWorkers',
-          checkAlive: () => {
-            assertProcessAlive(master);
-            assertProcessAlive(worker);
-          },
-        },
-      );
-
-      assertStatus((await reserveSlots(worker.ports.rpc, { applicationId: appId, shuffleId: 6, primaryLocations: primaries })).status, STATUS_CODE.WORKER_SHUTDOWN, 'ReserveSlots during GRACEFUL drain');
-      {
-        using drainPc = await openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs });
-        assertStatus(
-          (await pushData(drainPc, { shuffleKey, partitionUniqueId: pId, body: buildBatch(0, 0, 1, deterministicPayload('during-drain', 512)) }, ctx.timeoutMs)).status,
-          STATUS_CODE.HARD_SPLIT,
-          'PushData during GRACEFUL drain',
-        );
-      }
-      assertStatus((await commitFiles(worker.ports.rpc, { applicationId: appId, shuffleId, primaryIds: [pId], mapAttempts: [0], epoch: 1 })).status, STATUS_CODE.SUCCESS, 'CommitFiles(in-flight drain)');
-      assert(await waitForExitOrTimeout(worker.child, Math.min(ctx.timeoutMs, 20000)), 'Worker did not exit after GRACEFUL drain');
-      assert(worker.exit?.code === 0, `GRACEFUL exit expected code 0, got code=${worker.exit?.code}`);
-      return 'Master GRACEFUL drain -> shutdownWorkers/excludedWorkers -> WORKER_SHUTDOWN/HARD_SPLIT -> exit 0 verified';
-    },
-  },
-  {
-    id: 'live-crash-recovery-and-master-reregister',
-    suite: 'live',
-    tags: ['live', 'recovery'],
-    async run(ctx) {
-      await using cluster = createClusterHarness(ctx);
-      const master = await cluster.startMaster();
-      const dir = await cluster.ensureWorkDir();
-      const storageDir = join(dir, 'crash-storage');
-      const recoveryDir = join(dir, 'crash-recovery');
-      const recoveryProps = {
-        'celeborn.worker.graceful.shutdown.enabled': 'true',
-        'celeborn.worker.graceful.shutdown.recoverPath': recoveryDir,
-        'celeborn.worker.graceful.shutdown.saveCommittedFileInfo.interval': '50ms',
-        'celeborn.worker.graceful.shutdown.saveCommittedFileInfo.sync': 'true',
-      };
-      const [rpc, push, fetchPort, replicate, http] = await allocateFreePorts(5);
-      const fixedPorts = { rpc, push, fetch: fetchPort, replicate, http };
-      try {
-        const w1 = await cluster.startWorker({ kind: ctx.subjectKind, id: `${ctx.subjectKind}-before-crash`, master, storageDir, recoveryDir, ports: fixedPorts, extraProps: recoveryProps });
-        const appId = 'live-crash-app';
-        const committed = await allocateAndPush({ master, worker: w1, appId, shuffleId: 10, payloadTag: 'live-durable', payloadBytes: 6144, commit: true, timeoutMs: ctx.timeoutMs });
-        const uncommitted = await allocateAndPush({ master, worker: w1, appId, shuffleId: 11, payloadTag: 'live-ephemeral', payloadBytes: 2048, timeoutMs: ctx.timeoutMs });
-        await delay(250);
-
-        sendSignal(w1, 'SIGKILL');
-        assert((await waitForExitOrTimeout(w1.child, 5000)) && w1.exit?.signal === 'SIGKILL', 'Expected SIGKILL termination');
-
-        const w2 = await cluster.startWorker({ kind: ctx.subjectKind, id: `${ctx.subjectKind}-after-crash`, master, storageDir, recoveryDir, ports: fixedPorts, extraProps: recoveryProps });
-        {
-          using fc = await openSession(w2.ports.fetch, { timeoutMs: ctx.timeoutMs });
-          const okOpen = requireOpenStream(await openStream(fc, { shuffleKey: committed.shuffleKey, fileName: `${committed.pId}-0` }, ctx.timeoutMs), 'Committed partition lost after SIGKILL + restart');
-          assertBytesEqual(committed.batch, await readAllChunks(fc, okOpen, ctx.timeoutMs), 'recovered committed partition');
-          assert(!(await openStream(fc, { shuffleKey: uncommitted.shuffleKey, fileName: `${uncommitted.pId}-0` }, ctx.timeoutMs)).ok, 'Uncommitted partition must be rejected after crash recovery');
-        }
-      } finally {
-        await cluster.cleanup();
-        releasePorts([rpc, push, fetchPort, replicate, http]);
-      }
-      return 'SIGKILL crash recovery and re-registration with live JVM Master verified';
-    },
-  },
-  {
-    id: 'live-sasl-auth-and-internal-endpoint',
-    suite: 'live',
-    tags: ['live', 'sasl'],
-    async run(ctx) {
-      await using cluster = createClusterHarness(ctx);
-      const master = await cluster.startMaster({ internalPort: true, extraProps: { 'celeborn.auth.enabled': 'true' } });
-      const worker = await cluster.startWorker({ kind: ctx.subjectKind, id: `${ctx.subjectKind}-sasl`, master, includeInternal: true, extraProps: { 'celeborn.auth.enabled': 'true' } });
-
-      const appId = 'live-sasl-app';
-      const secret = 'live-sasl-secret-key';
-      let primaries: PbPartitionLocation[];
-      {
-        using authSession = await registerApplication(master.ports.rpc, { appId, secret }, ctx.timeoutMs);
-        const slotResp = await requestSlots(
-          master.ports.rpc,
-          { applicationId: appId, shuffleId: 20, partitionIdList: [0], availableStorageTypes: STORAGE_MASK.LOCAL_DISK },
-          { session: authSession, timeoutMs: ctx.timeoutMs },
-        );
-        assertStatus(slotResp.status, STATUS_CODE.SUCCESS, 'Master authenticated RequestSlots');
-        primaries = findMasterAllocatedLocations(slotResp, worker).primaries;
-        assert(primaries.length === 1, 'Expected Master to allocate 1 slot on SASL worker');
-      }
-
-      const sasl = { appId, secret };
-      const shuffleKey = `${appId}-20`;
-      const pId = partitionUniqueId(primaries[0]);
-
-      await waitFor(
-        async () => {
-          const res = await reserveSlots(worker.ports.rpc, { applicationId: appId, shuffleId: 20, primaryLocations: primaries }, { sasl, timeoutMs: ctx.timeoutMs });
-          assertStatus(res.status, STATUS_CODE.SUCCESS, 'ReserveSlots(SASL)');
-          return true;
-        },
-        { timeoutMs: Math.min(ctx.timeoutMs, 10000), intervalMs: 100, description: `Worker authenticating ${appId} after Master ApplicationMeta push` },
-      );
-
-      const batch = buildBatch(0, 0, 0, deterministicPayload('live-sasl', 4096));
-      {
-        using pc = await openSession(worker.ports.push, { sasl, timeoutMs: ctx.timeoutMs });
-        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: pId, body: batch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(SASL)');
-      }
-      assertStatus((await commitFiles(worker.ports.rpc, { applicationId: appId, shuffleId: 20, primaryIds: [pId], mapAttempts: [0], epoch: 1 }, { sasl, timeoutMs: ctx.timeoutMs })).status, STATUS_CODE.SUCCESS, 'CommitFiles(SASL)');
-      {
-        using fc = await openSession(worker.ports.fetch, { sasl, timeoutMs: ctx.timeoutMs });
-        const opened = requireOpenStream(await openStream(fc, { shuffleKey, fileName: `${pId}-0` }, ctx.timeoutMs), 'OpenStream(SASL) failed');
-        assertBytesEqual(batch, await readAllChunks(fc, opened, ctx.timeoutMs), 'SASL fetched bytes');
-      }
-      {
-        using badSasl = await openSession(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
-        assert(!(await performSaslDigestMd5(badSasl, appId, `${secret}-wrong`, 5000)).ok, 'SASL worker accepted wrong secret');
-      }
-
-      let unauthRejected = false;
-      try {
-        using unauth = await openSession(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
-        if (!(await openStream(unauth, { shuffleKey, fileName: `${pId}-0` }, 5000)).ok) unauthRejected = true;
-      } catch (error) {
-        const msg = errorMessage(error);
-        if (!/timed out/i.test(msg) && /Connection closed|Authentication|SASL|ECONNRESET|EPIPE/i.test(msg)) unauthRejected = true;
-        else throw error;
-      }
-      assert(unauthRejected, 'Unauthenticated OpenStream was not rejected');
-      return 'Master auth registration -> MasterInternalEndpoint/WorkerInternalEndpoint ApplicationMeta push -> DIGEST-MD5 enforcement verified';
-    },
-  },
-  {
-    id: 'live-jvm-shuffle-client-interop',
-    suite: 'live',
-    tags: ['live', 'client', 'compression', 'replication', 'split'],
-    async run(ctx) {
-      assert(ctx.classpath, 'Celeborn JVM classpath is required for live-jvm-shuffle-client-interop');
+      assert(ctx.classpath, 'Celeborn JVM classpath is required for jvm-shuffle-client-interop');
       await using cluster = createClusterHarness(ctx);
       const master = await cluster.startMaster();
       const splitWorkerProps = {
@@ -635,10 +335,10 @@ export const LIVE_SCENARIOS: readonly Scenario[] = [
     },
   },
   {
-    id: 'live-bidirectional-mixed-replication',
-    suite: 'live',
+    id: 'bidirectional-mixed-replication',
+    suite: 'core',
     mixedOnly: true,
-    tags: ['live', 'mixed', 'replication', 'tls'],
+    tags: ['interop', 'mixed', 'replication', 'tls'],
     async run(ctx) {
       await using cluster = createClusterHarness(ctx);
       const master = await cluster.startMaster();

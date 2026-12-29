@@ -25,16 +25,6 @@ export interface NettyRpcRequestParams {
   content: Buffer;
 }
 
-export interface DecodedNettyRpcRequest {
-  senderHost: string | null;
-  senderPort: number | null;
-  receiverHost: string | null;
-  receiverPort: number | null;
-  endpoint: string;
-  contentBytes: Buffer;
-  content: RpcContent;
-}
-
 interface JavaClassDesc {
   name: string;
   serialVersionUID: bigint;
@@ -101,12 +91,6 @@ function writeJavaUtf(text: string): Buffer {
   out.writeUInt16BE(bytes.length, 0);
   bytes.copy(out, 2);
   return out;
-}
-
-function readJavaUtf(buffer: Buffer, offset: number): { value: string; next: number } {
-  const length = buffer.readUInt16BE(offset);
-  const start = offset + 2;
-  return { value: buffer.toString('utf8', start, start + length), next: start + length };
 }
 
 function writeI64(value: bigint): Buffer {
@@ -187,27 +171,6 @@ export function encodeJavaCheckExistence(endpointName: string): Buffer {
     Buffer.from([0x78, 0x70]),
     writeJavaString(endpointName),
   ]);
-}
-
-export function encodeJavaBoolean(value: boolean): Buffer {
-  return Buffer.concat([
-    JAVA_STREAM_HEADER,
-    Buffer.from([0x73, 0x72]),
-    writeJavaUtf('java.lang.Boolean'),
-    writeI64(JAVA_BOOLEAN_SUID),
-    Buffer.from([0x02]),
-    writeU16(1),
-    Buffer.from([0x5a]),
-    writeJavaUtf('value'),
-    Buffer.from([0x78, 0x70]),
-    Buffer.from([value ? 1 : 0]),
-  ]);
-}
-
-export function wrapRpcReply(serdeVersion: string, messageType: number, payload: Uint8Array): Buffer {
-  return serdeVersion === 'V2'
-    ? encodeV2TransportMessage(messageType, payload)
-    : encodeJavaTransportMessage(messageType, payload);
 }
 
 class JavaObjectReader {
@@ -442,35 +405,4 @@ export function encodeNettyRpcRequest({
   else parts.push(Buffer.from([1]), writeJavaUtf(receiverHost), writeI32(receiverPort));
   parts.push(writeJavaUtf(endpoint), content);
   return Buffer.concat(parts);
-}
-
-export function decodeNettyRpcRequest(body: Buffer): DecodedNettyRpcRequest {
-  let offset = 0;
-  let senderHost: string | null = null;
-  let senderPort: number | null = null;
-  if (body[offset++] === 1) {
-    const host = readJavaUtf(body, offset);
-    senderHost = host.value;
-    senderPort = body.readInt32BE(host.next);
-    offset = host.next + 4;
-  }
-  let receiverHost: string | null = null;
-  let receiverPort: number | null = null;
-  if (body[offset++] === 1) {
-    const host = readJavaUtf(body, offset);
-    receiverHost = host.value;
-    receiverPort = body.readInt32BE(host.next);
-    offset = host.next + 4;
-  }
-  const endpoint = readJavaUtf(body, offset);
-  const contentBytes = body.subarray(endpoint.next);
-  return {
-    senderHost,
-    senderPort,
-    receiverHost,
-    receiverPort,
-    endpoint: endpoint.value,
-    contentBytes,
-    content: decodeRpcContent(contentBytes),
-  };
 }

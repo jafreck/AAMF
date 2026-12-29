@@ -9,13 +9,13 @@ import {
   type ProcessLogSnapshot,
   type SubjectKind,
   buildCelebornJvmClasspath,
+  createClusterHarness,
   createDirectBinaryLauncher,
   createJvmWorkerLauncher,
   resolveCandidateBinary,
   verifyPinnedCelebornSource,
 } from './harness/cluster.ts';
 import { type HdfsBackend, startHdfsBackend } from './harness/hdfs-container.ts';
-import { type MockMastersHandle, startMockMasters } from './harness/mock-master.ts';
 import { type S3Backend, startGarageBackend } from './harness/s3-container.ts';
 import {
   type Scenario,
@@ -98,9 +98,9 @@ class ReportedSuiteError extends Error {
 function usage(): string {
   return [
     'oracle.ts <verify|certify-jvm|list> [options]',
-    '  verify [--target <rust-dir>] [--source <celeborn-0.7.0-dir>] [--suite <core|live|hdfs|s3>] [--case <id>] [--tag <tag>] [--binary <path>] [--profile <debug|release>] [--concurrency <n>] [--log-dir <dir>] [--skip-build] [--container-runtime <docker|podman|nerdctl|colima>] [--hdfs-image <image>] [--hdfs-uri <uri>] [--webhdfs-uri <uri>] [--garage-image <image>] [--s3-endpoint <url>] [--s3-bucket <name>] [--s3-region <region>] [--s3-access-key <key>] [--s3-secret-key <secret>] [--timeout <ms>]',
-    '  certify-jvm --source <celeborn-0.7.0-dir> [--suite <core|live|hdfs|s3>] [--case <id>] [--tag <tag>] [--concurrency <n>] [--log-dir <dir>] [--skip-build] [--container-runtime <docker|podman|nerdctl|colima>] [--hdfs-image <image>] [--hdfs-uri <uri>] [--webhdfs-uri <uri>] [--garage-image <image>] [--s3-endpoint <url>] [--s3-bucket <name>] [--s3-region <region>] [--s3-access-key <key>] [--s3-secret-key <secret>] [--timeout <ms>]',
-    '  list [--suite <core|live|hdfs|s3>] [--tag <tag>]',
+    '  verify [--target <rust-dir>] --source <celeborn-0.7.0-dir> [--suite <core|hdfs|s3>] [--case <id>] [--tag <tag>] [--binary <path>] [--profile <debug|release>] [--concurrency <n>] [--log-dir <dir>] [--skip-build] [--container-runtime <docker|podman|nerdctl|colima>] [--hdfs-image <image>] [--hdfs-uri <uri>] [--webhdfs-uri <uri>] [--garage-image <image>] [--s3-endpoint <url>] [--s3-bucket <name>] [--s3-region <region>] [--s3-access-key <key>] [--s3-secret-key <secret>] [--timeout <ms>]',
+    '  certify-jvm --source <celeborn-0.7.0-dir> [--suite <core|hdfs|s3>] [--case <id>] [--tag <tag>] [--concurrency <n>] [--log-dir <dir>] [--skip-build] [--container-runtime <docker|podman|nerdctl|colima>] [--hdfs-image <image>] [--hdfs-uri <uri>] [--webhdfs-uri <uri>] [--garage-image <image>] [--s3-endpoint <url>] [--s3-bucket <name>] [--s3-region <region>] [--s3-access-key <key>] [--s3-secret-key <secret>] [--timeout <ms>]',
+    '  list [--suite <core|hdfs|s3>] [--tag <tag>]',
   ].join('\n');
 }
 
@@ -178,12 +178,9 @@ async function runSingleScenario(
   baseCtx: OracleContext,
   logDir: string | undefined,
 ): Promise<ScenarioOutcome> {
-  const needsMockMasters = scenario.suite !== 'live';
-  let masters: MockMastersHandle | undefined;
   const capturedLogs: ProcessLogSnapshot[] = [];
   const start = Date.now();
   try {
-    if (needsMockMasters) masters = await startMockMasters();
     const workerLauncher =
       scenario.suite === 'hdfs'
         ? baseCtx.subjectKind === 'jvm'
@@ -192,7 +189,6 @@ async function runSingleScenario(
         : baseCtx.workerLauncher;
     const scenarioCtx: OracleContext = {
       ...baseCtx,
-      masters,
       workerLauncher,
       recordProcessLogs: logs => {
         capturedLogs.push(...logs);
@@ -225,8 +221,6 @@ async function runSingleScenario(
       elapsedMs,
       setup: error instanceof SetupError,
     };
-  } finally {
-    if (masters) await masters.close();
   }
 }
 
@@ -297,7 +291,6 @@ async function executeOracle(subjectKind: SubjectKind, options: CliOptions): Pro
     includeMixedOnly: subjectKind === 'rust',
   });
 
-  const needsJvm = subjectKind === 'jvm' || selected.some(s => s.suite === 'live');
   const needsHdfs = selected.some(s => s.suite === 'hdfs');
   const needsS3 = selected.some(s => s.suite === 's3');
 
@@ -312,17 +305,21 @@ async function executeOracle(subjectKind: SubjectKind, options: CliOptions): Pro
     binary = 'java';
   }
 
-  let source: string | undefined;
-  let classpath: string | undefined;
-  if (needsJvm) {
-    source = resolve(requireOption(options.source ?? process.env.RAA_SOURCE_PATH, 'source'));
-    verifyPinnedCelebornSource(source);
-    classpath = buildCelebornJvmClasspath(source, options['skip-build']);
-  }
+  const source = resolve(requireOption(options.source ?? process.env.RAA_SOURCE_PATH, 'source'));
+  verifyPinnedCelebornSource(source);
+  const classpath = buildCelebornJvmClasspath(source, options['skip-build']);
 
   const concurrency = parseConcurrency(options.concurrency, 4);
   let hdfs: HdfsBackend | null = null;
   let s3: S3Backend | null = null;
+  const sharedCluster = createClusterHarness({
+    subjectKind,
+    target,
+    binary,
+    source,
+    classpath,
+    timeoutMs,
+  });
   try {
     if (needsHdfs) {
       hdfs = await startHdfsBackend({
@@ -346,16 +343,21 @@ async function executeOracle(subjectKind: SubjectKind, options: CliOptions): Pro
       });
     }
 
+    const sharedMaster = await sharedCluster.startMaster({
+      extraProps: { 'celeborn.master.heartbeat.worker.timeout': '60000' },
+    });
+
     const baseCtx: OracleContext = {
       subjectKind,
       target,
       binary,
+      master: sharedMaster,
       source,
       classpath,
       hdfs: hdfs ?? undefined,
       s3: s3 ?? undefined,
       timeoutMs,
-      workerLauncher: subjectKind === 'jvm' && classpath ? createJvmWorkerLauncher(classpath) : undefined,
+      workerLauncher: subjectKind === 'jvm' ? createJvmWorkerLauncher(classpath) : undefined,
     };
 
     const outcomes: ScenarioOutcome[] = [];
@@ -389,6 +391,7 @@ async function executeOracle(subjectKind: SubjectKind, options: CliOptions): Pro
       throw new ReportedSuiteError(`${failed.length} scenario(s) failed`, anySetup ? 2 : 1);
     }
   } finally {
+    await sharedCluster.cleanup();
     if (s3) await s3.close();
     if (hdfs) await hdfs.close();
   }
