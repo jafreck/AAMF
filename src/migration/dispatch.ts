@@ -6,6 +6,7 @@ import {
   type AgentAssignment,
   type AgentJob,
   type AgentResult,
+  type HttpMcpServer,
   type Plan,
   type Revision,
   type Task,
@@ -80,6 +81,7 @@ export async function dispatchAttempt(
     readonly assignment: AgentAssignment;
     readonly priority?: number;
     readonly oracleLogDir?: string;
+    readonly verifyMcp?: HttpMcpServer;
     readonly validate?: (output: AgentResult) => Promise<void> | void;
     readonly signal: AbortSignal;
   },
@@ -120,6 +122,7 @@ export async function dispatchAttempt(
           sourceRoot: s.source?.root ?? s.spec.source.path,
           signal,
           retrieval: s.source ? sourceRetrieval(s.source) : undefined,
+          verifyMcp: params.verifyMcp,
           oracleLogDir: params.oracleLogDir,
           validateResponse: params.validate,
         },
