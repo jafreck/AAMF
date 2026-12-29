@@ -881,32 +881,140 @@ function bboxEqual(a, b, tol) {
   return true;
 }
 
-function verifyHigherDimsMatch(actualGeom, expectedGeom, tol) {
-  const aCoords = extractAllCoords(actualGeom);
-  const eCoords = extractAllCoords(expectedGeom);
-  for (const ac of aCoords) {
-    if (ac.length < 3) return 'Candidate dropped Z/M ordinates';
-    let bestDistSq = Infinity;
-    let bestMatch = null;
-    for (const ec of eCoords) {
-      const dx = ac[0] - ec[0];
-      const dy = ac[1] - ec[1];
-      const dSq = dx * dx + dy * dy;
-      if (dSq < bestDistSq) { bestDistSq = dSq; bestMatch = ec; }
+function cross2D(o, a, b) {
+  return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+}
+
+function convexHull2D(coords) {
+  const pts = coords
+    .filter(c => c.length >= 2 && Number.isFinite(c[0]) && Number.isFinite(c[1]))
+    .map(c => [c[0], c[1]])
+    .sort((a, b) => (a[0] !== b[0] ? a[0] - b[0] : a[1] - b[1]));
+  const uniq = [];
+  for (const p of pts) {
+    const prev = uniq[uniq.length - 1];
+    if (!prev || prev[0] !== p[0] || prev[1] !== p[1]) uniq.push(p);
+  }
+  if (uniq.length < 3) return uniq;
+  const lower = [];
+  for (const p of uniq) {
+    while (lower.length >= 2 && cross2D(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) {
+      lower.pop();
     }
-    if (bestMatch && bestDistSq <= tol * tol) {
-      if (ac.length !== bestMatch.length) {
-        return `Coordinate dimension mismatch (${ac.length} vs ${bestMatch.length})`;
-      }
-      for (let k = 2; k < bestMatch.length; k += 1) {
-        if (Number.isNaN(bestMatch[k]) && Number.isNaN(ac[k])) continue;
-        if (Number.isNaN(bestMatch[k]) || Number.isNaN(ac[k]) || Math.abs(ac[k] - bestMatch[k]) > Math.max(tol, 1e-4)) {
-          return `Z/M ordinate[${k}] mismatch at (${ac[0]}, ${ac[1]}): ${ac[k]} vs ${bestMatch[k]}`;
+    lower.push(p);
+  }
+  const upper = [];
+  for (let i = uniq.length - 1; i >= 0; i -= 1) {
+    const p = uniq[i];
+    while (upper.length >= 2 && cross2D(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) {
+      upper.pop();
+    }
+    upper.push(p);
+  }
+  lower.pop();
+  upper.pop();
+  const hull = [...lower, ...upper];
+  if (hull.length >= 3) hull.push(hull[0]);
+  return hull;
+}
+
+function segmentsIntersect2D(ax, ay, bx, by, cx, cy, dx, dy) {
+  const orient = (px, py, qx, qy, rx, ry) => (qx - px) * (ry - py) - (qy - py) * (rx - px);
+  const onSeg = (px, py, qx, qy, rx, ry) =>
+    rx >= Math.min(px, qx) - 1e-12 && rx <= Math.max(px, qx) + 1e-12 &&
+    ry >= Math.min(py, qy) - 1e-12 && ry <= Math.max(py, qy) + 1e-12;
+  const o1 = orient(ax, ay, bx, by, cx, cy);
+  const o2 = orient(ax, ay, bx, by, dx, dy);
+  const o3 = orient(cx, cy, dx, dy, ax, ay);
+  const o4 = orient(cx, cy, dx, dy, bx, by);
+  if (((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) && ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0))) {
+    return true;
+  }
+  if (Math.abs(o1) <= 1e-12 && onSeg(ax, ay, bx, by, cx, cy)) return true;
+  if (Math.abs(o2) <= 1e-12 && onSeg(ax, ay, bx, by, dx, dy)) return true;
+  if (Math.abs(o3) <= 1e-12 && onSeg(cx, cy, dx, dy, ax, ay)) return true;
+  if (Math.abs(o4) <= 1e-12 && onSeg(cx, cy, dx, dy, bx, by)) return true;
+  return false;
+}
+
+function geomDistance2D(gA, gB) {
+  if (gA.empty || gB.empty) return Infinity;
+  const aCoords = extractAllCoords(gA);
+  const bCoords = extractAllCoords(gB);
+  for (const c of aCoords) {
+    if (pointInGeometry(c[0], c[1], gB)) return 0;
+  }
+  for (const c of bCoords) {
+    if (pointInGeometry(c[0], c[1], gA)) return 0;
+  }
+  const aSegs = extractBoundarySegments(gA);
+  const bSegs = extractBoundarySegments(gB);
+  if (aSegs.length === 0 || bSegs.length === 0) return Infinity;
+  let minSq = Infinity;
+  for (const [ax, ay, bx, by] of aSegs) {
+    for (const [cx, cy, dx, dy] of bSegs) {
+      if (segmentsIntersect2D(ax, ay, bx, by, cx, cy, dx, dy)) return 0;
+      const d1 = pointToSegmentDistSq(ax, ay, cx, cy, dx, dy);
+      const d2 = pointToSegmentDistSq(bx, by, cx, cy, dx, dy);
+      const d3 = pointToSegmentDistSq(cx, cy, ax, ay, bx, by);
+      const d4 = pointToSegmentDistSq(dx, dy, ax, ay, bx, by);
+      const d = Math.min(d1, d2, d3, d4);
+      if (d < minSq) minSq = d;
+    }
+  }
+  return Math.sqrt(minSq);
+}
+
+function collectComponentsByDim(geom) {
+  const byDim = [[], [], []];
+  function visit(g) {
+    if (g.empty) return;
+    if (g.type === 'GEOMETRYCOLLECTION') {
+      for (const child of g.geometries ?? []) visit(child);
+      return;
+    }
+    const d = topoDimension(g);
+    if (d >= 0 && d <= 2) byDim[d].push(g);
+  }
+  visit(geom);
+  return byDim;
+}
+
+function verifyHigherDimsOneWay(srcCoords, dstCoords, tol) {
+  const ordTol = Math.max(tol, 1e-4);
+  for (const sc of srcCoords) {
+    if (sc.length < 3) return 'Candidate dropped Z/M ordinates';
+    const matches = [];
+    for (const dc of dstCoords) {
+      const dx = sc[0] - dc[0];
+      const dy = sc[1] - dc[1];
+      if (dx * dx + dy * dy <= tol * tol) matches.push(dc);
+    }
+    if (matches.length === 0) continue;
+    const anyOk = matches.some(dc => {
+      if (sc.length !== dc.length) return false;
+      for (let k = 2; k < dc.length; k += 1) {
+        if (Number.isNaN(dc[k]) && Number.isNaN(sc[k])) continue;
+        if (Number.isNaN(dc[k]) || Number.isNaN(sc[k]) || Math.abs(sc[k] - dc[k]) > ordTol) {
+          return false;
         }
       }
+      return true;
+    });
+    if (!anyOk) {
+      const dc = matches[0];
+      return `Z/M ordinate mismatch at (${sc[0]}, ${sc[1]}): ${JSON.stringify(sc.slice(2))} vs ${JSON.stringify(dc.slice(2))}`;
     }
   }
   return null;
+}
+
+function verifyHigherDimsMatch(actualGeom, expectedGeom, tol) {
+  const aCoords = extractAllCoords(actualGeom);
+  const eCoords = extractAllCoords(expectedGeom);
+  const fwd = verifyHigherDimsOneWay(aCoords, eCoords, tol);
+  if (fwd) return fwd;
+  return verifyHigherDimsOneWay(eCoords, aCoords, tol);
 }
 
 function compareCircularArcGeoms(actual, expected, tol) {
@@ -1113,6 +1221,12 @@ export function compareGeometries(actualWkt, expectedWkt, mode = 'exact', option
         return { ok: false, reason: `Area mismatch (${actualStats.area} vs ${expectedStats.area})` };
       }
     }
+    if (!options.allowLengthDiff && expectedStats.topoDim === 1 && (actualStats.length > 0 || expectedStats.length > 0)) {
+      const relLen = Math.abs(actualStats.length - expectedStats.length) / Math.max(expectedStats.length, 1e-12);
+      if (relLen > (expectedStats.hasCurved ? 1e-3 : 1e-4)) {
+        return { ok: false, reason: `Linear length mismatch (${actualStats.length} vs ${expectedStats.length})` };
+      }
+    }
     if (options.expectedMeta?.area !== undefined && expectedStats.hasCurved) {
       const refArea = decodeNumber(options.expectedMeta.area);
       if (refArea > 0 && Math.abs(actualStats.area - refArea) / refArea > 5e-3) {
@@ -1121,6 +1235,35 @@ export function compareGeometries(actualWkt, expectedWkt, mode = 'exact', option
     }
     if (!bboxEqual(actualStats.bbox, expectedStats.bbox, tol)) {
       return { ok: false, reason: `Bbox mismatch: actual=${JSON.stringify(actualStats.bbox)} expected=${JSON.stringify(expectedStats.bbox)}` };
+    }
+    if (!options.allowMultiWrapperDiff && actual.type === 'GEOMETRYCOLLECTION' && expected.type === 'GEOMETRYCOLLECTION') {
+      const aByDim = collectComponentsByDim(actual);
+      const eByDim = collectComponentsByDim(expected);
+      for (let d = 0; d <= 2; d += 1) {
+        if ((aByDim[d].length > 0) !== (eByDim[d].length > 0)) {
+          return { ok: false, reason: `GeometryCollection dimension-${d} component presence mismatch` };
+        }
+        if (eByDim[d].length === 0) continue;
+        const aWrap = { type: 'GEOMETRYCOLLECTION', empty: false, geometries: aByDim[d] };
+        const eWrap = { type: 'GEOMETRYCOLLECTION', empty: false, geometries: eByDim[d] };
+        const aSegsD = extractBoundarySegments(aWrap);
+        const eSegsD = extractBoundarySegments(eWrap);
+        const hD = Math.max(
+          orientedDensifiedHausdorff(aSegsD, eSegsD, 0.5),
+          orientedDensifiedHausdorff(eSegsD, aSegsD, 0.5),
+        );
+        if (hD > tol) {
+          return { ok: false, reason: `GeometryCollection dimension-${d} Hausdorff mismatch ${hD} > ${tol}` };
+        }
+        if (d === 1) {
+          const aLenD = geometryStats(aWrap).length;
+          const eLenD = geometryStats(eWrap).length;
+          const relLenD = Math.abs(aLenD - eLenD) / Math.max(eLenD, 1e-12);
+          if (relLenD > (expectedStats.hasCurved ? 1e-3 : 1e-4)) {
+            return { ok: false, reason: `GeometryCollection dimension-1 length mismatch (${aLenD} vs ${eLenD})` };
+          }
+        }
+      }
     }
     const actualSegs = extractBoundarySegments(actual);
     const expectedSegs = extractBoundarySegments(expected);
@@ -1244,6 +1387,42 @@ function validateNearestPointsPair(req, actualArr, expectedArr) {
       if (da > tol) return { ok: false, reason: `nearest_points[0] not on/in A (dist=${da})` };
       if (db > tol) return { ok: false, reason: `nearest_points[1] not on/in B (dist=${db})` };
     } catch { return { ok: true }; }
+  }
+  return { ok: true };
+}
+
+function validateStrtreeScenario(req, actualVal, expectedVal) {
+  for (const field of ['removed', 'queries', 'remaining']) {
+    const diff = deepCompareJson(actualVal?.[field], expectedVal?.[field], `$.${field}`, 1e-6, 1e-9);
+    if (diff) return { ok: false, reason: `strtree_scenario ${diff}` };
+  }
+  const aNearest = actualVal?.nearest;
+  const eNearest = expectedVal?.nearest;
+  if (!Array.isArray(aNearest) || !Array.isArray(eNearest) || aNearest.length !== eNearest.length) {
+    return { ok: false, reason: 'strtree_scenario nearest length mismatch' };
+  }
+  const remainingSet = new Set(expectedVal?.remaining ?? []);
+  const rawGeoms = req.geoms ?? [];
+  const rawQueries = req.params?.nearestQueries ?? [];
+  let parsedGeoms = null;
+  for (let i = 0; i < eNearest.length; i += 1) {
+    const eIdx = eNearest[i];
+    const aIdx = aNearest[i];
+    if (eIdx === null) {
+      if (aIdx !== null) return { ok: false, reason: `strtree_scenario.nearest[${i}]: expected null, got ${aIdx}` };
+      continue;
+    }
+    if (!Number.isInteger(aIdx) || !remainingSet.has(aIdx)) {
+      return { ok: false, reason: `strtree_scenario.nearest[${i}]: index ${aIdx} is not in remaining items` };
+    }
+    if (aIdx === eIdx) continue;
+    if (!parsedGeoms) parsedGeoms = rawGeoms.map(wkt => parseWkt(wkt));
+    const qGeom = parseWkt(rawQueries[i]);
+    const dActual = geomDistance2D(parsedGeoms[aIdx], qGeom);
+    const dExpected = geomDistance2D(parsedGeoms[eIdx], qGeom);
+    if (!compareNumbers(dActual, dExpected, 1e-6, 1e-7)) {
+      return { ok: false, reason: `strtree_scenario.nearest[${i}]: item ${aIdx} dist ${dActual} != expected item ${eIdx} dist ${dExpected}` };
+    }
   }
   return { ok: true };
 }
@@ -1447,6 +1626,14 @@ export function compareResponse(req, actual, expected) {
           if (!pointInGeometry(cx, cy, boundary) && pointToBoundaryDist(cx, cy, boundary) > tol * 4) {
             return { ok: false, reason: 'largest_empty_circle center outside boundary polygon' };
           }
+        } else {
+          const hull = convexHull2D(extractAllCoords(obstacles));
+          if (hull.length >= 4) {
+            const hullPoly = { type: 'POLYGON', empty: false, rings: [hull] };
+            if (!pointInGeometry(cx, cy, hullPoly) && pointToBoundaryDist(cx, cy, hullPoly) > tol * 4) {
+              return { ok: false, reason: 'largest_empty_circle center outside obstacle convex hull' };
+            }
+          }
         }
       }
       return { ok: true };
@@ -1461,10 +1648,32 @@ export function compareResponse(req, actual, expected) {
       if (aGeom.type !== 'LINESTRING' || !aGeom.coords || aGeom.coords.length !== 2) return exact;
       const aLen = geometryStats(aGeom).length;
       const eLen = geometryStats(eGeom).length;
-      if (!compareNumbers(aLen, eLen, 1e-6, 1e-7)) return exact;
+      if (!compareNumbers(aLen, eLen, 1e-6, 1e-7) || aLen <= 1e-12) return exact;
       const src = parseWkt(req.a);
-      const d0 = pointToBoundaryDist(aGeom.coords[0][0], aGeom.coords[0][1], src);
-      const d1 = pointToBoundaryDist(aGeom.coords[1][0], aGeom.coords[1][1], src);
+      const coords = extractAllCoords(src);
+      if (coords.length === 0) return exact;
+      const [p0, p1] = aGeom.coords;
+      const ux = (p1[0] - p0[0]) / aLen;
+      const uy = (p1[1] - p0[1]) / aLen;
+      const p0Proj = p0[0] * ux + p0[1] * uy;
+      const p1Proj = p1[0] * ux + p1[1] * uy;
+      const lo = Math.min(p0Proj, p1Proj);
+      const hi = Math.max(p0Proj, p1Proj);
+      let minProj = Infinity;
+      let maxProj = -Infinity;
+      for (const c of coords) {
+        const proj = c[0] * ux + c[1] * uy;
+        if (proj < minProj) minProj = proj;
+        if (proj > maxProj) maxProj = proj;
+      }
+      const stripTol = Math.max(aLen * 1e-5, 1e-5);
+      if (Math.abs((maxProj - minProj) - aLen) > stripTol || minProj < lo - stripTol || maxProj > hi + stripTol) {
+        return { ok: false, reason: `minimum_width segment does not span enclosing strip (${maxProj - minProj} vs ${aLen})` };
+      }
+      const hull = convexHull2D(coords);
+      const refGeom = hull.length >= 4 ? { type: 'POLYGON', empty: false, rings: [hull] } : src;
+      const d0 = pointToBoundaryDist(p0[0], p0[1], refGeom);
+      const d1 = pointToBoundaryDist(p1[0], p1[1], refGeom);
       if (d0 <= 1e-5 && d1 <= 1e-5) return { ok: true };
       return exact;
     }
@@ -1517,6 +1726,9 @@ export function compareResponse(req, actual, expected) {
         return { ok: false, reason: `Cluster assignments partition disagrees with clusters` };
       }
       return { ok: true };
+    }
+    if (op === 'strtree_scenario') {
+      return validateStrtreeScenario(req, actual.value, expected.value);
     }
     if (op === 'minimum_spanning_tree') {
       return validateSpanningForest(req, actual.value, expected.value);

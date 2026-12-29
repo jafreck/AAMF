@@ -137,6 +137,7 @@ function verifyXmlAgreement(binary, req, resp, xmlExpected) {
       distance: req.params?.distance ?? 0,
       allowMultiWrapperDiff: true,
       allowEmptyTypeDiff: true,
+      allowLengthDiff: true,
     });
     if (!cmp.ok) {
       throw new Error(`XML geometry sanity check failed for ${req.id}: ${cmp.reason}`);
@@ -241,6 +242,21 @@ async function main() {
           if (!expectError && !respA.ok) {
             throw new Error(`C-API check failed in C++ control: ${requests[i].id}: ${respA.error}`);
           }
+          if (requests[i].op === 'strtree_scenario' && respA.ok) {
+            const remainingSet = new Set(respA.value?.remaining ?? []);
+            for (const hitList of respA.value?.queries ?? []) {
+              for (const idx of hitList) {
+                if (!remainingSet.has(idx)) {
+                  throw new Error(`STRtree query returned removed index ${idx} in ${requests[i].id}`);
+                }
+              }
+            }
+            for (const idx of respA.value?.nearest ?? []) {
+              if (idx !== null && !remainingSet.has(idx)) {
+                throw new Error(`STRtree nearest returned removed index ${idx} in ${requests[i].id}`);
+              }
+            }
+          }
         }
         records.push({ req: requests[i], expected: respA });
       }
@@ -259,6 +275,7 @@ async function main() {
         id: meta.id,
         category: meta.category,
         threads: meta.threads,
+        ...(meta.timeoutMs !== undefined ? { timeoutMs: meta.timeoutMs } : {}),
         units: meta.units,
         file: relFile,
         checks: records.length,

@@ -30,9 +30,13 @@ it('validates the GEOS migration configuration, source scope, and policy', () =>
   }
   expect(spec.target.oracle?.command).toContain('oracle.mjs');
   expect(spec.target.oracle?.command).toContain('verify');
+  expect(spec.target.oracle?.command).toContain('--release');
+  expect(spec.target.oracle?.command).toContain('--profile release');
   expect(spec.target.oracle?.network).toBe('none');
-  expect(spec.guidance.join('\n')).toContain(GEOS_PINNED_COMMIT);
-  expect(spec.guidance.join('\n')).toContain(PROTOCOL_VERSION);
+  const guidanceText = spec.guidance.join('\n');
+  expect(guidanceText).toContain(GEOS_PINNED_COMMIT);
+  expect(guidanceText).toContain(PROTOCOL_VERSION);
+  expect(guidanceText).toContain('do not emit extern "C"');
 });
 
 it('keeps protocol.json aligned with every C-API suite operation', () => {
@@ -159,6 +163,39 @@ it('rejects forged nearest_points, overlayareatest, MIC/LEC, MST, clusters, orde
   expect(compareResponse(lecReq, { id: 'lec1', ok: true, kind: 'geometry', wkt: 'LINESTRING (5 5, 10 10)' }, lecExp).ok).toBe(true);
   expect(compareResponse(lecReq, { id: 'lec1', ok: true, kind: 'geometry', wkt: 'LINESTRING (-5 5, 0 0)' }, lecExp).ok).toBe(false);
 
+  const lecNullBoundReq = { id: 'lec2', op: 'largest_empty_circle', a: 'MULTIPOINT ((0 0), (10 0), (10 10), (0 10))', params: { tolerance: 0.01 } };
+  const lecNullBoundExp = { id: 'lec2', ok: true, kind: 'geometry', wkt: 'LINESTRING (5 5, 0 0)' };
+  expect(compareResponse(lecNullBoundReq, { id: 'lec2', ok: true, kind: 'geometry', wkt: 'LINESTRING (5 5, 10 0)' }, lecNullBoundExp).ok).toBe(true);
+  expect(compareResponse(lecNullBoundReq, { id: 'lec2', ok: true, kind: 'geometry', wkt: 'LINESTRING (-5 -5, 0 0)' }, lecNullBoundExp).ok).toBe(false);
+
+  const mwReq = { id: 'mw1', op: 'minimum_width', a: 'POLYGON ((0 0, 10 0, 10 4, 0 4, 0 0))' };
+  const mwExp = { id: 'mw1', ok: true, kind: 'geometry', wkt: 'LINESTRING (0 0, 0 4)' };
+  expect(compareResponse(mwReq, { id: 'mw1', ok: true, kind: 'geometry', wkt: 'LINESTRING (5 0, 5 4)' }, mwExp).ok).toBe(true);
+  expect(compareResponse(mwReq, { id: 'mw1', ok: true, kind: 'geometry', wkt: 'LINESTRING (0 0, 4 0)' }, mwExp).ok).toBe(false);
+
+  const stReq = {
+    id: 'st1',
+    op: 'strtree_scenario',
+    geoms: ['POINT (1 1)', 'POINT (1 1)', 'POINT (1 1)', 'POINT (5 5)'],
+    params: { removes: [1], queries: ['POINT (1 1)'], nearestQueries: ['POINT (1 1)'] },
+  };
+  const stExp = { id: 'st1', ok: true, kind: 'json', value: { removed: [true], queries: [[0, 2]], nearest: [0], remaining: [0, 2, 3] } };
+  expect(compareResponse(stReq, { id: 'st1', ok: true, kind: 'json', value: { removed: [true], queries: [[0, 2]], nearest: [2], remaining: [0, 2, 3] } }, stExp).ok).toBe(true);
+  expect(compareResponse(stReq, { id: 'st1', ok: true, kind: 'json', value: { removed: [true], queries: [[0, 2]], nearest: [1], remaining: [0, 2, 3] } }, stExp).ok).toBe(false);
+  expect(compareResponse(stReq, { id: 'st1', ok: true, kind: 'json', value: { removed: [true], queries: [[0, 2]], nearest: [3], remaining: [0, 2, 3] } }, stExp).ok).toBe(false);
+
+  expect(compareGeometries('MULTILINESTRING ((0 0, 10 0), (0 0, 10 0))', 'MULTILINESTRING ((0 0, 10 0))', 'overlay').ok).toBe(false);
+  expect(compareGeometries(
+    'GEOMETRYCOLLECTION (POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0)))',
+    'GEOMETRYCOLLECTION (POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0)), POINT (0 0))',
+    'overlay',
+  ).ok).toBe(false);
+  expect(compareGeometries(
+    'LINESTRING Z (0 0 10, 5 0 99, 10 0 20)',
+    'LINESTRING Z (0 0 10, 5 0 15, 10 0 20)',
+    'overlay',
+  ).ok).toBe(false);
+
   const mstReq = {
     id: 'm1',
     op: 'minimum_spanning_tree',
@@ -233,4 +270,9 @@ it('parses XMLTester cases including reversed binary union and maintains coheren
   for (const caseIds of Object.values(UNIT_MAP)) {
     for (const id of caseIds) expect(suiteIds.has(id)).toBe(true);
   }
+  const polyCurved = capiSuites.get('capi-curved-geometries')?.find(entry => entry.id === 'capi-curved-geometries:polygonize-curved');
+  expect(polyCurved?.op).toBe('polygonize_capi');
+  const scalingIds = new Set((capiSuites.get('scaling-and-stress') ?? []).map(entry => entry.id));
+  expect(scalingIds.has('scaling-and-stress:strtree-2000-query-remove')).toBe(true);
+  expect(scalingIds.has('scaling-and-stress:strtree-2000-nearest')).toBe(true);
 });

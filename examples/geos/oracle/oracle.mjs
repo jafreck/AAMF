@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 import { constants, existsSync } from 'node:fs';
-import { access, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { access, appendFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -16,13 +16,9 @@ const here = dirname(fileURLToPath(import.meta.url));
 const RUNNER_BIN_NAME = 'geos-oracle-runner';
 
 class Mismatch extends Error {
-  constructor(message, details = {}) {
+  constructor(message) {
     super(message);
     this.exitCode = 1;
-    this.caseId = details.caseId;
-    this.checkId = details.checkId;
-    this.op = details.op;
-    this.units = details.units ?? [];
   }
 }
 
@@ -33,16 +29,13 @@ class SetupError extends Error {
   }
 }
 
-let activeTarget = null;
-
 const flags = {
   bundle: { type: 'string' },
   baseline: { type: 'string' },
   target: { type: 'string' },
   unit: { type: 'string' },
   slice: { type: 'string' },
-  package: { type: 'string' },
-  'unit-path': { type: 'string' },
+  profile: { type: 'string', default: 'debug' },
   timeout: { type: 'string', default: '300000' },
   case: { type: 'string' },
   filter: { type: 'string' },
@@ -55,17 +48,25 @@ const flags = {
 function usage() {
   return [
     'oracle.mjs <verify|capture|differential|unit|slice> [options]',
-    '  verify --target <dir> [--bundle <tar>] [--baseline <dir>] [--case <id>] [--filter <str>] [--binary <path>]',
+    '  verify --target <dir> [--bundle <tar>] [--baseline <dir>] [--profile <debug|release>] [--case <id>] [--filter <str>] [--binary <path>]',
     '  capture --bundle <tar> --baseline <dir>',
-    '  differential --target <dir> --baseline <dir> [--case <id>] [--filter <str>] [--binary <path>]',
-    '  unit --unit <id> --target <dir> --baseline <dir> [--binary <path>]',
-    '  slice --slice <id> --target <dir> --baseline <dir> [--binary <path>]',
+    '  differential --target <dir> --baseline <dir> [--profile <debug|release>] [--case <id>] [--filter <str>] [--binary <path>]',
+    '  unit --unit <id> --target <dir> --baseline <dir> [--profile <debug|release>] [--binary <path>]',
+    '  slice --slice <id> --target <dir> --baseline <dir> [--profile <debug|release>] [--binary <path>]',
   ].join('\n');
 }
 
 function optionString(input, name) {
   if (!input) throw new SetupError(`Missing required option: ${name}`);
   return input;
+}
+
+function parseProfile(raw) {
+  const profile = raw ?? 'debug';
+  if (profile !== 'debug' && profile !== 'release') {
+    throw new SetupError(`Invalid --profile: ${profile} (expected debug or release)`);
+  }
+  return profile;
 }
 
 function resolveTarCommand() {
@@ -75,171 +76,6 @@ function resolveTarCommand() {
 
 async function fileExists(path) {
   try { await access(path, constants.F_OK); return true; } catch { return false; }
-}
-
-function stripTomlComment(line) {
-  let quote = null;
-  for (let index = 0; index < line.length; index += 1) {
-    const ch = line[index];
-    if (quote) {
-      if (ch === '\\' && quote === '"') index += 1;
-      else if (ch === quote) quote = null;
-    } else if (ch === '"' || ch === "'") quote = ch;
-    else if (ch === '#') return line.slice(0, index);
-  }
-  return line;
-}
-
-function workspaceMembers(manifest) {
-  const members = [];
-  let inWorkspace = false;
-  let inMembers = false;
-  for (const raw of manifest.split(/\r?\n/)) {
-    const line = stripTomlComment(raw).trim();
-    if (!line) continue;
-    if (line.startsWith('[')) {
-      inWorkspace = line === '[workspace]';
-      inMembers = false;
-      continue;
-    }
-    if (!inWorkspace) continue;
-    if (!inMembers) {
-      const m = /^members\s*=\s*\[(.*)$/.exec(line);
-      if (!m) continue;
-      inMembers = true;
-      for (const s of m[1].matchAll(/"([^"]+)"|'([^']+)'/g)) members.push(s[1] ?? s[2]);
-      if (m[1].includes(']')) inMembers = false;
-      continue;
-    }
-    for (const s of line.matchAll(/"([^"]+)"|'([^']+)'/g)) members.push(s[1] ?? s[2]);
-    if (line.includes(']')) inMembers = false;
-  }
-  return members;
-}
-
-function normalizeRepoPath(value) {
-  const parts = [];
-  for (const part of String(value ?? '').replace(/\\/g, '/').split('/')) {
-    if (!part || part === '.') continue;
-    if (part === '..') return null;
-    parts.push(part);
-  }
-  return parts.length ? parts.join('/') : null;
-}
-
-async function existingRepoPath(target, targetReal, relPath) {
-  const normalized = normalizeRepoPath(relPath);
-  if (!normalized) return null;
-  const full = join(target, normalized);
-  try {
-    const real = await realpath(full);
-    if (real !== targetReal && !real.startsWith(`${targetReal}${sep}`)) return null;
-    return relative(targetReal, real).split(sep).join('/');
-  } catch { return null; }
-}
-
-async function expandWorkspaceMember(target, pattern) {
-  if (!pattern.endsWith('/*')) return [pattern];
-  const base = pattern.slice(0, -2);
-  try {
-    const entries = await readdir(join(target, base), { withFileTypes: true });
-    return entries.filter(e => e.isDirectory()).map(e => `${base}/${e.name}`).sort();
-  } catch { return []; }
-}
-
-function dirTokens(dir) {
-  return dir.toLowerCase().split(/[-_/]+/).filter(Boolean);
-}
-
-function hintTokensFor(unitHints) {
-  const set = new Set(['oracle', 'runner', 'cli']);
-  for (const raw of unitHints) {
-    const h = String(raw ?? '').toLowerCase();
-    set.add(h);
-    if (h === 'capi') set.add('api');
-    if (h === 'overlay' || h === 'relate' || h === 'buffer' || h === 'algo' || h === 'valid' || h === 'noding') {
-      set.add('math');
-      set.add('geom');
-    }
-  }
-  return set;
-}
-
-async function repairPathsFor(target, unitHints = []) {
-  let targetReal;
-  try {
-    const s = await stat(target);
-    if (!s.isDirectory()) return [];
-    targetReal = await realpath(target);
-  } catch { return []; }
-
-  const allPaths = [];
-  const hintedPaths = [];
-  const add = async (list, value) => {
-    const existing = await existingRepoPath(target, targetReal, value);
-    if (existing && !list.includes(existing)) list.push(existing);
-  };
-
-  let manifest = null;
-  try { manifest = await readFile(join(target, 'Cargo.toml'), 'utf8'); } catch { manifest = null; }
-  const memberDirs = [];
-  if (manifest !== null) {
-    await add(allPaths, 'Cargo.toml');
-    await add(allPaths, 'Cargo.lock');
-    for (const raw of workspaceMembers(manifest)) {
-      for (const expanded of await expandWorkspaceMember(target, raw)) {
-        const dir = await existingRepoPath(target, targetReal, expanded);
-        if (!dir) continue;
-        memberDirs.push(dir);
-        await add(allPaths, dir);
-        await add(allPaths, `${dir}/Cargo.toml`);
-      }
-    }
-    const uncommented = manifest.split(/\r?\n/).map(stripTomlComment).join('\n');
-    if (/^\s*\[package\]\s*$/m.test(uncommented)) {
-      await add(allPaths, 'src');
-    }
-  }
-
-  if (unitHints.length > 0 && memberDirs.length > 0) {
-    const allowed = hintTokensFor(unitHints);
-    for (const dir of memberDirs) {
-      const tokens = dirTokens(dir);
-      if (tokens.some(t => allowed.has(t))) {
-        await add(hintedPaths, dir);
-        await add(hintedPaths, `${dir}/Cargo.toml`);
-      }
-    }
-  }
-  if (hintedPaths.length > 0) return hintedPaths;
-  if (allPaths.length > 0) return allPaths;
-
-  for (const fallback of ['crates', 'src', 'lib']) await add(allPaths, fallback);
-  return allPaths;
-}
-
-function findingId(error) {
-  const parts = ['oracle-mismatch'];
-  if (error.caseId) parts.push(error.caseId);
-  if (error.op) parts.push(error.op);
-  const cleaned = parts.join('.').replace(/[^a-zA-Z0-9_.-]+/g, '-').replace(/^[^a-zA-Z0-9]+/, '');
-  return /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(cleaned) ? cleaned : 'oracle-mismatch';
-}
-
-async function reportMismatch(error) {
-  if (!activeTarget) return;
-  let repairPaths = [];
-  try { repairPaths = await repairPathsFor(activeTarget, error.units); }
-  catch (err) { console.error(`Cannot derive repair paths: ${err.message}`); }
-  const context = [error.caseId, error.checkId].filter(Boolean).join('/');
-  const finding = {
-    id: findingId(error),
-    severity: 'major',
-    category: 'behavior',
-    message: `${context ? `Oracle mismatch in ${context}: ` : ''}${String(error.message ?? 'Candidate differs from GEOS C++ control').trim()}`,
-  };
-  if (repairPaths.length > 0) finding.repairPaths = repairPaths;
-  console.log(`RAA_ORACLE_FINDINGS_V1 ${JSON.stringify({ findings: [finding] })}`);
 }
 
 function validateManifest(manifest) {
@@ -286,19 +122,20 @@ async function loadManifest(baseline) {
   return validateManifest(parsed);
 }
 
-async function candidateBinary(target, override) {
+async function candidateBinary(target, override, profile = 'debug') {
   const candidates = [];
-  if (override) candidates.push(resolve(override));
-  for (const variable of ['CARGO_TARGET_DIR', 'CARGO_BUILD_TARGET_DIR']) {
-    const dir = process.env[variable];
-    if (!dir) continue;
-    candidates.push(resolve(dir, 'debug', RUNNER_BIN_NAME));
-    candidates.push(resolve(target, dir, 'debug', RUNNER_BIN_NAME));
-    candidates.push(resolve(dir, 'release', RUNNER_BIN_NAME));
+  if (override) {
+    candidates.push(resolve(override));
+  } else {
+    for (const variable of ['CARGO_TARGET_DIR', 'CARGO_BUILD_TARGET_DIR']) {
+      const dir = process.env[variable];
+      if (!dir) continue;
+      candidates.push(resolve(dir, profile, RUNNER_BIN_NAME));
+      candidates.push(resolve(target, dir, profile, RUNNER_BIN_NAME));
+    }
+    candidates.push(join(target, 'target', profile, RUNNER_BIN_NAME));
+    candidates.push(join(target, profile, RUNNER_BIN_NAME));
   }
-  candidates.push(join(target, 'target', 'debug', RUNNER_BIN_NAME));
-  candidates.push(join(target, 'debug', RUNNER_BIN_NAME));
-  candidates.push(join(target, 'target', 'release', RUNNER_BIN_NAME));
   for (const candidate of candidates) {
     try {
       const s = await stat(candidate);
@@ -307,39 +144,27 @@ async function candidateBinary(target, override) {
       return candidate;
     } catch { continue; }
   }
-  throw new SetupError(`Missing ${RUNNER_BIN_NAME} executable; tried ${candidates.join(', ')}`);
+  throw new SetupError(`Missing ${RUNNER_BIN_NAME} (${profile}) executable; tried ${candidates.join(', ')}`);
 }
 
 function verifyBinaryProtocol(binary, timeoutMs) {
   const res = spawnSync(binary, ['--version'], { encoding: 'utf8', timeout: Math.min(timeoutMs, 30_000) });
   if (res.error) {
     if (res.error.code === 'ETIMEDOUT') {
-      throw new Mismatch(`Candidate ${RUNNER_BIN_NAME} --version timed out`, {
-        caseId: 'protocol-handshake',
-        op: 'timeout',
-        units: ['capi'],
-      });
+      throw new Mismatch(`Candidate ${RUNNER_BIN_NAME} --version timed out`);
     }
     throw new SetupError(`Cannot execute ${binary}: ${res.error.message}`);
   }
   if (res.status !== 0) {
-    throw new Mismatch(`Candidate ${RUNNER_BIN_NAME} --version exited with ${res.status}: ${res.stderr.trim()}`, {
-      caseId: 'protocol-handshake',
-      op: 'version',
-      units: ['capi'],
-    });
+    throw new Mismatch(`Candidate ${RUNNER_BIN_NAME} --version exited with ${res.status}: ${res.stderr.trim()}`);
   }
   const actual = res.stdout.trim();
   if (actual !== PROTOCOL_VERSION) {
-    throw new Mismatch(`Candidate protocol mismatch: expected '${PROTOCOL_VERSION}', got '${actual}'`, {
-      caseId: 'protocol-handshake',
-      op: 'version',
-      units: ['capi'],
-    });
+    throw new Mismatch(`Candidate protocol mismatch: expected '${PROTOCOL_VERSION}', got '${actual}'`);
   }
 }
 
-function executeCandidateStream(binary, args, ndjsonInput, timeoutMs, caseId, units = []) {
+function executeCandidateStream(binary, args, ndjsonInput, timeoutMs, caseId) {
   return new Promise((resolvePromise, rejectPromise) => {
     const child = spawn(binary, args, { stdio: ['pipe', 'pipe', 'pipe'] });
     const stdoutChunks = [];
@@ -350,11 +175,7 @@ function executeCandidateStream(binary, args, ndjsonInput, timeoutMs, caseId, un
       if (settled) return;
       settled = true;
       child.kill('SIGKILL');
-      rejectPromise(new Mismatch(`Candidate timed out after ${timeoutMs}ms in case ${caseId}`, {
-        caseId,
-        op: 'timeout',
-        units,
-      }));
+      rejectPromise(new Mismatch(`Candidate timed out after ${timeoutMs}ms in case ${caseId}`));
     }, timeoutMs);
 
     child.stdout.on('data', chunk => stdoutChunks.push(chunk));
@@ -372,19 +193,11 @@ function executeCandidateStream(binary, args, ndjsonInput, timeoutMs, caseId, un
       const stdout = Buffer.concat(stdoutChunks).toString('utf8');
       const stderr = Buffer.concat(stderrChunks).toString('utf8');
       if (signal) {
-        rejectPromise(new Mismatch(`Candidate crashed with signal ${signal} in ${caseId}: ${stderr.slice(0, 400)}`, {
-          caseId,
-          op: 'crash',
-          units,
-        }));
+        rejectPromise(new Mismatch(`Candidate crashed with signal ${signal} in ${caseId}: ${stderr.slice(0, 400)}`));
         return;
       }
       if (code !== 0) {
-        rejectPromise(new Mismatch(`Candidate exited with code ${code} in ${caseId}: ${stderr.slice(0, 400)}`, {
-          caseId,
-          op: 'exit',
-          units,
-        }));
+        rejectPromise(new Mismatch(`Candidate exited with code ${code} in ${caseId}: ${stderr.slice(0, 400)}`));
         return;
       }
       resolvePromise({ stdout, stderr });
@@ -393,6 +206,16 @@ function executeCandidateStream(binary, args, ndjsonInput, timeoutMs, caseId, un
     child.stdin.on('error', () => {});
     child.stdin.end(ndjsonInput);
   });
+}
+
+async function appendFailureLog(entry) {
+  const logDir = process.env.RAA_ORACLE_LOG_DIR;
+  if (!logDir) return;
+  try {
+    await appendFile(join(logDir, 'failures.log'), `${entry}\n`, 'utf8');
+  } catch (err) {
+    console.error(`Cannot write oracle failure log: ${err instanceof Error ? err.message : String(err)}`);
+  }
 }
 
 async function runSuiteCase(binary, baseline, item, timeoutMs, maxFailures, checkFilter = null) {
@@ -411,71 +234,84 @@ async function runSuiteCase(binary, baseline, item, timeoutMs, maxFailures, chec
   const records = checkFilter
     ? allRecords.filter(r => r.req.id.includes(checkFilter) || r.req.op === checkFilter)
     : allRecords;
-  if (records.length === 0) return { message: null, count: 0 };
+  if (records.length === 0) return { passed: true, skipped: true, count: 0 };
 
+  const suiteTimeout = typeof item.timeoutMs === 'number' && item.timeoutMs > 0
+    ? Math.min(timeoutMs, item.timeoutMs)
+    : timeoutMs;
   const input = `${records.map(r => JSON.stringify(r.req)).join('\n')}\n`;
   const args = item.threads > 1 ? ['--threads', String(item.threads)] : [];
   const started = Date.now();
-  const { stdout } = await executeCandidateStream(binary, args, input, timeoutMs, item.id, item.units);
+  const { stdout } = await executeCandidateStream(binary, args, input, suiteTimeout, item.id);
   if (item.threads > 1) {
-    const second = await executeCandidateStream(binary, args, input, timeoutMs, item.id, item.units);
+    const second = await executeCandidateStream(binary, args, input, suiteTimeout, item.id);
     if (second.stdout !== stdout) {
-      throw new Mismatch(`Case ${item.id}: nondeterministic output across two --threads ${item.threads} runs`, {
-        caseId: item.id,
-        op: 'determinism',
-        units: item.units,
-      });
+      throw new Mismatch(`Case ${item.id}: nondeterministic output across two --threads ${item.threads} runs`);
     }
   }
   const elapsedMs = Date.now() - started;
 
   const lines = stdout.split('\n').filter(line => line.trim().length > 0);
   if (lines.length !== records.length) {
-    throw new Mismatch(`Case ${item.id}: expected ${records.length} NDJSON responses, got ${lines.length}`, {
-      caseId: item.id,
-      op: records[0]?.req?.op ?? 'batch',
-      units: item.units,
-    });
+    throw new Mismatch(`Case ${item.id}: expected ${records.length} NDJSON responses, got ${lines.length}`);
   }
 
-  const failures = [];
-  let firstFailure = null;
+  const allFailures = [];
   for (let i = 0; i < records.length; i += 1) {
     let actual;
     try { actual = JSON.parse(lines[i]); }
     catch (err) {
-      throw new Mismatch(`Case ${item.id} line ${i + 1}: malformed JSON response (${err.message})`, {
-        caseId: item.id,
-        checkId: records[i].req.id,
-        op: records[i].req.op,
-        units: item.units,
-      });
+      throw new Mismatch(`Case ${item.id} line ${i + 1}: malformed JSON response (${err.message})`);
     }
     const cmp = compareResponse(records[i].req, actual, records[i].expected);
     if (!cmp.ok) {
-      if (!firstFailure) {
-        firstFailure = { req: records[i].req, reason: cmp.reason };
-      }
-      if (failures.length < maxFailures) {
-        failures.push(`${records[i].req.id} [${records[i].req.op}]: ${cmp.reason}`);
-      }
+      allFailures.push(`${records[i].req.id} [${records[i].req.op}]: ${cmp.reason}`);
     }
   }
 
-  if (firstFailure) {
-    const summary = `${failures.length}${failures.length >= maxFailures ? '+' : ''} check(s) failed in ${item.id}:\n${failures.join('\n')}`;
-    throw new Mismatch(summary, {
-      caseId: item.id,
-      checkId: firstFailure.req.id,
-      op: firstFailure.req.op,
-      units: item.units,
-    });
+  if (allFailures.length > 0) {
+    await appendFailureLog(`=== ${item.id} (${allFailures.length}/${records.length} failed, ${elapsedMs}ms) ===\n${allFailures.join('\n')}`);
+    const sample = allFailures.slice(0, maxFailures);
+    const more = allFailures.length > sample.length ? `\n... and ${allFailures.length - sample.length} more` : '';
+    throw new Mismatch(`${allFailures.length}/${records.length} check(s) failed in ${item.id} (${elapsedMs}ms):\n${sample.join('\n')}${more}`);
   }
 
   return {
-    message: `${item.id}: ${records.length} checks matched (${elapsedMs}ms${item.threads > 1 ? `, ${item.threads} threads x2` : ''})`,
+    passed: true,
+    skipped: false,
+    message: `PASS [${item.id}]: ${records.length} checks matched (${elapsedMs}ms${item.threads > 1 ? `, ${item.threads} threads x2` : ''})`,
     count: records.length,
   };
+}
+
+async function runSelectedSuites(binary, baseline, selected, timeoutMs, maxFailures, checkFilter = null) {
+  let totalChecks = 0;
+  let passedSuites = 0;
+  const failures = [];
+  for (const item of selected) {
+    try {
+      const res = await runSuiteCase(binary, baseline, item, timeoutMs, maxFailures, checkFilter);
+      if (!res.skipped) {
+        console.log(res.message);
+        totalChecks += res.count;
+        passedSuites += 1;
+      }
+    } catch (error) {
+      if (error instanceof SetupError) throw error;
+      const message = error instanceof Error ? error.message : String(error);
+      failures.push({ id: item.id, message });
+      console.error(`FAIL [${item.id}]: ${message}`);
+    }
+  }
+  const ranSuites = passedSuites + failures.length;
+  if (checkFilter && ranSuites === 0) {
+    throw new SetupError(`Oracle filter '${checkFilter}' matched zero checks`);
+  }
+  console.log(`Oracle summary: ${passedSuites} passed, ${failures.length} failed (${ranSuites} suites, ${totalChecks} passing checks)`);
+  if (failures.length > 0) {
+    const failedIds = failures.map(f => f.id).join(', ');
+    throw new Mismatch(`${failures.length} suite(s) failed: ${failedIds}`);
+  }
 }
 
 async function capture(options) {
@@ -523,29 +359,15 @@ function selectTargetCases(manifest, options) {
 async function differential(options) {
   const target = resolve(optionString(options.target ?? process.env.RAA_TARGET_PATH, 'target'));
   const baseline = resolve(optionString(options.baseline, 'baseline'));
+  const profile = parseProfile(options.profile);
   const manifest = await loadManifest(baseline);
   const timeoutMs = Number(options.timeout);
   const maxFailures = Math.max(1, Number(options['max-failures']));
-  const binary = await candidateBinary(target, options.binary);
+  const binary = await candidateBinary(target, options.binary, profile);
   verifyBinaryProtocol(binary, timeoutMs);
 
   const { selected, checkFilter } = selectTargetCases(manifest, options);
-  const messages = [];
-  let totalChecks = 0;
-  let ranSuites = 0;
-  for (const item of selected) {
-    const res = await runSuiteCase(binary, baseline, item, timeoutMs, maxFailures, checkFilter);
-    if (res.count > 0) {
-      messages.push(res.message);
-      totalChecks += res.count;
-      ranSuites += 1;
-    }
-  }
-  if (checkFilter && totalChecks === 0) {
-    throw new SetupError(`Oracle filter '${checkFilter}' matched zero checks`);
-  }
-  messages.push(`Total: ${ranSuites} suites, ${totalChecks} checks matched`);
-  console.log(messages.join('\n'));
+  await runSelectedSuites(binary, baseline, selected, timeoutMs, maxFailures, checkFilter);
 }
 
 async function verify(options) {
@@ -565,6 +387,7 @@ async function verify(options) {
 async function runUnit(options) {
   const target = resolve(optionString(options.target ?? process.env.RAA_TARGET_PATH, 'target'));
   const baseline = resolve(optionString(options.baseline, 'baseline'));
+  const profile = parseProfile(options.profile);
   const manifest = await loadManifest(baseline);
   const unitId = options.unit ?? options.slice;
   if (!unitId) throw new SetupError('Missing required option: unit');
@@ -580,18 +403,10 @@ async function runUnit(options) {
   });
   const timeoutMs = Number(options.timeout);
   const maxFailures = Math.max(1, Number(options['max-failures']));
-  const binary = await candidateBinary(target, options.binary);
+  const binary = await candidateBinary(target, options.binary, profile);
   verifyBinaryProtocol(binary, timeoutMs);
 
-  const messages = [];
-  let totalChecks = 0;
-  for (const item of selected) {
-    const res = await runSuiteCase(binary, baseline, item, timeoutMs, maxFailures);
-    messages.push(res.message);
-    totalChecks += res.count;
-  }
-  messages.push(`Unit ${unitId}: ${selected.length} suites, ${totalChecks} checks matched`);
-  console.log(messages.join('\n'));
+  await runSelectedSuites(binary, baseline, selected, timeoutMs, maxFailures);
 }
 
 async function main() {
@@ -601,8 +416,6 @@ async function main() {
   const parsed = parseArgs({ args: raw.slice(1), options: flags, allowPositionals: true });
   const options = parsed.values;
   if (options.help) { console.log(usage()); return; }
-  const targetOpt = options.target ?? process.env.RAA_TARGET_PATH;
-  if (typeof targetOpt === 'string') activeTarget = resolve(targetOpt);
   if (command === 'verify') await verify(options);
   else if (command === 'capture') await capture(options);
   else if (command === 'differential') await differential(options);
@@ -613,7 +426,6 @@ async function main() {
 try {
   await main();
 } catch (error) {
-  if (error instanceof Mismatch) await reportMismatch(error);
   console.error(error instanceof Error ? error.message : String(error));
   process.exitCode = error instanceof Error && 'exitCode' in error ? error.exitCode : 2;
 }

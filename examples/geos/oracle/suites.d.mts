@@ -21,6 +21,7 @@ export interface SuiteMeta {
   id: string;
   category: string;
   threads: number;
+  timeoutMs?: number;
   units: string[];
 }
 
