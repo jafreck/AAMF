@@ -2,6 +2,12 @@ import { type IncomingHttpHeaders, request as nodeHttpRequest } from 'node:http'
 import { connect as netConnect } from 'node:net';
 import { type SecureVersion, connect as tlsConnect } from 'node:tls';
 import {
+  type MasterApiResponses,
+  type WorkerApiResponses,
+  validateMasterApi,
+  validateWorkerApi,
+} from '../generated/openapi.mjs';
+import {
   FRAME_TYPE,
   type TransportSocket,
   attachFrameReader,
@@ -448,6 +454,38 @@ export function httpRequest(port: number, options: HttpRequestOptions = {}, time
     req.on('error', error => rejectHttp(new MismatchError(`HTTP ${method} ${path} failed: ${error.message}`)));
     req.end(payload ?? undefined);
   });
+}
+
+export function parseWorkerApi<K extends keyof WorkerApiResponses>(
+  res: HttpResult,
+  endpoint: K,
+  label: string = endpoint,
+): WorkerApiResponses[K] {
+  if (res.status !== 200) throw new MismatchError(`${label} expected HTTP 200, got ${res.status}: ${res.body}`);
+  if (res.contentType !== 'application/json') {
+    throw new MismatchError(`${label} expected application/json, got ${res.contentType}: ${res.body}`);
+  }
+  const checked = validateWorkerApi(endpoint, res.json);
+  if (!checked.ok) {
+    throw new MismatchError(`${label} OpenAPI (worker_rest_v1.yaml) schema mismatch: ${checked.error}\nBody: ${res.body}`);
+  }
+  return checked.data;
+}
+
+export function parseMasterApi<K extends keyof MasterApiResponses>(
+  res: HttpResult,
+  endpoint: K,
+  label: string = endpoint,
+): MasterApiResponses[K] {
+  if (res.status !== 200) throw new MismatchError(`${label} expected HTTP 200, got ${res.status}: ${res.body}`);
+  if (res.contentType !== 'application/json') {
+    throw new MismatchError(`${label} expected application/json, got ${res.contentType}: ${res.body}`);
+  }
+  const checked = validateMasterApi(endpoint, res.json);
+  if (!checked.ok) {
+    throw new MismatchError(`${label} OpenAPI (master_rest_v1.yaml) schema mismatch: ${checked.error}\nBody: ${res.body}`);
+  }
+  return checked.data;
 }
 
 export { decodeChunkFetchFailureFrame, decodeChunkFetchSuccessFrame };

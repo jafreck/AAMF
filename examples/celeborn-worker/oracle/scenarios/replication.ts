@@ -1,6 +1,5 @@
 import { requestSlots } from '../client/master-client.ts';
-import { parseWorkerApi } from '../client/openapi.ts';
-import { httpRequest, openSession } from '../client/session.ts';
+import { httpRequest, openSession, parseWorkerApi } from '../client/session.ts';
 import { createShuffleClient, verifyStandardShuffleReads, writeStandardShuffle } from '../client/shuffle-client.ts';
 import {
   commitFiles,
@@ -374,7 +373,6 @@ export const REPLICATION_SCENARIOS: readonly Scenario[] = [
         );
       }
       const unavailable = parseWorkerApi(
-        ctx.source,
         await httpRequest(w1.ports.http, { path: '/api/v1/workers/unavailable_peers' }, ctx.timeoutMs),
         'GET /api/v1/workers/unavailable_peers',
       );

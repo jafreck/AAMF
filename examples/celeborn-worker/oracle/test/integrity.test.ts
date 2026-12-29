@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { createOpenApiValidator } from '../client/openapi.ts';
-import { type HttpResult, MismatchError } from '../client/session.ts';
+import { type HttpResult, MismatchError, parseMasterApi, parseWorkerApi } from '../client/session.ts';
+import { validateMasterApi, validateWorkerApi } from '../generated/openapi.mjs';
 import { assertExactTaggedRecords } from '../client/shuffle-client.ts';
 import { assertMapRecordPayloads } from '../harness/assert.ts';
 import { buildMapRecord, parseMapRecords } from '../wire/batch.ts';
@@ -83,55 +83,7 @@ describe('oracle integrity assertions and schemas', () => {
     expect(() => parseMapRecords(framed.subarray(0, framed.length - 1))).toThrow();
   });
 
-  it('validates HTTP JSON responses directly from OpenAPI 3 YAML specs including recursive refs and optional nulls', () => {
-    const specYaml = `
-openapi: 3.0.1
-paths:
-  /api/v1/workers:
-    get:
-      responses:
-        '200':
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/WorkerInfoResponse'
-components:
-  schemas:
-    WorkerResourceConsumption:
-      type: object
-      properties:
-        diskBytesWritten:
-          type: integer
-          format: int64
-        subResourceConsumptions:
-          type: object
-          additionalProperties:
-            $ref: '#/components/schemas/WorkerResourceConsumption'
-    WorkerInfoResponse:
-      type: object
-      properties:
-        host:
-          type: string
-        rpcPort:
-          type: integer
-          format: int32
-        mode:
-          type: string
-          enum:
-            - PRIMARY
-            - REPLICA
-        nextInterruptionNotice:
-          type: integer
-          format: int64
-        resourceConsumptions:
-          type: object
-          additionalProperties:
-            $ref: '#/components/schemas/WorkerResourceConsumption'
-      required:
-        - host
-        - rpcPort
-`;
-    const validator = createOpenApiValidator(specYaml, 'test_worker_rest_v1.yaml');
+  it('validates HTTP JSON responses via generated OpenAPI specs including recursive refs and optional nulls', () => {
     const jsonResult = (json: unknown): HttpResult => ({
       status: 200,
       contentType: 'application/json',
@@ -140,30 +92,42 @@ components:
       json,
     });
 
-    const valid = {
+    const validWorker = {
       host: '127.0.0.1',
       rpcPort: 9097,
-      mode: 'PRIMARY',
+      pushPort: 9098,
+      fetchPort: 9099,
+      replicatePort: 9100,
+      internalPort: 0,
+      isRegistered: true,
+      isShutdown: false,
+      isDecommissioning: false,
       nextInterruptionNotice: null,
+      diskInfos: { '/mnt/d1': 'status: HEALTHY' },
       resourceConsumptions: {
         u1: { diskBytesWritten: 4096, subResourceConsumptions: { app1: { diskBytesWritten: 1024 } } },
       },
     };
-    expect(validator.safeValidate(valid, 'GET', '/api/v1/workers')).toBe(true);
-    expect(validator.parseResponse(jsonResult(valid), 'GET', '/api/v1/workers')).toEqual(valid);
+    expect(validateWorkerApi('GET /api/v1/workers', validWorker).ok).toBe(true);
+    expect(parseWorkerApi(jsonResult(validWorker), 'GET /api/v1/workers')).toEqual(validWorker);
 
-    expect(() => validator.parseResponse(jsonResult({ host: '127.0.0.1' }), 'GET', '/api/v1/workers')).toThrow(
-      MismatchError,
-    );
+    expect(() => parseWorkerApi(jsonResult({ host: '127.0.0.1' }), 'GET /api/v1/workers')).toThrow(MismatchError);
     expect(() =>
-      validator.parseResponse(jsonResult({ host: '127.0.0.1', rpcPort: 9097, mode: 'INVALID' }), 'GET', '/api/v1/workers'),
-    ).toThrow(MismatchError);
-    expect(() =>
-      validator.parseResponse(
-        jsonResult({ host: '127.0.0.1', rpcPort: 9097, resourceConsumptions: { u1: { diskBytesWritten: 'bad' } } }),
-        'GET',
-        '/api/v1/workers',
+      parseWorkerApi(
+        jsonResult({ ...validWorker, resourceConsumptions: { u1: { diskBytesWritten: 'bad' } } }),
+        'GET /api/v1/workers',
       ),
     ).toThrow(MismatchError);
+    expect(() =>
+      parseWorkerApi(
+        jsonResult({ primaryPartitions: { 'app-1': { '0-0': { mode: 'INVALID' } } } }),
+        'GET /api/v1/shuffles/partitions',
+      ),
+    ).toThrow(MismatchError);
+
+    const validMaster = { groupId: 'group-1', leader: null };
+    expect(validateMasterApi('GET /api/v1/masters', validMaster).ok).toBe(true);
+    expect(parseMasterApi(jsonResult(validMaster), 'GET /api/v1/masters')).toEqual(validMaster);
+    expect(() => parseMasterApi(jsonResult({}), 'GET /api/v1/masters')).toThrow(MismatchError);
   });
 });

@@ -1,5 +1,4 @@
-import { parseWorkerApi } from '../client/openapi.ts';
-import { httpRequest, openSession } from '../client/session.ts';
+import { httpRequest, openSession, parseWorkerApi } from '../client/session.ts';
 import { commitFiles, openStream, pushData, readAllChunks, reserveSlots } from '../client/worker-client.ts';
 import { assert, assertStatus, requireOpenStream } from '../harness/assert.ts';
 import { createClusterHarness, makePartitionLocation } from '../harness/cluster.ts';
@@ -34,7 +33,6 @@ export const OBSERVABILITY_SCENARIOS: readonly Scenario[] = [
       }
 
       const parts = parseWorkerApi(
-        ctx.source,
         await httpRequest(worker.ports.http, { path: '/api/v1/shuffles/partitions' }, ctx.timeoutMs),
         'GET /api/v1/shuffles/partitions',
       );
@@ -68,7 +66,6 @@ export const OBSERVABILITY_SCENARIOS: readonly Scenario[] = [
       }
 
       const info = parseWorkerApi(
-        ctx.source,
         await httpRequest(worker.ports.http, { path: '/api/v1/workers' }, ctx.timeoutMs),
         'GET /api/v1/workers',
       );
@@ -79,22 +76,22 @@ export const OBSERVABILITY_SCENARIOS: readonly Scenario[] = [
       assert(info.isRegistered && !info.isShutdown && !info.isDecommissioning, 'GET /api/v1/workers status flags mismatch');
       assert(Object.keys(info.diskInfos ?? {}).length >= 1, 'GET /api/v1/workers diskInfos must be non-empty');
 
-      const conf = parseWorkerApi(ctx.source, await httpRequest(worker.ports.http, { path: '/api/v1/conf' }, ctx.timeoutMs), 'GET /api/v1/conf');
+      const conf = parseWorkerApi(await httpRequest(worker.ports.http, { path: '/api/v1/conf' }, ctx.timeoutMs), 'GET /api/v1/conf');
       assert((conf.configs ?? []).length >= 1, 'GET /api/v1/conf must return at least one config entry');
       const v1DynConf = await httpRequest(worker.ports.http, { path: '/api/v1/conf/dynamic' }, ctx.timeoutMs);
       assert(v1DynConf.status === 503 || v1DynConf.status === 200, `GET /api/v1/conf/dynamic unexpected status ${v1DynConf.status}`);
       if (v1DynConf.status === 200) {
-        parseWorkerApi(ctx.source, v1DynConf, 'GET /api/v1/conf/dynamic');
+        parseWorkerApi(v1DynConf, 'GET /api/v1/conf/dynamic');
       }
-      parseWorkerApi(ctx.source, await httpRequest(worker.ports.http, { path: '/api/v1/container_info' }, ctx.timeoutMs), 'GET /api/v1/container_info');
-      parseWorkerApi(ctx.source, await httpRequest(worker.ports.http, { path: '/api/v1/loggers' }, ctx.timeoutMs), 'GET /api/v1/loggers');
+      parseWorkerApi(await httpRequest(worker.ports.http, { path: '/api/v1/container_info' }, ctx.timeoutMs), 'GET /api/v1/container_info');
+      parseWorkerApi(await httpRequest(worker.ports.http, { path: '/api/v1/loggers' }, ctx.timeoutMs), 'GET /api/v1/loggers');
 
-      const shuffles = parseWorkerApi(ctx.source, await httpRequest(worker.ports.http, { path: '/api/v1/shuffles' }, ctx.timeoutMs), 'GET /api/v1/shuffles');
+      const shuffles = parseWorkerApi(await httpRequest(worker.ports.http, { path: '/api/v1/shuffles' }, ctx.timeoutMs), 'GET /api/v1/shuffles');
       assert((shuffles.shuffleIds ?? []).includes(shuffleKey), `GET /api/v1/shuffles missing ${shuffleKey}`);
-      const apps = parseWorkerApi(ctx.source, await httpRequest(worker.ports.http, { path: '/api/v1/applications' }, ctx.timeoutMs), 'GET /api/v1/applications');
+      const apps = parseWorkerApi(await httpRequest(worker.ports.http, { path: '/api/v1/applications' }, ctx.timeoutMs), 'GET /api/v1/applications');
       assert((apps.applications ?? []).includes(appId), `GET /api/v1/applications missing ${appId}`);
-      parseWorkerApi(ctx.source, await httpRequest(worker.ports.http, { path: '/api/v1/workers/unavailable_peers' }, ctx.timeoutMs), 'GET /api/v1/workers/unavailable_peers');
-      parseWorkerApi(ctx.source, await httpRequest(worker.ports.http, { path: '/api/v1/thread_dump' }, ctx.timeoutMs), 'GET /api/v1/thread_dump');
+      parseWorkerApi(await httpRequest(worker.ports.http, { path: '/api/v1/workers/unavailable_peers' }, ctx.timeoutMs), 'GET /api/v1/workers/unavailable_peers');
+      parseWorkerApi(await httpRequest(worker.ports.http, { path: '/api/v1/thread_dump' }, ctx.timeoutMs), 'GET /api/v1/thread_dump');
 
       const ping = await httpRequest(worker.ports.http, { path: '/ping' }, ctx.timeoutMs);
       assert(ping.status === 200 && ping.contentType === 'text/plain' && ping.body.toLowerCase().includes('pong'), `GET /ping invalid: ${ping.status} ${ping.body}`);
