@@ -260,10 +260,11 @@ export async function snapshotDirectory(
     for (const item of items) {
       const rel = relative ? `${relative}/${item.name}` : item.name;
       const full = join(root, rel);
-      const info = await lstat(full);
-      const mtimePart = includeMtime
-        ? { mtime: Math.floor(info.mtimeMs / 1000), mtimeMs: Math.trunc(info.mtimeMs) }
-        : {};
+      const info = await lstat(full, { bigint: true });
+      const mtimeSec = Number(info.mtimeNs / 1_000_000_000n);
+      const mtimeNsec = Number(((info.mtimeNs % 1_000_000_000n) + 1_000_000_000n) % 1_000_000_000n);
+      const mtimePart = includeMtime ? { mtime: mtimeSec, mtimeNsec } : {};
+      const permMode = Number(info.mode & 0o7777n);
       if (info.isSymbolicLink()) {
         const target = await readlink(full);
         entries.push({ path: rel, type: 'symlink', target });
@@ -272,21 +273,21 @@ export async function snapshotDirectory(
         if (resolved !== rootReal && !resolved.startsWith(`${rootReal}${sep}`)) {
           throw new MismatchError(`Extracted directory escaped root: ${rel} -> ${resolved}`);
         }
-        entries.push({ path: rel, type: 'dir', mode: info.mode & 0o777, ...mtimePart });
+        entries.push({ path: rel, type: 'dir', mode: permMode, ...mtimePart });
         await walk(rel);
       } else if (info.isFile()) {
         const data = await readFile(full);
         const key = `${info.dev}:${info.ino}`;
         let hardlinkGroup: number | null = null;
-        if (info.nlink > 1) {
+        if (info.nlink > 1n) {
           if (!inodes.has(key)) inodes.set(key, nextLinkGroup++);
           hardlinkGroup = inodes.get(key) ?? null;
         }
-        const sparsePart = checkSparse ? { isSparseOnDisk: info.blocks * 512 < info.size } : {};
+        const sparsePart = checkSparse ? { isSparseOnDisk: info.blocks * 512n < info.size } : {};
         entries.push({
           path: rel,
           type: 'file',
-          mode: info.mode & 0o777,
+          mode: permMode,
           size: data.length,
           sha256: sha256(data),
           hardlinkGroup,
@@ -294,7 +295,7 @@ export async function snapshotDirectory(
           ...sparsePart,
         });
       } else {
-        entries.push({ path: rel, type: 'other', mode: info.mode & 0o777 });
+        entries.push({ path: rel, type: 'other', mode: permMode });
       }
     }
   }

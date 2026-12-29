@@ -76,9 +76,26 @@ export const CORE_SCENARIOS: readonly Scenario[] = [
         });
       }
 
+      const defaultDest = join(workDir, 'default-extract');
+      await mkdir(defaultDest, { recursive: true });
+      mustExec(exec, binaries.bsdtar, ['-xf', fixturePath, '-C', defaultDest, 'suid-strip.sh'], {
+        label: 'bsdtar -xf default suid strip',
+        caseId,
+        phaseId: 'default-suid-strip',
+      });
+      const defaultTree = await snapshotDirectory(defaultDest);
+      const suidEntry = defaultTree.find(entry => entry.path === 'suid-strip.sh');
+      if (!suidEntry || ((suidEntry.mode ?? 0) & 0o4000) !== 0) {
+        throw new MismatchError(
+          `Default bsdtar -xf did not strip setuid bit from suid-strip.sh (mode=${suidEntry?.mode?.toString(8)})`,
+          { caseId, phaseId: 'default-suid-strip' },
+        );
+      }
+
       return {
         result: {
           tree: extractedTree,
+          defaultSuidStripped: true,
           noOverwritePreserved: true,
           noOverwriteNewerVerified: true,
           unlinkReplacedSha256: sha256(replacedText),
@@ -157,12 +174,35 @@ export const CORE_SCENARIOS: readonly Scenario[] = [
         caseId,
         'linkresolver-newc',
       );
+      const odcLinks = parseJsonOutput<ProbeLinkResolverResult>(
+        mustExec(exec, binaries['libarchive-probe'], ['linkresolver', '--format', 'odc', '--spec', linkSpecPath], {
+          label: 'linkresolver odc',
+          caseId,
+          phaseId: 'linkresolver-odc',
+        }),
+        'linkresolver odc',
+        caseId,
+        'linkresolver-odc',
+      );
 
       const diskTree = join(workDir, 'disk-tree');
       await mkdir(join(diskTree, 'sub'), { recursive: true });
       await writeFile(join(diskTree, 'orig.txt'), 'disk-file-body\n');
       await chmod(join(diskTree, 'orig.txt'), 0o640);
       await utimes(join(diskTree, 'orig.txt'), 1700000100, 1700000100);
+      if (process.platform === 'darwin') {
+        try {
+          exec('xattr', ['-w', 'user.oracle.test', 'xattr-disk-value', join(diskTree, 'orig.txt')]);
+        } catch {
+          void 0;
+        }
+      } else if (process.platform === 'linux') {
+        try {
+          exec('setfattr', ['-n', 'user.oracle.test', '-v', 'xattr-disk-value', join(diskTree, 'orig.txt')]);
+        } catch {
+          void 0;
+        }
+      }
       await link(join(diskTree, 'orig.txt'), join(diskTree, 'hard.txt'));
       await symlink('orig.txt', join(diskTree, 'sym.txt'));
       await writeFile(join(diskTree, 'sub', 'child.txt'), 'child-body\n');
@@ -211,6 +251,7 @@ export const CORE_SCENARIOS: readonly Scenario[] = [
           matchResults,
           tarLinks: tarLinks.entries,
           newcLinks: newcLinks.entries,
+          odcLinks: odcLinks.entries,
           diskPhysical: normalizeReadDiskEntries(physParsed.entries),
           diskLogical: normalizeReadDiskEntries(logParsed.entries),
         },

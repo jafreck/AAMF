@@ -3,7 +3,7 @@ import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { createGzip, deflateRawSync, gzipSync } from 'node:zlib';
+import { constants as zlibConstants, createGzip, deflateRawSync, gzipSync } from 'node:zlib';
 import { SetupError } from './errors.ts';
 import type { CreateSpec, MatchSpec } from './types.ts';
 import { crc32, decodeUuencode, encodeBase64Archive, encodeUuencode, fileExists } from './util.ts';
@@ -15,11 +15,14 @@ export const SMALL_STREAM_ENTRY_COUNT = 2;
 export const LARGE_STREAM_ENTRY_BYTES = 32 * 1024 * 1024;
 export const LARGE_STREAM_ENTRY_COUNT = 3;
 export const LARGE_STREAM_TOTAL_BYTES = LARGE_STREAM_ENTRY_BYTES * LARGE_STREAM_ENTRY_COUNT;
+export const WRITE_STREAM_SMALL_BYTES = 512 * 1024;
+export const WRITE_STREAM_LARGE_BYTES = 48 * 1024 * 1024;
+export const MANY_ENTRIES_COUNT = 2000;
 export const OVER_4GIB_SPARSE_SIZE = 5368709120;
 export const OVER_4GIB_SPARSE_HIGH_OFFSET = 4294971392;
 
 export interface TarItemInput {
-  name: string;
+  name: string | Buffer;
   mode?: number;
   uid?: number;
   gid?: number;
@@ -64,8 +67,8 @@ export interface CpioEntryInput {
   overrideCheck?: number;
 }
 
-function padTarField(buf: Buffer, offset: number, length: number, value: string): void {
-  const bytes = Buffer.from(value, 'utf8');
+function padTarField(buf: Buffer, offset: number, length: number, value: string | Buffer): void {
+  const bytes = Buffer.isBuffer(value) ? value : Buffer.from(value, 'utf8');
   bytes.copy(buf, offset, 0, Math.min(bytes.length, length));
 }
 
@@ -85,7 +88,7 @@ function finalizeTarChecksum(header: Buffer): void {
 }
 
 function buildTarHeader(item: {
-  name: string;
+  name: string | Buffer;
   mode?: number;
   uid?: number;
   gid?: number;
@@ -142,7 +145,8 @@ export function buildTarStream(
     const data = item.data !== undefined ? Buffer.from(item.data) : Buffer.alloc(0);
     if (item.pax && item.pax.length > 0) {
       const paxPayload = Buffer.concat(item.pax.map(([k, v]) => paxRecord(k, v)));
-      blocks.push(buildTarHeader({ name: `PaxHeaders/${item.name.slice(0, 60)}`, size: paxPayload.length, typeflag: 'x' }));
+      const paxBase = Buffer.isBuffer(item.name) ? 'raw' : item.name.slice(0, 60);
+      blocks.push(buildTarHeader({ name: `PaxHeaders/${paxBase}`, size: paxPayload.length, typeflag: 'x' }));
       blocks.push(paxPayload);
       const paxPad = (512 - (paxPayload.length % 512)) % 512;
       if (paxPad > 0) blocks.push(Buffer.alloc(paxPad));
@@ -341,6 +345,22 @@ export function buildSyntheticFixtures(): Record<string, Buffer> {
     { name: 'dir/beta.txt', data: 'beta-payload-0123456789\n', mode: 0o640, uid: 2000, gid: 2000, uname: 'bob', gname: 'ops', mtime: 1700000500 },
   ]);
   const sampleTarGz = deterministicGzip(sampleTar);
+  const concatSecondTar = buildTarStream([
+    { name: 'concat-second.txt', data: 'second-concatenated-stream-payload\n', mode: 0o644, uid: 1000, gid: 1000, uname: 'alice', gname: 'devs', mtime: 1700000900 },
+  ]);
+  const concatMultiStreamTarGz = Buffer.concat([sampleTarGz, deterministicGzip(concatSecondTar)]);
+  const rawNonUtf8Tar = buildTarStream([
+    {
+      name: Buffer.from([0x72, 0x61, 0x77, 0x2d, 0xff, 0xfe, 0x2d, 0x6e, 0x61, 0x6d, 0x65, 0x2e, 0x74, 0x78, 0x74]),
+      data: 'raw-non-utf8-filename-payload\n',
+      mode: 0o644,
+      uid: 1000,
+      gid: 1000,
+      uname: 'alice',
+      gname: 'devs',
+      mtime: 1700000800,
+    },
+  ]);
   const rawPayload1 = Buffer.from('first-gzip-member\n', 'utf8');
   const rawPayload2 = Buffer.from('second-gzip-member\n', 'utf8');
 
@@ -360,7 +380,8 @@ export function buildSyntheticFixtures(): Record<string, Buffer> {
     { name: 'ro-dir/ro-sub/', typeflag: '5', mode: 0o555, mtime: 1700000450 },
     { name: 'ro-dir/ro-sub/deep.txt', data: 'deep-readonly-dir\n', mode: 0o640, mtime: 1700000480 },
     { name: 'ro-dir/nested.txt', data: 'inside-readonly-dir\n', mode: 0o640, mtime: 1700000500 },
-    { name: 'exec.sh', data: '#!/bin/sh\necho ok\n', mode: 0o755, mtime: 1700000100, pax: [['mtime', '1700000100.123456000']] },
+    { name: 'exec.sh', data: '#!/bin/sh\necho ok\n', mode: 0o755, mtime: 1700000100, pax: [['mtime', '1700000100.123456789'], ['SCHILY.xattr.user.oracle', 'xattr-value-1']] },
+    { name: 'suid-strip.sh', data: '#!/bin/sh\necho suid\n', mode: 0o4755, mtime: 1700000150 },
     { name: 'exec-hard.sh', typeflag: '1', linkname: 'exec.sh', mode: 0o755, mtime: 1700000100 },
     { name: 'exec-sym.sh', typeflag: '2', linkname: 'exec.sh', mode: 0o777, mtime: 1700000200 },
     { name: 'empty.bin', data: Buffer.alloc(0), mode: 0o600, mtime: 1700000300 },
@@ -400,6 +421,8 @@ export function buildSyntheticFixtures(): Record<string, Buffer> {
   cachedSyntheticFixtures = {
     'sample-base.tar': sampleTar,
     'sample-base.tar.gz': sampleTarGz,
+    'concat-multistream.tar.gz': concatMultiStreamTarGz,
+    'tar-non-utf8-raw-name.tar': rawNonUtf8Tar,
     'empty.archive': Buffer.alloc(0),
     'raw-plain.txt': Buffer.from('plain-passthrough-payload\n', 'utf8'),
     'raw-compressed.gz': deterministicGzip(rawPayload1),
@@ -838,6 +861,57 @@ export function mutateArchiveBuffer(seedBytes: Buffer, rng: () => number, kind: 
   return copy;
 }
 
+let cachedRandomBlock: Uint32Array | null = null;
+
+function getBaseRandomBlock(wordCount: number): Uint32Array {
+  if (cachedRandomBlock && cachedRandomBlock.length === wordCount) return cachedRandomBlock;
+  const words = new Uint32Array(wordCount);
+  let x = 0x6d2b79f5 | 0;
+  for (let i = 0; i < wordCount; i += 1) {
+    x ^= x << 13;
+    x ^= x >>> 17;
+    x ^= x << 5;
+    words[i] = x >>> 0;
+  }
+  cachedRandomBlock = words;
+  return words;
+}
+
+function makeIncompressibleChunk(byteLength: number, mask: number): Buffer {
+  const buf = Buffer.allocUnsafe(byteLength);
+  const words = byteLength >>> 2;
+  const base = getBaseRandomBlock(16 * 1024);
+  const out = new Uint32Array(buf.buffer, buf.byteOffset, words);
+  const uMask = mask >>> 0;
+  for (let i = 0; i < words; i += 1) {
+    out[i] = (base[i] ^ uMask) >>> 0;
+  }
+  for (let i = words << 2; i < byteLength; i += 1) {
+    buf[i] = (buf[i - 4] ^ (uMask & 0xff)) & 0xff;
+  }
+  return buf;
+}
+
+export async function writeIncompressibleFile(
+  outputPath: string,
+  totalBytes: number,
+  seed = 0x13579bdf,
+): Promise<{ totalBytes: number }> {
+  const chunkBytes = 64 * 1024;
+  async function* chunks(): AsyncGenerator<Buffer> {
+    let remaining = totalBytes;
+    let blockIdx = 0;
+    while (remaining > 0) {
+      const take = Math.min(chunkBytes, remaining);
+      yield makeIncompressibleChunk(take, (seed ^ Math.imul(blockIdx + 1, 0x9e3779b1)) >>> 0);
+      remaining -= take;
+      blockIdx += 1;
+    }
+  }
+  await pipeline(Readable.from(chunks()), createWriteStream(outputPath));
+  return { totalBytes };
+}
+
 export async function writeStreamingTarGz(
   outputPath: string,
   entryBytes: number = LARGE_STREAM_ENTRY_BYTES,
@@ -855,18 +929,50 @@ export async function writeStreamingTarGz(
         mtime: 1700001000 + idx * 60,
         typeflag: '0',
       });
-      const pattern = Buffer.alloc(chunkBytes, 0x41 + idx);
+      const entrySeed = (0x2468ace1 ^ Math.imul(idx + 1, 0x9e3779b1)) >>> 0;
       let remaining = entryBytes;
+      let blockIdx = 0;
       while (remaining > 0) {
         const take = Math.min(chunkBytes, remaining);
-        yield take === chunkBytes ? pattern : pattern.subarray(0, take);
+        yield makeIncompressibleChunk(take, (entrySeed ^ Math.imul(blockIdx + 1, 0x85ebca6b)) >>> 0);
         remaining -= take;
+        blockIdx += 1;
       }
       const pad = (512 - (entryBytes % 512)) % 512;
       if (pad > 0) yield Buffer.alloc(pad);
     }
     yield Buffer.alloc(1024);
   }
-  await pipeline(Readable.from(tarChunks()), createGzip({ level: 1 }), createWriteStream(outputPath));
+  await pipeline(
+    Readable.from(tarChunks()),
+    createGzip({ level: 1, strategy: zlibConstants.Z_HUFFMAN_ONLY }),
+    createWriteStream(outputPath),
+  );
   return { totalBytes: entryBytes * entryCount, entryCount };
+}
+
+export async function writeManyEntriesTar(
+  outputPath: string,
+  entryCount: number = MANY_ENTRIES_COUNT,
+): Promise<{ entryCount: number }> {
+  async function* tarChunks(): AsyncGenerator<Buffer> {
+    for (let idx = 0; idx < entryCount; idx += 1) {
+      const payload = Buffer.from(`entry-${idx}-payload\n`, 'utf8');
+      yield buildTarHeader({
+        name: `many/dir-${String(Math.floor(idx / 100)).padStart(2, '0')}/file-${String(idx).padStart(4, '0')}.txt`,
+        mode: 0o644,
+        uid: 1000,
+        gid: 1000,
+        size: payload.length,
+        mtime: 1700000000 + idx,
+        typeflag: '0',
+      });
+      const padded = Buffer.alloc(512);
+      payload.copy(padded);
+      yield padded;
+    }
+    yield Buffer.alloc(1024);
+  }
+  await pipeline(Readable.from(tarChunks()), createWriteStream(outputPath));
+  return { entryCount };
 }

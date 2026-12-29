@@ -55,12 +55,22 @@ int main(int argc, char **argv) {
     fclose(of);
     return 0;
   }
-  if (argc >= 2 && strcmp(argv[1], "-tf") == 0) {
+  if (argc >= 3 && strcmp(argv[1], "-tf") == 0) {
     for (size_t i = 0; i < sizeof(rss_floor); i += 4096) rss_floor[i] = 1;
+    if (strstr(argv[2], "streaming-many-entries.tar") != NULL) {
+      for (int i = 0; i < 2000; i++) printf("many/dir-%02d/file-%04d.txt\\n", i / 100, i);
+      return 0;
+    }
+    if (strstr(argv[2], "malformed-") != NULL) {
+      fputs("malformed archive\\n", stderr);
+      return 1;
+    }
     puts("stream/part-0.bin");
     return 0;
   }
-  if (argc >= 2 && strcmp(argv[1], "-xf") == 0) {
+  if (argc >= 3 && strcmp(argv[1], "-xf") == 0) {
+    for (size_t i = 0; i < sizeof(rss_floor); i += 4096) rss_floor[i] = 1;
+    if (strstr(argv[2], "streaming-") != NULL) return 0;
     return 1;
   }
   return 0;
@@ -88,6 +98,15 @@ int main(int argc, char **argv) {
       puts("]}");
       return 0;
     }
+    if (strstr(file, "streaming-many-entries.tar") != NULL) {
+      fputs("{\\"status\\":\\"ok\\",\\"format\\":\\"POSIX ustar format\\",\\"filters\\":[],\\"entries\\":[", stdout);
+      for (int idx = 0; idx < 2000; idx++) {
+        if (idx > 0) fputc(',', stdout);
+        printf("{\\"pathname\\":\\"many/dir-%02d/file-%04d.txt\\",\\"filetype\\":\\"file\\",\\"mode\\":420,\\"nlink\\":1,\\"size\\":16,\\"uid\\":1000,\\"gid\\":1000,\\"uname\\":\\"tester\\",\\"gname\\":\\"staff\\",\\"mtime\\":%d,\\"mtime_nsec\\":0,\\"atime\\":null,\\"atime_nsec\\":0,\\"ctime\\":null,\\"ctime_nsec\\":0,\\"is_encrypted\\":false,\\"is_metadata_encrypted\\":false,\\"xattrs\\":[],\\"sparse\\":[],\\"data_bytes\\":null,\\"sha256\\":null}", idx / 100, idx, 1700000000 + idx);
+      }
+      puts("]}");
+      return 0;
+    }
     if (strstr(file, "malformed-") != NULL) {
       puts("{\\"status\\":\\"error\\",\\"error\\":\\"bomb\\",\\"entries\\":[]}");
       return 1;
@@ -107,7 +126,11 @@ async function installNativeStubBinaries(dir: string, bsdtarBin: string, probeBi
   await chmod(join(dir, 'libarchive-probe'), 0o755);
   for (const name of ['bsdcpio', 'bsdcat', 'bsdunzip']) {
     const file = join(dir, name);
-    await writeFile(file, '#!/bin/sh\nexit 0\n', 'utf8');
+    const body =
+      name === 'bsdunzip'
+        ? '#!/bin/sh\nfor arg in "$@"; do case "$arg" in *malformed-*) echo "bad zip" >&2; exit 1;; esac; done\nexit 0\n'
+        : '#!/bin/sh\nexit 0\n';
+    await writeFile(file, body, 'utf8');
     await chmod(file, 0o755);
   }
 }

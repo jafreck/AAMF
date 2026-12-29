@@ -8,8 +8,18 @@ import { MismatchError, SetupError } from './errors.ts';
 import {
   DEFAULT_FUZZ_SEED,
   DEFAULT_UPSTREAM_UU_LIMIT,
+  LARGE_STREAM_ENTRY_BYTES,
+  LARGE_STREAM_ENTRY_COUNT,
+  MANY_ENTRIES_COUNT,
+  SMALL_STREAM_ENTRY_BYTES,
+  SMALL_STREAM_ENTRY_COUNT,
+  WRITE_STREAM_LARGE_BYTES,
+  WRITE_STREAM_SMALL_BYTES,
   buildSyntheticFixtures,
   collectUpstreamUuFixtures,
+  writeIncompressibleFile,
+  writeManyEntriesTar,
+  writeStreamingTarGz,
 } from './fixtures.ts';
 import { PINNED_REFERENCE, buildReferenceBinaries, verifyReferenceIdentity } from './reference.ts';
 import {
@@ -24,9 +34,12 @@ import type {
   DifferentialReport,
   ExecFn,
   ReferenceBuildHandle,
+  ReleaseVerificationReport,
   ScenarioOutcome,
+  ScenarioRunOutput,
 } from './types.ts';
 import {
+  asUtf8,
   defaultExec,
   executableExists,
   fileExists,
@@ -52,6 +65,8 @@ const FLAGS = {
   'upstream-uu-limit': { type: 'string' },
   seed: { type: 'string' },
   'fail-fast': { type: 'boolean', default: false },
+  'verify-release': { type: 'boolean', default: false },
+  'skip-release': { type: 'boolean', default: false },
   help: { type: 'boolean', default: false },
 } as const;
 
@@ -69,6 +84,8 @@ export interface OracleCliOptions {
   'upstream-uu-limit'?: string;
   seed?: string;
   'fail-fast'?: boolean;
+  'verify-release'?: boolean;
+  'skip-release'?: boolean;
   help?: boolean;
 }
 
@@ -76,12 +93,21 @@ export interface OracleDeps {
   exec?: ExecFn;
   env?: NodeJS.ProcessEnv;
   candidateBinaries?: BinarySet;
+  releaseBinaries?: BinarySet;
   referenceBinaries?: BinarySet;
   rusageExec?: string;
   skipAudit?: boolean;
   log?: (line: string) => void;
   logError?: (line: string) => void;
 }
+
+export const RELEASE_VERIFICATION_SCENARIO_IDS: readonly string[] = Object.freeze([
+  'formats-cli-roundtrip',
+  'streaming-memory-and-bomb-bounds',
+  'security-extraction-hardening',
+  'security-malformed-and-cve',
+  'security-mutational-fuzz',
+]);
 
 const MUTATIONAL_CLI_SEEDS: ReadonlyArray<readonly [string, readonly string[]]> = [
   ['seed.7z', ['--format', '7zip']],
@@ -92,12 +118,31 @@ const MUTATIONAL_CLI_SEEDS: ReadonlyArray<readonly [string, readonly string[]]> 
   ['seed.tar.xz', ['--format', 'pax', '--xz']],
   ['seed.tar.zst', ['--format', 'pax', '--zstd']],
   ['seed.tar.lz4', ['--format', 'pax', '--lz4']],
+  ['seed.tar.lz', ['--format', 'pax', '--lzip']],
+  ['seed.tar.lzo', ['--format', 'pax', '--lzop']],
+  ['seed.tar.Z', ['--format', 'ustar', '-Z']],
+  ['seed-aes256.zip', ['--format', 'zip', '--options', 'zip:encryption=aes256', '--passphrase', 'fuzz-pass']],
+];
+
+const STREAMING_CHUNK_SEEDS: ReadonlyArray<readonly [string, readonly string[]]> = [
+  ['chunk-bzip2.tar.bz2', ['--format', 'pax', '--bzip2']],
+  ['chunk-xz.tar.xz', ['--format', 'pax', '--xz']],
+  ['chunk-zstd.tar.zst', ['--format', 'pax', '--zstd']],
+  ['chunk-lz4.tar.lz4', ['--format', 'pax', '--lz4']],
+  ['chunk-lzip.tar.lz', ['--format', 'pax', '--lzip']],
+  ['chunk-lzop.tar.lzo', ['--format', 'pax', '--lzop']],
+  ['chunk-compress.tar.Z', ['--format', 'ustar', '-Z']],
+  ['chunk-ar.a', ['--format', 'arbsd']],
+  ['chunk-iso.iso', ['--format', 'iso9660']],
+  ['chunk-xar.xar', ['--format', 'xar']],
+  ['chunk-mtree.mtree', ['--format', 'mtree']],
+  ['chunk-7z.7z', ['--format', '7zip']],
 ];
 
 function usage(): string {
   return [
     'oracle.ts <differential|certify-reference|build-reference|list> [options]',
-    '  differential --target <dir> (--source <dir> | --reference-dir <dir>) [--case <id>] [--unit <id>] [--category <cat>] [--profile <debug|release>] [--concurrency <n>] [--ref-cache-dir <dir>] [--skip-upstream-uu] [--upstream-uu-limit <n>] [--seed <n>] [--fail-fast]',
+    '  differential --target <dir> (--source <dir> | --reference-dir <dir>) [--case <id>] [--unit <id>] [--category <cat>] [--profile <debug|release>] [--concurrency <n>] [--ref-cache-dir <dir>] [--skip-upstream-uu] [--upstream-uu-limit <n>] [--seed <n>] [--fail-fast] [--verify-release] [--skip-release]',
     '  certify-reference (--source <dir> | --reference-dir <dir>) [--case <id>] [--unit <id>] [--category <cat>] [--concurrency <n>] [--ref-cache-dir <dir>] [--skip-upstream-uu] [--upstream-uu-limit <n>] [--seed <n>] [--fail-fast]',
     '  build-reference --source <dir> [--ref-cache-dir <dir>]',
     '  list [--unit <id>] [--category <cat>]',
@@ -177,8 +222,10 @@ async function materializeFixtures(
   options: OracleCliOptions,
 ): Promise<number> {
   const fixtures = buildSyntheticFixtures();
-  const needsUpstream = selected.some(item => item.id === 'corpus-upstream-uu');
+  const needsUpstream = selected.some(item => item.id === 'corpus-upstream-uu' || item.id === 'security-mutational-fuzz');
   const needsMutationalSeeds = selected.some(item => item.id === 'security-mutational-fuzz');
+  const needsStreamingSeeds = selected.some(item => item.id === 'streaming-chunk-boundaries');
+  const needsStreamingPayload = selected.some(item => item.id === 'streaming-memory-and-bomb-bounds');
   if (needsUpstream && sourceDir && !options['skip-upstream-uu']) {
     const limit = parseOptionalInt(options['upstream-uu-limit'], 'upstream-uu-limit', DEFAULT_UPSTREAM_UU_LIMIT);
     Object.assign(fixtures, await collectUpstreamUuFixtures(sourceDir, { limit }));
@@ -189,20 +236,47 @@ async function materializeFixtures(
     await writeFile(full, data);
   }
   let seedCount = 0;
-  if (needsMutationalSeeds) {
+  if (needsStreamingPayload) {
+    const streamDir = join(fixturesDir, 'streaming');
+    const writeSrcDir = join(streamDir, 'write-src');
+    await mkdir(writeSrcDir, { recursive: true });
+    await Promise.all([
+      writeStreamingTarGz(join(streamDir, 'streaming-small.tar.gz'), SMALL_STREAM_ENTRY_BYTES, SMALL_STREAM_ENTRY_COUNT),
+      writeStreamingTarGz(join(streamDir, 'streaming-96mb.tar.gz'), LARGE_STREAM_ENTRY_BYTES, LARGE_STREAM_ENTRY_COUNT),
+      writeIncompressibleFile(join(writeSrcDir, 'small.bin'), WRITE_STREAM_SMALL_BYTES, 0x11111111),
+      writeIncompressibleFile(join(writeSrcDir, 'large.bin'), WRITE_STREAM_LARGE_BYTES, 0x22222222),
+      writeManyEntriesTar(join(streamDir, 'streaming-many-entries.tar'), MANY_ENTRIES_COUNT),
+    ]);
+    seedCount += 5;
+  }
+  if (needsMutationalSeeds || needsStreamingSeeds) {
     const seedSrc = join(fixturesDir, '_seed-src');
-    const seedDir = join(fixturesDir, 'mutational-seeds');
     await mkdir(seedSrc, { recursive: true });
-    await mkdir(seedDir, { recursive: true });
     await writeFile(join(seedSrc, 'seed-a.txt'), 'mutational-fuzz-seed-alpha-payload\n'.repeat(16));
     await writeFile(join(seedSrc, 'seed-b.bin'), Buffer.from([0, 1, 2, 3, 250, 251, 254, 255]));
-    for (const [name, formatArgs] of MUTATIONAL_CLI_SEEDS) {
-      const outPath = join(seedDir, name);
-      mustExec(exec, refBsdtarBin, ['-cf', outPath, ...formatArgs, '-C', seedSrc, 'seed-a.txt', 'seed-b.bin'], {
-        label: `reference mutational seed ${name}`,
-        options: { isSetup: true },
-      });
-      seedCount += 1;
+    if (needsMutationalSeeds) {
+      const seedDir = join(fixturesDir, 'mutational-seeds');
+      await mkdir(seedDir, { recursive: true });
+      for (const [name, formatArgs] of MUTATIONAL_CLI_SEEDS) {
+        const outPath = join(seedDir, name);
+        mustExec(exec, refBsdtarBin, ['-cf', outPath, ...formatArgs, '-C', seedSrc, 'seed-a.txt', 'seed-b.bin'], {
+          label: `reference mutational seed ${name}`,
+          options: { isSetup: true },
+        });
+        seedCount += 1;
+      }
+    }
+    if (needsStreamingSeeds) {
+      const streamSeedDir = join(fixturesDir, 'streaming-seeds');
+      await mkdir(streamSeedDir, { recursive: true });
+      for (const [name, formatArgs] of STREAMING_CHUNK_SEEDS) {
+        const outPath = join(streamSeedDir, name);
+        mustExec(exec, refBsdtarBin, ['-cf', outPath, ...formatArgs, '-C', seedSrc, 'seed-a.txt', 'seed-b.bin'], {
+          label: `reference streaming seed ${name}`,
+          options: { isSetup: true },
+        });
+        seedCount += 1;
+      }
     }
     await rm(seedSrc, { recursive: true, force: true });
   }
@@ -289,6 +363,7 @@ export async function differential(options: OracleCliOptions, deps: OracleDeps =
     const fixturesDir = join(work, 'fixtures');
     await materializeFixtures(fixturesDir, ref.sourceDir, ref.binaries.bsdtar, exec, selected, options);
     const requireUpstreamUu = Boolean(ref.sourceDir && !options['skip-upstream-uu']);
+    const refOutputs = new Map<string, ScenarioRunOutput>();
 
     const outcomes = await runWithConcurrency(selected, concurrency, Boolean(options['fail-fast']), async scenario => {
       const start = Date.now();
@@ -310,7 +385,9 @@ export async function differential(options: OracleCliOptions, deps: OracleDeps =
           seed,
           rusageExec: ref.rusageExec,
           requireUpstreamUu,
+          isRelease: profile === 'release',
         });
+        refOutputs.set(scenario.id, refOut);
         const candOut = await scenario.run({
           binaries: candidateBinaries,
           fixturesDir,
@@ -319,6 +396,7 @@ export async function differential(options: OracleCliOptions, deps: OracleDeps =
           seed,
           rusageExec: ref.rusageExec,
           requireUpstreamUu,
+          isRelease: profile === 'release',
         });
         const diff = scenario.compare ? scenario.compare(refOut.result, candOut.result) : firstDiff(refOut.result, candOut.result);
         if (diff) {
@@ -370,6 +448,199 @@ export async function differential(options: OracleCliOptions, deps: OracleDeps =
 
     const passed = outcomes.filter(item => item.status === 'pass').length;
     const failedItems = outcomes.filter(item => item.status === 'fail');
+
+    if (failedItems.length > 0) {
+      const report: DifferentialReport = {
+        mode: 'differential',
+        reference: {
+          project: PINNED_REFERENCE.project,
+          version: PINNED_REFERENCE.version,
+          commit: PINNED_REFERENCE.commit,
+          runtimeDetails,
+        },
+        seed,
+        selected: selected.length,
+        passed,
+        failed: failedItems.length,
+        audit,
+        releaseVerification: { status: 'skipped', reason: 'primary-scenarios-failed' },
+        outcomes,
+      };
+      await writeReportIfConfigured(env, report);
+      log(`\nOracle summary: ${passed} passed, ${failedItems.length} failed (of ${selected.length} selected); skipped --release gate`);
+      const anySetup = failedItems.some(item => item.isSetup);
+      const summary = failedItems.map(item => `[${item.id}] ${item.error}`).join('\n\n');
+      if (anySetup) throw new SetupError(summary);
+      throw new MismatchError(summary, {
+        caseId: failedItems[0]?.id,
+        phaseId: failedItems[0]?.phaseId,
+      });
+    }
+
+    const isFiltered = Boolean(options.case || options.unit || options.category || env.RAA_ORACLE_FILTER);
+    const shouldVerifyRelease =
+      !options['skip-release'] &&
+      profile !== 'release' &&
+      (Boolean(options['verify-release']) || (!isFiltered && profile !== 'debug' && (!deps.candidateBinaries || Boolean(deps.releaseBinaries))));
+
+    let releaseVerification: ReleaseVerificationReport;
+    if (!shouldVerifyRelease) {
+      const reason = options['skip-release']
+        ? 'skip-release-flag'
+        : profile === 'release'
+          ? 'already-release-profile'
+          : profile === 'debug'
+            ? 'debug-profile-requested'
+            : isFiltered
+              ? 'filtered-run'
+              : 'injected-candidate-binaries';
+      releaseVerification = { status: 'skipped', reason };
+    } else {
+      const buildStart = Date.now();
+      let releaseBins = deps.releaseBinaries;
+      if (!releaseBins) {
+        log('All primary scenarios passed; building --release binaries for production gate...');
+        const buildRes = exec(
+          'cargo',
+          ['build', '--workspace', '--bins', '--all-features', '--locked', '--offline', '--release'],
+          { cwd: target, env, timeoutMs: 600_000 },
+        );
+        if (buildRes.status !== 0) {
+          throw new MismatchError(
+            `Release build failed (exit ${buildRes.status}): ${asUtf8(buildRes.stderr).slice(0, 800)}`,
+            { caseId: 'release-build-gate', phaseId: 'cargo-build-release' },
+          );
+        }
+        releaseBins = await resolveCandidateBinaries(target, env, 'release');
+      }
+      const buildElapsedMs = Date.now() - buildStart;
+
+      const releaseSet = new Set(RELEASE_VERIFICATION_SCENARIO_IDS);
+      const releaseScenarios = selected.filter(item => releaseSet.has(item.id));
+      const scenariosToVerify = releaseScenarios.length > 0 ? releaseScenarios : selected;
+      const verifyStart = Date.now();
+
+      const releaseOutcomes = await runWithConcurrency<Scenario, ScenarioOutcome>(
+        scenariosToVerify,
+        concurrency,
+        Boolean(options['fail-fast']),
+        async scenario => {
+          const start = Date.now();
+          const relCandWork = join(work, scenario.id, 'release-cand');
+          const relInteropWork = join(work, scenario.id, 'release-interop');
+          await Promise.all([
+            mkdir(relCandWork, { recursive: true }),
+            mkdir(relInteropWork, { recursive: true }),
+          ]);
+          try {
+            const refOut = refOutputs.get(scenario.id);
+            if (!refOut) {
+              throw new SetupError(`Missing cached reference output for release scenario ${scenario.id}`);
+            }
+            const candOut = await scenario.run({
+              binaries: releaseBins,
+              fixturesDir,
+              workDir: relCandWork,
+              exec,
+              seed,
+              rusageExec: ref.rusageExec,
+              requireUpstreamUu,
+              isRelease: true,
+            });
+            const diff = scenario.compare
+              ? scenario.compare(refOut.result, candOut.result)
+              : firstDiff(refOut.result, candOut.result);
+            if (diff) {
+              throw new MismatchError(`Release differential parity mismatch in ${scenario.id}: ${diff}`, {
+                caseId: scenario.id,
+                phaseId: 'release-parity',
+              });
+            }
+            const interopChecks = await verifyBidirectionalInterop(
+              scenario.id,
+              ref.binaries,
+              releaseBins,
+              refOut,
+              candOut,
+              relInteropWork,
+              exec,
+            );
+            const elapsedMs = Date.now() - start;
+            const detail =
+              interopChecks > 0
+                ? `release parity ok + ${interopChecks} bidirectional C<->Rust checks`
+                : 'release live C parity ok';
+            log(`PASS [release:${scenario.id}] (${elapsedMs}ms): ${detail}`);
+            const outcome: ScenarioOutcome = {
+              id: `release:${scenario.id}`,
+              category: scenario.category,
+              unit: scenario.unit,
+              status: 'pass',
+              elapsedMs,
+              detail,
+            };
+            return { result: outcome, failed: false };
+          } catch (error) {
+            const elapsedMs = Date.now() - start;
+            const message = error instanceof Error ? error.message : String(error);
+            const phaseId = error instanceof MismatchError ? error.phaseId : undefined;
+            const isSetup = error instanceof SetupError;
+            logError(`FAIL [release:${scenario.id}] (${elapsedMs}ms): ${message}`);
+            const outcome: ScenarioOutcome = {
+              id: `release:${scenario.id}`,
+              category: scenario.category,
+              unit: scenario.unit,
+              status: 'fail',
+              elapsedMs,
+              error: message,
+              phaseId,
+              isSetup,
+            };
+            return { result: outcome, failed: true };
+          }
+        },
+      );
+
+      const releaseFailed = releaseOutcomes.filter(item => item.status === 'fail');
+      if (releaseFailed.length > 0) {
+        await writeReportIfConfigured(env, {
+          mode: 'differential',
+          reference: {
+            project: PINNED_REFERENCE.project,
+            version: PINNED_REFERENCE.version,
+            commit: PINNED_REFERENCE.commit,
+            runtimeDetails,
+          },
+          seed,
+          selected: selected.length,
+          passed,
+          failed: releaseFailed.length,
+          audit,
+          releaseVerification: {
+            status: 'skipped',
+            reason: 'release-scenarios-failed',
+            buildElapsedMs,
+            verifyElapsedMs: Date.now() - verifyStart,
+            scenarios: scenariosToVerify.map(item => item.id),
+          },
+          outcomes: [...outcomes, ...releaseOutcomes],
+        });
+        const anySetup = releaseFailed.some(item => item.isSetup);
+        const summary = releaseFailed.map(item => `[${item.id}] ${item.error}`).join('\n\n');
+        if (anySetup) throw new SetupError(summary);
+        throw new MismatchError(summary, {
+          caseId: releaseFailed[0]?.id,
+          phaseId: releaseFailed[0]?.phaseId,
+        });
+      }
+      releaseVerification = {
+        status: 'passed',
+        buildElapsedMs,
+        verifyElapsedMs: Date.now() - verifyStart,
+        scenarios: scenariosToVerify.map(item => item.id),
+      };
+    }
+
     const report: DifferentialReport = {
       mode: 'differential',
       reference: {
@@ -381,22 +652,15 @@ export async function differential(options: OracleCliOptions, deps: OracleDeps =
       seed,
       selected: selected.length,
       passed,
-      failed: failedItems.length,
+      failed: 0,
       audit,
+      releaseVerification,
       outcomes,
     };
     await writeReportIfConfigured(env, report);
-    log(`\nOracle summary: ${passed} passed, ${failedItems.length} failed (of ${selected.length} selected)`);
-
-    if (failedItems.length > 0) {
-      const anySetup = failedItems.some(item => item.isSetup);
-      const summary = failedItems.map(item => `[${item.id}] ${item.error}`).join('\n\n');
-      if (anySetup) throw new SetupError(summary);
-      throw new MismatchError(summary, {
-        caseId: failedItems[0]?.id,
-        phaseId: failedItems[0]?.phaseId,
-      });
-    }
+    log(
+      `\nOracle summary: ${passed} passed, 0 failed (of ${selected.length} selected); release gate: ${releaseVerification.status}`,
+    );
     return report;
   } finally {
     await makeWritableRecursive(work);

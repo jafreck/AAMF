@@ -261,7 +261,7 @@ export interface SnapshotEntry {
   hardlinkGroup?: number | null;
   target?: string;
   mtime?: number;
-  mtimeMs?: number;
+  mtimeNsec?: number;
   isSparseOnDisk?: boolean;
 }
 
@@ -309,6 +309,14 @@ export interface ScenarioOutcome {
   isSetup?: boolean;
 }
 
+export interface ReleaseVerificationReport {
+  status: 'passed' | 'skipped';
+  reason?: string;
+  buildElapsedMs?: number;
+  verifyElapsedMs?: number;
+  scenarios?: string[];
+}
+
 export interface DifferentialReport {
   mode: 'differential' | 'certify-reference';
   reference: {
@@ -322,5 +330,6 @@ export interface DifferentialReport {
   passed: number;
   failed: number;
   audit?: AuditSummary;
+  releaseVerification?: ReleaseVerificationReport;
   outcomes: ScenarioOutcome[];
 }

@@ -37,6 +37,8 @@ const EDGE_FIXTURES: readonly EdgeFixtureCase[] = [
   { name: 'raw-multimember.gz', raw: true },
   { name: 'stacked.tar.gz.uu' },
   { name: 'stacked.tar.gz.b64' },
+  { name: 'concat-multistream.tar.gz', options: ['read_concatenated_archives'] },
+  { name: 'tar-non-utf8-raw-name.tar' },
   { name: 'filter-lrzip-header.lrz', scrubPath: true },
   { name: 'filter-grzip-header.grz', scrubPath: true },
 ];

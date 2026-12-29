@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -11,6 +11,7 @@ import {
   CURATED_UPSTREAM_UU_FIXTURES,
   LARGE_STREAM_ENTRY_BYTES,
   LARGE_STREAM_ENTRY_COUNT,
+  MANY_ENTRIES_COUNT,
   MUTATION_KINDS,
   OVER_4GIB_SPARSE_HIGH_OFFSET,
   OVER_4GIB_SPARSE_SIZE,
@@ -18,6 +19,7 @@ import {
   buildSyntheticFixtures,
   collectUpstreamUuFixtures,
   mutateArchiveBuffer,
+  writeStreamingTarGz,
 } from '../../examples/libarchive/oracle/fixtures.ts';
 import { SCENARIO_CATALOG, certifyReference, differential } from '../../examples/libarchive/oracle/oracle.ts';
 import { buildReferenceBinaries, verifyReferenceIdentity } from '../../examples/libarchive/oracle/reference.ts';
@@ -76,17 +78,30 @@ interface FakeBehavior {
   wrongInspectFormat?: boolean;
   rssSmallBytes?: number;
   rssLargeBytes?: number;
+  writeRssLargeBytes?: number;
   escapeTraversal?: boolean;
   acceptBadMalformed?: boolean;
   crashOnMutFuzz?: boolean;
   strictMutReject?: boolean;
   mutEntryMismatch?: boolean;
   corruptCrossRead?: boolean;
+  failReleaseBuild?: boolean;
+  releaseWrongFormat?: boolean;
+  releaseDir?: string;
+  onCargoBuild?: (args: string[]) => void;
 }
 
 function createFakeExec(candDir: string, behavior: FakeBehavior = {}): ExecFn {
   const isCand = (cmd: string): boolean => cmd.startsWith(candDir);
-  return (command, args, options = {}) => {
+  const isRel = (cmd: string): boolean => Boolean(behavior.releaseDir && cmd.startsWith(behavior.releaseDir));
+  const execFn: ExecFn = (command, args, options = {}) => {
+    if (command === 'cargo') {
+      behavior.onCargoBuild?.(args);
+      if (behavior.failReleaseBuild && args.includes('--release')) {
+        return { status: 101, signal: null, stdout: '', stderr: 'error[E0308]: release build failed\n' };
+      }
+      return { status: 0, signal: null, stdout: '', stderr: '' };
+    }
     if (command === '/bin/sh') {
       const script = readFileSync(args[0], 'utf8');
       const cwd = options.cwd ?? process.cwd();
@@ -99,7 +114,7 @@ function createFakeExec(candDir: string, behavior: FakeBehavior = {}): ExecFn {
     if (command === 'git') {
       return { status: 0, signal: null, stdout: '68acf70c1fb6e490e45bbd0c29590945c29a069d\n', stderr: '' };
     }
-    if (command === 'mkfifo') {
+    if (command === 'mkfifo' || command === 'xattr' || command === 'setfattr') {
       return { status: 1, signal: null, stdout: '', stderr: '' };
     }
     if (command.endsWith('rusage-exec')) {
@@ -108,14 +123,17 @@ function createFakeExec(candDir: string, behavior: FakeBehavior = {}): ExecFn {
       const outPath = args[outIdx + 1];
       const innerCmd = args[sepIdx + 1];
       const innerArgs = args.slice(sepIdx + 2);
-      const innerRes = createFakeExec(candDir, behavior)(innerCmd, innerArgs, options);
+      const innerRes = execFn(innerCmd, innerArgs, options);
       const isLarge = innerArgs.some(a => a.includes('streaming-96mb.tar.gz'));
-      const cand = isCand(innerCmd);
+      const isWriteLarge = innerArgs.some(a => a.includes('write-large.tar.gz'));
+      const cand = isCand(innerCmd) || isRel(innerCmd);
       const maxRss = cand
-        ? isLarge
-          ? (behavior.rssLargeBytes ?? 56 * 1024 * 1024)
-          : (behavior.rssSmallBytes ?? 52 * 1024 * 1024)
-        : isLarge
+        ? isWriteLarge
+          ? (behavior.writeRssLargeBytes ?? 55 * 1024 * 1024)
+          : isLarge
+            ? (behavior.rssLargeBytes ?? 56 * 1024 * 1024)
+            : (behavior.rssSmallBytes ?? 52 * 1024 * 1024)
+        : isLarge || isWriteLarge
           ? 8 * 1024 * 1024
           : 6 * 1024 * 1024;
       writeFileSync(outPath, JSON.stringify({ max_rss_bytes: maxRss, exit_code: innerRes.status ?? 0, signal: 0 }));
@@ -123,7 +141,15 @@ function createFakeExec(candDir: string, behavior: FakeBehavior = {}): ExecFn {
     }
 
     const base = command.split('/').pop() ?? command;
-    const cand = isCand(command);
+    const cand = isCand(command) || isRel(command);
+    const rel = isRel(command);
+
+    if (base === 'bsdunzip') {
+      if (args.some(a => a.includes('malformed-'))) {
+        return { status: 1, signal: null, stdout: '', stderr: 'invalid zip' };
+      }
+      return { status: 0, signal: null, stdout: '', stderr: '' };
+    }
 
     if (base === 'bsdtar') {
       if (args.includes('--version')) {
@@ -135,6 +161,10 @@ function createFakeExec(candDir: string, behavior: FakeBehavior = {}): ExecFn {
         const fmt = fmtIdx >= 0 ? args[fmtIdx + 1] : 'pax';
         const passIdx = args.indexOf('--passphrase');
         const pass = passIdx >= 0 ? args[passIdx + 1] : undefined;
+        if (out === '-') {
+          const buf = buildMinimalZip([{ name: 'one.txt', data: 'first portable entry payload\n', dataDescriptor: true }]);
+          return { status: 0, signal: null, stdout: buf, stderr: '' };
+        }
         if (fmt === 'shar' || fmt === 'shardump') {
           const text = fmt === 'shardump' ? '#!/bin/sh\n# notes.txt two.bin\nexit 0\n' : '#!/bin/sh\n# notes.txt\nexit 0\n';
           writeFileSync(out, text, 'utf8');
@@ -189,6 +219,13 @@ function createFakeExec(candDir: string, behavior: FakeBehavior = {}): ExecFn {
         return { status: 0, signal: null, stdout: '', stderr: '' };
       }
       if (args[0] === '-tf') {
+        if (args[1]?.includes('streaming-many-entries.tar')) {
+          const lines = Array.from({ length: MANY_ENTRIES_COUNT }, (_, idx) => `many/dir-${String(Math.floor(idx / 100)).padStart(2, '0')}/file-${String(idx).padStart(4, '0')}.txt`);
+          return { status: 0, signal: null, stdout: `${lines.join('\n')}\n`, stderr: '' };
+        }
+        if (args[1]?.includes('malformed-')) {
+          return { status: 1, signal: null, stdout: '', stderr: 'malformed archive' };
+        }
         return { status: 0, signal: null, stdout: 'stream/part-0.bin\nstream/part-1.bin\nstream/part-2.bin\n', stderr: '' };
       }
       if (args[0] === '-xf' || args[0] === '-xpf') {
@@ -214,7 +251,12 @@ function createFakeExec(candDir: string, behavior: FakeBehavior = {}): ExecFn {
       if (sub === 'create') {
         const specPath = args[args.indexOf('--spec') + 1];
         const outPath = args[args.indexOf('--output') + 1];
-        writeFileSync(outPath, readFileSync(specPath, 'utf8'), 'utf8');
+        const specText = readFileSync(specPath, 'utf8');
+        const rawBuf = Buffer.from(specText, 'utf8');
+        const paddedLen = specText.includes('bytes_in_last_block\t5120') ? Math.ceil(rawBuf.length / 5120) * 5120 : rawBuf.length;
+        const outBuf = Buffer.alloc(paddedLen);
+        rawBuf.copy(outBuf);
+        writeFileSync(outPath, outBuf);
         return { status: 0, signal: null, stdout: '{"status":"ok"}\n', stderr: '' };
       }
       if (sub === 'inspect') {
@@ -246,6 +288,30 @@ function createFakeExec(candDir: string, behavior: FakeBehavior = {}): ExecFn {
             return { status: 0, signal: null, stdout: JSON.stringify({ status: 'ok', format: 'tar', filters: [], entries: [] }), stderr: '' };
           }
           return { status: 1, signal: null, stdout: JSON.stringify({ status: 'error', error: 'malformed', entries: [] }), stderr: '' };
+        }
+        if (archivePath.includes('streaming-many-entries.tar')) {
+          const entries = Array.from({ length: MANY_ENTRIES_COUNT }, (_, idx) => ({
+            pathname: `many/dir-${String(Math.floor(idx / 100)).padStart(2, '0')}/file-${String(idx).padStart(4, '0')}.txt`,
+            filetype: 'file',
+            mode: 0o644,
+            nlink: 1,
+            size: 16,
+            uid: 1000,
+            gid: 1000,
+            uname: 'tester',
+            gname: 'staff',
+            mtime: 1700000000 + idx,
+            xattrs: [],
+            sparse: [],
+            data_bytes: null,
+            sha256: null,
+          }));
+          return {
+            status: 0,
+            signal: null,
+            stdout: JSON.stringify({ status: 'ok', format: 'POSIX ustar format', filters: [], entries }),
+            stderr: '',
+          };
         }
         if (archivePath.includes('streaming-96mb.tar.gz')) {
           const entries = Array.from({ length: LARGE_STREAM_ENTRY_COUNT }, (_, idx) => ({
@@ -310,7 +376,10 @@ function createFakeExec(candDir: string, behavior: FakeBehavior = {}): ExecFn {
         if (!cand && behavior.corruptCrossRead && archivePath.includes('/cand/')) {
           return { status: 1, signal: null, stdout: JSON.stringify({ status: 'error', error: 'corrupt rust wire format', entries: [] }), stderr: '' };
         }
-        const fmt = cand && behavior.wrongInspectFormat ? 'zip' : 'POSIX pax interchange format';
+        const fmt =
+          (cand && behavior.wrongInspectFormat) || (rel && behavior.releaseWrongFormat)
+            ? 'zip'
+            : 'POSIX pax interchange format';
         const skipData = args.includes('--skip-data');
         return {
           status: 0,
@@ -354,6 +423,7 @@ function createFakeExec(candDir: string, behavior: FakeBehavior = {}): ExecFn {
 
     return { status: 0, signal: null, stdout: '', stderr: '' };
   };
+  return execFn;
 }
 
 it('loads examples/libarchive/migration.config.json cleanly and matches protocol.json and SCENARIO_CATALOG', async () => {
@@ -386,6 +456,12 @@ it('validates synthetic fixtures, canonical format normalization, ZIP wire metad
   expect(fixtures['traversal-dotdot.tar'].length).toBeGreaterThan(1024);
   expect(fixtures['zip-zip64.zip'].length).toBeGreaterThan(64);
   expect(fixtures['cpio-crc-valid.cpio'].length).toBeGreaterThan(100);
+  expect(fixtures['concat-multistream.tar.gz'].length).toBeGreaterThan(100);
+  expect(fixtures['tar-non-utf8-raw-name.tar'].includes(Buffer.from([0xff, 0xfe]))).toBe(true);
+  const streamCheckDir = await makeTempDir('libarchive-incompressible-');
+  const streamGzPath = join(streamCheckDir, 'incompressible.tar.gz');
+  await writeStreamingTarGz(streamGzPath, 256 * 1024, 2);
+  expect(statSync(streamGzPath).size).toBeGreaterThan(450 * 1024);
   expect(decodeUuencode(encodeUuencode('a.bin', Buffer.from('hello')).toString('utf8')).toString('utf8')).toBe('hello');
   expect(decodeUuencode(encodeBase64Archive('b.bin', Buffer.from('world')).toString('utf8')).toString('utf8')).toBe('world');
 
@@ -545,6 +621,27 @@ it('detects format, security, delta-RSS, cross-read, and mutational fuzz regress
     }),
   ).rejects.toThrow(MismatchError);
 
+  await expect(
+    runCase('streaming-memory-and-bomb-bounds', {
+      rssSmallBytes: 10 * 1024 * 1024,
+      rssLargeBytes: 14 * 1024 * 1024,
+      writeRssLargeBytes: 50 * 1024 * 1024,
+    }),
+  ).rejects.toThrow(MismatchError);
+
+  await expect(
+    differential(
+      { target: targetDir, case: 'streaming-memory-and-bomb-bounds', 'skip-upstream-uu': true },
+      {
+        exec: createFakeExec(candDir),
+        referenceBinaries: refBins,
+        candidateBinaries: candBins,
+        log: () => {},
+        logError: () => {},
+      },
+    ),
+  ).rejects.toThrow(SetupError);
+
   const stricterRustPasses = await runCase('security-mutational-fuzz', { strictMutReject: true });
   expect(stricterRustPasses.passed).toBe(1);
 
@@ -595,4 +692,139 @@ it('audits candidate workspace for #![forbid(unsafe_code)], zero unsafe/FFI, no 
     'version = 4\n\n[[package]]\nname = "libarchive-cli"\nversion = "0.1.0"\n\n[[package]]\nname = "libz-sys"\nversion = "1.1.0"\n',
   );
   await expect(auditCandidateWorkspace(ws)).rejects.toThrow(MismatchError);
+
+  await writeFile(
+    join(ws, 'Cargo.lock'),
+    'version = 4\n\n[[package]]\nname = "libarchive-cli"\nversion = "0.1.0"\n\n[[package]]\nname = "cc"\nversion = "1.0.0"\n',
+  );
+  await expect(auditCandidateWorkspace(ws)).rejects.toThrow(MismatchError);
+
+  await writeFile(
+    join(ws, 'Cargo.lock'),
+    'version = 4\n\n[[package]]\nname = "libarchive-cli"\nversion = "0.1.0"\n',
+  );
+  await writeFile(
+    join(ws, 'crates', 'libarchive-cli', 'Cargo.toml'),
+    '[package]\nname = "libarchive-cli"\nversion = "0.1.0"\nedition = "2021"\nbuild = "custom_build.rs"\n',
+  );
+  await expect(auditCandidateWorkspace(ws)).rejects.toThrow(MismatchError);
+
+  await writeFile(
+    join(ws, 'crates', 'libarchive-cli', 'Cargo.toml'),
+    '[package]\nname = "libarchive-cli"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\nevil = { path = "../../../outside" }\n',
+  );
+  await expect(auditCandidateWorkspace(ws)).rejects.toThrow(MismatchError);
+
+  await writeFile(
+    join(ws, 'crates', 'libarchive-cli', 'Cargo.toml'),
+    '[package]\nname = "libarchive-cli"\nversion = "0.1.0"\nedition = "2021"\n',
+  );
+  await writeFile(
+    join(ws, 'crates', 'libarchive-cli', 'src', 'main.rs'),
+    '#![forbid(unsafe_code)]\ninclude!(concat!(env!("OUT_DIR"), "/gen.rs"));\nfn main() {}\n',
+  );
+  await expect(auditCandidateWorkspace(ws)).rejects.toThrow(MismatchError);
+});
+
+it('gates --release build and verification strictly behind all primary scenarios passing', async () => {
+  const root = await makeTempDir('libarchive-release-gate-');
+  const refDir = join(root, 'ref');
+  const targetDir = join(root, 'target');
+  await createFakeCargoWorkspace(targetDir);
+  const refBins = await createExecutableStubs(refDir);
+  const debugBins = await createExecutableStubs(join(targetDir, 'target', 'debug'));
+  const releaseDir = join(targetDir, 'target', 'release');
+  await createExecutableStubs(releaseDir);
+  const rusageExec = join(refDir, 'rusage-exec');
+  await writeFile(rusageExec, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+  let cargoCalls = 0;
+  const failDebug = differential(
+    { target: targetDir, case: 'formats-cli-roundtrip', 'verify-release': true, 'skip-upstream-uu': true },
+    {
+      exec: createFakeExec(join(targetDir, 'target', 'debug'), {
+        wrongInspectFormat: true,
+        releaseDir,
+        onCargoBuild: () => {
+          cargoCalls += 1;
+        },
+      }),
+      referenceBinaries: refBins,
+      candidateBinaries: debugBins,
+      rusageExec,
+      log: () => {},
+      logError: () => {},
+    },
+  );
+  await expect(failDebug).rejects.toThrow(MismatchError);
+  expect(cargoCalls).toBe(0);
+
+  const filteredPass = await differential(
+    { target: targetDir, case: 'formats-cli-roundtrip', 'skip-upstream-uu': true },
+    {
+      exec: createFakeExec(join(targetDir, 'target', 'debug'), {
+        releaseDir,
+        onCargoBuild: () => {
+          cargoCalls += 1;
+        },
+      }),
+      referenceBinaries: refBins,
+      rusageExec,
+      log: () => {},
+      logError: () => {},
+    },
+  );
+  expect(filteredPass.releaseVerification?.status).toBe('skipped');
+  expect(cargoCalls).toBe(0);
+
+  const passRelease = await differential(
+    { target: targetDir, case: 'formats-cli-roundtrip', 'verify-release': true, 'skip-upstream-uu': true },
+    {
+      exec: createFakeExec(join(targetDir, 'target', 'debug'), {
+        releaseDir,
+        onCargoBuild: () => {
+          cargoCalls += 1;
+        },
+      }),
+      referenceBinaries: refBins,
+      rusageExec,
+      log: () => {},
+      logError: () => {},
+    },
+  );
+  expect(cargoCalls).toBe(1);
+  expect(passRelease.releaseVerification?.status).toBe('passed');
+  expect(passRelease.releaseVerification?.scenarios).toEqual(['formats-cli-roundtrip']);
+
+  await expect(
+    differential(
+      { target: targetDir, case: 'formats-cli-roundtrip', 'verify-release': true, 'skip-upstream-uu': true },
+      {
+        exec: createFakeExec(join(targetDir, 'target', 'debug'), {
+          releaseDir,
+          failReleaseBuild: true,
+        }),
+        referenceBinaries: refBins,
+        rusageExec,
+        log: () => {},
+        logError: () => {},
+      },
+    ),
+  ).rejects.toThrow(MismatchError);
+
+  await expect(
+    differential(
+      { target: targetDir, case: 'formats-cli-roundtrip', 'verify-release': true, 'skip-upstream-uu': true },
+      {
+        exec: createFakeExec(join(targetDir, 'target', 'debug'), {
+          releaseDir,
+          releaseWrongFormat: true,
+        }),
+        referenceBinaries: refBins,
+        rusageExec,
+        log: () => {},
+        logError: () => {},
+      },
+    ),
+  ).rejects.toThrow(MismatchError);
 });
