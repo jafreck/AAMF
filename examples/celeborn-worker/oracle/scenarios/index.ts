@@ -1,7 +1,7 @@
 import { SetupError } from '../client/session.ts';
 import { HDFS_SCENARIOS } from './hdfs.ts';
 import { LIFECYCLE_SCENARIOS } from './lifecycle.ts';
-import { LIVE_SCENARIOS } from './live.ts';
+import { INTEROP_SCENARIOS } from './live.ts';
 import { MAP_SCENARIOS } from './map.ts';
 import { OBSERVABILITY_SCENARIOS } from './observability.ts';
 import { REDUCE_SCENARIOS } from './reduce.ts';
@@ -14,7 +14,7 @@ import type { Scenario, ScenarioSuite } from './types.ts';
 
 export type { Scenario, ScenarioSuite };
 
-export const VALID_SUITES: readonly ScenarioSuite[] = ['core', 'live', 'hdfs', 's3'];
+export const VALID_SUITES: readonly ScenarioSuite[] = ['core', 'hdfs', 's3'];
 
 const byId = new Map<string, Scenario>(
   [
@@ -26,6 +26,7 @@ const byId = new Map<string, Scenario>(
     ...LIFECYCLE_SCENARIOS,
     ...SECURITY_SCENARIOS,
     ...OBSERVABILITY_SCENARIOS,
+    ...INTEROP_SCENARIOS,
   ].map(s => [s.id, s]),
 );
 
@@ -47,22 +48,22 @@ const CORE_ORDER: readonly string[] = [
   'storage-disk-monitor-and-routing',
   'replication-two-workers',
   'replication-split-and-error-paths',
+  'congestion-control-backpressure',
   'crash-recovery-durability',
   'fault-injection-tcp-rst',
   'fault-injection-commit-push-race',
-  'fault-injection-sigkill-active-write',
   'ha-master-failover-and-expiry',
   'graceful-drain-active-slot',
   'worker-events-decommission-recommission',
   'lifecycle-heartbeat-reregister',
-  'lifecycle-worker-events-graceful-and-immediately',
-  'lifecycle-http-decommission-and-legacy-exit',
+  'lifecycle-exit-modes-and-worker-events',
   'tls-pkcs12-transport',
   'sasl-digest-md5-enforcement',
   'security-tls-plus-sasl-combined',
   'rest-v1-legacy-and-metrics',
-  'congestion-control-backpressure',
-  'exit-modes-and-cli-flags',
+  'master-slots-and-shuffle-expiry',
+  'jvm-shuffle-client-interop',
+  'bidirectional-mixed-replication',
 ];
 
 export const CORE_SCENARIOS: readonly Scenario[] = CORE_ORDER.map(id => {
@@ -71,18 +72,16 @@ export const CORE_SCENARIOS: readonly Scenario[] = CORE_ORDER.map(id => {
   return scenario;
 });
 
-export { HDFS_SCENARIOS, LIVE_SCENARIOS, S3_SCENARIOS };
+export { HDFS_SCENARIOS, S3_SCENARIOS };
 
 export const ALL_SCENARIOS: readonly Scenario[] = [
   ...CORE_SCENARIOS,
-  ...LIVE_SCENARIOS,
   ...HDFS_SCENARIOS,
   ...S3_SCENARIOS,
 ];
 
 export const CORE_SCENARIO_IDS: readonly string[] = CORE_SCENARIOS.map(s => s.id);
 export const HDFS_SCENARIO_IDS: readonly string[] = HDFS_SCENARIOS.map(s => s.id);
-export const LIVE_SCENARIO_IDS: readonly string[] = LIVE_SCENARIOS.map(s => s.id);
 export const S3_SCENARIO_IDS: readonly string[] = S3_SCENARIOS.map(s => s.id);
 export const ALL_SCENARIO_IDS: readonly string[] = ALL_SCENARIOS.map(s => s.id);
 

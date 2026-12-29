@@ -1,3 +1,4 @@
+import { requestSlots, unregisterShuffle } from '../client/master-client.ts';
 import { MismatchError, openSession } from '../client/session.ts';
 import {
   commitFiles,
@@ -13,7 +14,6 @@ import { assert, assertBytesEqual, assertStatus, requireOpenStream, waitFor } fr
 import {
   type OracleContext,
   type WorkerNode,
-  assertNoMasterValidationErrors,
   createClusterHarness,
   makePartitionLocation,
 } from '../harness/cluster.ts';
@@ -41,7 +41,6 @@ function garageBaseProps(ctx: OracleContext, extra: Record<string, string> = {})
     'celeborn.hadoop.fs.s3a.access.key': ctx.s3.accessKey,
     'celeborn.hadoop.fs.s3a.secret.key': ctx.s3.secretKey,
     'celeborn.shuffle.minPartitionSizeToEstimate': '1b',
-    'celeborn.worker.heartbeat.timeout': '2000',
     ...extra,
   };
 }
@@ -60,17 +59,31 @@ export const S3_SCENARIOS: readonly Scenario[] = [
     tags: ['s3', 'garage', 'reduce'],
     async run(ctx) {
       assert(ctx.s3, 'Garage S3 backend required');
-      assert(ctx.masters, 'Mock masters required');
       await using cluster = createClusterHarness(ctx);
+      const master = await cluster.startMaster({
+        extraProps: { 'celeborn.storage.s3.dir': ctx.s3.s3Dir },
+      });
       const worker = await cluster.startWorker({
         id: 's3-garage-worker',
         prefix: 'worker',
-        extraProps: garageBaseProps(ctx),
+        master,
+        extraProps: garageBaseProps(ctx, { 'celeborn.worker.heartbeat.timeout': '2000' }),
       });
 
       const appId = 'oracle-garage-s3';
       const shuffleId = 201;
       const shuffleKey = `${appId}-${shuffleId}`;
+      assertStatus(
+        (
+          await requestSlots(
+            master.ports.rpc,
+            { applicationId: appId, shuffleId, partitionIdList: [0, 1], availableStorageTypes: STORAGE_MASK.S3 },
+            { timeoutMs: ctx.timeoutMs },
+          )
+        ).status,
+        STATUS_CODE.SUCCESS,
+        'Master RequestSlots(Garage S3)',
+      );
       assertStatus(
         (
           await reserveSlots(
@@ -174,7 +187,11 @@ export const S3_SCENARIOS: readonly Scenario[] = [
         }
       }
 
-      ctx.masters.addExpiredShuffle(shuffleKey);
+      assertStatus(
+        (await unregisterShuffle(master.ports.rpc, { appId, shuffleId }, { timeoutMs: ctx.timeoutMs })).status,
+        STATUS_CODE.SUCCESS,
+        'Master UnregisterShuffle(Garage S3)',
+      );
       await waitFor(
         async () => !(await ctx.s3!.objectExists(info0.filePath)),
         {
@@ -183,7 +200,6 @@ export const S3_SCENARIOS: readonly Scenario[] = [
           description: `Garage S3 object deletion for expired shuffle ${shuffleKey}`,
         },
       );
-      assertNoMasterValidationErrors(ctx);
       return `Garage S3 SigV4 multipart upload (${expectedBytes.length}B, etag=${head.etag}), DestroyWorkerSlots abort (0 leaked uploads), and expiry deletion verified`;
     },
   },
@@ -211,7 +227,6 @@ export const S3_SCENARIOS: readonly Scenario[] = [
         evictedMetricNames: ['metrics_EvictedFileCount_Value', 'metrics_EvictedDfsFileCount_Value'],
       });
       assertBytesEqual(largeExpected, await ctx.s3.readObject(largeInfo.filePath), 'Evicted Garage S3 partition 1-0-0 bytes');
-      assertNoMasterValidationErrors(ctx);
       return 'MEMORY->Garage S3 eviction (small stays in MEMORY, large evicted to Garage S3 with byte-exact persistence and metrics) verified';
     },
   },

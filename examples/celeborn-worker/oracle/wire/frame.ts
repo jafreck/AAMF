@@ -326,10 +326,6 @@ export function decodeRpcRequestFrame(frameBytes: Buffer): DecodedRpcFrame {
   };
 }
 
-export function encodeRpcResponseFrame(requestId: bigint | number, body: Buffer): Buffer {
-  return encodeFrame(FRAME_TYPE.RPC_RESPONSE, encodeRpcHeader(requestId, body.length), body);
-}
-
 export function decodeRpcResponseFrame(frameBytes: Buffer): DecodedRpcFrame {
   const decoded = decodeFrame(frameBytes);
   if (decoded.frameType !== FRAME_TYPE.RPC_RESPONSE) {
@@ -340,12 +336,6 @@ export function decodeRpcResponseFrame(frameBytes: Buffer): DecodedRpcFrame {
     bodyLen: decoded.message.readInt32BE(8),
     body: decoded.body,
   };
-}
-
-export function encodeRpcFailureFrame(requestId: bigint | number, errorString: string): Buffer {
-  const idBuf = Buffer.alloc(8);
-  idBuf.writeBigInt64BE(BigInt(requestId), 0);
-  return encodeFrame(FRAME_TYPE.RPC_FAILURE, Buffer.concat([idBuf, encodeLengthPrefixedString(errorString)]));
 }
 
 export function decodeRpcFailureFrame(frameBytes: Buffer): DecodedRpcFailureFrame {

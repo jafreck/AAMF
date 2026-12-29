@@ -1,5 +1,4 @@
-import { HandleResponseSchema, parseApiJson } from '../client/openapi.ts';
-import { httpRequest, nextRequestId, openSession, probeRawFrameRejection } from '../client/session.ts';
+import { nextRequestId, openSession, probeRawFrameRejection } from '../client/session.ts';
 import {
   commitFiles,
   destroyWorkerSlots,
@@ -12,14 +11,12 @@ import {
 import { assert, assertBytesEqual, assertStatus, delay, requireOpenStream } from '../harness/assert.ts';
 import {
   type WorkerPortRole,
-  assertNoMasterValidationErrors,
   createClusterHarness,
   makePartitionLocation,
-  waitForExitOrTimeout,
+  matchWorkerEntry,
 } from '../harness/cluster.ts';
 import { buildBatch, deterministicPayload } from '../wire/batch.ts';
 import { FRAME_TYPE, PARTITION_TYPE, RPC_ENDPOINT, STATUS_CODE, decodeRpcResponseFrame, encodePushDataFrame } from '../wire/frame.ts';
-import { WorkerEventType } from '../wire/transport.ts';
 import type { Scenario } from './types.ts';
 
 export const TRANSPORT_SCENARIOS: readonly Scenario[] = [
@@ -54,13 +51,21 @@ export const TRANSPORT_SCENARIOS: readonly Scenario[] = [
         await verifyEndpointExists(worker.ports.rpc, RPC_ENDPOINT.WORKER, { timeoutMs: ctx.timeoutMs }),
         'Worker endpoint-verifier did not confirm WorkerEndpoint existence',
       );
-      const regs = (ctx.masters?.registrationsFor('master') ?? []).filter(r => r.rpcPort === worker.ports.rpc);
+      assert(ctx.master, 'Shared live JVM Master required');
+      const entry = (await ctx.master.getWorkers()).workers.find(item => matchWorkerEntry(item, worker));
       assert(
-        regs.length >= 1 && regs[0].disks.length >= 1 && regs[0].disks.every(d => d.mountPoint && d.usableSpace > 0n),
-        'PbRegisterWorker must report >=1 healthy disk with mountPoint and usableSpace > 0',
+        entry !== undefined
+          && entry.host === '127.0.0.1'
+          && entry.rpcPort === worker.ports.rpc
+          && entry.pushPort === worker.ports.push
+          && entry.fetchPort === worker.ports.fetch
+          && entry.replicatePort === worker.ports.replicate
+          && entry.diskInfos !== undefined
+          && Object.keys(entry.diskInfos).length >= 1
+          && (entry.workerState ?? '').toLowerCase() === 'normal',
+        'Live Master /api/v1/workers must report registered worker with valid ports, >=1 disk, and workerState=Normal',
       );
-      assertNoMasterValidationErrors(ctx);
-      return 'loopback listeners bound, malformed frames rejected safely, WorkerEndpoint and disk registration verified';
+      return 'loopback listeners bound, malformed frames rejected safely, WorkerEndpoint and live Master registration verified';
     },
   },
   {
@@ -200,106 +205,7 @@ export const TRANSPORT_SCENARIOS: readonly Scenario[] = [
         !commitDestroyed.committedPrimaryIds.includes('0-0'),
         `Destroyed slot 0-0 must not commit (got status=${commitDestroyed.status})`,
       );
-      assertNoMasterValidationErrors(ctx);
       return 'V2 (0xff) serde, PbPackedPartitionLocationsPair (peer+replica), idempotent CommitFiles, SHUFFLE_UNREGISTERED, and verified DestroyWorkerSlots passed';
-    },
-  },
-  {
-    id: 'exit-modes-and-cli-flags',
-    suite: 'core',
-    tags: ['transport', 'cli', 'lifecycle'],
-    async run(ctx) {
-      assert(ctx.masters, 'Mock masters required');
-      await using cluster = createClusterHarness(ctx);
-      const wDecomm = await cluster.startWorker({
-        id: 'worker-cli-decomm',
-        prefix: 'worker',
-        cliArgs: ({ confPath, ports }) => ['-h', '127.0.0.1', '-p', String(ports.rpc), '--properties-file', confPath],
-        extraProps: {
-          'celeborn.worker.heartbeat.timeout': '2000',
-          'celeborn.worker.decommission.checkInterval': '100ms',
-          'celeborn.worker.decommission.forceExitTimeout': '15s',
-        },
-      });
-
-      const appId = 'oracle-exit-modes';
-      const shuffleId = 23;
-      const shuffleKey = `${appId}-${shuffleId}`;
-      assertStatus(
-        (
-          await reserveSlots(wDecomm.ports.rpc, {
-            applicationId: appId,
-            shuffleId,
-            primaryLocations: [makePartitionLocation(wDecomm, { id: 0, epoch: 0 })],
-          })
-        ).status,
-        STATUS_CODE.SUCCESS,
-        'ReserveSlots(DECOMMISSION exit)',
-      );
-      {
-        using pc = await openSession(wDecomm.ports.push, { timeoutMs: ctx.timeoutMs });
-        assertStatus(
-          (
-            await pushData(
-              pc,
-              { shuffleKey, partitionUniqueId: '0-0', body: buildBatch(0, 0, 0, deterministicPayload('decomm-exit', 1024)) },
-              ctx.timeoutMs,
-            )
-          ).status,
-          STATUS_CODE.SUCCESS,
-          'PushData(DECOMMISSION exit)',
-        );
-      }
-      assertStatus(
-        (await commitFiles(wDecomm.ports.rpc, { applicationId: appId, shuffleId, primaryIds: ['0-0'], mapAttempts: [0], epoch: 1 })).status,
-        STATUS_CODE.SUCCESS,
-        'CommitFiles(DECOMMISSION exit)',
-      );
-
-      ctx.masters.setWorkerEvent(WorkerEventType.Decommission);
-      await ctx.masters.waitFor(
-        () => ctx.masters!.decommissionReports().some(r => r.workers.some(w => w.rpcPort === wDecomm.ports.rpc)),
-        Math.min(ctx.timeoutMs, 15000),
-        'REPORT_WORKER_DECOMMISSION on WorkerEventType.DECOMMISSION',
-      );
-      assertStatus(
-        (
-          await reserveSlots(wDecomm.ports.rpc, {
-            applicationId: appId,
-            shuffleId: 24,
-            primaryLocations: [makePartitionLocation(wDecomm, { id: 0, epoch: 0 })],
-          })
-        ).status,
-        STATUS_CODE.WORKER_SHUTDOWN,
-        'ReserveSlots during DECOMMISSION',
-      );
-
-      ctx.masters.addExpiredShuffle(shuffleKey);
-      const decommExited = await waitForExitOrTimeout(wDecomm.child, Math.min(ctx.timeoutMs, 20000));
-      assert(decommExited, 'Worker did not exit after DECOMMISSION shuffle expired');
-      assert(wDecomm.exit?.code === 0, `DECOMMISSION worker exited with code=${wDecomm.exit?.code}; expected 0`);
-
-      ctx.masters.reset();
-      const wImm = await cluster.startWorker({ id: 'worker-immediately', prefix: 'worker' });
-      const immResp = parseApiJson(
-        await httpRequest(
-          wImm.ports.http,
-          { method: 'POST', path: '/api/v1/workers/exit', body: JSON.stringify({ type: 'IMMEDIATELY' }), contentType: 'application/json' },
-          ctx.timeoutMs,
-        ),
-        HandleResponseSchema,
-        'POST /api/v1/workers/exit IMMEDIATELY',
-      );
-      assert(immResp.success, 'POST /api/v1/workers/exit IMMEDIATELY returned success=false');
-      const immExited = await waitForExitOrTimeout(wImm.child, Math.min(ctx.timeoutMs, 20000));
-      assert(immExited, 'Worker did not exit on POST /api/v1/workers/exit IMMEDIATELY');
-      assert(wImm.exit?.code === 0, `IMMEDIATELY worker exited with code=${wImm.exit?.code}; expected 0`);
-      assert(
-        ctx.masters.workerLostReports().some(r => r.rpcPort === wImm.ports.rpc),
-        `Expected WorkerLost (WORKER_LOST) report on IMMEDIATELY exit for rpcPort=${wImm.ports.rpc}`,
-      );
-      assertNoMasterValidationErrors(ctx);
-      return 'CLI -h/-p flags, WorkerEventType.DECOMMISSION drain-then-exit, and HTTP IMMEDIATELY exit verified';
     },
   },
   {
@@ -355,7 +261,6 @@ export const TRANSPORT_SCENARIOS: readonly Scenario[] = [
         const opened = requireOpenStream(await openStream(fc, { shuffleKey, fileName: '0-0-0' }, ctx.timeoutMs), 'OpenStream(framing) failed');
         assertBytesEqual(Buffer.concat([b0, b1, b2]), await readAllChunks(fc, opened, ctx.timeoutMs), 'fragmented + coalesced bytes');
       }
-      assertNoMasterValidationErrors(ctx);
       return 'mid-header/mid-body fragmented TCP writes and coalesced multi-frame writes verified';
     },
   },

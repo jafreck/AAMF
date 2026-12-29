@@ -1,3 +1,4 @@
+import { requestSlots } from '../client/master-client.ts';
 import { UnavailablePeersResponseSchema, parseApiJson } from '../client/openapi.ts';
 import { httpRequest, openSession } from '../client/session.ts';
 import {
@@ -11,13 +12,14 @@ import {
 } from '../client/worker-client.ts';
 import { assert, assertBytesEqual, assertStatus, delay, requireOpenStream, waitFor } from '../harness/assert.ts';
 import {
-  assertNoMasterValidationErrors,
+  assertProcessAlive,
   createClusterHarness,
   makePartitionLocation,
+  matchWorkerEntry,
   stopProcessGroup,
 } from '../harness/cluster.ts';
 import { buildBatch, deterministicPayload, parsePrometheusMetrics } from '../wire/batch.ts';
-import { SPLIT_MODE, STATUS_CODE } from '../wire/frame.ts';
+import { SPLIT_MODE, STATUS_CODE, STORAGE_MASK } from '../wire/frame.ts';
 import type { Scenario } from './types.ts';
 
 export const REPLICATION_SCENARIOS: readonly Scenario[] = [
@@ -105,7 +107,6 @@ export const REPLICATION_SCENARIOS: readonly Scenario[] = [
         )
         .reduce((acc, s) => acc + (typeof s.value === 'number' ? s.value : 0), 0);
       assert(failMetric >= 1, `Expected Prometheus replica failure counter >= 1 after peer failure, got ${failMetric}`);
-      assertNoMasterValidationErrors(ctx);
       return 'live worker1->worker2 replication (no double delivery), unavailable_peers tracking, and replica failure metrics verified';
     },
   },
@@ -114,12 +115,15 @@ export const REPLICATION_SCENARIOS: readonly Scenario[] = [
     suite: 'core',
     tags: ['replication', 'congestion'],
     async run(ctx) {
-      assert(ctx.masters, 'Mock masters required');
       await using cluster = createClusterHarness(ctx);
-      const w1 = await cluster.startWorker({ id: 'worker1', prefix: 'worker1' });
+      const master = await cluster.startMaster({
+        extraProps: { 'celeborn.master.excludeWorker.autoReleaseHighWorkLoadEnabled': 'false' },
+      });
+      const w1 = await cluster.startWorker({ id: 'worker1', prefix: 'worker1', master });
       const w2 = await cluster.startWorker({
         id: 'worker2',
         prefix: 'worker2',
+        master,
         extraProps: {
           'celeborn.worker.congestionControl.enabled': 'true',
           'celeborn.worker.congestionControl.sample.time.window': '2s',
@@ -135,12 +139,29 @@ export const REPLICATION_SCENARIOS: readonly Scenario[] = [
       const appId = 'oracle-congestion';
       const shuffleId = 22;
       const shuffleKey = `${appId}-${shuffleId}`;
+      assertStatus(
+        (
+          await requestSlots(
+            master.ports.rpc,
+            { applicationId: appId, shuffleId, partitionIdList: [0, 1], availableStorageTypes: STORAGE_MASK.LOCAL_DISK },
+            { timeoutMs: ctx.timeoutMs },
+          )
+        ).status,
+        STATUS_CODE.SUCCESS,
+        'Master RequestSlots(congestion)',
+      );
       const w2Primary = makePartitionLocation(w2, { id: 0, mode: 0 });
       const w2Replica = makePartitionLocation(w2, { id: 1, mode: 1 });
       const w1Primary = makePartitionLocation(w1, { id: 1, mode: 0, peer: w2Replica });
 
       assertStatus((await reserveSlots(w2.ports.rpc, { applicationId: appId, shuffleId, primaryLocations: [w2Primary], replicaLocations: [w2Replica] })).status, STATUS_CODE.SUCCESS, 'ReserveSlots(congested worker2)');
       assertStatus((await reserveSlots(w1.ports.rpc, { applicationId: appId, shuffleId, primaryLocations: [w1Primary] })).status, STATUS_CODE.SUCCESS, 'ReserveSlots(primary worker1)');
+
+      const checkAlive = () => {
+        assertProcessAlive(master);
+        assertProcessAlive(w1);
+        assertProcessAlive(w2);
+      };
 
       const primaryBatches: Buffer[] = [];
       let sawPrimaryCongested = false;
@@ -160,13 +181,20 @@ export const REPLICATION_SCENARIOS: readonly Scenario[] = [
       }
       assert(sawPrimaryCongested, 'Worker did not return PUSH_DATA_SUCCESS_PRIMARY_CONGESTED after exceeding userProduceSpeed high watermark');
 
-      await ctx.masters.waitFor(
-        () => ctx.masters!.heartbeatsFor('master').some(hb => hb.rpcPort === w2.ports.rpc && hb.highWorkload),
-        Math.min(ctx.timeoutMs, 10000),
-        'HeartbeatFromWorker reporting highWorkload=true on congested worker2',
+      await waitFor(
+        async () => {
+          const info = await master.getWorkers();
+          return Boolean(info.excludedWorkers?.some(item => matchWorkerEntry(item, w2)));
+        },
+        {
+          timeoutMs: Math.min(ctx.timeoutMs, 15000),
+          intervalMs: 150,
+          description: 'Master excluding congested worker2 after HeartbeatFromWorker(highWorkload=true)',
+          checkAlive,
+        },
       );
 
-        const replicaBatches: Buffer[] = [];
+      const replicaBatches: Buffer[] = [];
       let sawReplicaCongested = false;
       {
         using pc1 = await openSession(w1.ports.push, { timeoutMs: ctx.timeoutMs });
@@ -208,17 +236,20 @@ export const REPLICATION_SCENARIOS: readonly Scenario[] = [
           timeoutMs: Math.min(ctx.timeoutMs, 10000),
           intervalMs: 400,
           description: 'CongestionController recovering below low watermark back to SUCCESS',
+          checkAlive,
         },
       );
-      const hbCountBeforeClear = ctx.masters.heartbeatsFor('master').length;
-      await ctx.masters.waitFor(
-        () =>
-          ctx.masters!
-            .heartbeatsFor('master')
-            .slice(hbCountBeforeClear)
-            .some(hb => hb.rpcPort === w2.ports.rpc && !hb.highWorkload),
-        Math.min(ctx.timeoutMs, 10000),
-        'HeartbeatFromWorker clearing highWorkload=false after congestion recovery',
+      await waitFor(
+        async () => {
+          const info = await master.getWorkers();
+          return !(info.excludedWorkers?.some(item => matchWorkerEntry(item, w2)) ?? false);
+        },
+        {
+          timeoutMs: Math.min(ctx.timeoutMs, 15000),
+          intervalMs: 150,
+          description: 'Master un-excluding worker2 after HeartbeatFromWorker(highWorkload=false)',
+          checkAlive,
+        },
       );
 
       assertStatus((await commitFiles(w1.ports.rpc, { applicationId: appId, shuffleId, primaryIds: ['1-0'], mapAttempts: [0], epoch: 1 })).status, STATUS_CODE.SUCCESS, 'CommitFiles(worker1 congested)');
@@ -231,8 +262,7 @@ export const REPLICATION_SCENARIOS: readonly Scenario[] = [
         const openR = requireOpenStream(await openStream(fc2, { shuffleKey, fileName: '1-0-1' }, ctx.timeoutMs), 'OpenStream(replica congested 1-0-1) failed');
         assertBytesEqual(Buffer.concat(replicaBatches), await readAllChunks(fc2, openR, ctx.timeoutMs), 'congested replica partition bytes');
       }
-      assertNoMasterValidationErrors(ctx);
-      return 'CongestionController primary/replica congestion, hysteresis recovery (SUCCESS + highWorkload=false), and zero-loss persistence verified';
+      return 'CongestionController primary/replica congestion, live Master exclusion/recovery (highWorkload=true/false), and zero-loss persistence verified';
     },
   },
   {
@@ -339,7 +369,6 @@ export const REPLICATION_SCENARIOS: readonly Scenario[] = [
         const opened = requireOpenStream(await openStream(fc, { shuffleKey: splitKey, fileName }, ctx.timeoutMs), `OpenStream(${label}) failed`);
         assertBytesEqual(okBatch, await readAllChunks(fc, opened, ctx.timeoutMs), `${label} non-split bytes`);
       }
-      assertNoMasterValidationErrors(ctx);
       return 'replicated HARD_SPLIT, replicated PushMergedData partial split, and live-peer missing-replica error verified';
     },
   },

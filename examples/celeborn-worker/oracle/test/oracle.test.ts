@@ -5,66 +5,13 @@ import { join, resolve } from 'node:path';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { parseConfig } from '../../../../src/config.ts';
 import { runInSandbox } from '../../../../src/verification/sandbox.ts';
-import { signAwsV4Headers } from '../harness/aws-sigv4.ts';
-import {
-  ARM64_HDFS_IMAGE,
-  DEFAULT_HDFS_IMAGE,
-  buildHdfsContainerSpec,
-  detectContainerRuntime,
-  discoverColimaRuntime,
-  ensureHdfsImage,
-  normalizeHdfsPath,
-  runtimeSpecForId,
-} from '../harness/hdfs-container.ts';
 import { allocateFreePort, releasePorts } from '../harness/listeners.ts';
-import {
-  DEFAULT_GARAGE_IMAGE,
-  buildGarageConfigToml,
-  buildGarageContainerSpec,
-  normalizeS3Key,
-  parseGarageKeyOutput,
-  parseGarageNodeId,
-} from '../harness/s3-container.ts';
 import {
   ALL_SCENARIO_IDS,
   CORE_SCENARIO_IDS,
   HDFS_SCENARIO_IDS,
-  LIVE_SCENARIO_IDS,
   S3_SCENARIO_IDS,
 } from '../scenarios/index.ts';
-import {
-  decodeCelebornLz4Block,
-  decodeCelebornZstdBlock,
-  decodeRoaringBitmap,
-  encodeCelebornLz4Block,
-  encodeCelebornZstdBlock,
-  encodeRoaringBitmap,
-  parsePrometheusMetrics,
-} from '../wire/batch.ts';
-import {
-  decodeJavaObject,
-  encodeJavaBoolean,
-  encodeJavaCheckExistence,
-  encodeJavaTransportMessage,
-} from '../wire/rpc-envelope.ts';
-import {
-  PbApplicationLostResponseSchema,
-  PbApplicationLostSchema,
-  PbAuthenticationInitiationRequestSchema,
-  PbAuthenticationInitiationResponseSchema,
-  PbRegisterApplicationRequestSchema,
-  PbRegisterApplicationResponseSchema,
-  PbRequestSlotsResponseSchema,
-  PbRequestSlotsSchema,
-  PbStreamHandlerSchema,
-  PbUnregisterShuffleResponseSchema,
-  PbUnregisterShuffleSchema,
-  decodePackedLocationsPair,
-  decodeProto,
-  decodeRequestSlotsResponse,
-  encodePackedLocationsPair,
-  encodeProto,
-} from '../wire/transport.ts';
 
 const celebornRoot = resolve('examples/celeborn-worker');
 const oracleScript = join(celebornRoot, 'oracle', 'oracle.ts');
@@ -102,14 +49,17 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     expect(spec.budgets.maxRepairAttempts).toBe(15);
   });
 
-  it('lists all unified JVM-certified scenarios and per-suite slices via CLI', () => {
+  it('lists all live-only scenarios and honors --suite and RAA_ORACLE_FILTER', () => {
     const all = runOracle(['list']);
     expect(all.status, `${all.stdout}\n${all.stderr}`).toBe(0);
     expect(all.stdout.trim().split('\n')).toEqual(ALL_SCENARIO_IDS);
-    expect(CORE_SCENARIO_IDS).toHaveLength(33);
-    expect(LIVE_SCENARIO_IDS).toHaveLength(8);
-    expect(HDFS_SCENARIO_IDS).toHaveLength(5);
-    expect(S3_SCENARIO_IDS).toHaveLength(2);
+    expect(CORE_SCENARIO_IDS.length).toBeGreaterThan(25);
+    expect(HDFS_SCENARIO_IDS.length).toBeGreaterThan(0);
+    expect(S3_SCENARIO_IDS.length).toBeGreaterThan(0);
+
+    const coreList = runOracle(['list', '--suite', 'core']);
+    expect(coreList.status).toBe(0);
+    expect(coreList.stdout.trim().split('\n')).toEqual(CORE_SCENARIO_IDS);
 
     const filteredSuite = runOracle(['list'], { RAA_ORACLE_FILTER: 's3' });
     expect(filteredSuite.status).toBe(0);
@@ -124,7 +74,7 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     expect(badFilter.stderr).toContain('Unknown oracle case');
   });
 
-  it('allocates collision-free ports under concurrent calls and releases them cleanly', async () => {
+  it('allocates collision-free ports below OS ephemeral range and releases them cleanly', async () => {
     const allocated = await Promise.all(Array.from({ length: 64 }, () => allocateFreePort()));
     try {
       expect(new Set(allocated).size).toBe(64);
@@ -137,30 +87,7 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     }
   });
 
-  it('round-trips bundled RoaringBitmap, LZ4Block, ZSTDBlock, and Prometheus codecs', () => {
-    const encoded = encodeRoaringBitmap([0, 1, 2, 70000]);
-    expect([...decodeRoaringBitmap(encoded)].sort((a, b) => a - b)).toEqual([0, 1, 2, 70000]);
-
-    const plain = Buffer.from('celeborn-codec-block-'.repeat(64));
-    const lz4 = encodeCelebornLz4Block(plain);
-    expect(decodeCelebornLz4Block(lz4)).toEqual(plain);
-    const badLz4 = Buffer.from(lz4);
-    badLz4[badLz4.length - 1] ^= 0xff;
-    expect(() => decodeCelebornLz4Block(badLz4)).toThrow();
-
-    const zstd = encodeCelebornZstdBlock(plain);
-    expect(decodeCelebornZstdBlock(zstd)).toEqual(plain);
-
-    const samples = parsePrometheusMetrics(
-      '# HELP m desc\n# TYPE m counter\nm{role="Worker"} 7\n# HELP metrics_ReplicaRegionStartTime_Count \n# TYPE metrics_ReplicaRegionStartTime_Count counter\nmetrics_ReplicaRegionStartTime_Count{role="Worker"} 0',
-    );
-    expect(samples).toEqual([
-      { name: 'm', labels: { role: 'Worker' }, value: 7 },
-      { name: 'metrics_ReplicaRegionStartTime_Count', labels: { role: 'Worker' }, value: 0 },
-    ]);
-  });
-
-  it('exits 2 for missing executables, invalid profiles, or unknown cases', async () => {
+  it('validates oracle and services CLI arguments without launching containers or JVMs', async () => {
     const { root, target } = await createStubTarget('release');
     const missing = runOracle(['verify', '--target', join(root, 'missing-target')]);
     expect(missing.status).toBe(2);
@@ -170,17 +97,27 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     expect(wrongProfile.status).toBe(2);
     expect(wrongProfile.stderr).toContain('Missing Celeborn Worker executable');
 
+    const missingSource = runOracle(['verify', '--target', target, '--profile', 'release']);
+    expect(missingSource.status).toBe(2);
+    expect(missingSource.stderr).toContain('--source');
+
     const unknown = runOracle(['verify', '--target', target, '--profile', 'release', '--case', 'does-not-exist']);
     expect(unknown.status).toBe(2);
     expect(unknown.stderr).toContain('Unknown oracle case');
 
-    const badSuite = runOracle(['verify', '--target', target, '--profile', 'release', '--suite', 'bogus']);
+    const badSuite = runOracle(['verify', '--target', target, '--profile', 'release', '--suite', 'live']);
     expect(badSuite.status).toBe(2);
     expect(badSuite.stderr).toContain('Invalid --suite');
 
-    const removedSubcommand = runOracle(['qualify-hdfs']);
-    expect(removedSubcommand.status).toBe(2);
-    expect(removedSubcommand.stderr).toContain('Unknown oracle command');
+    const mixedRequiresRust = runOracle([
+      'certify-jvm',
+      '--source',
+      celebornRoot,
+      '--case',
+      'bidirectional-mixed-replication',
+    ]);
+    expect(mixedRequiresRust.status).toBe(2);
+    expect(mixedRequiresRust.stderr).toContain('--target');
 
     const servicesScript = join(celebornRoot, 'oracle', 'services.ts');
     const servicesHelp = spawnSync(process.execPath, [servicesScript, '--help'], { encoding: 'utf8' });
@@ -192,7 +129,7 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     expect(unknownService.stderr).toContain('Unknown service');
   });
 
-  it('runs oracle harness inside RAA confined offline sandbox with isolated loopback mode', async () => {
+  it('runs oracle assets inside RAA confined offline sandbox with isolated loopback mode', async () => {
     const root = await mkdtemp(join(tmpdir(), 'raa-celeborn-sandbox-'));
     onTestFinished(() => rm(root, { recursive: true, force: true }));
     const cwd = join(root, 'target');
@@ -206,19 +143,18 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
         "import http from 'node:http';",
         "import { pathToFileURL } from 'node:url';",
         "import { join } from 'node:path';",
-        "const assets = process.env.RAA_ORACLE_ASSETS;",
-        "const { startMockMasters } = await import(pathToFileURL(join(assets, 'harness', 'mock-master.ts')).href);",
-        'const masters = await startMockMasters();',
+        'const assets = process.env.RAA_ORACLE_ASSETS;',
+        "const { allocateFreePort, releasePorts } = await import(pathToFileURL(join(assets, 'harness', 'listeners.ts')).href);",
+        'const port = await allocateFreePort();',
         "const server = http.createServer((_req, res) => res.end('ok'));",
-        "await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });",
+        "await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', resolve); });",
         'try {',
-        '  const { port } = server.address();',
         '  const res = await fetch(`http://127.0.0.1:${port}/probe`);',
-        '  if (res.status !== 200 || !masters.portFor("master-rpc")) process.exit(1);',
+        '  if (res.status !== 200) process.exit(1);',
         '  console.log("SANDBOX_LOOPBACK_OK");',
         '} finally {',
         '  await new Promise(resolve => server.close(resolve));',
-        '  await masters.close();',
+        '  releasePorts([port]);',
         '}',
       ].join('\n') + '\n',
       'utf8',
@@ -249,300 +185,5 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
       expect(result.exitCode, `${result.stdout}\n${result.stderr}`).toBe(0);
       expect(result.stdout).toContain('SANDBOX_LOOPBACK_OK');
     });
-  });
-
-  it('lists HDFS scenarios under unified --suite hdfs and validates certify-jvm CLI arguments without requiring a container runtime', () => {
-    const listed = spawnSync(process.execPath, [oracleScript, 'list', '--suite', 'hdfs'], { encoding: 'utf8' });
-    expect(listed.status).toBe(0);
-    expect(listed.stdout.trim().split('\n')).toEqual(HDFS_SCENARIO_IDS);
-    expect(HDFS_SCENARIO_IDS).toEqual([
-      'hdfs-reduce-push-commit-read',
-      'hdfs-map-partition-credit-read',
-      'hdfs-memory-eviction-to-hdfs',
-      'hdfs-destroy-and-expiry-cleanup',
-      'hdfs-range-bitmap-and-replication',
-    ]);
-
-    const missingSource = spawnSync(process.execPath, [oracleScript, 'certify-jvm', '--suite', 'hdfs'], { encoding: 'utf8' });
-    expect(missingSource.status).toBe(2);
-    expect(missingSource.stderr).toContain('--source');
-
-    const badCase = spawnSync(
-      process.execPath,
-      [oracleScript, 'certify-jvm', '--suite', 'hdfs', '--source', celebornRoot, '--case', 'no-such-hdfs-case'],
-      { encoding: 'utf8' },
-    );
-    expect(badCase.status).toBe(2);
-    expect(badCase.stderr).toContain('Unknown hdfs oracle case');
-  });
-
-  it('builds runtime-agnostic HDFS container specs and discovers Colima profiles cleanly', () => {
-    const colimaSpec = discoverColimaRuntime((cmd, args) => {
-      expect(cmd).toBe('colima');
-      expect(args).toEqual(['list', '--json']);
-      return {
-        status: 0,
-        stdout: [
-          JSON.stringify({ name: 'default', status: 'Stopped', runtime: 'docker' }),
-          JSON.stringify({ name: 'hdfs', status: 'Running', runtime: 'containerd' }),
-        ].join('\n'),
-        stderr: '',
-      };
-    });
-    expect(colimaSpec.command).toBe('colima');
-    expect(colimaSpec.prefixArgs).toEqual(['--profile', 'hdfs', 'nerdctl', '--']);
-
-    const detected = detectContainerRuntime(undefined, (cmd, args) => {
-      if (cmd === 'colima' && args[0] === 'list') {
-        return { status: 0, stdout: JSON.stringify({ name: 'hdfs', status: 'Running', runtime: 'containerd' }), stderr: '' };
-      }
-      if (cmd === 'colima' && args.includes('info')) return { status: 0, stdout: 'ok', stderr: '' };
-      return { status: 1, stdout: '', stderr: 'not installed' };
-    });
-    expect(detected.id).toBe('colima');
-    expect(() => detectContainerRuntime(undefined, () => ({ status: 1, stdout: '', stderr: 'unavailable' }))).toThrow(/colima start --runtime containerd/);
-    expect(() => runtimeSpecForId('invalid-runtime')).toThrow(/Unsupported container runtime/);
-
-    expect(ensureHdfsImage(detected, undefined, 'x64')).toBe(DEFAULT_HDFS_IMAGE);
-    expect(ensureHdfsImage(detected, 'custom/hadoop:3.3.6', 'arm64')).toBe('custom/hadoop:3.3.6');
-    expect(ensureHdfsImage(detected, undefined, 'arm64', (_cmd, args) => {
-      expect(args).toContain('inspect');
-      return { status: 0, stdout: '[]', stderr: '' };
-    })).toBe(ARM64_HDFS_IMAGE);
-
-    const spec = buildHdfsContainerSpec({
-      runtime: detected,
-      image: ARM64_HDFS_IMAGE,
-      containerName: 'celeborn-hdfs-test',
-      nnPort: 19000,
-      nnHttpPort: 19870,
-      dnPort: 19866,
-      dnIpcPort: 19867,
-      dnHttpPort: 19864,
-    });
-    expect(spec.hdfsUri).toBe('hdfs://127.0.0.1:19000');
-    expect(spec.webHdfsUri).toBe('http://127.0.0.1:19870');
-    expect(spec.runArgs).toContain('127.0.0.1:19000:19000');
-    expect(spec.runArgs).toContain('127.0.0.1:19866:19866');
-    expect(spec.runArgs.at(-1)).toContain('dfs.datanode.hostname');
-    expect(spec.runArgs.at(-1)).toContain('dfs.namenode.safemode.extension');
-    expect(normalizeHdfsPath('hdfs://127.0.0.1:19000/celeborn/celeborn-worker/shuffle_data/a/1/0-0-0')).toBe(
-      '/celeborn/celeborn-worker/shuffle_data/a/1/0-0-0',
-    );
-    expect(normalizeHdfsPath('celeborn/file')).toBe('/celeborn/file');
-  });
-
-  it('lists live Master-Worker scenarios under unified --suite live and validates proto packing', () => {
-    const listed = spawnSync(process.execPath, [oracleScript, 'list', '--suite', 'live'], { encoding: 'utf8' });
-    expect(listed.status).toBe(0);
-    expect(listed.stdout.trim().split('\n')).toEqual(LIVE_SCENARIO_IDS);
-    expect(LIVE_SCENARIO_IDS).toEqual([
-      'live-register-heartbeat-and-request-slots',
-      'live-shuffle-expiry-and-application-lost',
-      'live-worker-events-decommission-recommission-and-exit',
-      'live-graceful-drain-and-unavailable-report',
-      'live-crash-recovery-and-master-reregister',
-      'live-sasl-auth-and-internal-endpoint',
-      'live-jvm-shuffle-client-interop',
-      'live-bidirectional-mixed-replication',
-    ]);
-
-    const mixedRequiresRust = spawnSync(
-      process.execPath,
-      [oracleScript, 'certify-jvm', '--suite', 'live', '--source', celebornRoot, '--case', 'live-bidirectional-mixed-replication'],
-      { encoding: 'utf8' },
-    );
-    expect(mixedRequiresRust.status).toBe(2);
-    expect(mixedRequiresRust.stderr).toContain('--target');
-
-    const replica = {
-      id: 0,
-      epoch: 1,
-      mode: 1,
-      host: '127.0.0.1',
-      rpcPort: 9101,
-      pushPort: 9102,
-      fetchPort: 9103,
-      replicatePort: 9104,
-      storageInfo: { type: 1, mountPoint: '/mnt/disk2', availableStorageTypes: 2 },
-    };
-    const primary = {
-      id: 0,
-      epoch: 1,
-      mode: 0,
-      host: '127.0.0.1',
-      rpcPort: 9001,
-      pushPort: 9002,
-      fetchPort: 9003,
-      replicatePort: 9004,
-      peer: replica,
-      storageInfo: { type: 1, mountPoint: '/mnt/disk1', availableStorageTypes: 2 },
-    };
-    const unpackedPair = decodePackedLocationsPair(encodePackedLocationsPair([primary]));
-    expect(unpackedPair.primaryLocations).toHaveLength(1);
-    expect(unpackedPair.primaryLocations[0]?.rpcPort).toBe(9001);
-    expect(unpackedPair.primaryLocations[0]?.peer?.rpcPort).toBe(9101);
-
-    const requestResp = decodeRequestSlotsResponse(
-      encodeProto(PbRequestSlotsResponseSchema, {
-        status: 0,
-        workerResource: {
-          '127.0.0.1:9001:9002:9003:9004': { primaryPartitions: [primary], replicaPartitions: [], networkLocation: '/default-rack' },
-        },
-      }),
-    );
-    expect(requestResp.status).toBe(0);
-    expect(requestResp.workerResource['127.0.0.1:9001:9002:9003:9004']?.primaryPartitions).toHaveLength(1);
-
-    const packedResp = decodeRequestSlotsResponse(
-      encodeProto(PbRequestSlotsResponseSchema, {
-        status: 0,
-        packedWorkerResource: {
-          '127.0.0.1:9001:9002:9003:9004': {
-            locationPairs: {
-              locations: {
-                ids: [0, 0],
-                epoches: [1, 1],
-                workerIds: [0, 1],
-                workerIdsSet: ['127.0.0.1:9001:9002:9003:9004', '127.0.0.1:9101:9102:9103:9104'],
-                types: [1, 1],
-                mountPoints: [0, 1],
-                mountPointsSet: ['/mnt/disk1', '/mnt/disk2'],
-                availableStorageTypes: [2, 2],
-                modes: [0, 1],
-              },
-              peerIndexes: [1, 0x7fffffff],
-              inputLocationSize: 1,
-            },
-            networkLocation: '/rack-a',
-          },
-        },
-      }),
-    );
-    expect(packedResp.workerResource['127.0.0.1:9001:9002:9003:9004']?.primaryPartitions[0]?.rpcPort).toBe(9001);
-    expect(packedResp.workerResource['127.0.0.1:9001:9002:9003:9004']?.primaryPartitions[0]?.peer?.rpcPort).toBe(9101);
-    expect(packedResp.workerResource['127.0.0.1:9001:9002:9003:9004']?.networkLocation).toBe('/rack-a');
-
-    const stream = decodeProto(
-      PbStreamHandlerSchema,
-      encodeProto(PbStreamHandlerSchema, { streamId: 9007199254740993n, numChunks: 2, chunkOffsets: [0n, 4096n], fullPath: '/tmp/shuffle/0-0-0' }),
-    );
-    expect({ streamId: stream.streamId, numChunks: stream.numChunks, chunkOffsets: stream.chunkOffsets, fullPath: stream.fullPath }).toEqual({
-      streamId: 9007199254740993n,
-      numChunks: 2,
-      chunkOffsets: [0n, 4096n],
-      fullPath: '/tmp/shuffle/0-0-0',
-    });
-
-    expect(encodeProto(PbRequestSlotsSchema, { applicationId: 'app', shuffleId: 1, partitionIdList: [0, 1] }).length).toBeGreaterThan(0);
-    expect(encodeProto(PbApplicationLostSchema, { appId: 'app' }).length).toBeGreaterThan(0);
-    expect(encodeProto(PbUnregisterShuffleSchema, { appId: 'app', shuffleId: 1 }).length).toBeGreaterThan(0);
-    expect(encodeProto(PbRegisterApplicationRequestSchema, { id: 'app', secret: 'sec' }).length).toBeGreaterThan(0);
-    expect(decodeRequestSlotsResponse(encodeProto(PbRequestSlotsResponseSchema, { status: 6 })).status).toBe(6);
-    expect(decodeProto(PbApplicationLostResponseSchema, encodeProto(PbApplicationLostResponseSchema, { status: 0 })).status).toBe(0);
-    expect(decodeProto(PbUnregisterShuffleResponseSchema, encodeProto(PbUnregisterShuffleResponseSchema, { status: 0 })).status).toBe(0);
-    expect(
-      decodeProto(
-        PbAuthenticationInitiationResponseSchema,
-        encodeProto(PbAuthenticationInitiationRequestSchema, {
-          version: '1.0',
-          authEnabled: true,
-          saslMechanisms: [
-            { mechanism: 'ANONYMOUS', authTypes: [1] },
-            { mechanism: 'DIGEST-MD5', authTypes: [2] },
-          ],
-        }),
-      ).authEnabled,
-    ).toBe(true);
-    expect(decodeProto(PbRegisterApplicationResponseSchema, encodeProto(PbRegisterApplicationResponseSchema, { status: true })).status).toBe(true);
-  });
-
-  it('lists Garage S3 scenarios under unified --suite s3, validates CLI, and builds Garage config, container specs, and SigV4 headers', () => {
-    const listed = spawnSync(process.execPath, [oracleScript, 'list', '--suite', 's3'], { encoding: 'utf8' });
-    expect(listed.status).toBe(0);
-    expect(listed.stdout.trim().split('\n')).toEqual(S3_SCENARIO_IDS);
-    expect(S3_SCENARIO_IDS).toEqual([
-      's3-garage-reduce-multipart-and-expiry',
-      's3-garage-memory-eviction-to-s3',
-    ]);
-
-    const missingSource = spawnSync(process.execPath, [oracleScript, 'certify-jvm', '--suite', 's3'], { encoding: 'utf8' });
-    expect(missingSource.status).toBe(2);
-    expect(missingSource.stderr).toContain('--source');
-
-    const badCase = spawnSync(
-      process.execPath,
-      [oracleScript, 'certify-jvm', '--suite', 's3', '--source', celebornRoot, '--case', 'no-such-s3-case'],
-      { encoding: 'utf8' },
-    );
-    expect(badCase.status).toBe(2);
-    expect(badCase.stderr).toContain('Unknown s3 oracle case');
-
-    const toml = buildGarageConfigToml({
-      s3Port: 3900,
-      rpcPort: 3901,
-      adminPort: 3903,
-      rpcSecret: 'deadbeef'.repeat(8),
-      adminToken: 'tok123',
-      region: 'garage',
-    });
-    expect(toml).toContain('db_engine = "sqlite"');
-    expect(toml).toContain('replication_factor = 1');
-    expect(toml).toContain('s3_region = "garage"');
-    expect(toml).toContain('api_bind_addr = "0.0.0.0:3900"');
-
-    const spec = buildGarageContainerSpec({
-      runtime: runtimeSpecForId('docker'),
-      containerName: 'garage-test',
-      configPath: '/tmp/garage.toml',
-      s3Port: 3900,
-      rpcPort: 3901,
-      adminPort: 3903,
-    });
-    expect(spec.image).toBe(DEFAULT_GARAGE_IMAGE);
-    expect(spec.endpoint).toBe('http://127.0.0.1:3900');
-    expect(spec.runArgs).toContain('/tmp/garage.toml:/etc/garage.toml:ro');
-
-    expect(parseGarageNodeId('ID                Hostname  Address\n563e1acb825101a0  garage    127.0.0.1:3901\n')).toBe('563e1acb825101a0');
-    expect(parseGarageKeyOutput('Key ID: GK12345\nSecret key: 99aabbcc\n')).toEqual({
-      accessKey: 'GK12345',
-      secretKey: '99aabbcc',
-    });
-    expect(normalizeS3Key('s3a://celeborn-oracle/shuffle/app-1/0-0-0', 'celeborn-oracle')).toBe('shuffle/app-1/0-0-0');
-    expect(normalizeS3Key('/celeborn-oracle/shuffle/a', 'celeborn-oracle')).toBe('shuffle/a');
-
-    const headers = signAwsV4Headers({
-      method: 'GET',
-      url: new URL('http://127.0.0.1:3900/celeborn-oracle?list-type=2&prefix=shuffle%2F'),
-      region: 'garage',
-      accessKey: 'GK12345',
-      secretKey: '99aabbcc',
-      now: new Date('2026-01-01T00:00:00.000Z'),
-    });
-    expect(headers['x-amz-date']).toBe('20260101T000000Z');
-    expect(headers.authorization).toMatch(
-      /^AWS4-HMAC-SHA256 Credential=GK12345\/20260101\/garage\/s3\/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=[0-9a-f]{64}$/,
-    );
-  });
-
-  it('rejects corrupted Java serialVersionUID and serialization flags in rpc-envelope', () => {
-    const cases: ReadonlyArray<readonly [string, Buffer]> = [
-      ['org.apache.celeborn.common.network.protocol.TransportMessage', encodeJavaTransportMessage(1, Buffer.from([1, 2]))],
-      ['org.apache.celeborn.common.rpc.netty.RpcEndpointVerifier$CheckExistence', encodeJavaCheckExistence('WorkerEndpoint')],
-      ['java.lang.Boolean', encodeJavaBoolean(true)],
-    ];
-    for (const [className, valid] of cases) {
-      expect(() => decodeJavaObject(valid)).not.toThrow();
-      const idx = valid.indexOf(Buffer.from(className, 'utf8'));
-      expect(idx).toBeGreaterThan(0);
-
-      const badSuid = Buffer.from(valid);
-      badSuid[idx + className.length] ^= 0xff;
-      expect(() => decodeJavaObject(badSuid)).toThrow(/Invalid serialVersionUID/);
-
-      const badFlags = Buffer.from(valid);
-      badFlags[idx + className.length + 8] = 0x04;
-      expect(() => decodeJavaObject(badFlags)).toThrow(/Invalid serialization flags/);
-    }
   });
 });

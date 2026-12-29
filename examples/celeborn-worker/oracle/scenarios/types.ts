@@ -1,6 +1,6 @@
 import type { OracleContext } from '../harness/cluster.ts';
 
-export type ScenarioSuite = 'core' | 'hdfs' | 's3' | 'live';
+export type ScenarioSuite = 'core' | 'hdfs' | 's3';
 
 export interface Scenario {
   readonly id: string;

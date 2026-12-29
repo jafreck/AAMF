@@ -80,8 +80,20 @@ export const MasterWorkersResponseSchema = z.object({
   decommissioningWorkers: z.array(WorkerDataSchema).optional(),
 });
 
+export const MasterInfoResponseSchema = z.object({
+  groupId: z.string().optional(),
+  leader: z
+    .object({
+      id: z.string(),
+      address: z.string(),
+    })
+    .nullable()
+    .optional(),
+});
+
 export type WorkerInfoResponse = z.infer<typeof WorkerInfoResponseSchema>;
 export type MasterWorkersResponse = z.infer<typeof MasterWorkersResponseSchema>;
+export type MasterInfoResponse = z.infer<typeof MasterInfoResponseSchema>;
 export type WorkerData = z.infer<typeof WorkerDataSchema>;
 
 export function parseApiJson<T>(res: HttpResult, schema: z.ZodType<T>, label: string): T {

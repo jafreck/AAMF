@@ -1,3 +1,4 @@
+import { requestSlots, unregisterShuffle } from '../client/master-client.ts';
 import { MismatchError, openSession } from '../client/session.ts';
 import {
   assertNoDataWhileBlocked,
@@ -17,7 +18,6 @@ import { assert, assertBytesEqual, assertStatus, requireOpenStream, waitFor } fr
 import {
   type OracleContext,
   type WorkerNode,
-  assertNoMasterValidationErrors,
   createClusterHarness,
   makePartitionLocation,
 } from '../harness/cluster.ts';
@@ -115,7 +115,6 @@ export const HDFS_SCENARIOS: readonly Scenario[] = [
         assert(opened.numChunks === 0, `Expected OpenStream(HDFS reduce) numChunks=0, got ${opened.numChunks}`);
         sendBufferStreamEnd(fc, { streamType: StreamType.ChunkStream, streamId: opened.streamId });
       }
-      assertNoMasterValidationErrors(ctx);
       return `HDFS reduce PushData/PushMergedData/CommitFiles (${expected0.length + b3.length}B verified) and OpenStream(numChunks=0) verified`;
     },
   },
@@ -183,7 +182,6 @@ export const HDFS_SCENARIOS: readonly Scenario[] = [
         assert(combined.includes(bcastPayload), 'HDFS map credit stream missing broadcast payload');
         assert(!combined.includes(sub0Payload), 'HDFS map credit stream leaked subpartition 0 payload');
       }
-      assertNoMasterValidationErrors(ctx);
       return 'HDFS map partition data+index files, initialCredit=0 backpressure, and DfsPartitionDataReader credit stream verified';
     },
   },
@@ -211,7 +209,6 @@ export const HDFS_SCENARIOS: readonly Scenario[] = [
       });
       assert(largeInfo.filePath.startsWith('hdfs://'), `Expected evicted 1-0 filePath to start with hdfs://, got ${largeInfo.filePath}`);
       assertBytesEqual(largeExpected, await ctx.hdfs.readFile(largeInfo.filePath), 'Evicted HDFS partition 1-0-0 bytes');
-      assertNoMasterValidationErrors(ctx);
       return 'MEMORY->HDFS eviction (small stays in MEMORY, large evicted to HDFS with byte-exact persistence and metrics) verified';
     },
   },
@@ -221,11 +218,14 @@ export const HDFS_SCENARIOS: readonly Scenario[] = [
     tags: ['hdfs', 'cleanup'],
     async run(ctx) {
       assert(ctx.hdfs, 'HDFS backend required');
-      assert(ctx.masters, 'Mock masters required');
       await using cluster = createClusterHarness(ctx);
+      const master = await cluster.startMaster({
+        extraProps: { 'celeborn.storage.hdfs.dir': ctx.hdfs.baseDir },
+      });
       const worker = await cluster.startWorker({
         id: 'hdfs-cleanup-worker',
         prefix: 'worker',
+        master,
         extraProps: hdfsBaseProps(ctx, { 'celeborn.worker.heartbeat.timeout': '2000' }),
       });
       const appId = 'oracle-hdfs-cleanup';
@@ -233,6 +233,29 @@ export const HDFS_SCENARIOS: readonly Scenario[] = [
       const expireShuffleId = 105;
       const destroyKey = `${appId}-${destroyShuffleId}`;
       const expireKey = `${appId}-${expireShuffleId}`;
+
+      assertStatus(
+        (
+          await requestSlots(
+            master.ports.rpc,
+            { applicationId: appId, shuffleId: destroyShuffleId, partitionIdList: [0], availableStorageTypes: STORAGE_MASK.HDFS },
+            { timeoutMs: ctx.timeoutMs },
+          )
+        ).status,
+        STATUS_CODE.SUCCESS,
+        'Master RequestSlots(HDFS destroy)',
+      );
+      assertStatus(
+        (
+          await requestSlots(
+            master.ports.rpc,
+            { applicationId: appId, shuffleId: expireShuffleId, partitionIdList: [0], availableStorageTypes: STORAGE_MASK.HDFS },
+            { timeoutMs: ctx.timeoutMs },
+          )
+        ).status,
+        STATUS_CODE.SUCCESS,
+        'Master RequestSlots(HDFS expiry)',
+      );
 
       assertStatus((await reserveSlots(worker.ports.rpc, { applicationId: appId, shuffleId: destroyShuffleId, primaryLocations: [makeHdfsLocation(worker)], availableStorageTypes: STORAGE_MASK.HDFS })).status, STATUS_CODE.SUCCESS, 'ReserveSlots(HDFS destroy)');
       assertStatus((await reserveSlots(worker.ports.rpc, { applicationId: appId, shuffleId: expireShuffleId, primaryLocations: [makeHdfsLocation(worker)], availableStorageTypes: STORAGE_MASK.HDFS })).status, STATUS_CODE.SUCCESS, 'ReserveSlots(HDFS expiry)');
@@ -253,13 +276,16 @@ export const HDFS_SCENARIOS: readonly Scenario[] = [
       const destroyCandidate = expireInfo.filePath.replace(`/${expireShuffleId}/0-0-0`, `/${destroyShuffleId}/0-0-0`);
       assert(!(await ctx.hdfs.pathExists(destroyCandidate)), `Uncommitted HDFS file still present after DestroyWorkerSlots: ${destroyCandidate}`);
 
-      ctx.masters.addExpiredShuffle(expireKey);
+      assertStatus(
+        (await unregisterShuffle(master.ports.rpc, { appId, shuffleId: expireShuffleId }, { timeoutMs: ctx.timeoutMs })).status,
+        STATUS_CODE.SUCCESS,
+        'Master UnregisterShuffle(HDFS expire)',
+      );
       const expireDir = expireInfo.filePath.slice(0, expireInfo.filePath.lastIndexOf('/'));
       await waitFor(
         async () => !(await ctx.hdfs!.pathExists(expireInfo.filePath)) && !(await ctx.hdfs!.pathExists(expireDir)),
         { timeoutMs: Math.min(ctx.timeoutMs, 15000), intervalMs: 250, description: `HDFS shuffle directory ${expireDir} deletion` },
       );
-      assertNoMasterValidationErrors(ctx);
       return 'HDFS DestroyWorkerSlots cleanup and HeartbeatResponse.expiredShuffleKeys HDFS directory deletion verified';
     },
   },
@@ -347,7 +373,6 @@ export const HDFS_SCENARIOS: readonly Scenario[] = [
         assertBytesEqual(expected0, await ctx.hdfs.readFile(rInfo0.filePath), 'HDFS replicated replica 0-0-1');
       }
       assertBytesEqual(bRepOnly, await ctx.hdfs.readFile(rInfo1.filePath), 'HDFS replicated replica 1-0-1');
-      assertNoMasterValidationErrors(ctx);
       return 'HDFS rangeReadFilter mapIdBitmap and 2-worker primary->replica replication verified';
     },
   },
