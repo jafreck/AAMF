@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -236,6 +237,7 @@ static int cmd_inspect(int argc, char **argv) {
   int raw = 0;
   int skip_data = 0;
   int no_seek = 0;
+  int report_rusage = 0;
   size_t chunk_size = 16384;
   uint64_t max_expand_bytes = MAX_SPARSE_EXPAND_BYTES;
   const char *passphrases[16];
@@ -247,6 +249,7 @@ static int cmd_inspect(int argc, char **argv) {
     if (strcmp(argv[i], "--raw") == 0) raw = 1;
     else if (strcmp(argv[i], "--skip-data") == 0) skip_data = 1;
     else if (strcmp(argv[i], "--no-seek") == 0) no_seek = 1;
+    else if (strcmp(argv[i], "--report-rusage") == 0) report_rusage = 1;
     else if (strcmp(argv[i], "--chunk-size") == 0 && i + 1 < argc) {
       long v = strtol(argv[++i], NULL, 10);
       if (v <= 0) return 2;
@@ -365,7 +368,9 @@ static int cmd_inspect(int argc, char **argv) {
     fprint_json_string(mem, entry_utf8_pathname(entry));
     fputs(",\"filetype\":", mem);
     fprint_json_string(mem, filetype_name(archive_entry_filetype(entry)));
-    fprintf(mem, ",\"mode\":%u", (unsigned int)(archive_entry_perm(entry) & 07777u));
+    fprintf(mem, ",\"mode\":%u,\"nlink\":%u",
+      (unsigned int)(archive_entry_perm(entry) & 07777u),
+      archive_entry_nlink(entry));
     if (archive_entry_size_is_set(entry)) {
       fprintf(mem, ",\"size\":%lld", (long long)archive_entry_size(entry));
     } else {
@@ -381,12 +386,24 @@ static int cmd_inspect(int argc, char **argv) {
     } else {
       fputs(",\"mtime\":null,\"mtime_nsec\":0", mem);
     }
+    if (archive_entry_atime_is_set(entry)) {
+      fprintf(mem, ",\"atime\":%lld,\"atime_nsec\":%ld", (long long)archive_entry_atime(entry), archive_entry_atime_nsec(entry));
+    } else {
+      fputs(",\"atime\":null,\"atime_nsec\":0", mem);
+    }
+    if (archive_entry_ctime_is_set(entry)) {
+      fprintf(mem, ",\"ctime\":%lld,\"ctime_nsec\":%ld", (long long)archive_entry_ctime(entry), archive_entry_ctime_nsec(entry));
+    } else {
+      fputs(",\"ctime\":null,\"ctime_nsec\":0", mem);
+    }
     fputs(",\"symlink\":", mem);
     fprint_json_string(mem, entry_utf8_symlink(entry));
     fputs(",\"hardlink\":", mem);
     fprint_json_string(mem, entry_utf8_hardlink(entry));
     fprintf(mem, ",\"rdevmajor\":%u,\"rdevminor\":%u", archive_entry_rdevmajor(entry), archive_entry_rdevminor(entry));
-    fprintf(mem, ",\"is_encrypted\":%s", archive_entry_is_data_encrypted(entry) > 0 ? "true" : "false");
+    fprintf(mem, ",\"is_encrypted\":%s,\"is_metadata_encrypted\":%s",
+      archive_entry_is_data_encrypted(entry) > 0 ? "true" : "false",
+      archive_entry_is_metadata_encrypted(entry) > 0 ? "true" : "false");
     fputs(",\"fflags\":", mem);
     fprint_json_string(mem, archive_entry_fflags_text(entry));
     char *acl_text = archive_entry_acl_to_text(entry, NULL, ARCHIVE_ENTRY_ACL_TYPE_ACCESS);
@@ -545,6 +562,18 @@ static int cmd_inspect(int argc, char **argv) {
   fprint_json_string(stdout, ok ? NULL : err_copy);
   fputs(",\"entries\":", stdout);
   fwrite(entries_buf, 1, entries_len, stdout);
+  if (report_rusage) {
+    struct rusage ru;
+    uint64_t max_rss_bytes = 0;
+    if (getrusage(RUSAGE_SELF, &ru) == 0) {
+#ifdef __APPLE__
+      max_rss_bytes = (uint64_t)ru.ru_maxrss;
+#else
+      max_rss_bytes = (uint64_t)ru.ru_maxrss * 1024u;
+#endif
+    }
+    printf(",\"max_rss_bytes\":%llu", (unsigned long long)max_rss_bytes);
+  }
   fputs("}\n", stdout);
   free(fmt_name);
   free(filters_buf);
@@ -710,6 +739,16 @@ static int cmd_create(int argc, char **argv) {
         long nsec = 0;
         sscanf(val, "%lld:%ld", &sec, &nsec);
         archive_entry_set_mtime(entry, (time_t)sec, nsec);
+      } else if (strcmp(key, "atime") == 0) {
+        long long sec = 0;
+        long nsec = 0;
+        sscanf(val, "%lld:%ld", &sec, &nsec);
+        archive_entry_set_atime(entry, (time_t)sec, nsec);
+      } else if (strcmp(key, "ctime") == 0) {
+        long long sec = 0;
+        long nsec = 0;
+        sscanf(val, "%lld:%ld", &sec, &nsec);
+        archive_entry_set_ctime(entry, (time_t)sec, nsec);
       } else if (strcmp(key, "symlink") == 0) {
         if (!archive_entry_update_symlink_utf8(entry, val)) archive_entry_set_symlink(entry, val);
       } else if (strcmp(key, "hardlink") == 0) {
@@ -747,6 +786,9 @@ static int cmd_create(int argc, char **argv) {
         payload = decode_base64(val, &payload_len);
         if (!archive_entry_size_is_set(entry)) archive_entry_set_size(entry, (la_int64_t)payload_len);
       } else if (strcmp(key, "commit") == 0) {
+        if (!archive_entry_size_is_set(entry) && archive_entry_filetype(entry) != AE_IFREG) {
+          archive_entry_set_size(entry, 0);
+        }
         int hrc = archive_write_header(a, entry);
         if (hrc < ARCHIVE_WARN) goto fail;
         if (payload && payload_len > 0) {
