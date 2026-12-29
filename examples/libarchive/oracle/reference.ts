@@ -1,4 +1,4 @@
-import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,6 +26,20 @@ export const REQUIRED_REFERENCE_LIBS: readonly string[] = Object.freeze([
   'liblzma',
   'libzstd',
   'liblz4',
+  'liblzo2',
+]);
+
+export const REQUIRED_REFERENCE_XML_LIBS: readonly string[] = Object.freeze(['libxml2', 'expat']);
+
+export const REQUIRED_REFERENCE_CRYPTO_LIBS: readonly string[] = Object.freeze([
+  'commoncrypto',
+  'openssl',
+  'libcrypto',
+  'mbedtls',
+  'nettle',
+  'gnutls',
+  'libgcrypt',
+  'cng',
 ]);
 
 async function locateExecutable(root: string, name: string): Promise<string | null> {
@@ -46,7 +60,7 @@ function cmakeEscape(value: string): string {
   return value.replace(/\\/g, '/').replace(/"/g, '\\"');
 }
 
-async function loadCachedBinaries(cacheDir: string): Promise<BinarySet | null> {
+async function loadCachedBinaries(cacheDir: string): Promise<{ binaries: BinarySet; rusageExec?: string } | null> {
   const indexPath = join(cacheDir, 'bins.json');
   if (!(await fileExists(indexPath))) return null;
   try {
@@ -57,10 +71,26 @@ async function loadCachedBinaries(cacheDir: string): Promise<BinarySet | null> {
       if (!isNonEmptyString(binPath) || !(await executableExists(binPath))) return null;
       binaries[name] = binPath;
     }
-    return binaries as BinarySet;
+    const rusageRaw = parsed['rusage-exec'];
+    const rusageExec = isNonEmptyString(rusageRaw) && (await executableExists(rusageRaw)) ? rusageRaw : undefined;
+    return { binaries: binaries as BinarySet, rusageExec };
   } catch {
     return null;
   }
+}
+
+async function computeSourceFingerprint(sourceDir: string, exec: ExecFn): Promise<string> {
+  const parts: string[] = [sourceDir];
+  const versionFile = join(sourceDir, 'build', 'version');
+  if (await fileExists(versionFile)) {
+    parts.push((await readFile(versionFile, 'utf8')).trim());
+  }
+  const head = exec('git', ['-C', sourceDir, 'rev-parse', 'HEAD'], { isSetup: true });
+  if (head.status === 0) {
+    const rev = asUtf8(head.stdout).trim();
+    if (rev) parts.push(rev);
+  }
+  return sha256(parts.join('\0'));
 }
 
 export async function buildReferenceBinaries(
@@ -69,7 +99,9 @@ export async function buildReferenceBinaries(
   options: { cacheDir?: string; env?: NodeJS.ProcessEnv } = {},
 ): Promise<ReferenceBuildHandle> {
   const probeSrc = join(here, 'c', 'probe.c');
+  const rusageSrc = join(here, 'c', 'rusage-exec.c');
   const probeBytes = await readFile(probeSrc);
+  const rusageBytes = await readFile(rusageSrc);
   const resolvedSource = resolve(sourceDir);
   const cmakeLists = [
     'cmake_minimum_required(VERSION 3.16)',
@@ -94,9 +126,14 @@ export async function buildReferenceBinaries(
     'target_compile_definitions(libarchive-probe PRIVATE _POSIX_C_SOURCE=200809L _DARWIN_C_SOURCE _DEFAULT_SOURCE)',
     `target_include_directories(libarchive-probe PRIVATE "${cmakeEscape(join(resolvedSource, 'libarchive'))}" "\${CMAKE_BINARY_DIR}/libarchive_sub")`,
     'target_link_libraries(libarchive-probe PRIVATE archive_static)',
+    `add_executable(rusage-exec "${cmakeEscape(rusageSrc)}")`,
+    'target_compile_definitions(rusage-exec PRIVATE _POSIX_C_SOURCE=200809L _DARWIN_C_SOURCE _DEFAULT_SOURCE)',
     '',
   ].join('\n');
-  const cacheKey = sha256(`${resolvedSource}\0${sha256(probeBytes)}\0${sha256(cmakeLists)}`).slice(0, 16);
+  const sourceFingerprint = await computeSourceFingerprint(resolvedSource, exec);
+  const cacheKey = sha256(
+    `${sourceFingerprint}\0${sha256(probeBytes)}\0${sha256(rusageBytes)}\0${sha256(cmakeLists)}`,
+  ).slice(0, 16);
   const env = options.env ?? process.env;
   const explicitCacheBase = options.cacheDir ?? env.RAA_LIBARCHIVE_REF_CACHE ?? env.AAMF_LIBARCHIVE_REF_CACHE;
   const defaultRepoCache = join(here, '.ref-build', cacheKey);
@@ -109,8 +146,10 @@ export async function buildReferenceBinaries(
     const cached = await loadCachedBinaries(candidateDir);
     if (cached) {
       return {
-        binaries: cached,
+        binaries: cached.binaries,
+        rusageExec: cached.rusageExec,
         cached: true,
+        cacheDir: candidateDir,
         cleanup: async () => {},
       };
     }
@@ -127,6 +166,7 @@ export async function buildReferenceBinaries(
 
   const wrapperSrc = join(cacheDir, 'wrapper');
   const cmakeBuild = join(cacheDir, 'build');
+  const binDir = join(cacheDir, 'bin');
   await mkdir(wrapperSrc, { recursive: true });
   await writeFile(join(wrapperSrc, 'CMakeLists.txt'), cmakeLists, 'utf8');
 
@@ -140,7 +180,18 @@ export async function buildReferenceBinaries(
   }
   const built = exec(
     'cmake',
-    ['--build', cmakeBuild, '--target', 'bsdtar', 'bsdcpio', 'bsdcat', 'bsdunzip', 'libarchive-probe', '--parallel'],
+    [
+      '--build',
+      cmakeBuild,
+      '--target',
+      'bsdtar',
+      'bsdcpio',
+      'bsdcat',
+      'bsdunzip',
+      'libarchive-probe',
+      'rusage-exec',
+      '--parallel',
+    ],
     setupOpts,
   );
   if (built.status !== 0) {
@@ -149,6 +200,8 @@ export async function buildReferenceBinaries(
       `CMake build failed for reference libarchive:\n${asUtf8(built.stderr)}\n${asUtf8(built.stdout)}`,
     );
   }
+
+  await mkdir(binDir, { recursive: true });
   const binaries: Partial<BinarySet> = {};
   for (const name of REQUIRED_BINARIES) {
     const found = await locateExecutable(cmakeBuild, name);
@@ -156,14 +209,34 @@ export async function buildReferenceBinaries(
       await rm(cacheDir, { recursive: true, force: true });
       throw new SetupError(`Reference CMake build did not produce ${name} under ${cmakeBuild}`);
     }
-    binaries[name] = found;
+    const dest = join(binDir, name);
+    await copyFile(found, dest);
+    await chmod(dest, 0o755);
+    binaries[name] = dest;
   }
+  const rusageFound = await locateExecutable(cmakeBuild, 'rusage-exec');
+  let rusageDest: string | undefined;
+  if (rusageFound) {
+    rusageDest = join(binDir, 'rusage-exec');
+    await copyFile(rusageFound, rusageDest);
+    await chmod(rusageDest, 0o755);
+  }
+
+  const indexPayload: Record<string, string> = {
+    ...(binaries as BinarySet),
+    ...(rusageDest ? { 'rusage-exec': rusageDest } : {}),
+  };
   const tmpIndex = join(cacheDir, `bins-${process.pid}.json`);
-  await writeFile(tmpIndex, `${JSON.stringify(binaries, null, 2)}\n`, 'utf8');
+  await writeFile(tmpIndex, `${JSON.stringify(indexPayload, null, 2)}\n`, 'utf8');
   await rename(tmpIndex, join(cacheDir, 'bins.json'));
+  await rm(cmakeBuild, { recursive: true, force: true });
+  await rm(wrapperSrc, { recursive: true, force: true });
+
   return {
     binaries: binaries as BinarySet,
+    rusageExec: rusageDest,
     cached: false,
+    cacheDir,
     cleanup: async () => {},
   };
 }
@@ -187,6 +260,16 @@ export function verifyReferenceIdentity(
   if (missing.length > 0) {
     throw new SetupError(
       `Reference C libarchive build is missing required native libraries (${missing.join(', ')}): ${versionParsed.details}`,
+    );
+  }
+  if (!REQUIRED_REFERENCE_XML_LIBS.some(lib => lower.includes(lib))) {
+    throw new SetupError(
+      `Reference C libarchive build is missing required XML library (${REQUIRED_REFERENCE_XML_LIBS.join(' or ')}): ${versionParsed.details}`,
+    );
+  }
+  if (!REQUIRED_REFERENCE_CRYPTO_LIBS.some(lib => lower.includes(lib))) {
+    throw new SetupError(
+      `Reference C libarchive build is missing required crypto library (${REQUIRED_REFERENCE_CRYPTO_LIBS.join(' or ')}): ${versionParsed.details}`,
     );
   }
   if (sourceDir) {

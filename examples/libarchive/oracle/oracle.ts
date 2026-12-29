@@ -16,6 +16,7 @@ import {
 import { PINNED_REFERENCE, buildReferenceBinaries, verifyReferenceIdentity } from './reference.ts';
 import {
   SCENARIO_CATALOG,
+  type Scenario,
   parseJsonOutput,
   runScenario,
   selectScenarios,
@@ -32,6 +33,7 @@ import type {
 } from './types.ts';
 import {
   defaultExec,
+  executableExists,
   fileExists,
   firstDiff,
   isNonEmptyString,
@@ -77,6 +79,7 @@ export interface OracleDeps {
   env?: NodeJS.ProcessEnv;
   candidateBinaries?: BinarySet;
   referenceBinaries?: BinarySet;
+  rusageExec?: string;
   skipAudit?: boolean;
   log?: (line: string) => void;
   logError?: (line: string) => void;
@@ -84,9 +87,10 @@ export interface OracleDeps {
 
 function usage(): string {
   return [
-    'oracle.ts <differential|certify-reference|list> [options]',
+    'oracle.ts <differential|certify-reference|build-reference|list> [options]',
     '  differential --target <dir> (--source <dir> | --reference-dir <dir>) [--case <id>] [--unit <id>] [--category <cat>] [--profile <debug|release>] [--ref-cache-dir <dir>] [--skip-upstream-uu] [--upstream-uu-limit <n>] [--seed <n>] [--fail-fast]',
     '  certify-reference (--source <dir> | --reference-dir <dir>) [--case <id>] [--unit <id>] [--category <cat>] [--ref-cache-dir <dir>] [--skip-upstream-uu] [--upstream-uu-limit <n>] [--seed <n>] [--fail-fast]',
+    '  build-reference --source <dir> [--ref-cache-dir <dir>]',
     '  list [--unit <id>] [--category <cat>]',
   ].join('\n');
 }
@@ -116,21 +120,39 @@ async function resolveReference(
   exec: ExecFn,
   env: NodeJS.ProcessEnv,
   injected?: BinarySet,
-): Promise<{ binaries: BinarySet; sourceDir: string | null; handle: ReferenceBuildHandle | null }> {
+  injectedRusageExec?: string,
+): Promise<{
+  binaries: BinarySet;
+  rusageExec?: string;
+  sourceDir: string | null;
+  handle: ReferenceBuildHandle | null;
+}> {
   const sourceOpt = options.source ?? env.RAA_SOURCE_PATH ?? env.AAMF_SOURCE_PATH;
   const resolvedSource = sourceOpt ? resolve(sourceOpt) : null;
-  if (injected) return { binaries: injected, sourceDir: resolvedSource, handle: null };
+  if (injected) {
+    return { binaries: injected, rusageExec: injectedRusageExec, sourceDir: resolvedSource, handle: null };
+  }
 
   const refDirOpt = options['reference-dir'] ?? env.RAA_LIBARCHIVE_REF_DIR ?? env.AAMF_LIBARCHIVE_REF_DIR;
   if (refDirOpt) {
-    return { binaries: await resolveBinariesFromDir(resolve(refDirOpt)), sourceDir: resolvedSource, handle: null };
+    const resolvedRefDir = resolve(refDirOpt);
+    const binaries = await resolveBinariesFromDir(resolvedRefDir);
+    const candidateRusage = join(resolvedRefDir, 'rusage-exec');
+    const rusageExec =
+      injectedRusageExec ?? ((await executableExists(candidateRusage)) ? candidateRusage : undefined);
+    return { binaries, rusageExec, sourceDir: resolvedSource, handle: null };
   }
   if (resolvedSource && (await fileExists(join(resolvedSource, 'CMakeLists.txt')))) {
     const handle = await buildReferenceBinaries(resolvedSource, exec, {
       cacheDir: options['ref-cache-dir'],
       env,
     });
-    return { binaries: handle.binaries, sourceDir: resolvedSource, handle };
+    return {
+      binaries: handle.binaries,
+      rusageExec: injectedRusageExec ?? handle.rusageExec,
+      sourceDir: resolvedSource,
+      handle,
+    };
   }
   throw new SetupError(
     'Requires --reference-dir, RAA_LIBARCHIVE_REF_DIR, or --source / RAA_SOURCE_PATH containing libarchive CMakeLists.txt',
@@ -142,10 +164,13 @@ async function materializeFixtures(
   sourceDir: string | null,
   refProbeBin: string,
   exec: ExecFn,
+  selected: readonly Scenario[],
   options: OracleCliOptions,
 ): Promise<number> {
   const fixtures = buildSyntheticFixtures();
-  if (sourceDir && !options['skip-upstream-uu']) {
+  const needsUpstream = selected.some(item => item.kind === 'upstream-uu-corpus');
+  const needsMutationalSeeds = selected.some(item => item.kind === 'mutational-fuzz');
+  if (needsUpstream && sourceDir && !options['skip-upstream-uu']) {
     const limit = parseOptionalInt(options['upstream-uu-limit'], 'upstream-uu-limit', DEFAULT_UPSTREAM_UU_LIMIT);
     Object.assign(fixtures, await collectUpstreamUuFixtures(sourceDir, { limit }));
   }
@@ -154,18 +179,22 @@ async function materializeFixtures(
     await mkdir(dirname(full), { recursive: true });
     await writeFile(full, data);
   }
-  const seedDir = join(fixturesDir, 'mutational-seeds');
-  await mkdir(seedDir, { recursive: true });
-  for (const [seedName, spec] of Object.entries(MUTATIONAL_SEED_SPECS)) {
-    const specPath = join(seedDir, `${seedName}.spec`);
-    const outPath = join(seedDir, seedName);
-    await writeFile(specPath, serializeCreateSpec(spec), 'utf8');
-    const created = exec(refProbeBin, ['create', '--spec', specPath, '--output', outPath]);
-    if (created.status !== 0) {
-      throw new SetupError(`Failed to build mutational seed ${seedName} with reference probe (exit ${created.status})`);
+  let seedCount = 0;
+  if (needsMutationalSeeds) {
+    const seedDir = join(fixturesDir, 'mutational-seeds');
+    await mkdir(seedDir, { recursive: true });
+    for (const [seedName, spec] of Object.entries(MUTATIONAL_SEED_SPECS)) {
+      const specPath = join(seedDir, `${seedName}.spec`);
+      const outPath = join(seedDir, seedName);
+      await writeFile(specPath, serializeCreateSpec(spec), 'utf8');
+      const created = exec(refProbeBin, ['create', '--spec', specPath, '--output', outPath]);
+      if (created.status !== 0) {
+        throw new SetupError(`Failed to build mutational seed ${seedName} with reference probe (exit ${created.status})`);
+      }
+      seedCount += 1;
     }
   }
-  return Object.keys(fixtures).length + Object.keys(MUTATIONAL_SEED_SPECS).length;
+  return Object.keys(fixtures).length + seedCount;
 }
 
 async function writeReportIfConfigured(env: NodeJS.ProcessEnv, report: DifferentialReport): Promise<void> {
@@ -176,6 +205,32 @@ async function writeReportIfConfigured(env: NodeJS.ProcessEnv, report: Different
   } catch {
     return;
   }
+}
+
+export async function buildReference(options: OracleCliOptions, deps: OracleDeps = {}): Promise<ReferenceBuildHandle> {
+  const exec = deps.exec ?? defaultExec;
+  const env = deps.env ?? process.env;
+  const log = deps.log ?? ((line: string) => console.log(line));
+  const sourceDir = resolve(requireOption(options.source ?? env.RAA_SOURCE_PATH, 'source'));
+  if (!(await fileExists(join(sourceDir, 'CMakeLists.txt')))) {
+    throw new SetupError(`Missing libarchive CMakeLists.txt under ${sourceDir}`);
+  }
+  const handle = await buildReferenceBinaries(sourceDir, exec, {
+    cacheDir: options['ref-cache-dir'],
+    env,
+  });
+  const versionRes = exec(handle.binaries['libarchive-probe'], ['version']);
+  const versionParsed = parseJsonOutput<ProbeVersionResult>(
+    versionRes,
+    'reference libarchive-probe version',
+    'build-reference',
+    'version',
+  );
+  verifyReferenceIdentity(versionParsed, sourceDir, exec);
+  log(
+    `Reference C libarchive ${handle.cached ? 'cached' : 'built'} at ${handle.cacheDir ?? dirname(handle.binaries['libarchive-probe'])} (${versionParsed.details ?? versionParsed.version ?? ''})`,
+  );
+  return handle;
 }
 
 export async function differential(options: OracleCliOptions, deps: OracleDeps = {}): Promise<DifferentialReport> {
@@ -189,7 +244,7 @@ export async function differential(options: OracleCliOptions, deps: OracleDeps =
 
   const audit = deps.skipAudit ? undefined : await auditCandidateWorkspace(target);
   const candidateBinaries = deps.candidateBinaries ?? (await resolveCandidateBinaries(target, env, profile));
-  const ref = await resolveReference(options, exec, env, deps.referenceBinaries);
+  const ref = await resolveReference(options, exec, env, deps.referenceBinaries, deps.rusageExec);
 
   const work = await realpath(await mkdtemp(join(tmpdir(), 'libarchive-oracle-diff-')));
   try {
@@ -202,15 +257,15 @@ export async function differential(options: OracleCliOptions, deps: OracleDeps =
     );
     verifyReferenceIdentity(versionParsed, ref.sourceDir, exec);
 
-    const fixturesDir = join(work, 'fixtures');
-    await materializeFixtures(fixturesDir, ref.sourceDir, ref.binaries['libarchive-probe'], exec, options);
-
     const selected = selectScenarios({
       caseId: options.case,
       unitId: options.unit,
       category: options.category,
       filter: env.RAA_ORACLE_FILTER,
     });
+
+    const fixturesDir = join(work, 'fixtures');
+    await materializeFixtures(fixturesDir, ref.sourceDir, ref.binaries['libarchive-probe'], exec, selected, options);
 
     const outcomes: ScenarioOutcome[] = [];
     for (const scenario of selected) {
@@ -223,8 +278,14 @@ export async function differential(options: OracleCliOptions, deps: OracleDeps =
       await mkdir(interopWork, { recursive: true });
 
       try {
-        const refOut = await runScenario(scenario, ref.binaries, fixturesDir, refWork, exec, { seed });
-        const candOut = await runScenario(scenario, candidateBinaries, fixturesDir, candWork, exec, { seed });
+        const refOut = await runScenario(scenario, ref.binaries, fixturesDir, refWork, exec, {
+          seed,
+          rusageExec: ref.rusageExec,
+        });
+        const candOut = await runScenario(scenario, candidateBinaries, fixturesDir, candWork, exec, {
+          seed,
+          rusageExec: ref.rusageExec,
+        });
         const diff = firstDiff(refOut.result, candOut.result);
         if (diff) {
           throw new MismatchError(`Differential parity mismatch in ${scenario.id}: ${diff}`, {
@@ -320,7 +381,7 @@ export async function certifyReference(
   const log = deps.log ?? ((line: string) => console.log(line));
   const logError = deps.logError ?? ((line: string) => console.error(line));
   const seed = parseOptionalInt(options.seed, 'seed', DEFAULT_FUZZ_SEED);
-  const ref = await resolveReference(options, exec, env, deps.referenceBinaries);
+  const ref = await resolveReference(options, exec, env, deps.referenceBinaries, deps.rusageExec);
 
   const work = await realpath(await mkdtemp(join(tmpdir(), 'libarchive-oracle-certify-')));
   try {
@@ -333,15 +394,15 @@ export async function certifyReference(
     );
     verifyReferenceIdentity(versionParsed, ref.sourceDir, exec);
 
-    const fixturesDir = join(work, 'fixtures');
-    await materializeFixtures(fixturesDir, ref.sourceDir, ref.binaries['libarchive-probe'], exec, options);
-
     const selected = selectScenarios({
       caseId: options.case,
       unitId: options.unit,
       category: options.category,
       filter: env.RAA_ORACLE_FILTER,
     });
+
+    const fixturesDir = join(work, 'fixtures');
+    await materializeFixtures(fixturesDir, ref.sourceDir, ref.binaries['libarchive-probe'], exec, selected, options);
 
     const outcomes: ScenarioOutcome[] = [];
     for (const scenario of selected) {
@@ -352,8 +413,14 @@ export async function certifyReference(
       await mkdir(run2Work, { recursive: true });
 
       try {
-        const out1 = await runScenario(scenario, ref.binaries, fixturesDir, run1Work, exec, { seed });
-        const out2 = await runScenario(scenario, ref.binaries, fixturesDir, run2Work, exec, { seed });
+        const out1 = await runScenario(scenario, ref.binaries, fixturesDir, run1Work, exec, {
+          seed,
+          rusageExec: ref.rusageExec,
+        });
+        const out2 = await runScenario(scenario, ref.binaries, fixturesDir, run2Work, exec, {
+          seed,
+          rusageExec: ref.rusageExec,
+        });
         const diff = firstDiff(out1.result, out2.result);
         if (diff) {
           throw new SetupError(`Non-deterministic C reference behavior in ${scenario.id}: ${diff}`);
@@ -433,6 +500,10 @@ async function runCli(argv: string[]): Promise<void> {
   if (command === 'list') {
     const selected = selectScenarios({ unitId: values.unit, category: values.category });
     console.log(selected.map(item => item.id).join('\n'));
+    return;
+  }
+  if (command === 'build-reference') {
+    await buildReference(values);
     return;
   }
   if (command === 'differential') {

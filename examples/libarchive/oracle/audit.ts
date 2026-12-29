@@ -6,6 +6,8 @@ import { fileExists } from './util.ts';
 
 const IGNORED_DIRECTORIES = new Set(['.git', '.aamf', '.raa', '.cargo', 'node_modules', 'target']);
 
+const ALLOWED_SYS_CRATES = new Set(['windows-sys', 'linux-raw-sys', 'js-sys']);
+
 export const TRANSITIVE_PROHIBITED_CRATES: readonly string[] = Object.freeze([
   'libarchive',
   'libarchive2',
@@ -19,14 +21,19 @@ export const TRANSITIVE_PROHIBITED_CRATES: readonly string[] = Object.freeze([
   'zip-extract',
   'rc-zip',
   'async-zip',
+  'rawzip',
+  'ripunzip',
+  'piz',
   'sevenz-rust',
   'sevenz-rust2',
   'cpio',
+  'cpio-archive',
   'ar',
   'xar',
   'mtree',
   'cab',
   'delharc',
+  'lha',
   'rpm',
   'rpm-rs',
   'iso9660',
@@ -37,6 +44,7 @@ export const TRANSITIVE_PROHIBITED_CRATES: readonly string[] = Object.freeze([
   'rar',
   'libz-sys',
   'libz-ng-sys',
+  'cloudflare-zlib-sys',
   'libdeflate-sys',
   'libdeflater',
   'bzip2',
@@ -148,6 +156,24 @@ function stripTomlComment(line: string): string {
   return line;
 }
 
+function charLiteralEnd(source: string, index: number): number {
+  if (source[index] !== "'") return -1;
+  if (source[index + 1] === '\\') {
+    const scan = index + 2;
+    if (source[scan] === 'u' && source[scan + 1] === '{') {
+      const close = source.indexOf('}', scan + 2);
+      if (close !== -1 && source[close + 1] === "'") return close + 2;
+    } else if (source[scan] === 'x' && source[scan + 3] === "'") {
+      return scan + 4;
+    } else if (source[scan + 1] === "'") {
+      return scan + 2;
+    }
+  } else if (source[index + 2] === "'" && source[index + 1] !== '\n') {
+    return index + 3;
+  }
+  return -1;
+}
+
 export function maskRust(source: string): string {
   const characters = source.split('');
   const blank = (start: number, end: number): void => {
@@ -210,26 +236,11 @@ export function maskRust(source: string): string {
       index = end;
       continue;
     }
-    if (char === "'") {
-      let end = -1;
-      if (source[index + 1] === '\\') {
-        const scan = index + 2;
-        if (source[scan] === 'u' && source[scan + 1] === '{') {
-          const close = source.indexOf('}', scan + 2);
-          if (close !== -1 && source[close + 1] === "'") end = close + 2;
-        } else if (source[scan] === 'x' && source[scan + 3] === "'") {
-          end = scan + 4;
-        } else if (source[scan + 1] === "'") {
-          end = scan + 2;
-        }
-      } else if (source[index + 2] === "'" && source[index + 1] !== '\n') {
-        end = index + 3;
-      }
-      if (end !== -1) {
-        blank(index, end);
-        index = end;
-        continue;
-      }
+    const charEnd = charLiteralEnd(source, index);
+    if (charEnd !== -1) {
+      blank(index, charEnd);
+      index = charEnd;
+      continue;
     }
     index += 1;
   }
@@ -292,6 +303,11 @@ function stripRustCommentsOnly(source: string): string {
           i += 1;
         }
       }
+      continue;
+    }
+    const charEnd = charLiteralEnd(source, i);
+    if (charEnd !== -1) {
+      i = charEnd;
       continue;
     }
     i += 1;
@@ -360,7 +376,8 @@ function isCrateRootRelative(rel: string): boolean {
   );
 }
 
-function isProductionSourceRelative(rel: string): boolean {
+function isProductionSourceRelative(rel: string, crateRoots: ReadonlySet<string>): boolean {
+  if (crateRoots.has(rel)) return true;
   return (
     rel.endsWith('.rs') &&
     !/(?:^|\/)tests\//.test(rel) &&
@@ -410,7 +427,7 @@ export async function auditCandidateWorkspace(target: string): Promise<AuditSumm
     for (const entry of entries) {
       const child = rel ? `${rel}/${entry.name}` : entry.name;
       if (entry.isDirectory()) {
-        if (IGNORED_DIRECTORIES.has(entry.name) || entry.name.startsWith('.')) continue;
+        if (IGNORED_DIRECTORIES.has(entry.name)) continue;
         queue.push(child);
       } else if (entry.isFile()) {
         allFiles.push(child);
@@ -442,6 +459,12 @@ export async function auditCandidateWorkspace(target: string): Promise<AuditSumm
   }
 
   for (const rel of rsFiles) {
+    if (/(?:^|\/)build\.rs$/.test(rel)) {
+      throw new MismatchError(`First-party build script ${rel} is forbidden in pure safe Rust workspace`, {
+        caseId: 'workspace-safety-and-policy',
+        phaseId: 'no-build-rs',
+      });
+    }
     const source = await readFile(join(resolvedTarget, rel), 'utf8');
     const masked = maskRust(source);
     if (crateRoots.has(rel) && !/#!\[\s*forbid\s*\([^)]*\bunsafe_code\b[^)]*\)\s*\]/.test(masked)) {
@@ -468,7 +491,7 @@ export async function auditCandidateWorkspace(target: string): Promise<AuditSumm
         phaseId: 'no-ffi',
       });
     }
-    if (isProductionSourceRelative(rel)) {
+    if (isProductionSourceRelative(rel, crateRoots)) {
       const prodSource = stripCfgTestBlocks(stripRustCommentsOnly(source), masked);
       const commandPattern = /\bCommand\s*::\s*new\s*\(\s*"([^"]+)"\s*\)/g;
       let cmdMatch: RegExpExecArray | null;
@@ -481,8 +504,21 @@ export async function auditCandidateWorkspace(target: string): Promise<AuditSumm
           });
         }
       }
+      const includePattern = /\binclude!\s*\(\s*"([^"]+)"\s*\)/g;
+      let incMatch: RegExpExecArray | null;
+      while ((incMatch = includePattern.exec(prodSource)) !== null) {
+        if (/(?:^|\/)(?:\.\.|tests|benches|examples)(?:\/|$)/.test(incMatch[1])) {
+          throw new MismatchError(`First-party production source ${rel} includes non-production file ${incMatch[1]}`, {
+            caseId: 'workspace-safety-and-policy',
+            phaseId: 'no-nonprod-include',
+          });
+        }
+      }
       const prodMasked = stripCfgTestBlocks(masked, masked);
-      if (/\bprocess\s*::\s*Command\b/.test(prodMasked) || /\bCommand\s*::\s*new\s*\(/.test(prodMasked)) {
+      if (
+        /\bprocess\s*::\s*(?:Command|\*|\{[^}]*\bCommand\b[^}]*\})/.test(prodMasked) ||
+        /\bCommand\s*::\s*new\s*\(/.test(prodMasked)
+      ) {
         throw new MismatchError(`First-party production source ${rel} spawns external processes via Command`, {
           caseId: 'workspace-safety-and-policy',
           phaseId: 'no-shellout',
@@ -502,10 +538,17 @@ export async function auditCandidateWorkspace(target: string): Promise<AuditSumm
   const lockContent = await readFile(lockPath, 'utf8');
   const lockPackages = parseCargoLockPackages(lockContent);
   for (const pkgName of lockPackages) {
-    if (prohibitedSet.has(normalizeCrateName(pkgName))) {
+    const normalized = normalizeCrateName(pkgName);
+    if (prohibitedSet.has(normalized)) {
       throw new MismatchError(`Cargo.lock contains prohibited crate ${pkgName}`, {
         caseId: 'workspace-safety-and-policy',
         phaseId: 'prohibited-lockfile-crate',
+      });
+    }
+    if (normalized.endsWith('-sys') && !ALLOWED_SYS_CRATES.has(normalized)) {
+      throw new MismatchError(`Cargo.lock contains prohibited native -sys crate ${pkgName}`, {
+        caseId: 'workspace-safety-and-policy',
+        phaseId: 'prohibited-sys-crate',
       });
     }
   }

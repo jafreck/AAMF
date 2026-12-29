@@ -57,6 +57,7 @@
     "verify:celeborn": "node examples/celeborn-worker/oracle/oracle.ts verify",
     "precertify:celeborn:jvm": "npm run build:celeborn-proto",
     "certify:celeborn:jvm": "node examples/celeborn-worker/oracle/oracle.ts certify-jvm",
+    "build:libarchive-ref": "node examples/libarchive/oracle/oracle.ts build-reference --source examples/libarchive/source",
     "predev": "npm run sql && npm run client",
     "dev": "node src/index.ts",
     "previsualize:demo": "npm run sql && npm run client",

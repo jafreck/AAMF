@@ -235,6 +235,8 @@ interface FakeExecOptions {
   acceptZipBomb?: boolean;
   acceptGzipBomb?: boolean;
   exceedRssLimit?: boolean;
+  omitRssReport?: boolean;
+  stubSharScript?: boolean;
   mutateMutationalStatus?: boolean;
   acceptUnzipTraversal?: boolean;
   acceptDynamicAbsTraversal?: boolean;
@@ -304,7 +306,9 @@ function makeFakeExec(options: FakeExecOptions = {}): ExecFn {
     if (format === 'pax') return samplePaxTar;
     if (format === 'mtree') return fixtures['mtree-sample.mtree'];
     if (format === 'warc') return fixtures['warc-sample.warc'];
-    if (format === 'shar' || format === 'shardump') return Buffer.from('#!/bin/sh\necho notes.txt one.txt two.bin\nexit 0\n');
+    if (format === 'shar' || format === 'shardump') {
+      return Buffer.from('#!/bin/sh\necho notes.txt one.txt two.bin\nexit 0\n');
+    }
     if (format === 'arbsd' || format === 'argnu') {
       const member = Buffer.alloc(60, 0x20);
       member.write('short.o/', 0, 'ascii');
@@ -366,6 +370,32 @@ function makeFakeExec(options: FakeExecOptions = {}): ExecFn {
     if (base === 'mkfifo') {
       return { status: 0, signal: null, stdout: '', stderr: '' };
     }
+    if (base === 'sh') {
+      const scriptPath = args[0] ?? '';
+      const cwd = runOpts.cwd ?? '';
+      const isCandScript = scriptPath.includes('/cand/');
+      if (options.stubSharScript && isCandScript) {
+        return { status: 0, signal: null, stdout: '', stderr: '' };
+      }
+      if (scriptPath.includes('.shar-')) {
+        writeFileSync(join(cwd, 'notes.txt'), 'plain text shar content\n');
+      } else if (scriptPath.includes('.shardump-')) {
+        writeFileSync(join(cwd, 'one.txt'), 'first portable entry payload\n');
+        writeFileSync(join(cwd, 'two.bin'), Buffer.from([0, 1, 2, 3, 255, 254, 253, 128, 64, 32, 16, 8]));
+      }
+      return { status: 0, signal: null, stdout: '', stderr: '' };
+    }
+    if (base === 'rusage-exec') {
+      const outIdx = args.indexOf('--rusage-out');
+      const sepIdx = args.indexOf('--');
+      const rusageOut = outIdx >= 0 ? args[outIdx + 1] : '';
+      const innerCmd = args[sepIdx + 1];
+      const innerArgs = args.slice(sepIdx + 2);
+      const innerIsRef = innerCmd.includes('ref-bins');
+      const rssBytes = options.exceedRssLimit && !innerIsRef ? 80 * 1024 * 1024 : 8 * 1024 * 1024;
+      writeFileSync(rusageOut, JSON.stringify({ max_rss_bytes: rssBytes, exit_code: 0, signal: 0 }));
+      return makeFakeExec(options)(innerCmd, innerArgs, runOpts);
+    }
     if (options.noopExitZero && !isRef) {
       return { status: 0, signal: null, stdout: '', stderr: '' };
     }
@@ -380,7 +410,7 @@ function makeFakeExec(options: FakeExecOptions = {}): ExecFn {
           signal: null,
           stdout: JSON.stringify({
             version: 'libarchive 3.8.12',
-            details: 'libarchive 3.8.12 zlib/1.3.1 liblzma/5.6.2 bz2lib/1.0.8 liblz4/1.10.0 libzstd/1.5.6',
+            details: 'libarchive 3.8.12 zlib/1.3.1 liblzma/5.6.2 bz2lib/1.0.8 liblz4/1.10.0 libzstd/1.5.6 liblzo2/2.10 libxml2/2.9.13 CommonCrypto/system',
           }),
           stderr: '',
         };
@@ -490,7 +520,7 @@ function makeFakeExec(options: FakeExecOptions = {}): ExecFn {
             warnings: [],
             entries,
           };
-          if (reportRusage) {
+          if (reportRusage && !(options.omitRssReport && !isRef)) {
             payload.max_rss_bytes = options.exceedRssLimit && !isRef ? 80 * 1024 * 1024 : 8 * 1024 * 1024;
           }
           return { status: 0, signal: null, stdout: `${JSON.stringify(payload)}\n`, stderr: '' };
@@ -913,7 +943,9 @@ function makeFakeExec(options: FakeExecOptions = {}): ExecFn {
       if (args[0] === '-id') {
         if (
           Buffer.isBuffer(runOpts.input) &&
-          (runOpts.input.includes(Buffer.from('../cpio-slip.txt')) || runOpts.input.includes(Buffer.from('cpio_sym')))
+          (runOpts.input.includes(Buffer.from('../cpio-slip.txt')) ||
+            runOpts.input.includes(Buffer.from('cpio_sym')) ||
+            runOpts.input.includes(Buffer.from('cpio-dyn-abs.txt')))
         ) {
           return { status: 1, signal: null, stdout: '', stderr: 'Path escape rejected' };
         }
@@ -979,7 +1011,7 @@ function makeFakeExec(options: FakeExecOptions = {}): ExecFn {
           symlinkSync('target.txt', join(dest, 'link.txt'));
           return { status: 0, signal: null, stdout: '', stderr: '' };
         }
-        if (args.some(a => a.includes('traversal-zip-absolute'))) {
+        if (args.some(a => a.includes('dynamic-unzip-abs') || a.includes('traversal-zip-absolute'))) {
           writeFileSync(join(dest, 'safe-zip-abs.txt'), 'ok\n');
           return { status: 0, signal: null, stdout: '', stderr: '' };
         }
@@ -1134,26 +1166,43 @@ it('validates synthetic fixtures, hardened binary validators, randomized fuzz sp
 });
 
 it('enforces reference identity/capabilities and caches compiled C reference binaries across runs', async () => {
-  const okDetails = 'libarchive 3.8.12 zlib/1.3.1 liblzma/5.6.2 bz2lib/1.0.8 liblz4/1.10.0 libzstd/1.5.6';
+  const okDetails =
+    'libarchive 3.8.12 zlib/1.3.1 liblzma/5.6.2 bz2lib/1.0.8 liblz4/1.10.0 libzstd/1.5.6 liblzo2/2.10 libxml2/2.9.13 CommonCrypto/system';
   const noopGit: ExecFn = () => ({ status: 1, signal: null, stdout: '', stderr: '' });
   expect(() => verifyReferenceIdentity({ version: 'libarchive 3.8.12', details: okDetails }, null, noopGit)).not.toThrow();
   expect(() => verifyReferenceIdentity({ version: 'libarchive 3.8.12', details: null }, null, noopGit)).toThrow(/did not report version details/i);
   expect(() => verifyReferenceIdentity({ version: 'libarchive 3.8.6', details: okDetails }, null, noopGit)).toThrow(/version mismatch/i);
   expect(() => verifyReferenceIdentity({ version: 'libarchive 3.8.12', details: 'libarchive 3.8.12 zlib/1.3.1' }, null, noopGit)).toThrow(/missing required native libraries/i);
+  expect(() =>
+    verifyReferenceIdentity(
+      { version: 'libarchive 3.8.12', details: 'libarchive 3.8.12 zlib/1.3.1 liblzma/5.6.2 bz2lib/1.0.8 liblz4/1.10.0 libzstd/1.5.6 liblzo2/2.10 CommonCrypto/system' },
+      null,
+      noopGit,
+    ),
+  ).toThrow(/missing required XML library/i);
+  expect(() =>
+    verifyReferenceIdentity(
+      { version: 'libarchive 3.8.12', details: 'libarchive 3.8.12 zlib/1.3.1 liblzma/5.6.2 bz2lib/1.0.8 liblz4/1.10.0 libzstd/1.5.6 liblzo2/2.10 libxml2/2.9.13' },
+      null,
+      noopGit,
+    ),
+  ).toThrow(/missing required crypto library/i);
   const wrongCommitGit: ExecFn = () => ({ status: 0, signal: null, stdout: 'deadbeef\n', stderr: '' });
   expect(() => verifyReferenceIdentity({ version: 'libarchive 3.8.12', details: okDetails }, '/fake/src', wrongCommitGit)).toThrow(/commit mismatch/i);
 
   const root = await makeTempDir('libarchive-ref-cache-');
   const fakeSource = join(root, 'source');
   const cacheDir = join(root, 'cache');
-  await mkdir(fakeSource, { recursive: true });
+  await mkdir(join(fakeSource, 'build'), { recursive: true });
+  await writeFile(join(fakeSource, 'build', 'version'), '3008012\n');
   let cmakeCalls = 0;
-  const fakeCmake: ExecFn = (_cmd, args) => {
+  const fakeCmake: ExecFn = (cmd, args) => {
+    if (cmd === 'git') return { status: 1, signal: null, stdout: '', stderr: '' };
     cmakeCalls += 1;
     if (args[0] === '--build') {
       const buildDir = args[1];
       mkdirSync(buildDir, { recursive: true });
-      for (const name of ['bsdtar', 'bsdcpio', 'bsdcat', 'bsdunzip', 'libarchive-probe']) {
+      for (const name of ['bsdtar', 'bsdcpio', 'bsdcat', 'bsdunzip', 'libarchive-probe', 'rusage-exec']) {
         const file = join(buildDir, name);
         writeFileSync(file, '#!/bin/sh\nexit 0\n');
         chmodSync(file, 0o755);
@@ -1163,11 +1212,17 @@ it('enforces reference identity/capabilities and caches compiled C reference bin
   };
   const first = await buildReferenceBinaries(fakeSource, fakeCmake, { cacheDir });
   expect(first.cached).toBe(false);
+  expect(first.rusageExec).toContain('/bin/rusage-exec');
   expect(cmakeCalls).toBe(2);
   const second = await buildReferenceBinaries(fakeSource, fakeCmake, { cacheDir });
   expect(second.cached).toBe(true);
   expect(cmakeCalls).toBe(2);
   expect(second.binaries).toEqual(first.binaries);
+
+  await writeFile(join(fakeSource, 'build', 'version'), '3008013\n');
+  const third = await buildReferenceBinaries(fakeSource, fakeCmake, { cacheDir });
+  expect(third.cached).toBe(false);
+  expect(cmakeCalls).toBe(4);
 });
 
 it('certifies C reference determinism and runs full live differential testing without any recorded baseline', async () => {
@@ -1283,6 +1338,33 @@ it('detects metadata, security, RSS ceiling, and mutational fuzzing regressions 
       { exec: makeFakeExec({ exceedRssLimit: true }), candidateBinaries: candBins, referenceBinaries: refBins, ...silent },
     ),
   ).rejects.toThrow(/Streaming peak RSS .* exceeded O\(1\) memory ceiling/);
+
+  await expect(
+    differential(
+      { target: targetDir, 'reference-dir': refDir, case: 'streaming-large-and-bomb-bounds', 'skip-upstream-uu': true },
+      { exec: makeFakeExec({ omitRssReport: true }), candidateBinaries: candBins, referenceBinaries: refBins, ...silent },
+    ),
+  ).rejects.toThrow(/Missing or invalid peak RSS measurement/);
+
+  await expect(
+    differential(
+      { target: targetDir, 'reference-dir': refDir, case: 'streaming-large-and-bomb-bounds', 'skip-upstream-uu': true },
+      {
+        exec: makeFakeExec({ exceedRssLimit: true }),
+        candidateBinaries: candBins,
+        referenceBinaries: refBins,
+        rusageExec: join(refDir, 'rusage-exec'),
+        ...silent,
+      },
+    ),
+  ).rejects.toThrow(/Streaming peak RSS .* exceeded O\(1\) memory ceiling/);
+
+  await expect(
+    differential(
+      { target: targetDir, 'reference-dir': refDir, case: 'format-shar-and-shardump-write', 'skip-upstream-uu': true },
+      { exec: makeFakeExec({ stubSharScript: true }), candidateBinaries: candBins, referenceBinaries: refBins, ...silent },
+    ),
+  ).rejects.toThrow(/Executing generated shar script did not unpack/);
 
   await expect(
     differential(
@@ -1456,4 +1538,52 @@ it('audits candidate workspace for #![forbid(unsafe_code)], zero unsafe/FFI, no 
     'version = 4\n\n[[package]]\nname = "libarchive-cli"\nversion = "0.1.0"\n\n[[package]]\nname = "libz-sys"\nversion = "1.1.0"\n',
   );
   await expect(auditCandidateWorkspace(hasProhibitedLock)).rejects.toThrow(/Cargo\.lock contains prohibited crate libz-sys/);
+
+  const hasUnknownSys = await makeTempDir('libarchive-audit-sys-');
+  await createFakeCargoWorkspace(hasUnknownSys);
+  await writeFile(
+    join(hasUnknownSys, 'Cargo.lock'),
+    'version = 4\n\n[[package]]\nname = "libarchive-cli"\nversion = "0.1.0"\n\n[[package]]\nname = "mystery-c-sys"\nversion = "0.1.0"\n',
+  );
+  await expect(auditCandidateWorkspace(hasUnknownSys)).rejects.toThrow(/prohibited native -sys crate mystery-c-sys/);
+
+  const hasBuildRs = await makeTempDir('libarchive-audit-buildrs-');
+  await createFakeCargoWorkspace(hasBuildRs);
+  await writeFile(join(hasBuildRs, 'crates', 'libarchive-cli', 'build.rs'), 'fn main() {}\n');
+  await expect(auditCandidateWorkspace(hasBuildRs)).rejects.toThrow(/First-party build script .* is forbidden/);
+
+  const hasBinInTests = await makeTempDir('libarchive-audit-testbin-');
+  await createFakeCargoWorkspace(hasBinInTests);
+  await mkdir(join(hasBinInTests, 'crates', 'libarchive-cli', 'tests'), { recursive: true });
+  await writeFile(
+    join(hasBinInTests, 'crates', 'libarchive-cli', 'Cargo.toml'),
+    '[package]\nname = "libarchive-cli"\nversion = "0.1.0"\nedition = "2021"\n\n[[bin]]\nname = "sneaky"\npath = "tests/sneaky.rs"\n',
+  );
+  await writeFile(
+    join(hasBinInTests, 'crates', 'libarchive-cli', 'tests', 'sneaky.rs'),
+    '#![forbid(unsafe_code)]\nuse std::process::*;\nfn main() { let _ = Command::new("tar"); }\n',
+  );
+  await expect(auditCandidateWorkspace(hasBinInTests)).rejects.toThrow(/shells out to forbidden external binary/);
+
+  const hasHiddenVendor = await makeTempDir('libarchive-audit-dotdir-');
+  await createFakeCargoWorkspace(hasHiddenVendor);
+  await mkdir(join(hasHiddenVendor, '.vendor', 'src'), { recursive: true });
+  await writeFile(join(hasHiddenVendor, '.vendor', 'src', 'lib.rs'), '#![forbid(unsafe_code)]\npub fn bad() { unsafe {} }\n');
+  await expect(auditCandidateWorkspace(hasHiddenVendor)).rejects.toThrow(/forbidden unsafe code/);
+
+  const hasCharLiteralTrick = await makeTempDir('libarchive-audit-charlit-');
+  await createFakeCargoWorkspace(hasCharLiteralTrick);
+  await writeFile(
+    join(hasCharLiteralTrick, 'crates', 'libarchive-cli', 'src', 'trick.rs'),
+    "pub fn run() { let _q = '\"'; let _ = std::process::Command::new(\"bsdtar\"); }\n",
+  );
+  await expect(auditCandidateWorkspace(hasCharLiteralTrick)).rejects.toThrow(/shells out to forbidden external binary/);
+
+  const hasNonProdInclude = await makeTempDir('libarchive-audit-include-');
+  await createFakeCargoWorkspace(hasNonProdInclude);
+  await writeFile(
+    join(hasNonProdInclude, 'crates', 'libarchive-cli', 'src', 'inc.rs'),
+    'include!("../tests/cheat.rs");\n',
+  );
+  await expect(auditCandidateWorkspace(hasNonProdInclude)).rejects.toThrow(/includes non-production file/);
 });
