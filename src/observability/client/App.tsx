@@ -2,6 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { GuidanceScope, SourceOverview, Stop } from '../../contracts.ts';
 import type { ControlStateResponse, DashboardSnapshot, RetryPreview } from '../model.ts';
 import { createControlClient } from './api.ts';
+import {
+  createBannerErrorState,
+  dismissBannerError,
+  resolveBannerError,
+  setControlBannerError,
+  setLoreBannerError,
+} from './banner.ts';
 import { ExportModal } from './ExportModal.tsx';
 import { FlowGraph } from './FlowGraph.tsx';
 import { formatCompactCount, formatCost, formatOracleStatus } from './format.ts';
@@ -108,10 +115,7 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
   const mountedRef = useRef(true);
   const refreshSeqRef = useRef(0);
   const retryPreviewSeqRef = useRef(0);
-  const [sseError, setSseError] = useState<string | null>(null);
-  const [fetchError, setFetchError] = useState<string | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
-  const [dismissedControlError, setDismissedControlError] = useState<string | null>(null);
+  const [bannerErrors, setBannerErrors] = useState(() => createBannerErrorState(initialControl.status.lastError));
   const [view, setView] = useState<View>('graph');
   const [loreMode, setLoreMode] = useState<LoreViewMode>('modules');
   const [search, setSearch] = useState('');
@@ -131,28 +135,36 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
     readonly error: string | null;
   }>({ target: null, preview: null, loading: false, error: null });
 
+  const applyControlState = useCallback((next: ControlStateResponse) => {
+    setControl(next);
+    setBannerErrors(prev => setControlBannerError(prev, next.status.lastError));
+  }, []);
+
   const refreshSnapshot = useCallback(async (): Promise<string | null> => {
     const seq = ++refreshSeqRef.current;
     try {
       const res = await fetch('/api/snapshot');
       if (!mountedRef.current || seq !== refreshSeqRef.current) return null;
       if (!res.ok) {
-        setFetchError(`Failed to refresh snapshot (HTTP ${res.status})`);
+        setBannerErrors(prev => ({ ...prev, snapshotError: `Failed to refresh snapshot (HTTP ${res.status})` }));
         return null;
       }
       const parsed: unknown = await res.json();
       if (!mountedRef.current || seq !== refreshSeqRef.current) return null;
       if (!isDashboardSnapshot(parsed)) {
-        setFetchError('Failed to refresh snapshot: invalid payload');
+        setBannerErrors(prev => ({ ...prev, snapshotError: 'Failed to refresh snapshot: invalid payload' }));
         return null;
       }
       setSnapshot(parsed);
       setExpansion(prev => reconcileContainerExpansion(prev, parsed));
-      setFetchError(null);
+      setBannerErrors(prev => (prev.snapshotError === null ? prev : { ...prev, snapshotError: null }));
       return parsed.run?.id ?? null;
     } catch (error) {
       if (mountedRef.current && seq === refreshSeqRef.current) {
-        setFetchError(`Failed to refresh snapshot: ${error instanceof Error ? error.message : String(error)}`);
+        setBannerErrors(prev => ({
+          ...prev,
+          snapshotError: `Failed to refresh snapshot: ${error instanceof Error ? error.message : String(error)}`,
+        }));
       }
       return null;
     }
@@ -167,10 +179,13 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
         const res = await fetch('/api/control');
         if (cancelled || !res.ok) return;
         const parsed: unknown = await res.json();
-        if (!cancelled && isControlStateResponse(parsed)) setControl(parsed);
+        if (!cancelled && isControlStateResponse(parsed)) applyControlState(parsed);
       } catch (error) {
         if (!cancelled) {
-          setFetchError(`Failed to refresh control state: ${error instanceof Error ? error.message : String(error)}`);
+          setBannerErrors(prev => ({
+            ...prev,
+            snapshotError: `Failed to refresh control state: ${error instanceof Error ? error.message : String(error)}`,
+          }));
         }
       }
     };
@@ -181,25 +196,29 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
         const res = await fetch('/api/lore');
         if (cancelled) return;
         if (!res.ok) {
-          setFetchError(`Failed to load Lore overview (HTTP ${res.status})`);
+          setBannerErrors(prev => setLoreBannerError(prev, `Failed to load Lore overview (HTTP ${res.status})`));
           return;
         }
         const parsed: unknown = await res.json();
         if (cancelled) return;
         if (parsed === null) {
           setLore(null);
+          setBannerErrors(prev => setLoreBannerError(prev, null));
           return;
         }
         if (!isSourceOverview(parsed)) {
-          setFetchError('Failed to load Lore overview: invalid payload');
+          setBannerErrors(prev => setLoreBannerError(prev, 'Failed to load Lore overview: invalid payload'));
           return;
         }
         loreRunIdRef.current = runId ?? '';
         setLore(parsed);
-        setFetchError(null);
+        setBannerErrors(prev => setLoreBannerError(prev, null));
       } catch (error) {
         if (!cancelled) {
-          setFetchError(`Failed to load Lore overview: ${error instanceof Error ? error.message : String(error)}`);
+          setBannerErrors(prev => setLoreBannerError(
+            prev,
+            `Failed to load Lore overview: ${error instanceof Error ? error.message : String(error)}`,
+          ));
         }
       } finally {
         loreLoadingRef.current = false;
@@ -209,7 +228,7 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
     const events = new EventSource('/api/events');
     events.onopen = () => {
       if (cancelled) return;
-      setSseError(null);
+      setBannerErrors(prev => (prev.sseError === null ? prev : { ...prev, sseError: null }));
       if (hadDisconnect) {
         hadDisconnect = false;
         void loadControl();
@@ -218,7 +237,7 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
     events.onerror = () => {
       if (cancelled) return;
       hadDisconnect = true;
-      setSseError('Live updates disconnected; retrying...');
+      setBannerErrors(prev => ({ ...prev, sseError: 'Live updates disconnected; retrying...' }));
     };
     events.addEventListener('invalidation', () => {
       void refreshSnapshot().then(nextRunId => {
@@ -235,10 +254,13 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
       if (cancelled || !(event instanceof MessageEvent)) return;
       try {
         const parsed: unknown = JSON.parse(String(event.data));
-        if (isControlStateResponse(parsed)) setControl(parsed);
-        else setFetchError('Failed to parse live control update: invalid payload');
+        if (isControlStateResponse(parsed)) applyControlState(parsed);
+        else setBannerErrors(prev => ({ ...prev, snapshotError: 'Failed to parse live control update: invalid payload' }));
       } catch (error) {
-        setFetchError(`Failed to parse live control update: ${error instanceof Error ? error.message : String(error)}`);
+        setBannerErrors(prev => ({
+          ...prev,
+          snapshotError: `Failed to parse live control update: ${error instanceof Error ? error.message : String(error)}`,
+        }));
       }
     });
     return () => {
@@ -246,11 +268,7 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
       cancelled = true;
       events.close();
     };
-  }, [initialRun.run?.id, refreshSnapshot]);
-
-  useEffect(() => {
-    setDismissedControlError(prev => (prev === control.status.lastError ? prev : null));
-  }, [control.status.lastError]);
+  }, [applyControlState, initialRun.run?.id, refreshSnapshot]);
 
   const workers = useMemo(() => activeWorkers(snapshot), [snapshot]);
   const hasActiveCheck = snapshot.live.active && snapshot.live.check !== null;
@@ -331,90 +349,90 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
     options: { readonly until?: Stop; readonly model?: string; readonly guidance?: readonly string[] },
   ) => {
     setControlBusy(true);
-    setActionError(null);
+    setBannerErrors(prev => ({ ...prev, actionError: null }));
     try {
       const next = await client.retry(target, options);
-      setControl(next);
+      applyControlState(next);
       handleCloseRetry();
       void refreshSnapshot();
     } finally {
       setControlBusy(false);
     }
-  }, [client, handleCloseRetry, refreshSnapshot]);
+  }, [applyControlState, client, handleCloseRetry, refreshSnapshot]);
 
   const handleReplanUnit = useCallback(async (
     unitId: string,
     options: { readonly reason?: string; readonly guidance?: readonly string[] },
   ) => {
     setControlBusy(true);
-    setActionError(null);
+    setBannerErrors(prev => ({ ...prev, actionError: null }));
     try {
       const next = await client.replan(unitId, options);
-      setControl(next);
+      applyControlState(next);
       void refreshSnapshot();
     } finally {
       setControlBusy(false);
     }
-  }, [client, refreshSnapshot]);
+  }, [applyControlState, client, refreshSnapshot]);
 
   const handleAddGuidance = useCallback(async (input: {
     readonly scope: GuidanceScope;
     readonly targetId?: string | null;
     readonly body: string;
   }) => {
-    setActionError(null);
+    setBannerErrors(prev => ({ ...prev, actionError: null }));
     await client.addGuidance(input);
     await refreshSnapshot();
   }, [client, refreshSnapshot]);
 
   const handleToggleGuidance = useCallback(async (id: number, active: boolean) => {
-    setActionError(null);
+    setBannerErrors(prev => ({ ...prev, actionError: null }));
     try {
       await client.toggleGuidance(id, active);
       await refreshSnapshot();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      setBannerErrors(prev => ({ ...prev, actionError: err instanceof Error ? err.message : String(err) }));
     }
   }, [client, refreshSnapshot]);
 
   const handleStart = useCallback(async (until: Stop) => {
     setControlBusy(true);
-    setActionError(null);
+    setBannerErrors(prev => ({ ...prev, actionError: null }));
     try {
       const next = await client.start(until);
-      setControl(next);
+      applyControlState(next);
       void refreshSnapshot();
     } finally {
       setControlBusy(false);
     }
-  }, [client, refreshSnapshot]);
+  }, [applyControlState, client, refreshSnapshot]);
 
   const handleResume = useCallback(async (until: Stop) => {
     setControlBusy(true);
-    setActionError(null);
+    setBannerErrors(prev => ({ ...prev, actionError: null }));
     try {
       const next = await client.resume(until);
-      setControl(next);
+      applyControlState(next);
       void refreshSnapshot();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      setBannerErrors(prev => ({ ...prev, actionError: err instanceof Error ? err.message : String(err) }));
     } finally {
       setControlBusy(false);
     }
-  }, [client, refreshSnapshot]);
+  }, [applyControlState, client, refreshSnapshot]);
 
   const handleCancel = useCallback(async () => {
     setControlBusy(true);
-    setActionError(null);
+    setBannerErrors(prev => ({ ...prev, actionError: null }));
     try {
       const next = await client.cancel();
-      setControl(next);
+      applyControlState(next);
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      setBannerErrors(prev => ({ ...prev, actionError: err instanceof Error ? err.message : String(err) }));
     } finally {
       setControlBusy(false);
     }
-  }, [client]);
+  }, [applyControlState, client]);
 
   const handleOpenTaskCode = useCallback((taskId: string, initialFile?: string) => {
     setTaskCodeState({ taskId, initialFile: initialFile ?? null });
@@ -466,17 +484,7 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
     handleOpenExport,
   ]);
 
-  const activeControlError = control.status.lastError && control.status.lastError !== dismissedControlError
-    ? control.status.lastError
-    : null;
-  const bannerError = actionError ?? activeControlError ?? fetchError ?? sseError;
-
-  const dismissBannerError = () => {
-    if (actionError) setActionError(null);
-    else if (activeControlError) setDismissedControlError(activeControlError);
-    else if (fetchError) setFetchError(null);
-    else setSseError(null);
-  };
+  const bannerError = resolveBannerError(bannerErrors);
 
   return (
     <div className="shell">
@@ -594,8 +602,11 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
 
       {bannerError ? (
         <div className="error-banner" role="alert">
-          <span>{bannerError}</span>
-          <button type="button" onClick={dismissBannerError}>
+          <span>{bannerError.message}</span>
+          <button
+            type="button"
+            onClick={() => setBannerErrors(dismissBannerError)}
+          >
             Dismiss
           </button>
         </div>
