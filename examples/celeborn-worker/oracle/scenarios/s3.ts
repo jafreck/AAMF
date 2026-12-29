@@ -282,8 +282,6 @@ export const S3_SCENARIOS: readonly Scenario[] = [
       const written = await writeStandardShuffle(client, {
         shuffleId: 203,
         tagPrefix: 'garage-red',
-        numMappers: 3,
-        numPartitions: 2,
         repeatPerPush: 256,
       });
       await verifyStandardShuffleReads(client, written, { checkSubRange: false });
