@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises';
+import { registerApplication, requestSlots } from '../client/master-client.ts';
 import {
   MismatchError,
   type TlsConnectionOptions,
@@ -18,11 +18,10 @@ import {
   verifyEndpointExists,
 } from '../client/worker-client.ts';
 import { assert, assertBytesEqual, assertStatus, errorMessage, requireOpenStream, waitFor } from '../harness/assert.ts';
-import { assertNoMasterValidationErrors, createClusterHarness, makePartitionLocation } from '../harness/cluster.ts';
-import { startMockMasters } from '../harness/mock-master.ts';
+import { createClusterHarness, makePartitionLocation } from '../harness/cluster.ts';
 import { getSharedTlsFixtures, sslPropsFor } from '../harness/tls.ts';
 import { buildBatch, deterministicPayload } from '../wire/batch.ts';
-import { RPC_ENDPOINT, STATUS_CODE } from '../wire/frame.ts';
+import { RPC_ENDPOINT, STATUS_CODE, STORAGE_MASK } from '../wire/frame.ts';
 import { MessageType, PbApplicationMetaSchema, encodeProto } from '../wire/transport.ts';
 import type { Scenario } from './types.ts';
 
@@ -158,63 +157,45 @@ export const SECURITY_SCENARIOS: readonly Scenario[] = [
         assertBytesEqual(batch12, await readAllChunks(fc12, opened12, ctx.timeoutMs), 'TLSv1.2 fetched bytes');
       }
 
-      const tlsMaster = await startMockMasters([
-        {
-          name: 'master-tls-rpc',
-          masterId: 'master-tls',
-          tls: {
-            pfx: await readFile(tls.serverKeyStore),
-            passphrase: 'password',
-            ca: tls.ca,
-            minVersion: 'TLSv1.3',
-            maxVersion: 'TLSv1.3',
-          },
-        },
-      ]);
+      const tlsMaster = await cluster.startMaster({
+        extraProps: sslPropsFor(tls.serverKeyStore, tls.trustStore, 'TLSv1.3', ['rpc']),
+      });
+      const rpcTlsWorker = await cluster.startWorker({
+        id: 'worker-rpc-tls',
+        prefix: 'worker',
+        master: tlsMaster,
+        extraProps: sslPropsFor(tls.serverKeyStore, tls.trustStore, 'TLSv1.3', ['rpc', 'push', 'fetch', 'replicate']),
+      });
+      assert(
+        await probeRawFrameRejection(rpcTlsWorker.ports.rpc, Buffer.from([0, 0, 0, 12, 3, 0, 0, 0, 0]), 3000),
+        'TLS-enabled rpc listener did not reject plaintext traffic',
+      );
+      let rpcDowngradeRejected = false;
       try {
-        await using rpcTlsCluster = createClusterHarness({ ...ctx, masters: tlsMaster });
-        const rpcTlsWorker = await rpcTlsCluster.startWorker({
-          id: 'worker-rpc-tls',
-          prefix: 'worker',
-          masterListeners: ['master-tls-rpc'],
-          masterId: 'master-tls',
-          extraProps: sslPropsFor(tls.serverKeyStore, tls.trustStore, 'TLSv1.3', ['rpc', 'push', 'fetch', 'replicate']),
-        });
-        assert(
-          await probeRawFrameRejection(rpcTlsWorker.ports.rpc, Buffer.from([0, 0, 0, 12, 3, 0, 0, 0, 0]), 3000),
-          'TLS-enabled rpc listener did not reject plaintext traffic',
-        );
-        let rpcDowngradeRejected = false;
-        try {
-          const badRpc = await connectTls(rpcTlsWorker.ports.rpc, tls12DowngradeOpts, 5000);
-          using _badRpcSession = badRpc.session;
-        } catch (error) {
-          if (isExpectedTlsReject(error)) rpcDowngradeRejected = true;
-          else throw error;
-        }
-        assert(rpcDowngradeRejected, 'TLS 1.3-only rpc listener did not reject TLS 1.2 version downgrade');
-        assert(
-          await verifyEndpointExists(rpcTlsWorker.ports.rpc, RPC_ENDPOINT.WORKER, { tls: validTls, timeoutMs: ctx.timeoutMs }),
-          'TLS-enabled rpc listener did not confirm WorkerEndpoint existence over TLSv1.3',
-        );
-        assertStatus(
-          (
-            await reserveSlots(
-              rpcTlsWorker.ports.rpc,
-              { applicationId: appId, shuffleId: 113, primaryLocations: [makePartitionLocation(rpcTlsWorker)] },
-              { tls: validTls, timeoutMs: ctx.timeoutMs },
-            )
-          ).status,
-          STATUS_CODE.SUCCESS,
-          'ReserveSlots(TLS rpc)',
-        );
-        assert(tlsMaster.validationErrors().length === 0, `TLS master errors: ${tlsMaster.validationErrors().join('; ')}`);
-      } finally {
-        await tlsMaster.close();
+        const badRpc = await connectTls(rpcTlsWorker.ports.rpc, tls12DowngradeOpts, 5000);
+        using _badRpcSession = badRpc.session;
+      } catch (error) {
+        if (isExpectedTlsReject(error)) rpcDowngradeRejected = true;
+        else throw error;
       }
+      assert(rpcDowngradeRejected, 'TLS 1.3-only rpc listener did not reject TLS 1.2 version downgrade');
+      assert(
+        await verifyEndpointExists(rpcTlsWorker.ports.rpc, RPC_ENDPOINT.WORKER, { tls: validTls, timeoutMs: ctx.timeoutMs }),
+        'TLS-enabled rpc listener did not confirm WorkerEndpoint existence over TLSv1.3',
+      );
+      assertStatus(
+        (
+          await reserveSlots(
+            rpcTlsWorker.ports.rpc,
+            { applicationId: appId, shuffleId: 113, primaryLocations: [makePartitionLocation(rpcTlsWorker)] },
+            { tls: validTls, timeoutMs: ctx.timeoutMs },
+          )
+        ).status,
+        STATUS_CODE.SUCCESS,
+        'ReserveSlots(TLS rpc)',
+      );
 
-      assertNoMasterValidationErrors(ctx);
-      return 'modern PKCS#12, strict CA-verified TLSv1.3 & TLSv1.2 on rpc/push/fetch/replicate, plaintext/untrusted/TLS1.2-downgrade rejection, and 2-worker TLS replication verified';
+      return 'modern PKCS#12, strict CA-verified TLSv1.3 & TLSv1.2 on rpc/push/fetch/replicate (with live TLS Master), plaintext/untrusted/TLS1.2-downgrade rejection, and 2-worker TLS replication verified';
     },
   },
   {
@@ -222,23 +203,36 @@ export const SECURITY_SCENARIOS: readonly Scenario[] = [
     suite: 'core',
     tags: ['security', 'sasl'],
     async run(ctx) {
-      assert(ctx.masters, 'Mock masters required');
       await using cluster = createClusterHarness(ctx);
+      const master = await cluster.startMaster({
+        internalPort: true,
+        extraProps: { 'celeborn.auth.enabled': 'true' },
+      });
       const appId = 'oracle-sasl-app';
       const secret = 'oracle-sasl-secret-key';
       const appPush = 'oracle-sasl-pushed-app';
       const secretPush = 'oracle-sasl-pushed-secret';
-      ctx.masters.setApplicationMeta(appId, secret);
 
       const worker = await cluster.startWorker({
         id: 'worker',
         prefix: 'worker',
-        masterListeners: ['master-rpc'],
-        internalMasterListeners: ['master-internal-rpc'],
+        master,
         includeInternal: true,
-        extraProps: { 'celeborn.auth.enabled': 'true', 'celeborn.internal.port.enabled': 'true' },
+        extraProps: { 'celeborn.auth.enabled': 'true' },
       });
       assert(worker.ports.internal !== undefined, 'Worker internal port is required for SASL ApplicationMeta push');
+
+      const shuffleId = 12;
+      const shuffleKey = `${appId}-${shuffleId}`;
+      {
+        using authSession = await registerApplication(master.ports.rpc, { appId, secret }, ctx.timeoutMs);
+        const slotResp = await requestSlots(
+          master.ports.rpc,
+          { applicationId: appId, shuffleId, partitionIdList: [0], availableStorageTypes: STORAGE_MASK.LOCAL_DISK },
+          { session: authSession, timeoutMs: ctx.timeoutMs },
+        );
+        assertStatus(slotResp.status, STATUS_CODE.SUCCESS, 'Master authenticated RequestSlots');
+      }
 
       await sendOneWayRpc(
         worker.ports.internal,
@@ -248,12 +242,17 @@ export const SECURITY_SCENARIOS: readonly Scenario[] = [
       );
 
       const sasl = { appId, secret };
-      const shuffleId = 12;
-      const shuffleKey = `${appId}-${shuffleId}`;
-      assertStatus(
-        (await reserveSlots(worker.ports.rpc, { applicationId: appId, shuffleId, primaryLocations: [makePartitionLocation(worker)] }, { sasl, timeoutMs: ctx.timeoutMs })).status,
-        STATUS_CODE.SUCCESS,
-        'ReserveSlots(SASL)',
+      await waitFor(
+        async () => {
+          const res = await reserveSlots(
+            worker.ports.rpc,
+            { applicationId: appId, shuffleId, primaryLocations: [makePartitionLocation(worker)] },
+            { sasl, timeoutMs: ctx.timeoutMs },
+          );
+          assertStatus(res.status, STATUS_CODE.SUCCESS, 'ReserveSlots(SASL)');
+          return true;
+        },
+        { timeoutMs: Math.min(ctx.timeoutMs, 10000), intervalMs: 100, description: `Worker authenticating ${appId} after Master ApplicationMeta registration` },
       );
 
       let crossAppRejected = false;
@@ -374,8 +373,7 @@ export const SECURITY_SCENARIOS: readonly Scenario[] = [
         crossFetchRejected = true;
       }
       assert(crossFetchRejected, `Cross-app OpenStream (authenticated as ${appPush}, targeting ${appId}) was NOT rejected`);
-      assertNoMasterValidationErrors(ctx);
-      return 'SASL DIGEST-MD5 enforcement (pull + proactive WorkerInternalEndpoint ApplicationMeta, cross-app authZ on Reserve/Push/Commit/Fetch, unauth/wrong-secret rejection) verified';
+      return 'SASL DIGEST-MD5 enforcement (live Master registration + MasterInternalEndpoint/WorkerInternalEndpoint ApplicationMeta, cross-app authZ on Reserve/Push/Commit/Fetch, unauth/wrong-secret rejection) verified';
     },
   },
   {
@@ -383,34 +381,37 @@ export const SECURITY_SCENARIOS: readonly Scenario[] = [
     suite: 'core',
     tags: ['security', 'tls', 'sasl'],
     async run(ctx) {
-      assert(ctx.masters, 'Mock masters required');
       await using cluster = createClusterHarness(ctx);
       const tls = await getSharedTlsFixtures();
+      const master = await cluster.startMaster({
+        internalPort: true,
+        extraProps: { 'celeborn.auth.enabled': 'true' },
+      });
       const appId = 'oracle-tls-sasl-app';
       const secret = 'oracle-tls-sasl-secret';
-      ctx.masters.setApplicationMeta(appId, secret);
 
       const combinedProps = {
         ...sslPropsFor(tls.serverKeyStore, tls.trustStore, 'TLSv1.3'),
         'celeborn.auth.enabled': 'true',
-        'celeborn.internal.port.enabled': 'true',
       };
       const w1 = await cluster.startWorker({
         id: 'worker1',
         prefix: 'worker1',
-        masterListeners: ['master-rpc'],
-        internalMasterListeners: ['master-internal-rpc'],
+        master,
         includeInternal: true,
         extraProps: combinedProps,
       });
       const w2 = await cluster.startWorker({
         id: 'worker2',
         prefix: 'worker2',
-        masterListeners: ['master-rpc'],
-        internalMasterListeners: ['master-internal-rpc'],
+        master,
         includeInternal: true,
         extraProps: combinedProps,
       });
+
+      {
+        using _authSession = await registerApplication(master.ports.rpc, { appId, secret }, ctx.timeoutMs);
+      }
 
       const validTls: TlsConnectionOptions = {
         ca: tls.ca,
@@ -428,8 +429,16 @@ export const SECURITY_SCENARIOS: readonly Scenario[] = [
 
       const replicaLoc = makePartitionLocation(w2, { id: 0, mode: 1 });
       const primaryLoc = makePartitionLocation(w1, { id: 0, mode: 0, peer: replicaLoc });
-      assertStatus((await reserveSlots(w1.ports.rpc, { applicationId: appId, shuffleId, primaryLocations: [primaryLoc] }, { sasl, timeoutMs: ctx.timeoutMs })).status, STATUS_CODE.SUCCESS, 'ReserveSlots(TLS+SASL primary)');
-      assertStatus((await reserveSlots(w2.ports.rpc, { applicationId: appId, shuffleId, replicaLocations: [replicaLoc] }, { sasl, timeoutMs: ctx.timeoutMs })).status, STATUS_CODE.SUCCESS, 'ReserveSlots(TLS+SASL replica)');
+      await waitFor(
+        async () => {
+          const r1 = await reserveSlots(w1.ports.rpc, { applicationId: appId, shuffleId, primaryLocations: [primaryLoc] }, { sasl, timeoutMs: ctx.timeoutMs });
+          const r2 = await reserveSlots(w2.ports.rpc, { applicationId: appId, shuffleId, replicaLocations: [replicaLoc] }, { sasl, timeoutMs: ctx.timeoutMs });
+          assertStatus(r1.status, STATUS_CODE.SUCCESS, 'ReserveSlots(TLS+SASL primary)');
+          assertStatus(r2.status, STATUS_CODE.SUCCESS, 'ReserveSlots(TLS+SASL replica)');
+          return true;
+        },
+        { timeoutMs: Math.min(ctx.timeoutMs, 10000), intervalMs: 100, description: 'Workers authenticating TLS+SASL app via live Master' },
+      );
 
       let unauthTlsPushRpcRejected = false;
       try {
@@ -472,7 +481,6 @@ export const SECURITY_SCENARIOS: readonly Scenario[] = [
         const opened = requireOpenStream(await openStream(fc, { shuffleKey, fileName }, ctx.timeoutMs), `OpenStream(TLS+SASL ${label}) failed`);
         assertBytesEqual(batch, await readAllChunks(fc, opened, ctx.timeoutMs), `TLS+SASL ${label} bytes`);
       }
-      assertNoMasterValidationErrors(ctx);
       return 'combined TLSv1.3 mTLS + SASL DIGEST-MD5 enforcement and 2-worker replicated push/commit/fetch verified';
     },
   },

@@ -28,8 +28,8 @@ permissions:
   contents: read
 
 jobs:
-  certify-core-and-live:
-    name: certify-jvm (core & live, Celeborn 0.7.0 JVM)
+  certify-core:
+    name: certify-jvm (core, Celeborn 0.7.0 JVM)
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -66,7 +66,7 @@ jobs:
         run: mvn -q -DskipTests -Paws -pl worker,master,client,multipart-uploader/multipart-uploader-s3 -am package dependency:copy-dependencies -DincludeScope=runtime -DoutputDirectory=target/jars
       - name: Install dependencies and build Celeborn protobuf bundle
         run: npm ci && npm run build:celeborn-proto
-      - name: Certify core oracle scenarios against Celeborn 0.7.0 JVM Worker
+      - name: Certify core oracle scenarios against Celeborn 0.7.0 JVM Master & Worker
         shell: bash
         run: |
           CASE_ARGS=()
@@ -79,14 +79,6 @@ jobs:
             --skip-build \
             --timeout 60000 \
             "${CASE_ARGS[@]}"
-      - name: Certify live Master/Worker & ShuffleClient scenarios against Celeborn 0.7.0 JVM
-        shell: bash
-        run: |
-          node examples/celeborn-worker/oracle/oracle.ts certify-jvm \
-            --source "${RUNNER_TEMP}/celeborn-0.7.0" \
-            --suite live \
-            --skip-build \
-            --timeout 60000
 
   certify-hdfs-and-s3:
     name: certify-jvm (hdfs & s3, Celeborn 0.7.0 JVM + Hadoop 3.3.6 + Garage 1.1.0)

@@ -1,5 +1,6 @@
 import { chmod, mkdir, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
+import { requestSlots } from '../client/master-client.ts';
 import { openSession } from '../client/session.ts';
 import {
   commitFiles,
@@ -8,12 +9,22 @@ import {
   readAllChunks,
   reserveSlots,
 } from '../client/worker-client.ts';
-import { assert, assertBytesEqual, assertStatus, listFilesRecursive, requireOpenStream } from '../harness/assert.ts';
-import { assertNoMasterValidationErrors, createClusterHarness, makePartitionLocation } from '../harness/cluster.ts';
+import { assert, assertBytesEqual, assertStatus, listFilesRecursive, requireOpenStream, waitFor } from '../harness/assert.ts';
+import { assertProcessAlive, createClusterHarness, makePartitionLocation, matchWorkerEntry } from '../harness/cluster.ts';
 import { buildBatch, deterministicPayload } from '../wire/batch.ts';
 import { STATUS_CODE, STORAGE_MASK, STORAGE_TYPE } from '../wire/frame.ts';
 import { PROMETHEUS_METRICS_PROPS, memoryEvictionProps, runMemoryEvictionFlow } from './storage-helpers.ts';
 import type { Scenario } from './types.ts';
+
+function parseDiskEntries(diskInfos: Record<string, unknown> | undefined): Array<{ mountPoint: string; storageType: number; healthy: boolean }> {
+  if (!diskInfos) return [];
+  return Object.entries(diskInfos).map(([mountPoint, raw]) => {
+    const desc = String(raw);
+    const storageType = /storageType:\s*SSD\b/.test(desc) ? STORAGE_TYPE.SSD : STORAGE_TYPE.HDD;
+    const healthy = /status:\s*HEALTHY\b/.test(desc);
+    return { mountPoint, storageType, healthy };
+  });
+}
 
 async function setDirTreeMode(root: string, mode: number, bottomUp: boolean): Promise<void> {
   if (!bottomUp) await chmod(root, mode);
@@ -74,7 +85,6 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = [
       const ssdFiles = await listFilesRecursive(ssdDir);
       const diskFiles = [...ssdFiles, ...(await listFilesRecursive(hddDir))];
       assert(diskFiles.length >= 1, 'Expected evicted partition file on SSD disk tier');
-      assertNoMasterValidationErrors(ctx);
       return 'MEMORY/SSD/HDD tiering (SSD preferred over HDD), direct memory read, eviction to SSD, and eviction metrics verified';
     },
   },
@@ -83,8 +93,8 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = [
     suite: 'core',
     tags: ['storage', 'disk'],
     async run(ctx) {
-      assert(ctx.masters, 'Mock masters required');
       await using cluster = createClusterHarness(ctx);
+      const master = await cluster.startMaster();
       const baseDir = await cluster.ensureWorkDir();
       const ssdDir = join(baseDir, 'disk-ssd');
       const hddDir = join(baseDir, 'disk-hdd');
@@ -94,6 +104,7 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = [
       const worker = await cluster.startWorker({
         id: 'worker',
         prefix: 'worker',
+        master,
         storageDir: ssdDir,
         extraProps: {
           'celeborn.worker.storage.dirs': `${ssdDir}:disktype=SSD,${hddDir}:disktype=HDD`,
@@ -104,15 +115,27 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = [
         },
       });
 
-      const reg = ctx.masters.registrationsFor('master').find(r => r.rpcPort === worker.ports.rpc);
-      assert(reg !== undefined && reg.disks.length >= 1, `Expected >=1 disk in PbRegisterWorker, got ${reg?.disks.length ?? 0}`);
-      const hasMultiMount = reg.disks.length >= 2;
-      const ssdDisk = reg.disks.find(d => d.storageType === STORAGE_TYPE.SSD) ?? reg.disks[0];
-      const hddDisk = reg.disks.find(d => d.storageType === STORAGE_TYPE.HDD) ?? reg.disks[reg.disks.length - 1];
+      const entry = (await master.getWorkers()).workers.find(item => matchWorkerEntry(item, worker));
+      const disks = parseDiskEntries(entry?.diskInfos);
+      assert(disks.length >= 1, `Expected >=1 disk on Master /api/v1/workers, got ${disks.length}`);
+      const hasMultiMount = disks.length >= 2;
+      const ssdDisk = disks.find(d => d.storageType === STORAGE_TYPE.SSD) ?? disks[0];
+      const hddDisk = disks.find(d => d.storageType === STORAGE_TYPE.HDD) ?? disks[disks.length - 1];
 
       const appId = 'oracle-disk-routing';
       const shuffleId = 29;
       const shuffleKey = `${appId}-${shuffleId}`;
+      assertStatus(
+        (
+          await requestSlots(
+            master.ports.rpc,
+            { applicationId: appId, shuffleId, partitionIdList: [0, 1], availableStorageTypes: STORAGE_MASK.LOCAL_DISK },
+            { timeoutMs: ctx.timeoutMs },
+          )
+        ).status,
+        STATUS_CODE.SUCCESS,
+        'Master RequestSlots(disk routing)',
+      );
       assertStatus(
         (
           await reserveSlots(worker.ports.rpc, {
@@ -159,16 +182,24 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = [
         `Expected 1-0 on storageType=${hddDisk.storageType}, got ${commit.committedPrimaryStorageInfos['1-0']?.type}`,
       );
 
+      const checkAlive = () => {
+        assertProcessAlive(master);
+        assertProcessAlive(worker);
+      };
       if (hasMultiMount) {
         await setDirTreeMode(hddDir, 0o555, true);
         try {
-          await ctx.masters.waitFor(
-            () =>
-              ctx.masters!
-                .heartbeatsFor('master')
-                .some(hb => hb.rpcPort === worker.ports.rpc && hb.disks.some(d => d.status !== 0)),
-            Math.min(ctx.timeoutMs, 10000),
-            'HeartbeatFromWorker reporting non-healthy disk status for read-only disk',
+          await waitFor(
+            async () => {
+              const current = (await master.getWorkers()).workers.find(item => matchWorkerEntry(item, worker));
+              return parseDiskEntries(current?.diskInfos).some(d => !d.healthy);
+            },
+            {
+              timeoutMs: Math.min(ctx.timeoutMs, 15000),
+              intervalMs: 150,
+              description: 'Master /api/v1/workers reporting non-healthy disk status for read-only disk',
+              checkAlive,
+            },
           );
           assertStatus(
             (
@@ -193,27 +224,34 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = [
         await setDirTreeMode(ssdDir, 0o555, true);
         await setDirTreeMode(hddDir, 0o555, true);
         try {
-          await ctx.masters.waitFor(
-            () =>
-              ctx.masters!
-                .heartbeatsFor('master')
-                .some(hb => hb.rpcPort === worker.ports.rpc && hb.disks.some(d => d.status !== 0)),
-            Math.min(ctx.timeoutMs, 10000),
-            'HeartbeatFromWorker reporting non-healthy disk status for read-only single mount',
+          await waitFor(
+            async () => {
+              const current = (await master.getWorkers()).workers.find(item => matchWorkerEntry(item, worker));
+              return parseDiskEntries(current?.diskInfos).some(d => !d.healthy);
+            },
+            {
+              timeoutMs: Math.min(ctx.timeoutMs, 15000),
+              intervalMs: 150,
+              description: 'Master /api/v1/workers reporting non-healthy disk status for read-only single mount',
+              checkAlive,
+            },
           );
         } finally {
           await setDirTreeMode(ssdDir, 0o755, false);
           await setDirTreeMode(hddDir, 0o755, false);
         }
-        const hbCountBeforeRecover = ctx.masters.heartbeatsFor('master').length;
-        await ctx.masters.waitFor(
-          () =>
-            ctx.masters!
-              .heartbeatsFor('master')
-              .slice(hbCountBeforeRecover)
-              .some(hb => hb.rpcPort === worker.ports.rpc && hb.disks.every(d => d.status === 0)),
-          Math.min(ctx.timeoutMs, 10000),
-          'HeartbeatFromWorker recovering disk status to HEALTHY after permissions restored',
+        await waitFor(
+          async () => {
+            const current = (await master.getWorkers()).workers.find(item => matchWorkerEntry(item, worker));
+            const currentDisks = parseDiskEntries(current?.diskInfos);
+            return currentDisks.length >= 1 && currentDisks.every(d => d.healthy);
+          },
+          {
+            timeoutMs: Math.min(ctx.timeoutMs, 15000),
+            intervalMs: 150,
+            description: 'Master /api/v1/workers recovering disk status to HEALTHY after permissions restored',
+            checkAlive,
+          },
         );
         assertStatus(
           (
@@ -232,10 +270,9 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = [
           'ReserveSlots after single-mount disk health recovery',
         );
       }
-      assertNoMasterValidationErrors(ctx);
       return hasMultiMount
-        ? 'multi-disk SSD/HDD mount routing, DiskMonitor unhealthy disk detection in heartbeats, and healthy-disk resilience verified'
-        : 'explicit mountPoint routing, DiskMonitor unhealthy/healthy transition in heartbeats, and recovery verified on single-mount host';
+        ? 'multi-disk SSD/HDD mount routing, DiskMonitor unhealthy disk detection on live Master, and healthy-disk resilience verified'
+        : 'explicit mountPoint routing, DiskMonitor unhealthy/healthy transition on live Master, and recovery verified on single-mount host';
     },
   },
 ];
