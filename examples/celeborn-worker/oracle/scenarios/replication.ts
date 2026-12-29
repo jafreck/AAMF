@@ -24,6 +24,25 @@ import { SPLIT_MODE, STATUS_CODE, STORAGE_MASK } from '../wire/frame.ts';
 import { verifyReplicaByteParity } from './storage-helpers.ts';
 import type { Scenario } from './types.ts';
 
+const REPLICA_FAILURE_STATUSES: ReadonlySet<number> = new Set([
+  STATUS_CODE.PUSH_DATA_CREATE_CONNECTION_FAIL_REPLICA,
+  STATUS_CODE.PUSH_DATA_CONNECTION_EXCEPTION_REPLICA,
+  STATUS_CODE.PUSH_DATA_WRITE_FAIL_REPLICA,
+  STATUS_CODE.PUSH_DATA_TIMEOUT_REPLICA,
+  STATUS_CODE.PUSH_DATA_FAIL_NON_CRITICAL_CAUSE_REPLICA,
+  STATUS_CODE.REPLICA_PARTITION_NOT_FOUND,
+  STATUS_CODE.PUSH_DATA_FAIL_PARTITION_NOT_FOUND,
+]);
+
+const REPLICA_ERROR_PATTERN =
+  /PUSH_DATA_(?:CREATE_CONNECTION_FAIL|CONNECTION_EXCEPTION|WRITE_FAIL|TIMEOUT|FAIL_NON_CRITICAL_CAUSE)_REPLICA|REPLICA_PARTITION_NOT_FOUND|PUSH_DATA_FAIL_PARTITION_NOT_FOUND|REPLICA/i;
+
+function isReplicaFailureReply(res: { status: number; error?: string }, allowHardSplit = false): boolean {
+  if (REPLICA_FAILURE_STATUSES.has(res.status)) return true;
+  if (allowHardSplit && res.status === STATUS_CODE.HARD_SPLIT) return true;
+  return res.status === STATUS_CODE.REQUEST_FAILED && typeof res.error === 'string' && REPLICA_ERROR_PATTERN.test(res.error);
+}
+
 export const REPLICATION_SCENARIOS: readonly Scenario[] = [
   {
     id: 'replication-two-workers',
@@ -318,8 +337,8 @@ export const REPLICATION_SCENARIOS: readonly Scenario[] = [
           ctx.timeoutMs,
         );
         assert(
-          missingRepRes.status !== STATUS_CODE.SUCCESS,
-          'PushData to destroyed replica slot on live peer must return replica error status',
+          isReplicaFailureReply(missingRepRes, true),
+          `PushData to destroyed replica slot on live peer must return Celeborn replica error or HARD_SPLIT status, got ${JSON.stringify(missingRepRes)}`,
         );
       }
 
@@ -349,7 +368,10 @@ export const REPLICATION_SCENARIOS: readonly Scenario[] = [
           { shuffleKey: splitKey, partitionUniqueId: '3-0', body: buildBatch(0, 0, 99, deterministicPayload('rep-fail', 512)) },
           ctx.timeoutMs,
         );
-        assert(res.status !== STATUS_CODE.SUCCESS, 'Expected replica failure status when peer worker2 is down, got SUCCESS');
+        assert(
+          isReplicaFailureReply(res),
+          `Expected Celeborn replica failure status when peer worker2 is down, got ${JSON.stringify(res)}`,
+        );
       }
       const unavailable = parseApiJson(
         await httpRequest(w1.ports.http, { path: '/api/v1/workers/unavailable_peers' }, ctx.timeoutMs),
