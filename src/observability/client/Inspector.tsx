@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import type { GuidanceScope, Stop } from '../../contracts.ts';
 import type { DashboardSnapshot, DashboardStageStep, RetryPreview } from '../model.ts';
 import {
@@ -12,6 +12,14 @@ import {
   latestReviewFindings,
   shortCommit,
 } from './format.ts';
+import {
+  clampInspectorWidth,
+  DEFAULT_INSPECTOR_WIDTH,
+  INSPECTOR_STEP_PX,
+  maxInspectorWidth,
+  MIN_INSPECTOR_WIDTH,
+  resizeInspectorFromLeft,
+} from './inspector-layout.ts';
 import { AddGuidanceForm, ReplanPanel, RetryPanel } from './InspectorControls.tsx';
 import {
   AttemptList,
@@ -617,7 +625,7 @@ function AttemptInspector({
   );
 }
 
-export function Inspector({ snapshot, selection, actions, onSelect }: InspectorProps) {
+function InspectorContent({ snapshot, selection, actions, onSelect }: InspectorProps) {
   if (!selection) {
     return <RunOverviewInspector snapshot={snapshot} actions={actions} onSelect={onSelect} />;
   }
@@ -647,4 +655,86 @@ export function Inspector({ snapshot, selection, actions, onSelect }: InspectorP
     case 'attempt':
       return <AttemptInspector snapshot={snapshot} attemptId={selection.id} onSelect={onSelect} />;
   }
+}
+
+export function Inspector(props: InspectorProps) {
+  const [width, setWidth] = useState(() =>
+    clampInspectorWidth(DEFAULT_INSPECTOR_WIDTH, typeof window !== 'undefined' ? window.innerWidth : 1280),
+  );
+  const [resizing, setResizing] = useState(false);
+  const widthRef = useRef(width);
+  widthRef.current = width;
+
+  useEffect(() => {
+    const onWindowResize = () => {
+      setWidth(prev => clampInspectorWidth(prev, window.innerWidth));
+    };
+    window.addEventListener('resize', onWindowResize);
+    return () => window.removeEventListener('resize', onWindowResize);
+  }, []);
+
+  const handleResizePointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    const startX = event.clientX;
+    const startWidth = widthRef.current;
+    const prevCursor = document.body.style.cursor;
+    const prevUserSelect = document.body.style.userSelect;
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    setResizing(true);
+
+    const onMove = (moveEvent: PointerEvent) => {
+      setWidth(resizeInspectorFromLeft(startWidth, startX, moveEvent.clientX, window.innerWidth));
+    };
+    const cleanup = () => {
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevUserSelect;
+      setResizing(false);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', cleanup);
+      window.removeEventListener('pointercancel', cleanup);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', cleanup);
+    window.addEventListener('pointercancel', cleanup);
+  }, []);
+
+  const handleResizeKeyDown = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'ArrowLeft') {
+      event.preventDefault();
+      setWidth(prev => clampInspectorWidth(prev + INSPECTOR_STEP_PX, window.innerWidth));
+    } else if (event.key === 'ArrowRight') {
+      event.preventDefault();
+      setWidth(prev => clampInspectorWidth(prev - INSPECTOR_STEP_PX, window.innerWidth));
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      setWidth(clampInspectorWidth(DEFAULT_INSPECTOR_WIDTH, window.innerWidth));
+    }
+  }, []);
+
+  const viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1280;
+  const maxWidth = maxInspectorWidth(viewportWidth);
+
+  return (
+    <>
+      <div
+        className={`inspector-resizer${resizing ? ' dragging' : ''}`}
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize details panel"
+        aria-valuemin={Math.min(MIN_INSPECTOR_WIDTH, maxWidth)}
+        aria-valuemax={maxWidth}
+        aria-valuenow={width}
+        tabIndex={0}
+        title="Drag to resize details panel (double-click to reset)"
+        onPointerDown={handleResizePointerDown}
+        onKeyDown={handleResizeKeyDown}
+        onDoubleClick={() => setWidth(clampInspectorWidth(DEFAULT_INSPECTOR_WIDTH, window.innerWidth))}
+      />
+      <aside className="inspector" style={{ width }}>
+        <InspectorContent {...props} />
+      </aside>
+    </>
+  );
 }

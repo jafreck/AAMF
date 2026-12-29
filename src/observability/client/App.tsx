@@ -483,7 +483,7 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
       <header className="topbar">
         <div className="topbar-row">
           <div className="brand">
-            <strong>Rewrite Almost Anything</strong>
+            <strong>RewriteAlmostAnything</strong>
             <span className="brand-name">{snapshot.run?.name ?? control.config?.name ?? 'Migration'}</span>
             <span className={`live-dot ${isRunning ? 'on' : ''}`}>
               {isRunning ? <span className="status-dot" aria-hidden="true" /> : null}

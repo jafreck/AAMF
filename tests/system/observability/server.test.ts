@@ -73,7 +73,7 @@ describe('React Flow dashboard HTTP and SSE server', () => {
         expect(htmlRes.headers.get('cache-control')).toBe('no-store');
         const html = await htmlRes.text();
         expect(html).toContain('id="snapshot"');
-        expect(html).toContain('<title>RAA · sample</title>');
+        expect(html).toContain('<title>RewriteAlmostAnything · sample</title>');
         expect(html).toContain('[data-status="verifying"]');
 
         const snapRes = await fetch(`${baseUrl}/api/snapshot`);

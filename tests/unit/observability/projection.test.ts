@@ -162,8 +162,8 @@ describe('observability projection and reporting', () => {
       },
     };
     const html = renderDashboardPage(snapshot, null);
-    expect(html).toContain('<title>RAA · demo &lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt; &amp; co</title>');
-    expect(html).not.toContain('<title>RAA · demo <script>');
+    expect(html).toContain('<title>RewriteAlmostAnything · demo &lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt; &amp; co</title>');
+    expect(html).not.toContain('<title>RewriteAlmostAnything · demo <script>');
     expect(html).toContain('[data-status="verifying"]');
   });
 
