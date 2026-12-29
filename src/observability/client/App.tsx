@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { GuidanceScope, SourceOverview, Stop } from '../../contracts.ts';
-import type { ControlStateResponse, DashboardSnapshot, RetryPreview } from '../model.ts';
+import type { ControlBootstrap, ControlStateResponse, DashboardSnapshot, RetryPreview } from '../model.ts';
 import { createControlClient } from './api.ts';
 import {
   createBannerErrorState,
@@ -30,12 +30,6 @@ import { activeWorkers, computeRunTelemetry, formatElapsed } from './stages.ts';
 import { StatusFilter } from './StatusFilter.tsx';
 import { TaskCodeModal } from './TaskCodeModal.tsx';
 import { TimelineView } from './TimelineView.tsx';
-import {
-  isControlStateResponse,
-  isDashboardSnapshot,
-  isSourceOverview,
-  type ControlBootstrap,
-} from './validation.ts';
 
 type View = 'graph' | 'lore' | 'timeline' | 'ledger';
 
@@ -158,12 +152,8 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
         setBannerErrors(prev => ({ ...prev, snapshotError: `Failed to refresh snapshot (HTTP ${res.status})` }));
         return null;
       }
-      const parsed: unknown = await res.json();
+      const parsed: DashboardSnapshot = await res.json();
       if (!mountedRef.current || seq !== refreshSeqRef.current) return null;
-      if (!isDashboardSnapshot(parsed)) {
-        setBannerErrors(prev => ({ ...prev, snapshotError: 'Failed to refresh snapshot: invalid payload' }));
-        return null;
-      }
       setSnapshot(parsed);
       setExpansion(prev => reconcileContainerExpansion(prev, parsed));
       setBannerErrors(prev => (prev.snapshotError === null ? prev : { ...prev, snapshotError: null }));
@@ -187,8 +177,8 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
       try {
         const res = await fetch('/api/control');
         if (cancelled || !res.ok) return;
-        const parsed: unknown = await res.json();
-        if (!cancelled && isControlStateResponse(parsed)) applyControlState(parsed);
+        const parsed: ControlStateResponse = await res.json();
+        if (!cancelled) applyControlState(parsed);
       } catch (error) {
         if (!cancelled) {
           setBannerErrors(prev => ({
@@ -208,15 +198,11 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
           setBannerErrors(prev => setLoreBannerError(prev, `Failed to load Lore overview (HTTP ${res.status})`));
           return;
         }
-        const parsed: unknown = await res.json();
+        const parsed: SourceOverview | null = await res.json();
         if (cancelled) return;
         if (parsed === null) {
           setLore(null);
           setBannerErrors(prev => setLoreBannerError(prev, null));
-          return;
-        }
-        if (!isSourceOverview(parsed)) {
-          setBannerErrors(prev => setLoreBannerError(prev, 'Failed to load Lore overview: invalid payload'));
           return;
         }
         loreRunIdRef.current = runId ?? '';
@@ -262,9 +248,8 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
     events.addEventListener('control', event => {
       if (cancelled || !(event instanceof MessageEvent)) return;
       try {
-        const parsed: unknown = JSON.parse(String(event.data));
-        if (isControlStateResponse(parsed)) applyControlState(parsed);
-        else setBannerErrors(prev => ({ ...prev, snapshotError: 'Failed to parse live control update: invalid payload' }));
+        const parsed: ControlStateResponse = JSON.parse(String(event.data));
+        applyControlState(parsed);
       } catch (error) {
         setBannerErrors(prev => ({
           ...prev,

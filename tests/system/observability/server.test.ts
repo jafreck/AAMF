@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { acquireAdvisoryLock } from '../../../src/advisory-lock.ts';
 import { createBackend, type ControlPlane, type ControlStatus } from '../../../src/backend.ts';
 import { parseConfig } from '../../../src/config.ts';
+import { DomainError } from '../../../src/contracts.ts';
 import { serve } from '../../../src/observability/server.ts';
 import { openLiveSession } from '../../../src/state/live.ts';
 import { claim, finish, open } from '../../../src/state/schema.ts';
@@ -348,6 +349,12 @@ describe('React Flow dashboard HTTP and SSE server', () => {
         },
         previewRetry: target => backend.open(spec).previewRetry(target),
         retry: async target => {
+          if (target === 'unit:alpha') {
+            throw new DomainError('conflict', 'Another migration session is currently active');
+          }
+          if (target === 'unit:beta') {
+            throw new Error('Unexpected interactive stream failure');
+          }
           status = { writable: true, managedActive: true, activeAction: `retry ${target}`, lastError: null };
           for (const listener of listeners) listener();
           return status;
@@ -415,6 +422,27 @@ describe('React Flow dashboard HTTP and SSE server', () => {
         const preview = await previewRes.json() as { invalidatedUnits: string[]; preservedUnits: string[] };
         expect(preview.invalidatedUnits).toEqual(['alpha', 'app']);
         expect(preview.preservedUnits).toEqual(['beta']);
+
+        const missingPreviewRes = await fetch(`${baseUrl}/api/retry/preview`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-raa-token': token },
+          body: JSON.stringify({ target: 'unit:missing' }),
+        });
+        expect(missingPreviewRes.status).toBe(404);
+
+        const conflictRetryRes = await fetch(`${baseUrl}/api/retry`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-raa-token': token },
+          body: JSON.stringify({ target: 'unit:alpha' }),
+        });
+        expect(conflictRetryRes.status).toBe(409);
+
+        const unexpectedRetryRes = await fetch(`${baseUrl}/api/retry`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-raa-token': token },
+          body: JSON.stringify({ target: 'unit:beta' }),
+        });
+        expect(unexpectedRetryRes.status).toBe(500);
 
         const codeRes = await fetch(`${baseUrl}/api/task/alpha-a/code`);
         expect(codeRes.status).toBe(200);

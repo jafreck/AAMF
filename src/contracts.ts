@@ -347,6 +347,17 @@ export interface CheckRequest extends Environment {
 
 export type CheckRunner = (request: CheckRequest) => Promise<CheckResult[]>;
 
+export type DomainErrorCode = 'bad_request' | 'not_found' | 'conflict';
+
+export class DomainError extends Error {
+  readonly code: DomainErrorCode;
+  constructor(code: DomainErrorCode, message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'DomainError';
+    this.code = code;
+  }
+}
+
 export class ResponseCorrection extends Error {
   readonly response?: unknown;
   constructor(message: string, response?: unknown) {

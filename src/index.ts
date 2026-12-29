@@ -21,7 +21,7 @@ import {
   type PreflightSummary,
 } from './backend.ts';
 import { ConfigurationError, load } from './config.ts';
-import { id, type Stop } from './contracts.ts';
+import { DomainError, id, type Stop } from './contracts.ts';
 import {
   formatCheckpointHuman,
   formatDryRunHuman,
@@ -147,14 +147,14 @@ export function createProcessControlPlane(
 
   const launchSubcommand = (label: string, args: readonly string[]): ControlStatus => {
     if (child !== null) {
-      throw new Error(`Migration action already running: ${activeAction ?? 'active'}`);
+      throw new DomainError('conflict', `Migration action already running: ${activeAction ?? 'active'}`);
     }
     const obs = runtimeBackend.inspect(database(spec), {
       hasOracle: Boolean(spec.target.oracle),
       reviewMode: spec.checks.review,
     });
     if (obs.invalidation().liveActive) {
-      throw new Error('Another migration session is currently active');
+      throw new DomainError('conflict', 'Another migration session is currently active');
     }
     lastError = null;
     cancelRequested = false;

@@ -1,5 +1,6 @@
 import { lstatSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
+import { DomainError } from './contracts.ts';
 
 function errnoCode(error: unknown): string | undefined {
   return error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
@@ -38,7 +39,7 @@ export function acquireAdvisoryLock(file: string, label: string): () => void {
   } catch (error) {
     db.close();
     if (isSqliteBusyError(error)) {
-      throw new Error(`${label} locked: ${file}`, { cause: error });
+      throw new DomainError('conflict', `${label} locked: ${file}`, { cause: error });
     }
     throw error;
   }

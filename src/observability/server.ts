@@ -1,7 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { z } from 'zod';
-import { id as idSchema } from '../contracts.ts';
+import { DomainError, id as idSchema, type DomainErrorCode } from '../contracts.ts';
 import { lorePathForRun, readLoreOverview } from '../knowledge/index.ts';
 import type {
   ConfigDocument,
@@ -157,14 +157,11 @@ function decodeTaskId(rawTaskId: string): string {
   return taskId;
 }
 
-function errorHttpStatus(message: string): number {
-  if (message.includes('already running') || message.includes('active') || message.startsWith('Workspace locked:')) {
-    return 409;
-  }
-  if (message.startsWith('Unknown ')) return 404;
-  if (message.startsWith('No run ') || message.includes('requires a targetId')) return 400;
-  return 500;
-}
+const domainErrorStatus: Readonly<Record<DomainErrorCode, number>> = {
+  bad_request: 400,
+  not_found: 404,
+  conflict: 409,
+};
 
 class HttpError extends Error {
   readonly status: number;
@@ -295,13 +292,8 @@ export async function serve(
           return;
         }
         const taskId = decodeTaskId(pathname.slice('/api/task/'.length, -'/code'.length));
-        try {
-          const payload = await control.taskCode(taskId);
-          sendJson(res, 200, payload);
-        } catch (error) {
-          const msg = error instanceof Error ? error.message : String(error);
-          sendJson(res, msg.startsWith('Unknown task:') ? 404 : 400, { error: msg });
-        }
+        const payload = await control.taskCode(taskId);
+        sendJson(res, 200, payload);
         return;
       }
       if (pathname.startsWith('/api/task/') && pathname.endsWith('/file')) {
@@ -316,13 +308,8 @@ export async function serve(
           sendJson(res, 400, { error: 'Expected side (source|target) and path query parameters' });
           return;
         }
-        try {
-          const payload = await control.taskCodeFile(taskId, side, filePath);
-          sendJson(res, 200, payload);
-        } catch (error) {
-          const msg = error instanceof Error ? error.message : String(error);
-          sendJson(res, msg.startsWith('Unknown ') ? 404 : 400, { error: msg });
-        }
+        const payload = await control.taskCodeFile(taskId, side, filePath);
+        sendJson(res, 200, payload);
         return;
       }
       sendJson(res, 404, { error: 'Not found' });
@@ -366,11 +353,7 @@ export async function serve(
       }
       if (pathname === '/api/retry/preview') {
         const body = parseBody(retryPreviewBodySchema, rawBody);
-        try {
-          sendJson(res, 200, control.previewRetry(body.target));
-        } catch (error) {
-          sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) });
-        }
+        sendJson(res, 200, control.previewRetry(body.target));
         return;
       }
       if (pathname === '/api/retry') {
@@ -416,6 +399,7 @@ export async function serve(
           const record = await runControlMutation(() => control.exportRef(body.source, { ref: body.ref, expected: body.expected }));
           sendJson(res, 200, record);
         } catch (error) {
+          if (error instanceof DomainError) throw error;
           sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) });
         }
         return;
@@ -434,8 +418,12 @@ export async function serve(
         sendJson(res, error.status, { error: error.message });
         return;
       }
+      if (error instanceof DomainError) {
+        sendJson(res, domainErrorStatus[error.code], { error: error.message });
+        return;
+      }
       const message = error instanceof Error ? error.message : String(error);
-      sendJson(res, errorHttpStatus(message), { error: message });
+      sendJson(res, 500, { error: message });
     });
   });
 
