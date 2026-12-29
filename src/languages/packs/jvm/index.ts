@@ -19,7 +19,10 @@ function jvmAdapter(id: string, extensions: string, aliases = '') {
       matches: file => /(^|\/)pom\.xml$/.test(file),
       parse: text => parseProjectXml(text, false),
     },
-    env: { cache: { MAVEN_USER_HOME: 'maven' } },
+    env: {
+      cache: { MAVEN_USER_HOME: 'maven' },
+      hostPathVars: ['JAVA_HOME'],
+    },
   });
 }
 
