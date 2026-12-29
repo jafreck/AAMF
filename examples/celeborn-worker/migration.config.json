@@ -114,6 +114,9 @@
       "command": "node \"$RAA_ORACLE_ASSETS/oracle.ts\" verify --target \"$RAA_TARGET_PATH\" --source \"$RAA_SOURCE_PATH\"",
       "timeoutMs": 3600000,
       "assetsPath": "oracle",
+      "readablePaths": [
+        "../../node_modules"
+      ],
       "network": "loopback",
       "services": [
         {

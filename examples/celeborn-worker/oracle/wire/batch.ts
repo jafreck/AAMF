@@ -1,17 +1,48 @@
 import { createHash } from 'node:crypto';
 import { endianness } from 'node:os';
 import { crc32, zstdCompressSync, zstdDecompressSync } from 'node:zlib';
-import {
-  decodeRoaringBitmap,
-  encodeRoaringBitmap,
-  lz4CompressBlock,
-  lz4CompressBound,
-  lz4DecompressBlock,
-  parsePrometheusTextFormat,
-  xxhash32,
-} from '../generated/vendor.mjs';
+import lz4js from 'lz4js';
+import parsePrometheusTextFormat from 'parse-prometheus-text-format';
+import { RoaringBitmap32, roaringLibraryInitialize } from 'roaring-wasm';
+import xxhashInit from 'xxhash-wasm';
 
-export { decodeRoaringBitmap, encodeRoaringBitmap, xxhash32 };
+const [, xxhash] = await Promise.all([roaringLibraryInitialize(), xxhashInit()]);
+
+export function xxhash32(data: Uint8Array, seed = 0x9747b28c): number {
+  return xxhash.h32Raw(data, seed) >>> 0;
+}
+
+export function encodeRoaringBitmap(values: Iterable<number>): Buffer {
+  const bm = new RoaringBitmap32();
+  try {
+    for (const v of values) bm.add(v >>> 0);
+    return Buffer.from(bm.serialize('portable'));
+  } finally {
+    bm.dispose();
+  }
+}
+
+export function decodeRoaringBitmap(bytes: Uint8Array): Set<number> {
+  const bm = RoaringBitmap32.deserialize('portable', bytes);
+  try {
+    return new Set(bm.toArray());
+  } finally {
+    bm.dispose();
+  }
+}
+
+function lz4CompressBlock(src: Uint8Array, dst: Uint8Array): number {
+  const hashTable = new Uint32Array(1 << 16);
+  return lz4js.compressBlock(src, dst, 0, src.length, hashTable);
+}
+
+function lz4DecompressBlock(src: Uint8Array, dst: Uint8Array): number {
+  return lz4js.decompressBlock(src, dst, 0, src.length, 0);
+}
+
+function lz4CompressBound(length: number): number {
+  return lz4js.compressBound(length);
+}
 
 export interface CelebornBatch {
   mapId: number;
@@ -83,6 +114,27 @@ export function buildMapRecord(partitionId: number, attemptId: number, batchId: 
   header.writeInt32BE(batchId, 8);
   header.writeInt32BE(payload.length, 12);
   return Buffer.concat([header, payload]);
+}
+
+export function parseMapRecords(buffer: Buffer): CelebornBatch[] {
+  const records: CelebornBatch[] = [];
+  let offset = 0;
+  while (offset < buffer.length) {
+    if (offset + 16 > buffer.length) {
+      throw new Error(`Truncated Celeborn map record header at offset ${offset}/${buffer.length}`);
+    }
+    const mapId = buffer.readInt32BE(offset);
+    const attemptId = buffer.readInt32BE(offset + 4);
+    const batchId = buffer.readInt32BE(offset + 8);
+    const length = buffer.readInt32BE(offset + 12);
+    offset += 16;
+    if (length < 0 || offset + length > buffer.length) {
+      throw new Error(`Invalid Celeborn map record length ${length} at offset ${offset}/${buffer.length}`);
+    }
+    records.push({ mapId, attemptId, batchId, payload: Buffer.from(buffer.subarray(offset, offset + length)) });
+    offset += length;
+  }
+  return records;
 }
 
 export function deterministicPayload(tag: string, length: number): Buffer {

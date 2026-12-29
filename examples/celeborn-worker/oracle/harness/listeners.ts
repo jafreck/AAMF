@@ -1,19 +1,6 @@
 import { createServer } from 'node:net';
 import { SetupError } from '../client/session.ts';
 
-export interface MasterListenerSpec {
-  name: string;
-  masterId: string;
-  port?: number;
-}
-
-export const DEFAULT_MASTER_SPECS: readonly MasterListenerSpec[] = Object.freeze([
-  { name: 'master-rpc', masterId: 'master' },
-  { name: 'master-internal-rpc', masterId: 'master' },
-  { name: 'master1-rpc', masterId: 'master1' },
-  { name: 'master2-rpc', masterId: 'master2' },
-]);
-
 const PORT_RANGE_START = 20000;
 const PORT_RANGE_END = 32767;
 const PORT_RANGE_SPAN = PORT_RANGE_END - PORT_RANGE_START + 1;

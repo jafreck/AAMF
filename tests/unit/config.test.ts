@@ -183,4 +183,41 @@ describe('config schema', () => {
     }, '/workspace');
     expect(withCwd.source.indexers.typescript?.cwd).toBe('sub');
   });
+
+  it('resolves and deduplicates target.oracle.readablePaths while rejecting overlap with stateDir', () => {
+    const spec = parseConfig({
+      name: 'demo',
+      stateDir: './state',
+      source: { path: './src', languages: ['scala'] },
+      target: {
+        path: './out',
+        language: 'rust',
+        oracle: {
+          command: 'run-oracle',
+          assetsPath: './oracle',
+          readablePaths: ['../shared-deps', '../shared-deps', './fixtures'],
+        },
+      },
+    }, '/workspace/project');
+    expect(spec.target.oracle?.readablePaths).toEqual([
+      '/workspace/shared-deps',
+      '/workspace/project/fixtures',
+    ]);
+
+    for (const overlapping of ['./state', './state/nested', '.']) {
+      expect(() => parseConfig({
+        name: 'demo',
+        stateDir: './state',
+        source: { path: './src', languages: ['scala'] },
+        target: {
+          path: './out',
+          language: 'rust',
+          oracle: {
+            command: 'run-oracle',
+            readablePaths: [overlapping],
+          },
+        },
+      }, '/workspace/project')).toThrow(ConfigurationError);
+    }
+  });
 });

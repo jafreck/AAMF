@@ -60,7 +60,7 @@ export const TRANSPORT_SCENARIOS: readonly Scenario[] = [
           && entry.pushPort === worker.ports.push
           && entry.fetchPort === worker.ports.fetch
           && entry.replicatePort === worker.ports.replicate
-          && entry.diskInfos !== undefined
+          && entry.diskInfos != null
           && Object.keys(entry.diskInfos).length >= 1
           && (entry.workerState ?? '').toLowerCase() === 'normal',
         'Live Master /api/v1/workers must report registered worker with valid ports, >=1 disk, and workerState=Normal',

@@ -4,7 +4,7 @@ import { join, relative, sep } from 'node:path';
 import { MismatchError, SetupError } from '../client/session.ts';
 import type { OpenStreamResult } from '../client/worker-client.ts';
 import { STATUS_CODE_NAME } from '../wire/frame.ts';
-import { formatByteDiff } from '../wire/batch.ts';
+import { formatByteDiff, parseMapRecords } from '../wire/batch.ts';
 import type { PbStreamHandler } from '../wire/transport.ts';
 
 export function errorMessage(error: unknown): string {
@@ -26,6 +26,17 @@ export function assertStatus(actual: number, expected: number, context: string):
 export function assertBytesEqual(expected: Uint8Array, actual: Uint8Array, label: string): void {
   if (!Buffer.from(expected).equals(Buffer.from(actual))) {
     throw new MismatchError(formatByteDiff(expected, actual, label));
+  }
+}
+
+export function assertMapRecordPayloads(raw: Buffer, expectedPayloads: readonly Buffer[], label: string): void {
+  const records = parseMapRecords(raw);
+  assert(
+    records.length === expectedPayloads.length,
+    `${label}: expected ${expectedPayloads.length} map record(s), got ${records.length}`,
+  );
+  for (let i = 0; i < expectedPayloads.length; i += 1) {
+    assertBytesEqual(expectedPayloads[i], records[i].payload, `${label} record[${i}]`);
   }
 }
 
