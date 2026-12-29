@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKe
 import type { GuidanceScope, Stop } from '../../contracts.ts';
 import type { DashboardSnapshot, DashboardStageStep, RetryPreview } from '../model.ts';
 import {
+  attemptDurationMs,
   formatAttemptKind,
   formatAttemptLabel,
   formatAttemptTarget,
@@ -64,6 +65,7 @@ export interface InspectorActions {
 export interface InspectorProps {
   readonly snapshot: DashboardSnapshot;
   readonly selection: Selection;
+  readonly nowMs?: number;
   readonly actions?: InspectorActions;
   readonly onSelect: (selection: Selection) => void;
 }
@@ -564,10 +566,12 @@ function resolveAttemptBackTarget(snapshot: DashboardSnapshot, attemptId: number
 function AttemptInspector({
   snapshot,
   attemptId,
+  nowMs,
   onSelect,
 }: {
   readonly snapshot: DashboardSnapshot;
   readonly attemptId: number;
+  readonly nowMs?: number;
   readonly onSelect: (selection: Selection) => void;
 }) {
   const attempt = snapshot.attempts.find(a => a.id === attemptId);
@@ -598,7 +602,7 @@ function AttemptInspector({
         <span>Target</span><code>{attemptTarget}</code>
         <span>Status</span><strong>{attempt.status}</strong>
         <span>Model</span><code>{attempt.model ?? '-'}</code>
-        <span>Duration</span><span>{formatDuration(attempt.durationMs)}</span>
+        <span>Duration</span><span>{formatDuration(attemptDurationMs(attempt, nowMs))}</span>
         <span>Tokens</span>
         <span title={`Input ${(attempt.inputTokens ?? 0).toLocaleString()} · Output ${(attempt.outputTokens ?? 0).toLocaleString()}`}>
           {formatCompactCount(totalTokens)}
@@ -625,7 +629,7 @@ function AttemptInspector({
   );
 }
 
-function InspectorContent({ snapshot, selection, actions, onSelect }: InspectorProps) {
+function InspectorContent({ snapshot, selection, nowMs, actions, onSelect }: InspectorProps) {
   if (!selection) {
     return <RunOverviewInspector snapshot={snapshot} actions={actions} onSelect={onSelect} />;
   }
@@ -653,7 +657,7 @@ function InspectorContent({ snapshot, selection, actions, onSelect }: InspectorP
     case 'task':
       return <TaskInspector key={selection.id} snapshot={snapshot} taskId={selection.id} actions={actions} onSelect={onSelect} />;
     case 'attempt':
-      return <AttemptInspector snapshot={snapshot} attemptId={selection.id} onSelect={onSelect} />;
+      return <AttemptInspector snapshot={snapshot} attemptId={selection.id} nowMs={nowMs} onSelect={onSelect} />;
   }
 }
 
