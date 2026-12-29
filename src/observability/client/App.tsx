@@ -63,6 +63,13 @@ const viewLabels: Record<View, string> = {
   ledger: 'Ledger',
 };
 
+const searchPlaceholders: Record<View, string> = {
+  graph: 'Search graph (highlights)',
+  lore: 'Filter index',
+  timeline: 'Filter timeline',
+  ledger: 'Filter ledger',
+};
+
 const resumableRunStatuses = new Set(['init', 'planned', 'scaffolded', 'paused', 'failed', 'cancelled']);
 const resumeStops: readonly { readonly value: Stop; readonly label: string }[] = [
   { value: 'final', label: 'until final' },
@@ -696,7 +703,7 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
           <input
             className="search"
             type="search"
-            placeholder="Search"
+            placeholder={searchPlaceholders[view]}
             value={search}
             onChange={e => setSearch(e.target.value)}
           />

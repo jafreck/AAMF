@@ -60,6 +60,7 @@ const stepKindTags: Record<DashboardStageStep['kind'], string> = {
 
 interface FlagTag { readonly text: string; readonly tone: 'warn' | 'review'; }
 interface OracleTag { readonly status: StageStepStatus; readonly label: string; }
+type SearchRole = 'match' | 'contains' | 'dim' | null;
 
 interface ContainerNodeData extends Record<string, unknown> {
   readonly selection: GraphSelection;
@@ -76,6 +77,8 @@ interface ContainerNodeData extends Record<string, unknown> {
   readonly dashed: boolean;
   readonly isSelected: boolean;
   readonly retryRole?: 'target' | 'impact' | null;
+  readonly searchRole?: SearchRole;
+  readonly searchChildMatches?: number;
 }
 
 interface LeafCardData extends Record<string, unknown> {
@@ -89,6 +92,7 @@ interface LeafCardData extends Record<string, unknown> {
   readonly isOracle?: boolean;
   readonly isSelected: boolean;
   readonly retryRole?: 'target' | 'impact' | null;
+  readonly searchRole?: 'match' | 'dim' | null;
 }
 
 const ToggleContainerContext = createContext<(containerId: string) => void>(() => undefined);
@@ -130,9 +134,17 @@ function retryClass(role: 'target' | 'impact' | null | undefined): string {
   return '';
 }
 
+function searchClass(role: SearchRole | undefined): string {
+  if (role === 'match') return ' rf-search-match';
+  if (role === 'contains') return ' rf-search-contains';
+  if (role === 'dim') return ' rf-search-dim';
+  return '';
+}
+
 function ContainerCardNode({ data }: NodeProps<Node<ContainerNodeData>>) {
+  const childMatches = data.searchChildMatches ?? 0;
   return (
-    <div className={`rf-card${data.dashed ? ' rf-stage-dashed' : ''}${data.isSelected ? ' rf-selected' : ''}${retryClass(data.retryRole)}`} data-status={data.status}>
+    <div className={`rf-card${data.dashed ? ' rf-stage-dashed' : ''}${data.isSelected ? ' rf-selected' : ''}${retryClass(data.retryRole)}${searchClass(data.searchRole)}`} data-status={data.status}>
       <Handle type="target" position={Position.Left} />
       <div className="rf-node-body">
         <div className="rf-node-head">
@@ -146,8 +158,13 @@ function ContainerCardNode({ data }: NodeProps<Node<ContainerNodeData>>) {
           <span className="rf-step-meta">{data.subtitle}</span>
           <span className={data.metaRightMono ? 'mono' : undefined}>{data.metaRight}</span>
         </div>
-        {data.oracle || data.flags.length ? (
+        {data.oracle || data.flags.length || childMatches > 0 ? (
           <div className="rf-node-flags">
+            {childMatches > 0 ? (
+              <span className="badge rf-search-badge">
+                {childMatches} {childMatches === 1 ? 'match' : 'matches'}
+              </span>
+            ) : null}
             {data.oracle ? <StatusBadge status={data.oracle.status} label={`◆ oracle: ${data.oracle.label}`} /> : null}
             {data.flags.map(flag => (
               <span key={flag.text} className={flag.tone === 'review' ? 'rf-flag-review' : 'rf-flag-warn'}>{flag.text}</span>
@@ -162,7 +179,7 @@ function ContainerCardNode({ data }: NodeProps<Node<ContainerNodeData>>) {
 
 function ContainerGroupNode({ data }: NodeProps<Node<ContainerNodeData>>) {
   return (
-    <div className={`rf-group${data.dashed ? ' rf-stage-dashed' : ''}${data.isSelected ? ' rf-selected' : ''}${retryClass(data.retryRole)}`} data-status={data.status}>
+    <div className={`rf-group${data.dashed ? ' rf-stage-dashed' : ''}${data.isSelected ? ' rf-selected' : ''}${retryClass(data.retryRole)}${searchClass(data.searchRole)}`} data-status={data.status}>
       <Handle type="target" position={Position.Left} />
       <div className="rf-unit-group-head">
         <div className="rf-unit-group-title">
@@ -186,7 +203,7 @@ function ContainerGroupNode({ data }: NodeProps<Node<ContainerNodeData>>) {
 
 function LeafCardNode({ data }: NodeProps<Node<LeafCardData>>) {
   return (
-    <div className={`rf-card${data.isOracle ? ' rf-oracle-card' : ''}${data.isSelected ? ' rf-selected' : ''}${retryClass(data.retryRole)}`} data-status={data.status}>
+    <div className={`rf-card${data.isOracle ? ' rf-oracle-card' : ''}${data.isSelected ? ' rf-selected' : ''}${retryClass(data.retryRole)}${searchClass(data.searchRole)}`} data-status={data.status}>
       <Handle type="target" position={Position.Left} />
       <div className="rf-node-body">
         <div className="rf-node-head">
@@ -280,6 +297,18 @@ export function FlowGraph({
     const activeModel = committed.model;
     if (!activeModel) return { nodes: [], edges: [] };
 
+    const { searchActive, matchedNodeIds, ancestorMatchCounts } = model;
+    const containerSearchRole = (nodeId: string): SearchRole => {
+      if (!searchActive) return null;
+      if (matchedNodeIds.has(nodeId)) return 'match';
+      if ((ancestorMatchCounts.get(nodeId) ?? 0) > 0) return 'contains';
+      return 'dim';
+    };
+    const leafSearchRole = (nodeId: string): 'match' | 'dim' | null => {
+      if (!searchActive) return null;
+      return matchedNodeIds.has(nodeId) ? 'match' : 'dim';
+    };
+
     const computedNodes: Node[] = [];
     const fallbackPos: Point = { x: GRAPH_GEOMETRY.unitPadding.left, y: GRAPH_GEOMETRY.unitPadding.top };
 
@@ -291,9 +320,10 @@ export function FlowGraph({
     ) => {
       for (const entryStep of steps) {
         const step = byId.get(entryStep.id) ?? entryStep;
-        const pos = box.children.get(stageStepNodeId(step.id)) ?? fallbackPos;
+        const nodeId = stageStepNodeId(step.id);
+        const pos = box.children.get(nodeId) ?? fallbackPos;
         const isOracle = step.kind === 'oracle';
-        computedNodes.push(buildLeafNode(stageStepNodeId(step.id), box.id, pos, GRAPH_GEOMETRY.stepWidth, GRAPH_GEOMETRY.stepHeight, {
+        computedNodes.push(buildLeafNode(nodeId, box.id, pos, GRAPH_GEOMETRY.stepWidth, GRAPH_GEOMETRY.stepHeight, {
           selection: { kind: 'stage-step', stage, id: step.id },
           title: `${isOracle ? '◆ ' : ''}${step.label}`,
           status: step.status,
@@ -302,6 +332,7 @@ export function FlowGraph({
           metaRight: stepKindTags[step.kind],
           isOracle,
           isSelected: selected?.kind === 'stage-step' && selected.stage === stage && selected.id === step.id,
+          searchRole: leafSearchRole(nodeId),
         }));
       }
     };
@@ -323,6 +354,8 @@ export function FlowGraph({
           expanded,
           dashed: true,
           isSelected: selected?.kind === 'setup',
+          searchRole: containerSearchRole(SETUP_NODE_ID),
+          searchChildMatches: !expanded && searchActive ? (ancestorMatchCounts.get(SETUP_NODE_ID) ?? 0) : 0,
         }));
         if (expanded) emitSteps(box, activeModel.setupEntry.steps, setupStepById, 'setup');
       }
@@ -333,7 +366,8 @@ export function FlowGraph({
 
     for (const entry of activeModel.entries) {
       const unit = unitById.get(entry.unit.id);
-      const box = unit ? committed.layout.nodes.get(unitNodeId(unit.id)) : undefined;
+      const uNodeId = unit ? unitNodeId(unit.id) : '';
+      const box = unit ? committed.layout.nodes.get(uNodeId) : undefined;
       if (!unit || !box) continue;
       const unitRetryRole = retryPreview
         ? retryPreview.targetKind === 'unit' && retryPreview.unitId === unit.id
@@ -355,12 +389,15 @@ export function FlowGraph({
         dashed: false,
         isSelected: selected?.kind === 'unit' && selected.id === unit.id,
         retryRole: unitRetryRole,
+        searchRole: containerSearchRole(uNodeId),
+        searchChildMatches: !entry.expanded && searchActive ? (ancestorMatchCounts.get(uNodeId) ?? 0) : 0,
       }));
       if (entry.expanded) {
         for (const entryTask of entry.tasks) {
           const task = taskById.get(entryTask.id);
           if (!task) continue;
-          const pos = box.children.get(taskNodeId(task.id)) ?? fallbackPos;
+          const tNodeId = taskNodeId(task.id);
+          const pos = box.children.get(tNodeId) ?? fallbackPos;
           const taskRetryRole = retryPreview
             ? retryPreview.targetKind === 'task' && retryPreview.taskId === task.id
               ? 'target'
@@ -368,7 +405,7 @@ export function FlowGraph({
                 ? 'impact'
                 : null
             : null;
-          computedNodes.push(buildLeafNode(taskNodeId(task.id), box.id, pos, GRAPH_GEOMETRY.taskWidth, GRAPH_GEOMETRY.taskHeight, {
+          computedNodes.push(buildLeafNode(tNodeId, box.id, pos, GRAPH_GEOMETRY.taskWidth, GRAPH_GEOMETRY.taskHeight, {
             selection: { kind: 'task', id: task.id },
             title: task.id,
             status: task.status,
@@ -378,6 +415,7 @@ export function FlowGraph({
             metaRightMono: true,
             isSelected: selected?.kind === 'task' && selected.id === task.id,
             retryRole: taskRetryRole,
+            searchRole: leafSearchRole(tNodeId),
           }));
         }
       }
@@ -405,6 +443,8 @@ export function FlowGraph({
           expanded,
           dashed: true,
           isSelected: selected?.kind === 'finalization',
+          searchRole: containerSearchRole(FINALIZATION_NODE_ID),
+          searchChildMatches: !expanded && searchActive ? (ancestorMatchCounts.get(FINALIZATION_NODE_ID) ?? 0) : 0,
         }));
         if (expanded) emitSteps(box, activeModel.finalizationEntry.steps, finStepById, 'finalization');
       }
@@ -423,7 +463,20 @@ export function FlowGraph({
       ...buildOrthogonalEdges(activeModel.crossTaskEdges, committed.layout.routes, edgeStyles.cross),
     ];
     return { nodes: computedNodes, edges: computedEdges };
-  }, [committed, snapshot.setup, snapshot.finalization, setupStepById, finStepById, unitById, taskById, selected, retryPreview]);
+  }, [
+    committed,
+    model.searchActive,
+    model.matchedNodeIds,
+    model.ancestorMatchCounts,
+    snapshot.setup,
+    snapshot.finalization,
+    setupStepById,
+    finStepById,
+    unitById,
+    taskById,
+    selected,
+    retryPreview,
+  ]);
 
   if (!model.setupEntry && !model.entries.length && !model.finalizationEntry) {
     return <div className="empty-pane">No stages, units, or tasks match the current view.</div>;
@@ -431,22 +484,31 @@ export function FlowGraph({
 
   return (
     <ToggleContainerContext.Provider value={onToggleContainer}>
-      <GraphCanvas
-        nodes={nodes}
-        edges={edges}
-        nodeTypes={flowNodeTypes}
-        fitKey={committed.model?.fitKey ?? committed.key}
-        bounds={committed.layout.bounds}
-        layoutError={committed.error}
-        onNodeClick={node => {
-          if (isEntityData(node.data)) onSelect(node.data.selection);
-        }}
-        onNodeDoubleClick={onOpenTaskCode ? node => {
-          if (isEntityData(node.data) && node.data.selection.kind === 'task') {
-            onOpenTaskCode(node.data.selection.id);
-          }
-        } : undefined}
-      />
+      <div className="flow-pane">
+        {model.searchActive ? (
+          <div className="graph-search-summary tabular-nums" role="status" aria-live="polite">
+            {model.matchCount === 0
+              ? 'No matches'
+              : `${model.matchCount} ${model.matchCount === 1 ? 'match' : 'matches'}`}
+          </div>
+        ) : null}
+        <GraphCanvas
+          nodes={nodes}
+          edges={edges}
+          nodeTypes={flowNodeTypes}
+          fitKey={committed.model?.fitKey ?? committed.key}
+          bounds={committed.layout.bounds}
+          layoutError={committed.error}
+          onNodeClick={node => {
+            if (isEntityData(node.data)) onSelect(node.data.selection);
+          }}
+          onNodeDoubleClick={onOpenTaskCode ? node => {
+            if (isEntityData(node.data) && node.data.selection.kind === 'task') {
+              onOpenTaskCode(node.data.selection.id);
+            }
+          } : undefined}
+        />
+      </div>
     </ToggleContainerContext.Provider>
   );
 }

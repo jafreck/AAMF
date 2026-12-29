@@ -215,9 +215,14 @@ export interface GraphModel {
   readonly layoutInputs: readonly GraphNodeInput[];
   readonly topologyKey: string;
   readonly fitKey: string;
+  readonly searchActive: boolean;
+  readonly matchedNodeIds: ReadonlySet<string>;
+  readonly ancestorMatchCounts: ReadonlyMap<string, number>;
+  readonly matchCount: number;
 }
 
 interface ContainerVisibility<T> {
+  readonly candidateItems: readonly T[];
   readonly shown: readonly T[];
   readonly expanded: boolean;
   readonly toggleable: boolean;
@@ -225,37 +230,47 @@ interface ContainerVisibility<T> {
 
 function resolveContainerVisibility<T>(params: {
   readonly containerId: string;
-  readonly containerTextMatch: boolean;
   readonly containerStatus: string;
   readonly allItems: readonly T[];
   readonly itemStatus: (item: T) => string;
-  readonly itemMatchesQuery: (item: T) => boolean;
   readonly expandedContainers: ReadonlySet<string>;
   readonly statusFilter: ReadonlySet<string>;
-  readonly query: string;
 }): ContainerVisibility<T> | null {
   const containerStatusMatch = params.statusFilter.size === 0 || params.statusFilter.has(params.containerStatus);
-  const containerMatch = params.containerTextMatch && containerStatusMatch;
-  const matchingItems = params.allItems.filter(item => {
-    if (params.statusFilter.size > 0 && !params.statusFilter.has(params.itemStatus(item))) return false;
-    return params.containerTextMatch || params.itemMatchesQuery(item);
-  });
+  const matchingItems = params.statusFilter.size === 0
+    ? params.allItems
+    : params.allItems.filter(item => params.statusFilter.has(params.itemStatus(item)));
 
-  if (!containerMatch && matchingItems.length === 0) return null;
+  if (!containerStatusMatch && matchingItems.length === 0) return null;
 
-  const candidateItems = params.statusFilter.size > 0 || (params.query && !params.containerTextMatch)
-    ? matchingItems
-    : params.allItems;
-  const forcedExpanded = !containerMatch && candidateItems.length > 0;
+  const candidateItems = params.statusFilter.size > 0 ? matchingItems : params.allItems;
+  const forcedExpanded = !containerStatusMatch && candidateItems.length > 0;
   const expanded = candidateItems.length > 0 && (params.expandedContainers.has(params.containerId) || forcedExpanded);
   const shown = expanded ? candidateItems : [];
   const toggleable = candidateItems.length > 0 && !forcedExpanded;
 
-  return { shown, expanded, toggleable };
+  return { candidateItems, shown, expanded, toggleable };
+}
+
+function unitMatchesQuery(unit: DashboardUnit, query: string): boolean {
+  return unit.id.toLowerCase().includes(query)
+    || unit.root.toLowerCase().includes(query)
+    || (unit.packageName ?? '').toLowerCase().includes(query)
+    || unit.contract.toLowerCase().includes(query);
+}
+
+function taskMatchesQuery(task: DashboardTask, query: string): boolean {
+  return task.id.toLowerCase().includes(query)
+    || task.description.toLowerCase().includes(query)
+    || task.sources.some(s => s.toLowerCase().includes(query))
+    || task.paths.some(p => p.toLowerCase().includes(query));
+}
+
+function stageMatchesQuery(stageKeywords: readonly string[], query: string): boolean {
+  return stageKeywords.some(keyword => keyword.includes(query));
 }
 
 function stepMatchesQuery(step: DashboardStageStep, query: string): boolean {
-  if (!query) return true;
   return step.label.toLowerCase().includes(query)
     || step.meta.toLowerCase().includes(query)
     || step.kind.toLowerCase().includes(query)
@@ -295,20 +310,35 @@ function buildStageEntry(
   expandedContainers: ReadonlySet<string>,
   statusFilter: ReadonlySet<string>,
   query: string,
+  matchedNodeIds: Set<string>,
+  ancestorMatchCounts: Map<string, number>,
 ): GraphStageEntry | null {
   if (!data.steps.length) return null;
   const visibility = resolveContainerVisibility({
     containerId: id,
-    containerTextMatch: !query || stageKeywords.some(k => k.includes(query)),
     containerStatus: data.status,
     allItems: data.steps,
     itemStatus: step => step.status,
-    itemMatchesQuery: step => stepMatchesQuery(step, query),
     expandedContainers,
     statusFilter,
-    query,
   });
   if (!visibility) return null;
+
+  if (query) {
+    if (stageMatchesQuery(stageKeywords, query)) {
+      matchedNodeIds.add(id);
+    }
+    let childMatches = 0;
+    for (const step of visibility.candidateItems) {
+      if (stepMatchesQuery(step, query)) {
+        matchedNodeIds.add(stageStepNodeId(step.id));
+        childMatches++;
+      }
+    }
+    if (childMatches > 0) {
+      ancestorMatchCounts.set(id, childMatches);
+    }
+  }
 
   return {
     id,
@@ -457,30 +487,37 @@ export function buildGraphModel(
   const entries: GraphUnitEntry[] = [];
   const entryByUnitId = new Map<string, GraphUnitEntry>();
   const visibleTaskById = new Map<string, DashboardTask>();
+  const matchedNodeIds = new Set<string>();
+  const ancestorMatchCounts = new Map<string, number>();
 
   for (const unit of snapshot.units) {
     const allTasks = tasksByUnit.get(unit.id) ?? [];
     const visibility = resolveContainerVisibility({
       containerId: unit.id,
-      containerTextMatch: !query
-        || unit.id.toLowerCase().includes(query)
-        || unit.root.toLowerCase().includes(query)
-        || (unit.packageName ?? '').toLowerCase().includes(query)
-        || unit.contract.toLowerCase().includes(query),
       containerStatus: unit.status,
       allItems: allTasks,
       itemStatus: task => task.status,
-      itemMatchesQuery: task =>
-        !query
-        || task.id.toLowerCase().includes(query)
-        || task.description.toLowerCase().includes(query)
-        || task.sources.some(s => s.toLowerCase().includes(query))
-        || task.paths.some(p => p.toLowerCase().includes(query)),
       expandedContainers,
       statusFilter,
-      query,
     });
     if (!visibility) continue;
+
+    if (query) {
+      const containerNodeId = unitNodeId(unit.id);
+      if (unitMatchesQuery(unit, query)) {
+        matchedNodeIds.add(containerNodeId);
+      }
+      let childMatches = 0;
+      for (const task of visibility.candidateItems) {
+        if (taskMatchesQuery(task, query)) {
+          matchedNodeIds.add(taskNodeId(task.id));
+          childMatches++;
+        }
+      }
+      if (childMatches > 0) {
+        ancestorMatchCounts.set(containerNodeId, childMatches);
+      }
+    }
 
     const shownTaskIds = new Set(visibility.shown.map(task => task.id));
     for (const task of visibility.shown) visibleTaskById.set(task.id, task);
@@ -515,6 +552,8 @@ export function buildGraphModel(
         expandedContainers,
         statusFilter,
         query,
+        matchedNodeIds,
+        ancestorMatchCounts,
       )
     : null;
 
@@ -527,6 +566,8 @@ export function buildGraphModel(
         expandedContainers,
         statusFilter,
         query,
+        matchedNodeIds,
+        ancestorMatchCounts,
       )
     : null;
 
@@ -591,7 +632,6 @@ export function buildGraphModel(
     entries.map(entry => `${entry.unit.id}:${entry.expanded ? 'E' : 'C'}:${entry.tasks.length}`).join(','),
     finalizationEntry ? `F:${finalizationEntry.expanded ? 'E' : 'C'}` : '',
     [...statusFilter].sort().join(','),
-    query,
   ].join('|');
 
   return {
@@ -604,5 +644,9 @@ export function buildGraphModel(
     layoutInputs,
     topologyKey,
     fitKey,
+    searchActive: query.length > 0,
+    matchedNodeIds,
+    ancestorMatchCounts,
+    matchCount: matchedNodeIds.size,
   };
 }
