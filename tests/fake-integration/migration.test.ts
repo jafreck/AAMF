@@ -2234,4 +2234,76 @@ describe('end-to-end vNext migration engine', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it('iterates with default oracle mode during repair and runs final oracle gate once fast checks pass', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-final-oracle-'));
+    try {
+      const spec = makeSpec(root, {
+        checks: { review: 'none' },
+        budgets: { maxRepairAttempts: 3 },
+        agents: { concurrency: 1 },
+        target: {
+          path: join(root, 'target'),
+          language: 'javascript',
+          oracle: {
+            command: 'node fast-oracle.mjs',
+            finalCommand: 'node release-oracle.mjs',
+          },
+        },
+      });
+      const source = makeSource(root, {
+        'a.ts': 'export const a = 1;\n',
+        'b.ts': 'export const b = 2;\n',
+        'c.ts': 'export const c = 3;\n',
+        'main.ts': 'export const main = 4;\n',
+      });
+      const plan = makeMultiUnitPlan();
+      const git = new FakeGit('final-oracle-run');
+      const workspaceModes: Array<string | undefined> = [];
+      let defaultRuns = 0;
+
+      const dispatch: Dispatch = async (assignment, env) => {
+        if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+        if (assignment.job === 'scaffold') {
+          await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
+          return { status: 'pass', summary: 'Scaffolded', findings: [] };
+        }
+        if (assignment.job === 'task') {
+          for (const file of assignment.scope) {
+            await writeTargetFile(env.cwd, file, 'export const v = 1;\n');
+          }
+          return { status: 'pass', summary: 'Implemented', findings: [] };
+        }
+        if (assignment.job === 'repair') {
+          await writeTargetFile(env.cwd, 'src/main.js', 'export const v = 2;\n');
+          return { status: 'pass', summary: 'Fixed fast oracle failure', findings: [] };
+        }
+        return { status: 'pass', summary: 'OK', findings: [] };
+      };
+
+      const check = async (req: { scope: string; includeOracle?: boolean; oracleMode?: string }): Promise<CheckResult[]> => {
+        if (req.scope === 'workspace' && req.includeOracle) {
+          workspaceModes.push(req.oracleMode);
+          if (req.oracleMode === 'default') {
+            defaultRuns += 1;
+            return [{ name: 'oracle', passed: defaultRuns >= 2, severity: 'hard', exitCode: defaultRuns >= 2 ? 0 : 1, durationMs: 5, output: defaultRuns >= 2 ? 'PASS' : 'FAIL' }];
+          }
+          return [{ name: 'oracle', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'FINAL PASS' }];
+        }
+        return [{ name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' }];
+      };
+
+      const head = await migrate(spec, 'run', 'final', new AbortController().signal, {
+        index: async () => source,
+        dispatch,
+        check,
+        git,
+      });
+
+      expect(head.name).toBe('final');
+      expect(workspaceModes).toEqual(['default', 'default', 'final']);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

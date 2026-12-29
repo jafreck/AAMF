@@ -30,10 +30,12 @@ const jsonRpcRequestSchema = z.object({
 });
 
 const verifyWorkspaceArgsSchema = z.strictObject({
+  includeBuild: z.boolean().optional(),
   includeTest: z.boolean().optional(),
   includeOracle: z.boolean().optional(),
   includeLint: z.boolean().optional(),
   oracleFilter: z.string().regex(/^[A-Za-z0-9_.:/-]{1,128}$/).optional(),
+  oracleMode: z.enum(['default', 'final']).optional(),
 });
 
 const listOracleLogsArgsSchema = z.strictObject({
@@ -55,12 +57,18 @@ const TOOL_DEFINITIONS = [
     inputSchema: {
       type: 'object',
       properties: {
+        includeBuild: { type: 'boolean', description: 'Run target workspace build before tests/oracle (default: true)' },
         includeTest: { type: 'boolean', description: 'Run target unit tests (default: true)' },
         includeOracle: { type: 'boolean', description: 'Run the verification oracle when configured (default: true)' },
         includeLint: { type: 'boolean', description: 'Run lint checks when configured (default: true)' },
         oracleFilter: {
           type: 'string',
           description: 'Optional oracle suite or case filter passed via RAA_ORACLE_FILTER for targeted iteration',
+        },
+        oracleMode: {
+          type: 'string',
+          enum: ['default', 'final'],
+          description: 'Oracle verification mode: default (fast iteration) or final (full release gate when configured)',
         },
       },
       additionalProperties: false,
@@ -203,10 +211,12 @@ export function createVerifyMcpHandler(
 
   let verifyChain: Promise<void> = Promise.resolve();
   const runSerializedVerify = async (verifyOptions: {
+    readonly includeBuild: boolean;
     readonly includeTest: boolean;
     readonly includeOracle: boolean;
     readonly includeLint: boolean;
     readonly oracleFilter?: string;
+    readonly oracleMode?: 'default' | 'final';
   }): Promise<CheckResult[]> => {
     let release!: () => void;
     const prev = verifyChain;
@@ -220,10 +230,12 @@ export function createVerifyMcpHandler(
         sourceRoot: options.sourceRoot,
         signal: options.signal,
         scope: 'workspace',
+        includeBuild: verifyOptions.includeBuild,
         includeTest: verifyOptions.includeTest,
         includeOracle: verifyOptions.includeOracle,
         includeLint: verifyOptions.includeLint,
         oracleFilter: verifyOptions.oracleFilter,
+        oracleMode: verifyOptions.oracleMode,
       });
       for (const check of checks) rememberLogDir(check.logDir);
       return checks;
@@ -285,10 +297,12 @@ export function createVerifyMcpHandler(
         }
         try {
           const checks = await runSerializedVerify({
+            includeBuild: args.data.includeBuild ?? true,
             includeTest: args.data.includeTest ?? true,
             includeOracle: args.data.includeOracle ?? options.includeOracle ?? true,
             includeLint: args.data.includeLint ?? true,
             oracleFilter: args.data.oracleFilter,
+            oracleMode: args.data.oracleMode,
           });
           const passed = checks.every(item => item.passed || item.severity !== 'hard');
           return {

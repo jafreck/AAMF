@@ -144,10 +144,12 @@ describe('verify MCP JSON-RPC handler', () => {
       await writeFile(join(freshLogDir, 'report.json'), '{"failed":1}\n', 'utf8');
 
       const seenRequests: Array<{
+        includeBuild?: boolean;
         includeTest?: boolean;
         includeOracle?: boolean;
         includeLint?: boolean;
         oracleFilter?: string;
+        oracleMode?: 'default' | 'final';
       }> = [];
       const handler = createVerifyMcpHandler({
         cwd: join(root, 'target'),
@@ -155,10 +157,12 @@ describe('verify MCP JSON-RPC handler', () => {
         signal: new AbortController().signal,
         check: async req => {
           seenRequests.push({
+            includeBuild: req.includeBuild,
             includeTest: req.includeTest,
             includeOracle: req.includeOracle,
             includeLint: req.includeLint,
             oracleFilter: req.oracleFilter,
+            oracleMode: req.oracleMode,
           });
           const checks: CheckResult[] = [
             { name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' },
@@ -182,16 +186,24 @@ describe('verify MCP JSON-RPC handler', () => {
         method: 'tools/call',
         params: {
           name: 'verify_workspace',
-          arguments: { includeTest: false, includeLint: false, oracleFilter: 'hdfs-reduce-push-commit-read' },
+          arguments: {
+            includeBuild: false,
+            includeTest: false,
+            includeLint: false,
+            oracleFilter: 'hdfs-reduce-push-commit-read',
+            oracleMode: 'final',
+          },
         },
       }));
       expect(verifyRes.isError).toBe(false);
       expect(verifyRes.payload.passed).toBe(false);
       expect(seenRequests).toEqual([{
+        includeBuild: false,
         includeTest: false,
         includeOracle: true,
         includeLint: false,
         oracleFilter: 'hdfs-reduce-push-commit-read',
+        oracleMode: 'final',
       }]);
 
       const badFilter = parseToolPayload(await handler({

@@ -130,6 +130,7 @@ export type OracleService = z.infer<typeof oracleServiceSchema>;
 
 const oracleSchema = z.strictObject({
   command: text,
+  finalCommand: text.optional(),
   timeoutMs: timeout.optional(),
   assetsPath: text.optional(),
   network: oracleNetworkSchema.optional(),

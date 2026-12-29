@@ -294,11 +294,13 @@ export type Dispatch = (
 export interface CheckRequest extends Environment {
   readonly scope: 'scaffold' | 'unit' | 'workspace';
   readonly unit?: Pick<Unit, 'id' | 'root' | 'packageName'>;
+  readonly includeBuild?: boolean;
   readonly includeTest?: boolean;
   readonly includeLint?: boolean;
   readonly includeFormatCheck?: boolean;
   readonly includeOracle?: boolean;
   readonly oracleFilter?: string;
+  readonly oracleMode?: 'default' | 'final';
 }
 
 export type CheckRunner = (request: CheckRequest) => Promise<CheckResult[]>;

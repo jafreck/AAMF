@@ -1,5 +1,6 @@
 import {
   blockingFinding,
+  type CheckRequest,
   type CheckResult,
   type Issue,
   type Plan,
@@ -47,6 +48,53 @@ export async function formatAndReconcile(
   });
 }
 
+async function runCheckAttempt(
+  s: Services,
+  params: {
+    readonly revision: Revision;
+    readonly unitId: string | null;
+    readonly priority?: number;
+    readonly passLabel: string;
+    readonly failLabel: string;
+    readonly buildRequest: (cwd: string) => CheckRequest;
+  },
+  signal: AbortSignal,
+): Promise<{
+  readonly checks: CheckResult[];
+  readonly hardFailures: CheckResult[];
+  readonly diagnostics: string;
+}> {
+  const attemptId = startAttempt(s.writer, {
+    unitId: params.unitId,
+    kind: 'check',
+    baseCommit: params.revision.commit,
+  });
+  let checks: CheckResult[];
+  try {
+    checks = await s.git.checkout(params.revision, cwd => s.scheduler.runSlot(
+      () => s.check(params.buildRequest(cwd)),
+      { lane: 'work', weight: params.priority ?? 1, signal },
+    ));
+    signal.throwIfAborted();
+  } catch (error) {
+    finishAttempt(s.writer, attemptId, {
+      status: signal.aborted ? 'cancelled' : 'failed',
+      diagnostics: error instanceof Error ? error.message : String(error),
+    });
+    throw error;
+  }
+  const hardFailures = checks.filter(item => !item.passed && item.severity === 'hard');
+  const diagnostics = formatCheckDiagnostics(checks);
+  finishAttempt(s.writer, attemptId, {
+    status: hardFailures.length === 0 ? 'passed' : 'failed',
+    resultCommit: params.revision.commit,
+    summary: hardFailures.length === 0 ? params.passLabel : `${hardFailures.length} ${params.failLabel}`,
+    diagnostics: hardFailures.length ? diagnostics : null,
+    checks,
+  });
+  return { checks, hardFailures, diagnostics };
+}
+
 export async function runCheckAndRepair(
   s: Services,
   params: {
@@ -69,6 +117,9 @@ export async function runCheckAndRepair(
   const formatKind = params.scope === 'workspace' ? 'finalize' : 'check';
   const repairKind = params.scope === 'workspace' ? 'finalize' : 'repair';
   const priorRepairs = params.unit ? (getUnit(s.writer.db, params.unit.id)?.repairAttempts ?? 0) : 0;
+  const hasFinalOracle = params.scope === 'workspace'
+    && params.includeOracle !== false
+    && Boolean(s.spec.target.oracle?.finalCommand);
   let current = params.subject;
   let lastFormatted = params.scope === 'workspace' || pauseMode !== 'branch' ? params.subject : params.base;
 
@@ -88,15 +139,15 @@ export async function runCheckAndRepair(
       lastFormatted = current;
     }
 
-    const checkAttemptId = startAttempt(s.writer, {
-      unitId: params.unit?.id ?? null,
-      kind: 'check',
-      baseCommit: current.commit,
-    });
-    let checks: CheckResult[];
-    try {
-      checks = await s.git.checkout(current, cwd => s.scheduler.runSlot(
-        () => s.check({
+    const primary = await runCheckAttempt(
+      s,
+      {
+        revision: current,
+        unitId: params.unit?.id ?? null,
+        priority: params.priority,
+        passLabel: 'Checks passed',
+        failLabel: 'check(s) failed',
+        buildRequest: cwd => ({
           cwd,
           sourceRoot: s.source.root,
           signal,
@@ -105,27 +156,44 @@ export async function runCheckAndRepair(
           includeLint: params.includeLint,
           includeFormatCheck: params.includeFormatCheck,
           includeOracle: params.includeOracle,
+          ...(hasFinalOracle ? { oracleMode: 'default' as const } : {}),
         }),
-        { lane: 'work', weight: params.priority ?? 1, signal },
-      ));
-      signal.throwIfAborted();
-    } catch (error) {
-      finishAttempt(s.writer, checkAttemptId, {
-        status: signal.aborted ? 'cancelled' : 'failed',
-        diagnostics: error instanceof Error ? error.message : String(error),
-      });
-      throw error;
-    }
+      },
+      signal,
+    );
 
-    const hardFailures = checks.filter(item => !item.passed && item.severity === 'hard');
-    const diagnostics = formatCheckDiagnostics(checks);
-    finishAttempt(s.writer, checkAttemptId, {
-      status: hardFailures.length === 0 ? 'passed' : 'failed',
-      resultCommit: current.commit,
-      summary: hardFailures.length === 0 ? 'Checks passed' : `${hardFailures.length} check(s) failed`,
-      diagnostics: hardFailures.length ? diagnostics : null,
-      checks,
-    });
+    let checks = primary.checks;
+    let hardFailures = primary.hardFailures;
+    let diagnostics = primary.diagnostics;
+
+    if (hardFailures.length === 0 && hasFinalOracle) {
+      const finalGate = await runCheckAttempt(
+        s,
+        {
+          revision: current,
+          unitId: params.unit?.id ?? null,
+          priority: params.priority,
+          passLabel: 'Final oracle gate passed',
+          failLabel: 'final gate check(s) failed',
+          buildRequest: cwd => ({
+            cwd,
+            sourceRoot: s.source.root,
+            signal,
+            scope: 'workspace',
+            includeBuild: false,
+            includeTest: false,
+            includeLint: false,
+            includeFormatCheck: false,
+            includeOracle: true,
+            oracleMode: 'final',
+          }),
+        },
+        signal,
+      );
+      checks = [...checks, ...finalGate.checks];
+      hardFailures = finalGate.hardFailures;
+      diagnostics = finalGate.diagnostics;
+    }
 
     if (hardFailures.length === 0) {
       return { passed: true, revision: current, checks };

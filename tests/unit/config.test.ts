@@ -90,12 +90,14 @@ describe('config schema', () => {
         language: 'rust',
         oracle: {
           command: 'run-oracle',
+          finalCommand: 'run-oracle --release',
           assetsPath: '../fixtures/oracle-data',
         },
       },
     }, '/workspace/project');
 
     expect(first.target.oracle?.assetsPath).toBe('/workspace/fixtures/oracle-data');
+    expect(first.target.oracle?.finalCommand).toBe('run-oracle --release');
     expect(first.target.oracle?.confinement).toBe('confined');
     const roundTripped = parseConfig(first, '/workspace/project');
     expect(roundTripped).toEqual(first);

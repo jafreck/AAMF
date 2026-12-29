@@ -634,4 +634,68 @@ describe('sandboxed invariant checks', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it('honors includeBuild and selects oracle command vs finalCommand by oracleMode', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-oracle-mode-'));
+    try {
+      const sourceDir = join(root, 'source');
+      const targetDir = join(root, 'target');
+      await mkdir(join(targetDir, 'src'), { recursive: true });
+      await mkdir(sourceDir, { recursive: true });
+      await writeFile(join(targetDir, 'package.json'), '{"name":"demo","type":"module"}\n', 'utf8');
+      await writeFile(join(targetDir, 'src/index.js'), 'export const ok = true;\n', 'utf8');
+      await writeFile(
+        join(sourceDir, 'oracle-step.mjs'),
+        "console.log(`MODE=${process.argv[2]}`);\n",
+        'utf8',
+      );
+
+      const spec = parseConfig({
+        name: 'oracle-mode-sys',
+        stateDir: join(root, 'state'),
+        source: { path: sourceDir, languages: ['typescript'] },
+        target: {
+          path: targetDir,
+          language: 'javascript',
+          commands: {
+            build: 'node --check src/index.js',
+            test: false,
+            lint: false,
+            format: false,
+          },
+          oracle: {
+            command: 'node "$RAA_SOURCE_PATH/oracle-step.mjs" fast',
+            finalCommand: 'node "$RAA_SOURCE_PATH/oracle-step.mjs" final',
+          },
+        },
+        checks: { lint: 'off', autoFormat: false },
+      }, root);
+
+      const checker = createChecker(spec);
+      const first = await checker({
+        cwd: targetDir,
+        sourceRoot: sourceDir,
+        signal: new AbortController().signal,
+        scope: 'workspace',
+        includeOracle: true,
+        oracleMode: 'default',
+      });
+      expect(first.find(r => r.name === 'build')?.passed).toBe(true);
+      expect(first.find(r => r.name === 'oracle')?.output).toContain('MODE=fast');
+
+      const second = await checker({
+        cwd: targetDir,
+        sourceRoot: sourceDir,
+        signal: new AbortController().signal,
+        scope: 'workspace',
+        includeBuild: false,
+        includeOracle: true,
+        oracleMode: 'final',
+      });
+      expect(second.find(r => r.name === 'build')).toBeUndefined();
+      expect(second.find(r => r.name === 'oracle')?.output).toContain('MODE=final');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

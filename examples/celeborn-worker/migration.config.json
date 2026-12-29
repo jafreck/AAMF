@@ -111,7 +111,8 @@
       }
     },
     "oracle": {
-      "command": "cargo build --bin celeborn-worker --release --locked && node \"$RAA_ORACLE_ASSETS/oracle.ts\" verify --target \"$RAA_TARGET_PATH\" --source \"$RAA_SOURCE_PATH\" --profile release",
+      "command": "node \"$RAA_ORACLE_ASSETS/oracle.ts\" verify --target \"$RAA_TARGET_PATH\" --source \"$RAA_SOURCE_PATH\" --profile debug",
+      "finalCommand": "cargo build --bin celeborn-worker --release --locked && node \"$RAA_ORACLE_ASSETS/oracle.ts\" verify --target \"$RAA_TARGET_PATH\" --source \"$RAA_SOURCE_PATH\" --profile release",
       "timeoutMs": 3600000,
       "assetsPath": "oracle",
       "network": "loopback",

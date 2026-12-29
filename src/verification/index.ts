@@ -220,7 +220,7 @@ export function createChecker(spec: Spec): CheckRunner {
       }
 
       const buildCmd = scoped ? (commands.build?.unit ?? commands.build?.workspace) : commands.build?.workspace;
-      if (buildCmd) {
+      if (request.includeBuild !== false && buildCmd) {
         const buildResult = await runCommandCheck(
           job,
           'build',
@@ -269,10 +269,12 @@ export function createChecker(spec: Spec): CheckRunner {
       }
 
       if (request.scope === 'workspace' && request.includeOracle !== false && spec.target.oracle) {
-        const oracleVars = request.oracleFilter
+        const finalOracle = request.oracleMode === 'final' && Boolean(spec.target.oracle.finalCommand);
+        const oracleCommand = finalOracle ? spec.target.oracle.finalCommand! : spec.target.oracle.command;
+        const oracleVars: Record<string, string> = request.oracleFilter
           ? { ...vars, RAA_ORACLE_FILTER: request.oracleFilter }
           : vars;
-        results.push(await runCommandCheck(job, 'oracle', spec.target.oracle.command, 'hard', oracleVars, true));
+        results.push(await runCommandCheck(job, 'oracle', oracleCommand, 'hard', oracleVars, true));
       }
     });
     return results;
