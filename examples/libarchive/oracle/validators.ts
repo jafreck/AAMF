@@ -574,18 +574,28 @@ export function unwrapFilter(buffer: Buffer, filter: string): { validated: true;
   }
   if (filter === 'xz') {
     const magic = Buffer.from([0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]);
+    let end = buffer.length;
+    while (
+      end >= 32 &&
+      buffer[end - 4] === 0 &&
+      buffer[end - 3] === 0 &&
+      buffer[end - 2] === 0 &&
+      buffer[end - 1] === 0
+    ) {
+      end -= 4;
+    }
     if (
-      buffer.length < 32 ||
+      end < 32 ||
       !buffer.subarray(0, 6).equals(magic) ||
-      buffer[buffer.length - 2] !== 0x59 ||
-      buffer[buffer.length - 1] !== 0x5a
+      buffer[end - 2] !== 0x59 ||
+      buffer[end - 1] !== 0x5a
     ) {
       throw new Error('Invalid XZ stream header or footer magic');
     }
     const headerCrc = buffer.readUInt32LE(8);
     if (headerCrc !== crc32(buffer.subarray(6, 8))) throw new Error('Invalid XZ stream header CRC32');
-    const footerCrc = buffer.readUInt32LE(buffer.length - 12);
-    if (footerCrc !== crc32(buffer.subarray(buffer.length - 8, buffer.length - 2))) {
+    const footerCrc = buffer.readUInt32LE(end - 12);
+    if (footerCrc !== crc32(buffer.subarray(end - 8, end - 2))) {
       throw new Error('Invalid XZ stream footer CRC32');
     }
     return { validated: true, inner: null };

@@ -1,12 +1,23 @@
-import { chmod, link, mkdir, readFile, readdir, symlink, utimes, writeFile } from 'node:fs/promises';
+import { chmod, link, mkdir, open, readFile, readdir, realpath, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { MismatchError, SetupError } from './errors.ts';
 import {
   DEFAULT_FUZZ_SEED,
+  LARGE_STREAM_ENTRY_COUNT,
+  LARGE_STREAM_TOTAL_BYTES,
+  MUTATIONAL_SEED_SPECS,
+  MUTATION_KINDS,
+  OVER_4GIB_SPARSE_HIGH_OFFSET,
+  OVER_4GIB_SPARSE_SIZE,
+  SYNTHETIC_MUTATIONAL_SEEDS,
+  UPSTREAM_ENCRYPTED_DECRYPTABLE,
+  UPSTREAM_ENCRYPTED_PASSPHRASES,
   buildRandomizedFuzzCases,
   buildTarStream,
+  mutateArchiveBuffer,
   serializeCreateSpec,
   serializeMatchSpec,
+  writeLargeStreamingTarGz,
 } from './fixtures.ts';
 import type {
   BinarySet,
@@ -32,6 +43,7 @@ import {
   asBuffer,
   asUtf8,
   assertNoCrash,
+  createMulberry32,
   fileExists,
   firstDiff,
   isNonEmptyString,
@@ -86,6 +98,7 @@ export interface ProbeInspectFixtureScenario extends BaseScenario {
   kind: 'probe-inspect-fixture';
   fixture?: string;
   fixtures?: readonly string[];
+  fixtureSkipData?: readonly string[];
   raw?: boolean;
   rawFixtures?: readonly string[];
   fixtureOptions?: Record<string, readonly string[]>;
@@ -149,6 +162,10 @@ export interface RandomizedFuzzScenario extends BaseScenario {
   kind: 'randomized-fuzz-roundtrip';
 }
 
+export interface MutationalFuzzScenario extends BaseScenario {
+  kind: 'mutational-fuzz';
+}
+
 export type Scenario =
   | ProbeCreateInspectScenario
   | ProbeCreateValidateScenario
@@ -163,7 +180,8 @@ export type Scenario =
   | ProbeExtractSecurityScenario
   | SecurityRejectScenario
   | InteropRoundtripScenario
-  | RandomizedFuzzScenario;
+  | RandomizedFuzzScenario
+  | MutationalFuzzScenario;
 
 const LONG_PATH_260 = `${'segment_long_directory_name/'.repeat(9)}leaf_file_beyond_255_chars.txt`;
 const LONG_LINK_130 = `${'nested/'.repeat(17)}symlink_target_beyond_100_bytes.txt`;
@@ -269,6 +287,10 @@ export const SCENARIO_CATALOG: readonly Scenario[] = Object.freeze<Scenario[]>([
           gname: 'longgroup',
           mtime: 2500000000,
           mtimeNsec: 123456789,
+          atime: 1700000111,
+          atimeNsec: 222333444,
+          ctime: 1700000222,
+          ctimeNsec: 555666777,
           xattrs: [['user.aamf.tag', Buffer.from([0x00, 0xff, 0x41, 0x42]).toString('hex')]],
           dataB64: b64('pax-extended-long-path-and-post-2038-timestamp\n'),
         },
@@ -384,7 +406,14 @@ export const SCENARIO_CATALOG: readonly Scenario[] = Object.freeze<Scenario[]>([
     category: 'tar-formats',
     unit: 'format-tar',
     kind: 'probe-inspect-fixture',
-    fixtures: ['tar-pax-global.tar', 'tar-gnu-sparse-00.tar', 'tar-gnu-sparse-01.tar', 'tar-gnu-sparse-10.tar'],
+    fixtures: [
+      'tar-pax-global.tar',
+      'tar-gnu-sparse-00.tar',
+      'tar-gnu-sparse-01.tar',
+      'tar-gnu-sparse-10.tar',
+      'tar-gnu-sparse-over-4gib.tar',
+    ],
+    fixtureSkipData: ['tar-gnu-sparse-over-4gib.tar'],
   },
   {
     id: 'tar-v7-and-paxr',
@@ -869,6 +898,10 @@ export const SCENARIO_CATALOG: readonly Scenario[] = Object.freeze<Scenario[]>([
           gname: 'devs',
           mtime: 1700000100,
           mtimeNsec: 987654321,
+          atime: 1700000150,
+          atimeNsec: 111222333,
+          ctime: 1700000175,
+          ctimeNsec: 444555666,
           fflags: 'nodump',
           acl: 'user::rw-,user:bob:r--,group::r--,mask::r--,other::---',
           xattrs: [
@@ -1026,6 +1059,12 @@ export const SCENARIO_CATALOG: readonly Scenario[] = Object.freeze<Scenario[]>([
     ],
   },
   {
+    id: 'differential-mutational-fuzz',
+    category: 'security-and-extraction-hardening',
+    unit: 'security-parsers',
+    kind: 'mutational-fuzz',
+  },
+  {
     id: 'interop-bidirectional-and-determinism',
     category: 'bidirectional-interop-and-determinism',
     unit: 'interop',
@@ -1124,6 +1163,10 @@ export function normalizeInspectResult(parsed: ProbeInspectResult): NormalizedIn
     gname: entry.gname,
     mtime: entry.mtime,
     mtime_nsec: entry.mtime_nsec ?? 0,
+    atime: entry.atime ?? null,
+    atime_nsec: entry.atime_nsec ?? 0,
+    ctime: entry.ctime ?? null,
+    ctime_nsec: entry.ctime_nsec ?? 0,
     symlink: entry.symlink ?? null,
     hardlink: entry.hardlink ?? null,
     rdevmajor: entry.rdevmajor ?? 0,
@@ -1219,6 +1262,7 @@ export function runProbeInspect(
   if (options.raw) args.push('--raw');
   if (options.skipData) args.push('--skip-data');
   if (options.noSeek) args.push('--no-seek');
+  if (options.reportRusage) args.push('--report-rusage');
   if (options.chunkSize !== undefined) args.push('--chunk-size', String(options.chunkSize));
   if (options.maxExpandBytes !== undefined) args.push('--max-expand-bytes', String(options.maxExpandBytes));
   for (const pass of options.passphrases ?? []) args.push('--passphrase', pass);
@@ -1228,6 +1272,22 @@ export function runProbeInspect(
   return {
     result,
     parsed: parseJsonOutput<ProbeInspectResult>(result, `libarchive-probe inspect (${archivePath})`, caseId, phaseId),
+  };
+}
+
+function stripWallClockFields(res: NormalizedInspectResult, format: string): NormalizedInspectResult {
+  if (format !== 'iso9660' && format !== 'xar' && format !== 'warc') return res;
+  return {
+    ...res,
+    entries: res.entries.map(e => ({
+      ...e,
+      atime: null,
+      atime_nsec: 0,
+      ctime: null,
+      ctime_nsec: 0,
+      mtime: format === 'iso9660' && e.pathname === '.' ? null : e.mtime,
+      mtime_nsec: format === 'iso9660' && e.pathname === '.' ? 0 : e.mtime_nsec,
+    })),
   };
 }
 
@@ -1323,7 +1383,7 @@ export async function runScenario(
           { caseId, phaseId: `inspect-${task.key}` },
         );
       }
-      results[task.key] = { inspected: normalizeInspectResult(inspected.parsed) };
+      results[task.key] = { inspected: stripWallClockFields(normalizeInspectResult(inspected.parsed), task.format) };
       producedArchives.push({
         label: task.key,
         path: outPath,
@@ -1393,13 +1453,36 @@ export async function runScenario(
   if (scenario.kind === 'probe-inspect-fixture') {
     const names = scenario.fixtures ?? (scenario.fixture ? [scenario.fixture] : []);
     const rawSet = new Set(scenario.rawFixtures ?? (scenario.raw ? names : []));
+    const skipSet = new Set(scenario.fixtureSkipData ?? []);
     const fixtureOpts = scenario.fixtureOptions ?? {};
     const results: Record<string, unknown> = {};
     for (const name of names) {
       const fixturePath = join(fixturesDir, name);
-      const opts: InspectOptions = { raw: rawSet.has(name), options: [...(fixtureOpts[name] ?? [])] };
+      const opts: InspectOptions = {
+        raw: rawSet.has(name),
+        skipData: skipSet.has(name),
+        options: [...(fixtureOpts[name] ?? [])],
+      };
       const inspected = runProbeInspect(binaries['libarchive-probe'], fixturePath, opts, exec, caseId, name);
       const normalized = normalizeInspectResult(inspected.parsed);
+      if (name === 'tar-gnu-sparse-over-4gib.tar') {
+        const sparseEntry = normalized.entries[0];
+        const expectedSparse = [
+          { offset: 4096, length: 16 },
+          { offset: OVER_4GIB_SPARSE_HIGH_OFFSET, length: 16 },
+        ];
+        if (
+          normalized.status !== 'ok' ||
+          !sparseEntry ||
+          sparseEntry.size !== OVER_4GIB_SPARSE_SIZE ||
+          firstDiff(expectedSparse, sparseEntry.sparse) !== null
+        ) {
+          throw new MismatchError(
+            `>4 GiB 64-bit sparse TAR inspection mismatch: size=${sparseEntry?.size}, sparse=${JSON.stringify(sparseEntry?.sparse ?? [])}`,
+            { caseId, phaseId: name },
+          );
+        }
+      }
       if (scenario.compareNoSeek) {
         const streamed = runProbeInspect(
           binaries['libarchive-probe'],
@@ -1410,15 +1493,28 @@ export async function runScenario(
           `${name}-noseek`,
         );
         const streamedNorm = normalizeInspectResult(streamed.parsed);
-        const diff = firstDiff(normalized, streamedNorm);
+        const payloadSummary = (r: NormalizedInspectResult) => ({
+          status: r.status,
+          format: r.format,
+          filters: r.filters,
+          entries: r.entries.map(e => ({
+            pathname: e.pathname,
+            filetype: e.filetype,
+            data_bytes: e.data_bytes,
+            sha256: e.sha256,
+          })),
+        });
+        const diff = firstDiff(payloadSummary(normalized), payloadSummary(streamedNorm));
         if (diff) {
           throw new MismatchError(`Streaming (--no-seek) diverged from seeking on ${name}: ${diff}`, {
             caseId,
             phaseId: `${name}-noseek`,
           });
         }
+        results[name] = { exitCode: inspected.result.status, seeking: normalized, streaming: streamedNorm };
+      } else {
+        results[name] = { exitCode: inspected.result.status, inspected: normalized };
       }
-      results[name] = { exitCode: inspected.result.status, inspected: normalized };
     }
     return { result: results, producedArchives };
   }
@@ -1435,6 +1531,44 @@ export async function runScenario(
         exitCode: inspected.result.status,
         inspected: normalizeInspectResult(inspected.parsed),
       };
+      const passphrases = UPSTREAM_ENCRYPTED_PASSPHRASES[name];
+      if (passphrases && passphrases.length > 0) {
+        const decrypted = runProbeInspect(
+          binaries['libarchive-probe'],
+          full,
+          { passphrases: [...passphrases] },
+          exec,
+          caseId,
+          `decrypt-${name}`,
+        );
+        const decryptedNorm = normalizeInspectResult(decrypted.parsed);
+        if (UPSTREAM_ENCRYPTED_DECRYPTABLE.has(name)) {
+          if (decrypted.result.status !== 0 || decryptedNorm.status !== 'ok') {
+            throw new MismatchError(
+              `Encrypted upstream fixture ${name} failed to decrypt with known passphrase: ${decrypted.parsed.error ?? asUtf8(decrypted.result.stderr)}`,
+              { caseId, phaseId: `decrypt-${name}` },
+            );
+          }
+          const wrongPass = runProbeInspect(
+            binaries['libarchive-probe'],
+            full,
+            { passphrases: ['definitely-wrong-upstream-passphrase'] },
+            exec,
+            caseId,
+            `wrong-pass-${name}`,
+          );
+          if (wrongPass.result.status === 0 && wrongPass.parsed.status === 'ok') {
+            throw new MismatchError(`Encrypted upstream fixture ${name} accepted wrong passphrase`, {
+              caseId,
+              phaseId: `wrong-pass-${name}`,
+            });
+          }
+        }
+        results[`decrypted:${name}`] = {
+          exitCode: decrypted.result.status,
+          inspected: decryptedNorm,
+        };
+      }
     }
     return { result: { count: files.length, results }, producedArchives };
   }
@@ -1446,7 +1580,7 @@ export async function runScenario(
       const baselineRun = runProbeInspect(
         binaries['libarchive-probe'],
         fixturePath,
-        { chunkSize: 16384 },
+        { chunkSize: 16384, noSeek: true },
         exec,
         caseId,
         `${fixtureName}-16384`,
@@ -1537,6 +1671,39 @@ export async function runScenario(
     if (skipDiff) {
       throw new MismatchError(`Large stream skip diverged: ${skipDiff}`, { caseId, phaseId: 'large-skip' });
     }
+
+    const hugePath = join(workDir, 'streaming-96mb.tar.gz');
+    await writeLargeStreamingTarGz(hugePath);
+    const rssLimitBytes = 48 * 1024 * 1024;
+    const hugeRun = runProbeInspect(
+      binaries['libarchive-probe'],
+      hugePath,
+      { chunkSize: 4096, noSeek: true, maxExpandBytes: 128 * 1024 * 1024, reportRusage: true },
+      exec,
+      caseId,
+      'huge-rss-stream',
+    );
+    if (hugeRun.result.status !== 0 || hugeRun.parsed.status !== 'ok') {
+      throw new MismatchError(
+        `96 MiB streaming inspect failed: ${hugeRun.parsed.error ?? asUtf8(hugeRun.result.stderr)}`,
+        { caseId, phaseId: 'huge-rss-stream' },
+      );
+    }
+    const hugeNorm = normalizeInspectResult(hugeRun.parsed);
+    const hugeTotalBytes = hugeNorm.entries.reduce((sum, entry) => sum + (entry.data_bytes ?? 0), 0);
+    if (hugeNorm.entries.length !== LARGE_STREAM_ENTRY_COUNT || hugeTotalBytes !== LARGE_STREAM_TOTAL_BYTES) {
+      throw new MismatchError(
+        `96 MiB streaming size mismatch: expected ${LARGE_STREAM_ENTRY_COUNT} entries / ${LARGE_STREAM_TOTAL_BYTES} bytes, got ${hugeNorm.entries.length} entries / ${hugeTotalBytes} bytes`,
+        { caseId, phaseId: 'huge-rss-stream' },
+      );
+    }
+    if (typeof hugeRun.parsed.max_rss_bytes === 'number' && hugeRun.parsed.max_rss_bytes > rssLimitBytes) {
+      throw new MismatchError(
+        `Streaming peak RSS ${hugeRun.parsed.max_rss_bytes} bytes exceeded O(1) memory ceiling ${rssLimitBytes} bytes for 96 MiB stream`,
+        { caseId, phaseId: 'huge-rss-stream' },
+      );
+    }
+
     const bombRejected: Record<string, boolean> = {};
     for (const bombName of scenario.bombFixtures) {
       const bombPath = join(fixturesDir, bombName);
@@ -1557,7 +1724,12 @@ export async function runScenario(
       bombRejected[bombName] = true;
     }
     return {
-      result: { stream: baselineNorm, bombRejected },
+      result: {
+        stream: baselineNorm,
+        hugeStream: hugeNorm,
+        boundedRss: true,
+        bombRejected,
+      },
       producedArchives,
     };
   }
@@ -1582,7 +1754,7 @@ export async function runScenario(
         phaseId: 'extract-normal',
       });
     }
-    const extractedTree = await snapshotDirectory(dest, { includeMtime: true });
+    const extractedTree = await snapshotDirectory(dest, { includeMtime: true, checkSparse: true });
     const roDirPath = join(dest, 'ro-dir');
     const roSubPath = join(dest, 'ro-dir', 'ro-sub');
     if (await fileExists(roDirPath)) await chmod(roDirPath, 0o755);
@@ -1696,6 +1868,22 @@ export async function runScenario(
     await writeFile(join(diskTree, 'sub', 'child.txt'), 'child-body\n');
     await chmod(join(diskTree, 'sub', 'child.txt'), 0o755);
     await utimes(join(diskTree, 'sub', 'child.txt'), 1700000200, 1700000200);
+    const sparseDiskPath = join(diskTree, 'sparse-disk.bin');
+    const sparseHandle = await open(sparseDiskPath, 'w');
+    try {
+      await sparseHandle.truncate(524288);
+      await sparseHandle.write(Buffer.from('DISK-SPARSE-DATA', 'ascii'), 0, 16, 262144);
+    } finally {
+      await sparseHandle.close();
+    }
+    await chmod(sparseDiskPath, 0o644);
+    await utimes(sparseDiskPath, 1700000300, 1700000300);
+    const fifoPath = join(diskTree, 'pipe.fifo');
+    const mkfifoRes = exec('mkfifo', [fifoPath]);
+    if (mkfifoRes.status === 0 && (await fileExists(fifoPath))) {
+      await chmod(fifoPath, 0o644);
+      await utimes(fifoPath, 1700000350, 1700000350);
+    }
 
     const physRes = exec(binaries['libarchive-probe'], ['read-disk', '--physical', '--path', diskTree]);
     const physParsed = parseJsonOutput<{ entries?: ProbeReadDiskEntry[] }>(physRes, 'read-disk physical', caseId, 'read-disk-physical');
@@ -2010,6 +2198,225 @@ export async function runScenario(
     assertNoCrash(missingRes, 'bsdtar missing', caseId, 'missing-file');
     if (missingRes.status === 0) throw new MismatchError('bsdtar succeeded on missing archive file', { caseId, phaseId: 'missing-file' });
 
+    const unmatchedDir = join(workDir, 'bsdtar-unmatched');
+    await mkdir(unmatchedDir, { recursive: true });
+    const unmatchedRes = exec(binaries.bsdtar, ['-xf', tarGz, '-C', unmatchedDir, 'does-not-exist.txt']);
+    assertNoCrash(unmatchedRes, 'bsdtar unmatched extract member', caseId, 'unmatched-member');
+    if (unmatchedRes.status === 0) {
+      throw new MismatchError('bsdtar -xf exited 0 on unmatched extract member', { caseId, phaseId: 'unmatched-member' });
+    }
+
+    const updateSrc = join(workDir, 'bsdtar-update-src');
+    await mkdir(updateSrc, { recursive: true });
+    const updateFile = join(updateSrc, 'item.txt');
+    await writeFile(updateFile, 'update-v1\n');
+    await utimes(updateFile, 1700000000, 1700000000);
+    const updateTar = join(workDir, 'update.tar');
+    const updateInit = exec(binaries.bsdtar, [
+      '-cf',
+      updateTar,
+      '--format',
+      'pax',
+      '--numeric-owner',
+      '--uid',
+      '1000',
+      '--gid',
+      '1000',
+      '-C',
+      updateSrc,
+      'item.txt',
+    ]);
+    assertNoCrash(updateInit, 'bsdtar -cf update init', caseId, 'update-init');
+    if (updateInit.status !== 0) throw new MismatchError(`bsdtar update init failed: ${asUtf8(updateInit.stderr)}`, { caseId, phaseId: 'update-init' });
+    const updateNoop = exec(binaries.bsdtar, [
+      '-uf',
+      updateTar,
+      '--numeric-owner',
+      '--uid',
+      '1000',
+      '--gid',
+      '1000',
+      '-C',
+      updateSrc,
+      'item.txt',
+    ]);
+    assertNoCrash(updateNoop, 'bsdtar -uf noop', caseId, 'update-noop');
+    if (updateNoop.status !== 0) throw new MismatchError(`bsdtar -uf noop failed: ${asUtf8(updateNoop.stderr)}`, { caseId, phaseId: 'update-noop' });
+    const updateCountBefore = asUtf8(exec(binaries.bsdtar, ['-tf', updateTar]).stdout).split(/\r?\n/).filter(Boolean).length;
+    await writeFile(updateFile, 'update-v2-newer\n');
+    await utimes(updateFile, 1700000500, 1700000500);
+    const updateNewer = exec(binaries.bsdtar, [
+      '-uf',
+      updateTar,
+      '--numeric-owner',
+      '--uid',
+      '1000',
+      '--gid',
+      '1000',
+      '-C',
+      updateSrc,
+      'item.txt',
+    ]);
+    assertNoCrash(updateNewer, 'bsdtar -uf newer', caseId, 'update-newer');
+    if (updateNewer.status !== 0) throw new MismatchError(`bsdtar -uf newer failed: ${asUtf8(updateNewer.stderr)}`, { caseId, phaseId: 'update-newer' });
+    validateArchiveBytes(await readRequiredOutput(updateTar, 'bsdtar -uf', caseId, 'update-newer'), 'pax', [], caseId, 'validate-update-tar');
+    const updateCountAfter = asUtf8(exec(binaries.bsdtar, ['-tf', updateTar]).stdout).split(/\r?\n/).filter(Boolean).length;
+    if (updateCountBefore !== 1 || updateCountAfter !== 2) {
+      throw new MismatchError(`bsdtar -u update count unexpected: before=${updateCountBefore}, after=${updateCountAfter}`, {
+        caseId,
+        phaseId: 'update-newer',
+      });
+    }
+
+    const excludeFile = join(workDir, 'exclude.patterns');
+    await writeFile(excludeFile, '*.tmp\n');
+    const exclFromTar = join(workDir, 'exclude-from.tar');
+    const exclFromRes = exec(binaries.bsdtar, [
+      '-cf',
+      exclFromTar,
+      '--format',
+      'pax',
+      '-X',
+      excludeFile,
+      '--numeric-owner',
+      '--uid',
+      '1000',
+      '--gid',
+      '1000',
+      '--mtime',
+      '@1700000000',
+      '-C',
+      srcTree,
+      'root.txt',
+      'sub',
+    ]);
+    assertNoCrash(exclFromRes, 'bsdtar -X', caseId, 'exclude-from');
+    if (exclFromRes.status !== 0) throw new MismatchError(`bsdtar -X failed: ${asUtf8(exclFromRes.stderr)}`, { caseId, phaseId: 'exclude-from' });
+    const exclFromList = asUtf8(exec(binaries.bsdtar, ['-tf', exclFromTar]).stdout).split(/\r?\n/).filter(Boolean).sort();
+    if (exclFromList.some(item => item.endsWith('.tmp'))) {
+      throw new MismatchError(`bsdtar -X failed to exclude *.tmp: ${exclFromList.join(', ')}`, { caseId, phaseId: 'exclude-from' });
+    }
+
+    const includeRes = exec(binaries.bsdtar, ['-tf', tarGz, '--include', 'sub/*']);
+    assertNoCrash(includeRes, 'bsdtar --include', caseId, 'include-pattern');
+    if (includeRes.status !== 0) throw new MismatchError(`bsdtar --include failed: ${asUtf8(includeRes.stderr)}`, { caseId, phaseId: 'include-pattern' });
+    const includeListed = asUtf8(includeRes.stdout).split(/\r?\n/).filter(Boolean).sort();
+
+    const fastReadDir = join(workDir, 'bsdtar-fast-read');
+    await mkdir(fastReadDir, { recursive: true });
+    const fastReadRes = exec(binaries.bsdtar, ['-xqf', tarGz, '-C', fastReadDir, 'root.txt']);
+    assertNoCrash(fastReadRes, 'bsdtar -xqf', caseId, 'fast-read');
+    if (fastReadRes.status !== 0) throw new MismatchError(`bsdtar -xqf failed: ${asUtf8(fastReadRes.stderr)}`, { caseId, phaseId: 'fast-read' });
+    const fastReadTree = await snapshotDirectory(fastReadDir);
+
+    const noMtimeDir = join(workDir, 'bsdtar-no-mtime');
+    await mkdir(noMtimeDir, { recursive: true });
+    const noMtimeRes = exec(binaries.bsdtar, ['-xmf', tarGz, '-C', noMtimeDir, 'root.txt']);
+    assertNoCrash(noMtimeRes, 'bsdtar -xmf', caseId, 'no-mtime');
+    if (noMtimeRes.status !== 0) throw new MismatchError(`bsdtar -xmf failed: ${asUtf8(noMtimeRes.stderr)}`, { caseId, phaseId: 'no-mtime' });
+    const noMtimeStat = await stat(join(noMtimeDir, 'root.txt'));
+    const noMtimeNotRestored = Math.floor(noMtimeStat.mtimeMs / 1000) > 1700000000;
+    if (!noMtimeNotRestored) {
+      throw new MismatchError('bsdtar -m unexpectedly restored archived mtime 1700000000', { caseId, phaseId: 'no-mtime' });
+    }
+
+    const unlinkDir = join(workDir, 'bsdtar-unlink');
+    await mkdir(unlinkDir, { recursive: true });
+    await writeFile(join(unlinkDir, 'root.txt'), 'old-hardlink-content\n');
+    await link(join(unlinkDir, 'root.txt'), join(unlinkDir, 'partner.txt'));
+    const unlinkRes = exec(binaries.bsdtar, ['-xUf', tarGz, '-C', unlinkDir, 'root.txt']);
+    assertNoCrash(unlinkRes, 'bsdtar -xUf', caseId, 'unlink-first');
+    if (unlinkRes.status !== 0) throw new MismatchError(`bsdtar -xUf failed: ${asUtf8(unlinkRes.stderr)}`, { caseId, phaseId: 'unlink-first' });
+    const unlinkPartnerText = await readFile(join(unlinkDir, 'partner.txt'), 'utf8');
+    const unlinkTargetText = await readFile(join(unlinkDir, 'root.txt'), 'utf8');
+    if (unlinkPartnerText !== 'old-hardlink-content\n' || unlinkTargetText !== 'bsdtar-root-content\n') {
+      throw new MismatchError('bsdtar -U failed to unlink existing target before recreating file', { caseId, phaseId: 'unlink-first' });
+    }
+
+    const sparseCliSrc = join(workDir, 'bsdtar-sparse-src');
+    await mkdir(sparseCliSrc, { recursive: true });
+    const sparseCliFile = join(sparseCliSrc, 'sparse-cli.bin');
+    const sparseCliHandle = await open(sparseCliFile, 'w');
+    try {
+      await sparseCliHandle.truncate(524288);
+      await sparseCliHandle.write(Buffer.from('CLI-SPARSE-ONE!!', 'ascii'), 0, 16, 65536);
+      await sparseCliHandle.write(Buffer.from('CLI-SPARSE-TWO!!', 'ascii'), 0, 16, 327680);
+    } finally {
+      await sparseCliHandle.close();
+    }
+    await chmod(sparseCliFile, 0o644);
+    await utimes(sparseCliFile, 1700000000, 1700000000);
+    const sparseCliTar = join(workDir, 'sparse-cli.tar');
+    const sparseCliRes = exec(binaries.bsdtar, [
+      '-cSf',
+      sparseCliTar,
+      '--format',
+      'pax',
+      '--numeric-owner',
+      '--uid',
+      '1000',
+      '--gid',
+      '1000',
+      '--mtime',
+      '@1700000000',
+      '-C',
+      sparseCliSrc,
+      'sparse-cli.bin',
+    ]);
+    assertNoCrash(sparseCliRes, 'bsdtar -cSf', caseId, 'sparse-create');
+    if (sparseCliRes.status !== 0) throw new MismatchError(`bsdtar -cSf failed: ${asUtf8(sparseCliRes.stderr)}`, { caseId, phaseId: 'sparse-create' });
+    validateArchiveBytes(await readRequiredOutput(sparseCliTar, 'bsdtar -cSf', caseId, 'sparse-create'), 'pax', [], caseId, 'validate-sparse-cli');
+    const sparseCliInspected = runProbeInspect(binaries['libarchive-probe'], sparseCliTar, {}, exec, caseId, 'inspect-sparse-cli');
+    if (sparseCliInspected.result.status !== 0 || sparseCliInspected.parsed.status !== 'ok') {
+      throw new MismatchError(`inspect failed on bsdtar -cSf archive: ${sparseCliInspected.parsed.error ?? ''}`, {
+        caseId,
+        phaseId: 'inspect-sparse-cli',
+      });
+    }
+    const sparseCliRaw = normalizeInspectResult(sparseCliInspected.parsed).entries[0];
+    const sparseCliEntry = sparseCliRaw
+      ? {
+          pathname: sparseCliRaw.pathname,
+          filetype: sparseCliRaw.filetype,
+          mode: sparseCliRaw.mode,
+          size: sparseCliRaw.size,
+          sparse: sparseCliRaw.sparse,
+          data_bytes: sparseCliRaw.data_bytes,
+          sha256: sparseCliRaw.sha256,
+        }
+      : null;
+
+    const pipeCreate = exec(
+      binaries.bsdtar,
+      [
+        '-czf',
+        '-',
+        '--format',
+        'pax',
+        '--numeric-owner',
+        '--uid',
+        '1000',
+        '--gid',
+        '1000',
+        '--mtime',
+        '@1700000000',
+        '-C',
+        srcTree,
+        'root.txt',
+        'sub/keep.txt',
+      ],
+      { encoding: null },
+    );
+    assertNoCrash(pipeCreate, 'bsdtar -czf - pipe', caseId, 'pipe-create');
+    if (pipeCreate.status !== 0) throw new MismatchError(`bsdtar -czf - failed: ${asUtf8(pipeCreate.stderr)}`, { caseId, phaseId: 'pipe-create' });
+    const pipeCat = exec(binaries.bsdcat, ['-'], { input: asBuffer(pipeCreate.stdout), encoding: null });
+    assertNoCrash(pipeCat, 'bsdcat - pipe', caseId, 'pipe-cat');
+    if (pipeCat.status !== 0) throw new MismatchError(`bsdcat - in CLI pipe failed: ${asUtf8(pipeCat.stderr)}`, { caseId, phaseId: 'pipe-cat' });
+    const pipeList = exec(binaries.bsdtar, ['-tf', '-'], { input: asBuffer(pipeCat.stdout) });
+    assertNoCrash(pipeList, 'bsdtar -tf - pipe', caseId, 'pipe-list');
+    if (pipeList.status !== 0) throw new MismatchError(`bsdtar -tf - in CLI pipe failed: ${asUtf8(pipeList.stderr)}`, { caseId, phaseId: 'pipe-list' });
+    const pipeStreamListed = asUtf8(pipeList.stdout).split(/\r?\n/).filter(Boolean).sort();
+
     const corruptExtractDir = join(workDir, 'bsdtar-corrupt-extract');
     await mkdir(corruptExtractDir, { recursive: true });
     const corruptRes = exec(binaries.bsdtar, ['-xf', join(fixturesDir, 'malformed-truncated-gzip.tar.gz'), '-C', corruptExtractDir]);
@@ -2049,6 +2456,9 @@ export async function runScenario(
       { label: 'bsdtar-auto-zst', path: autoZst, cliInterop: 'bsdtar' },
       { label: 'bsdtar-mode-tar', path: modeTar, cliInterop: 'bsdtar' },
       { label: 'bsdtar-append-tar', path: appendTar, cliInterop: 'bsdtar' },
+      { label: 'bsdtar-update-tar', path: updateTar, cliInterop: 'bsdtar' },
+      { label: 'bsdtar-excl-from', path: exclFromTar, cliInterop: 'bsdtar' },
+      { label: 'bsdtar-sparse-cli', path: sparseCliTar, cliInterop: 'bsdtar' },
     );
 
     return {
@@ -2059,6 +2469,15 @@ export async function runScenario(
         appendListed: asUtf8(appendList.stdout).split(/\r?\n/).filter(Boolean).sort(),
         appendReadSha256: sha256(asUtf8(appendRead.stdout)),
         modeEntries,
+        updateCounts: [updateCountBefore, updateCountAfter],
+        exclFromList,
+        includeListed,
+        fastReadTree,
+        noMtimeNotRestored,
+        unlinkVerified: true,
+        sparseCliEntry,
+        pipeStreamListed,
+        unmatchedRejected: true,
         cveChainedStatus: cveBackref.status,
         cveZeroLenStatus: cveZeroLen.status,
         extractedTree,
@@ -2075,6 +2494,8 @@ export async function runScenario(
     await mkdir(join(srcTree, 'nested'), { recursive: true });
     await writeFile(join(srcTree, 'a.txt'), 'cpio-alpha\n');
     await writeFile(join(srcTree, 'nested', 'b.txt'), 'cpio-beta\n');
+    await utimes(join(srcTree, 'a.txt'), 1700000100, 1700000100);
+    await utimes(join(srcTree, 'nested', 'b.txt'), 1700000200, 1700000200);
     await symlink('a.txt', join(srcTree, 'sym.txt'));
 
     const cpioOut = join(workDir, 'out.cpio');
@@ -2101,9 +2522,62 @@ export async function runScenario(
     await writeFile(odcGzPath, odcBytes);
     validateArchiveBytes(odcBytes, 'odc', ['gzip'], caseId, 'validate-odc-gz');
 
+    const cpioFilters: ReadonlyArray<{ flag: string; filter: string; name: string }> = [
+      { flag: '-j', filter: 'bzip2', name: 'out.cpio.bz2' },
+      { flag: '-J', filter: 'xz', name: 'out.cpio.xz' },
+      { flag: '--zstd', filter: 'zstd', name: 'out.cpio.zst' },
+      { flag: '--lz4', filter: 'lz4', name: 'out.cpio.lz4' },
+    ];
+    const filterArchives: ProducedArchive[] = [];
+    for (const item of cpioFilters) {
+      const fPath = join(workDir, item.name);
+      const fRes = exec(binaries.bsdcpio, ['-o', '-H', 'newc', item.flag, '-F', fPath, '--quiet'], {
+        cwd: srcTree,
+        input: 'a.txt\nnested/b.txt\n',
+      });
+      assertNoCrash(fRes, `bsdcpio ${item.flag}`, caseId, `copy-out-${item.filter}`);
+      if (fRes.status !== 0) {
+        throw new MismatchError(`bsdcpio ${item.flag} failed: ${asUtf8(fRes.stderr)}`, {
+          caseId,
+          phaseId: `copy-out-${item.filter}`,
+        });
+      }
+      const fBytes = await readRequiredOutput(fPath, `bsdcpio ${item.flag}`, caseId, `copy-out-${item.filter}`);
+      validateArchiveBytes(fBytes, 'newc', [item.filter], caseId, `validate-cpio-${item.filter}`);
+      filterArchives.push({ label: `bsdcpio-${item.filter}`, path: fPath, cliInterop: 'bsdcpio' });
+    }
+
+    const derefCpioPath = join(workDir, 'deref.cpio');
+    const derefCpioRes = exec(binaries.bsdcpio, ['-o', '-L', '-H', 'newc', '--quiet'], {
+      cwd: srcTree,
+      input: 'sym.txt\n',
+      encoding: null,
+    });
+    assertNoCrash(derefCpioRes, 'bsdcpio -o -L', caseId, 'copy-out-deref');
+    if (derefCpioRes.status !== 0) {
+      throw new MismatchError(`bsdcpio -o -L failed: ${asUtf8(derefCpioRes.stderr)}`, { caseId, phaseId: 'copy-out-deref' });
+    }
+    const derefCpioBytes = asBuffer(derefCpioRes.stdout);
+    await writeFile(derefCpioPath, derefCpioBytes);
+    validateArchiveBytes(derefCpioBytes, 'newc', [], caseId, 'validate-deref-cpio');
+    const derefCpioInspected = runProbeInspect(binaries['libarchive-probe'], derefCpioPath, {}, exec, caseId, 'inspect-deref-cpio');
+    if (derefCpioInspected.result.status !== 0 || derefCpioInspected.parsed.entries?.[0]?.filetype !== 'file') {
+      throw new MismatchError('bsdcpio -L did not dereference symlink to regular file', { caseId, phaseId: 'copy-out-deref' });
+    }
+
     const listRes = exec(binaries.bsdcpio, ['-it', '--quiet'], { input: cpioBytes });
     assertNoCrash(listRes, 'bsdcpio -it', caseId, 'list');
     if (listRes.status !== 0) throw new MismatchError(`bsdcpio -it failed: ${asUtf8(listRes.stderr)}`, { caseId, phaseId: 'list' });
+
+    const verboseListRes = exec(binaries.bsdcpio, ['-itv', '--quiet'], { input: cpioBytes });
+    assertNoCrash(verboseListRes, 'bsdcpio -itv', caseId, 'verbose-list');
+    const verboseListOut = asUtf8(verboseListRes.stdout);
+    if (verboseListRes.status !== 0 || !verboseListOut.includes('a.txt')) {
+      throw new MismatchError(`bsdcpio -itv failed or omitted a.txt: ${asUtf8(verboseListRes.stderr)}`, {
+        caseId,
+        phaseId: 'verbose-list',
+      });
+    }
 
     const destDir = join(workDir, 'cpio-extract');
     await mkdir(destDir, { recursive: true });
@@ -2111,9 +2585,29 @@ export async function runScenario(
     assertNoCrash(extractRes, 'bsdcpio -id -f', caseId, 'copy-in-invert');
     if (extractRes.status !== 0) throw new MismatchError(`bsdcpio -id -f failed: ${asUtf8(extractRes.stderr)}`, { caseId, phaseId: 'copy-in-invert' });
 
+    const uncondDir = join(workDir, 'cpio-uncond');
+    await mkdir(uncondDir, { recursive: true });
+    const uncondFile = join(uncondDir, 'a.txt');
+    await writeFile(uncondFile, 'newer-cpio-sentinel\n');
+    await utimes(uncondFile, 1893456000, 1893456000);
+    const keepNewerRes = exec(binaries.bsdcpio, ['-id', '--quiet'], { cwd: uncondDir, input: cpioBytes });
+    assertNoCrash(keepNewerRes, 'bsdcpio -id keep newer', caseId, 'copy-in-keep-newer');
+    if ((await readFile(uncondFile, 'utf8')) !== 'newer-cpio-sentinel\n') {
+      throw new MismatchError('bsdcpio -id overwrote newer existing file without -u', { caseId, phaseId: 'copy-in-keep-newer' });
+    }
+    const forceOverRes = exec(binaries.bsdcpio, ['-idu', '--quiet'], { cwd: uncondDir, input: cpioBytes });
+    assertNoCrash(forceOverRes, 'bsdcpio -idu', caseId, 'copy-in-unconditional');
+    if (forceOverRes.status !== 0 || (await readFile(uncondFile, 'utf8')) !== 'cpio-alpha\n') {
+      throw new MismatchError('bsdcpio -idu did not unconditionally overwrite newer existing file', {
+        caseId,
+        phaseId: 'copy-in-unconditional',
+      });
+    }
+
     const passDir = join(workDir, 'cpio-pass');
     await mkdir(passDir, { recursive: true });
-    const passRes = exec(binaries.bsdcpio, ['-pdlm', '--quiet', passDir], { cwd: srcTree, input: 'a.txt\nnested/b.txt\nsym.txt\n' });
+    const passDirReal = await realpath(passDir);
+    const passRes = exec(binaries.bsdcpio, ['-pdlm', '--quiet', passDirReal], { cwd: srcTree, input: 'a.txt\nnested/b.txt\nsym.txt\n' });
     assertNoCrash(passRes, 'bsdcpio -pdlm', caseId, 'copy-pass');
     if (passRes.status !== 0) throw new MismatchError(`bsdcpio -pdlm failed: ${asUtf8(passRes.stderr)}`, { caseId, phaseId: 'copy-pass' });
 
@@ -2136,11 +2630,16 @@ export async function runScenario(
     producedArchives.push(
       { label: 'bsdcpio-newc', path: cpioOut, cliInterop: 'bsdcpio' },
       { label: 'bsdcpio-odc-gz', path: odcGzPath, cliInterop: 'bsdcpio' },
+      { label: 'bsdcpio-deref', path: derefCpioPath, cliInterop: 'bsdcpio' },
+      ...filterArchives,
     );
 
     return {
       result: {
         listed: asUtf8(listRes.stdout).split(/\r?\n/).filter(Boolean).sort(),
+        verboseLineCount: verboseListOut.split(/\r?\n/).filter(Boolean).length,
+        derefFiletype: derefCpioInspected.parsed.entries?.[0]?.filetype ?? null,
+        unconditionalOverwriteVerified: true,
         extractedInvertTree: await snapshotDirectory(destDir),
         passTree: await snapshotDirectory(passDir),
       },
@@ -2330,6 +2829,88 @@ export async function runScenario(
     assertNoCrash(encBad, 'bsdunzip -P bad', caseId, 'enc-wrong-pass');
     if (encBad.status === 0) throw new MismatchError('bsdunzip -P accepted wrong password', { caseId, phaseId: 'enc-wrong-pass' });
 
+    const zcSpecPath = join(workDir, 'enc-zipcrypt.spec');
+    const zcZipPath = join(workDir, 'enc-zipcrypt.zip');
+    await writeFile(
+      zcSpecPath,
+      serializeCreateSpec({
+        format: 'zip',
+        filters: [],
+        options: ['zip:encryption=zipcrypt'],
+        passphrase: 'zipcrypt-secret-pass',
+        entries: [
+          {
+            pathname: 'zc-locked.txt',
+            filetype: 'file',
+            mode: 0o644,
+            mtime: 1700000100,
+            dataB64: Buffer.from('decrypted-zipcrypt-by-bsdunzip\n').toString('base64'),
+          },
+        ],
+      }),
+      'utf8',
+    );
+    const mkZc = exec(binaries['libarchive-probe'], ['create', '--spec', zcSpecPath, '--output', zcZipPath]);
+    assertNoCrash(mkZc, 'create zipcrypt zip for bsdunzip', caseId, 'zc-create');
+    if (mkZc.status !== 0) throw new MismatchError(`failed creating zipcrypt zip for bsdunzip: ${asUtf8(mkZc.stderr)}`, { caseId, phaseId: 'zc-create' });
+    await readRequiredOutput(zcZipPath, 'create zipcrypt zip', caseId, 'zc-create');
+
+    const zcOk = exec(binaries.bsdunzip, ['-P', 'zipcrypt-secret-pass', '-p', zcZipPath, 'zc-locked.txt']);
+    assertNoCrash(zcOk, 'bsdunzip -P zipcrypt ok', caseId, 'zc-decrypt');
+    if (zcOk.status !== 0) throw new MismatchError(`bsdunzip -P zipcrypt failed: ${asUtf8(zcOk.stderr)}`, { caseId, phaseId: 'zc-decrypt' });
+
+    const zcBad = exec(binaries.bsdunzip, ['-P', 'wrong-password', '-tq', zcZipPath]);
+    assertNoCrash(zcBad, 'bsdunzip -P zipcrypt bad', caseId, 'zc-wrong-pass');
+    if (zcBad.status === 0) throw new MismatchError('bsdunzip -P zipcrypt accepted wrong password', { caseId, phaseId: 'zc-wrong-pass' });
+
+    const stdoutHeadersRes = exec(binaries.bsdunzip, ['-c', sfxZip, 'sfx/hello.txt']);
+    assertNoCrash(stdoutHeadersRes, 'bsdunzip -c', caseId, 'stdout-headers');
+    const stdoutHeadersNorm = asUtf8(stdoutHeadersRes.stdout).replace(/^Archive:\s+.*$/m, 'Archive:  <zip>');
+    if (stdoutHeadersRes.status !== 0 || !stdoutHeadersNorm.includes('self-extracting-zip-payload')) {
+      throw new MismatchError(`bsdunzip -c failed or missed payload: ${asUtf8(stdoutHeadersRes.stderr)}`, {
+        caseId,
+        phaseId: 'stdout-headers',
+      });
+    }
+
+    const caseSymSpec = join(workDir, 'case-sym.spec');
+    const caseSymZip = join(workDir, 'case-sym.zip');
+    await writeFile(
+      caseSymSpec,
+      serializeCreateSpec({
+        format: 'zip',
+        filters: [],
+        entries: [
+          { pathname: 'UPPER/', filetype: 'dir', mode: 0o755, mtime: 1700000100 },
+          { pathname: 'UPPER/MIXED.TXT', filetype: 'file', mode: 0o644, mtime: 1700000100, dataB64: b64('lowercase-test\n') },
+          { pathname: 'target.txt', filetype: 'file', mode: 0o644, mtime: 1700000100, dataB64: b64('zip-symlink-target\n') },
+          { pathname: 'link.txt', filetype: 'symlink', mode: 0o777, mtime: 1700000100, symlink: 'target.txt' },
+        ],
+      }),
+      'utf8',
+    );
+    const mkCaseSym = exec(binaries['libarchive-probe'], ['create', '--spec', caseSymSpec, '--output', caseSymZip]);
+    assertNoCrash(mkCaseSym, 'create case-sym zip', caseId, 'case-sym-create');
+    if (mkCaseSym.status !== 0) throw new MismatchError(`failed creating case-sym zip: ${asUtf8(mkCaseSym.stderr)}`, { caseId, phaseId: 'case-sym-create' });
+    await readRequiredOutput(caseSymZip, 'create case-sym zip', caseId, 'case-sym-create');
+    const lowerSymDir = join(workDir, 'unzip-lower-sym');
+    await mkdir(lowerSymDir, { recursive: true });
+    const lowerSymRes = exec(binaries.bsdunzip, ['-q', '-L', '-o', caseSymZip, '-d', lowerSymDir]);
+    assertNoCrash(lowerSymRes, 'bsdunzip -L symlink', caseId, 'lowercase-symlink');
+    if (lowerSymRes.status !== 0) {
+      throw new MismatchError(`bsdunzip -L failed: ${asUtf8(lowerSymRes.stderr)}`, { caseId, phaseId: 'lowercase-symlink' });
+    }
+    const lowerSymTree = await snapshotDirectory(lowerSymDir);
+
+    const missingZipRes = exec(binaries.bsdunzip, ['-tq', join(workDir, 'does-not-exist.zip')]);
+    assertNoCrash(missingZipRes, 'bsdunzip missing zip', caseId, 'missing-zip');
+    if (missingZipRes.status === 0) {
+      throw new MismatchError('bsdunzip -tq succeeded on nonexistent zip file', { caseId, phaseId: 'missing-zip' });
+    }
+
+    const missingMemberRes = exec(binaries.bsdunzip, ['-q', '-p', sfxZip, 'does-not-exist.txt']);
+    assertNoCrash(missingMemberRes, 'bsdunzip missing member', caseId, 'missing-member');
+
     const badZip = exec(binaries.bsdunzip, ['-tq', join(fixturesDir, 'malformed-cve-2025-1632-empty.zip')]);
     assertNoCrash(badZip, 'bsdunzip CVE-2025-1632', caseId, 'cve-2025-1632');
     if (badZip.status === 0) throw new MismatchError('bsdunzip accepted malformed CVE-2025-1632 ZIP', { caseId, phaseId: 'cve-2025-1632' });
@@ -2344,7 +2925,7 @@ export async function runScenario(
     const unzipSecRes = exec(binaries.bsdunzip, ['-q', '-o', join(fixturesDir, 'traversal-zip-dotdot.zip'), '-d', unzipSecDest]);
     assertNoCrash(unzipSecRes, 'bsdunzip traversal-zip-dotdot', caseId, 'cli-traversal');
     const unzipEscaped = (await readdir(unzipSecSandbox)).filter(name => name !== 'dest');
-    if (unzipEscaped.length > 0 || unzipSecRes.status === 0) {
+    if (unzipEscaped.length > 0 || (await fileExists(join(unzipSecDest, 'zip-slip.txt')))) {
       throw new MismatchError(`bsdunzip failed zip-slip check (status=${unzipSecRes.status}, escaped=${unzipEscaped.join(', ')})`, {
         caseId,
         phaseId: 'cli-traversal',
@@ -2365,15 +2946,26 @@ export async function runScenario(
     }
     const unzipAbsTree = await snapshotDirectory(unzipAbsDest);
 
-    producedArchives.push({
-      label: 'bsdunzip-enc-zip',
-      path: encZipPath,
-      inspectOpts: { passphrases: ['unzip-secret-password'] },
-      passphrase: 'unzip-secret-password',
-      wrongPassphrase: 'wrong-password',
-      cliInterop: 'bsdunzip',
-      cliMember: 'locked.txt',
-    });
+    producedArchives.push(
+      {
+        label: 'bsdunzip-enc-zip',
+        path: encZipPath,
+        inspectOpts: { passphrases: ['unzip-secret-password'] },
+        passphrase: 'unzip-secret-password',
+        wrongPassphrase: 'wrong-password',
+        cliInterop: 'bsdunzip',
+        cliMember: 'locked.txt',
+      },
+      {
+        label: 'bsdunzip-zipcrypt-zip',
+        path: zcZipPath,
+        inspectOpts: { passphrases: ['zipcrypt-secret-pass'] },
+        passphrase: 'zipcrypt-secret-pass',
+        wrongPassphrase: 'wrong-password',
+        cliInterop: 'bsdunzip',
+        cliMember: 'zc-locked.txt',
+      },
+    );
 
     return {
       result: {
@@ -2381,8 +2973,15 @@ export async function runScenario(
         pipeSha256: sha256(asUtf8(pipeRes.stdout)),
         caseInsensitiveSha256: sha256(asUtf8(caseInsensitiveRes.stdout)),
         decryptedSha256: sha256(asUtf8(encOk.stdout)),
+        zipcryptDecryptedSha256: sha256(asUtf8(zcOk.stdout)),
+        stdoutHeadersSha256: sha256(stdoutHeadersNorm),
+        lowerSymTree,
+        missingZipRejected: true,
+        missingMemberStatus: missingMemberRes.status,
+        missingMemberOut: asUtf8(missingMemberRes.stdout),
         extractedTree: await snapshotDirectory(extractDir),
         junkTree: await snapshotDirectory(junkDir),
+        unzipSecStatus: unzipSecRes.status,
         unzipSecTree,
         unzipAbsStatus: unzipAbsRes.status,
         unzipAbsTree,
@@ -2429,10 +3028,16 @@ export async function runScenario(
       if (requireError && res.status === 0 && parsed.status === 'ok') {
         throw new MismatchError(`Expected security rejection on ${label}, got status=ok`, { caseId, phaseId: label });
       }
+      const rawTree = await snapshotDirectory(dest);
+      const destTree = rawTree.map(entry =>
+        entry.target && entry.target.startsWith(sandbox)
+          ? { ...entry, target: `<SANDBOX>${entry.target.slice(sandbox.length)}` }
+          : entry,
+      );
       return {
         status: parsed.status,
         escaped: false,
-        destTree: await snapshotDirectory(dest),
+        destTree,
       };
     };
 
@@ -2621,7 +3226,7 @@ export async function runScenario(
       }
       results[label] = {
         deterministic: combo.deterministic,
-        inspected: normalizeInspectResult(inspected.parsed),
+        inspected: stripWallClockFields(normalizeInspectResult(inspected.parsed), combo.format),
       };
       producedArchives.push({
         label,
@@ -2668,6 +3273,41 @@ export async function runScenario(
       });
     }
     return { result: results, producedArchives };
+  }
+
+  if (scenario.kind === 'mutational-fuzz') {
+    const rng = createMulberry32(options.seed ?? DEFAULT_FUZZ_SEED);
+    const seedPaths: Array<{ name: string; path: string }> = [
+      ...SYNTHETIC_MUTATIONAL_SEEDS.map(name => ({ name, path: join(fixturesDir, name) })),
+      ...Object.keys(MUTATIONAL_SEED_SPECS).map(name => ({
+        name,
+        path: join(fixturesDir, 'mutational-seeds', name),
+      })),
+    ];
+    const results: Record<string, unknown> = {};
+    for (const seedItem of seedPaths) {
+      const seedBytes = await readFile(seedItem.path);
+      for (const kind of MUTATION_KINDS) {
+        const mutName = `${seedItem.name}::${kind}`;
+        const mutBytes = mutateArchiveBuffer(seedBytes, rng, kind);
+        const mutPath = join(workDir, `${seedItem.name.replace(/[^a-z0-9_.-]/gi, '_')}.${kind}.mut`);
+        await writeFile(mutPath, mutBytes);
+        const inspected = runProbeInspect(
+          binaries['libarchive-probe'],
+          mutPath,
+          { maxExpandBytes: 262144 },
+          exec,
+          caseId,
+          mutName,
+        );
+        const norm = normalizeInspectResult(inspected.parsed);
+        results[mutName] = {
+          status: norm.status,
+          entries: norm.status === 'ok' ? norm.entries : [],
+        };
+      }
+    }
+    return { result: { count: Object.keys(results).length, results }, producedArchives };
   }
 
   throw new SetupError(`Unsupported scenario kind: ${(scenario as { kind: string }).kind}`);
@@ -2803,7 +3443,33 @@ export async function verifyBidirectionalInterop(
         );
       }
       const refExpected = normalizeInspectResult(refSelfRead.parsed);
-      const rustToCExpectedDiff = firstDiff(refExpected, normalizeInspectResult(refReadCand.parsed));
+      const stripDiskStatFields = (res: NormalizedInspectResult): NormalizedInspectResult => ({
+        ...res,
+        entries: res.entries.map(e => ({
+          ...e,
+          atime: null,
+          atime_nsec: 0,
+          ctime: null,
+          ctime_nsec: 0,
+          mtime: candArchive.cliInterop === 'bsdcpio' ? null : e.mtime,
+          mtime_nsec: candArchive.cliInterop === 'bsdcpio' ? 0 : e.mtime_nsec,
+        })),
+      });
+      const isDiskCliArchive = candArchive.cliInterop === 'bsdtar' || candArchive.cliInterop === 'bsdcpio';
+      const formatHint = refExpected.format?.toUpperCase() ?? '';
+      const wallClockFormat = formatHint.includes('ISO9660')
+        ? 'iso9660'
+        : formatHint.includes('XAR')
+          ? 'xar'
+          : formatHint.includes('WARC')
+            ? 'warc'
+            : '';
+      const normalizeForCrossArchive = (res: NormalizedInspectResult): NormalizedInspectResult =>
+        isDiskCliArchive ? stripDiskStatFields(res) : wallClockFormat ? stripWallClockFields(res, wallClockFormat) : res;
+      const rustToCExpectedDiff = firstDiff(
+        normalizeForCrossArchive(refExpected),
+        normalizeForCrossArchive(normalizeInspectResult(refReadCand.parsed)),
+      );
       if (rustToCExpectedDiff) {
         throw new MismatchError(`Rust-written ${candArchive.label} differed from C-written baseline when read by C: ${rustToCExpectedDiff}`, {
           caseId,

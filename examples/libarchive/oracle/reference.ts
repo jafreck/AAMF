@@ -71,7 +71,32 @@ export async function buildReferenceBinaries(
   const probeSrc = join(here, 'c', 'probe.c');
   const probeBytes = await readFile(probeSrc);
   const resolvedSource = resolve(sourceDir);
-  const cacheKey = sha256(`${resolvedSource}\0${sha256(probeBytes)}`).slice(0, 16);
+  const cmakeLists = [
+    'cmake_minimum_required(VERSION 3.16)',
+    'project(libarchive_oracle_ref C)',
+    'set(CMAKE_C_STANDARD 99)',
+    'list(APPEND CMAKE_PREFIX_PATH /opt/homebrew /usr/local)',
+    'set(ENABLE_TEST OFF CACHE BOOL "" FORCE)',
+    'set(ENABLE_WERROR OFF CACHE BOOL "" FORCE)',
+    'set(ENABLE_INSTALL OFF CACHE BOOL "" FORCE)',
+    'set(ENABLE_ACL OFF CACHE BOOL "" FORCE)',
+    'set(ENABLE_LZO ON CACHE BOOL "" FORCE)',
+    'set(ENABLE_TAR ON CACHE BOOL "" FORCE)',
+    'set(ENABLE_TAR_SHARED OFF CACHE BOOL "" FORCE)',
+    'set(ENABLE_CPIO ON CACHE BOOL "" FORCE)',
+    'set(ENABLE_CPIO_SHARED OFF CACHE BOOL "" FORCE)',
+    'set(ENABLE_CAT ON CACHE BOOL "" FORCE)',
+    'set(ENABLE_CAT_SHARED OFF CACHE BOOL "" FORCE)',
+    'set(ENABLE_UNZIP ON CACHE BOOL "" FORCE)',
+    'set(ENABLE_UNZIP_SHARED OFF CACHE BOOL "" FORCE)',
+    `add_subdirectory("${cmakeEscape(resolvedSource)}" libarchive_sub)`,
+    `add_executable(libarchive-probe "${cmakeEscape(probeSrc)}")`,
+    'target_compile_definitions(libarchive-probe PRIVATE _POSIX_C_SOURCE=200809L _DARWIN_C_SOURCE _DEFAULT_SOURCE)',
+    `target_include_directories(libarchive-probe PRIVATE "${cmakeEscape(join(resolvedSource, 'libarchive'))}" "\${CMAKE_BINARY_DIR}/libarchive_sub")`,
+    'target_link_libraries(libarchive-probe PRIVATE archive_static)',
+    '',
+  ].join('\n');
+  const cacheKey = sha256(`${resolvedSource}\0${sha256(probeBytes)}\0${sha256(cmakeLists)}`).slice(0, 16);
   const env = options.env ?? process.env;
   const explicitCacheBase = options.cacheDir ?? env.RAA_LIBARCHIVE_REF_CACHE ?? env.AAMF_LIBARCHIVE_REF_CACHE;
   const defaultRepoCache = join(here, '.ref-build', cacheKey);
@@ -103,29 +128,6 @@ export async function buildReferenceBinaries(
   const wrapperSrc = join(cacheDir, 'wrapper');
   const cmakeBuild = join(cacheDir, 'build');
   await mkdir(wrapperSrc, { recursive: true });
-  const cmakeLists = [
-    'cmake_minimum_required(VERSION 3.16)',
-    'project(libarchive_oracle_ref C)',
-    'set(CMAKE_C_STANDARD 99)',
-    'set(ENABLE_TEST OFF CACHE BOOL "" FORCE)',
-    'set(ENABLE_WERROR OFF CACHE BOOL "" FORCE)',
-    'set(ENABLE_INSTALL OFF CACHE BOOL "" FORCE)',
-    'set(ENABLE_ACL OFF CACHE BOOL "" FORCE)',
-    'set(ENABLE_TAR ON CACHE BOOL "" FORCE)',
-    'set(ENABLE_TAR_SHARED OFF CACHE BOOL "" FORCE)',
-    'set(ENABLE_CPIO ON CACHE BOOL "" FORCE)',
-    'set(ENABLE_CPIO_SHARED OFF CACHE BOOL "" FORCE)',
-    'set(ENABLE_CAT ON CACHE BOOL "" FORCE)',
-    'set(ENABLE_CAT_SHARED OFF CACHE BOOL "" FORCE)',
-    'set(ENABLE_UNZIP ON CACHE BOOL "" FORCE)',
-    'set(ENABLE_UNZIP_SHARED OFF CACHE BOOL "" FORCE)',
-    `add_subdirectory("${cmakeEscape(resolvedSource)}" libarchive_sub)`,
-    `add_executable(libarchive-probe "${cmakeEscape(probeSrc)}")`,
-    'target_compile_definitions(libarchive-probe PRIVATE _POSIX_C_SOURCE=200809L)',
-    `target_include_directories(libarchive-probe PRIVATE "${cmakeEscape(join(resolvedSource, 'libarchive'))}" "\${CMAKE_BINARY_DIR}/libarchive_sub")`,
-    'target_link_libraries(libarchive-probe PRIVATE archive_static)',
-    '',
-  ].join('\n');
   await writeFile(join(wrapperSrc, 'CMakeLists.txt'), cmakeLists, 'utf8');
 
   const setupOpts = { isSetup: true, timeoutMs: 600_000 };

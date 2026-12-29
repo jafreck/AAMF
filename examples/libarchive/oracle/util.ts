@@ -95,14 +95,23 @@ export async function executableExists(filePath: string): Promise<boolean> {
 
 export function defaultExec(command: string, args: string[], options: ExecOptions = {}): ExecResult {
   const defaultTimeout = options.isSetup ? 600_000 : 60_000;
-  const result = spawnSync(command, args, {
-    encoding: options.encoding === undefined ? 'utf8' : (options.encoding ?? 'buffer'),
-    input: options.input,
-    cwd: options.cwd,
-    env: options.env ?? process.env,
-    timeout: options.timeoutMs ?? defaultTimeout,
-    maxBuffer: options.maxBuffer ?? 64 * 1024 * 1024,
-  });
+  const result =
+    options.encoding === null
+      ? spawnSync(command, args, {
+          input: options.input,
+          cwd: options.cwd,
+          env: options.env ?? process.env,
+          timeout: options.timeoutMs ?? defaultTimeout,
+          maxBuffer: options.maxBuffer ?? 64 * 1024 * 1024,
+        })
+      : spawnSync(command, args, {
+          encoding: options.encoding ?? 'utf8',
+          input: options.input,
+          cwd: options.cwd,
+          env: options.env ?? process.env,
+          timeout: options.timeoutMs ?? defaultTimeout,
+          maxBuffer: options.maxBuffer ?? 64 * 1024 * 1024,
+        });
   if (result.error) {
     const code = (result.error as NodeJS.ErrnoException).code;
     if (code === 'ENOENT') throw new SetupError(`Executable not found: ${command}`);
@@ -146,9 +155,10 @@ export function assertNoCrash(result: ExecResult, label: string, caseId?: string
 
 export async function snapshotDirectory(
   root: string,
-  options: { includeMtime?: boolean } = {},
+  options: { includeMtime?: boolean; checkSparse?: boolean } = {},
 ): Promise<SnapshotEntry[]> {
   const includeMtime = Boolean(options.includeMtime);
+  const checkSparse = Boolean(options.checkSparse);
   const entries: SnapshotEntry[] = [];
   const rootReal = await realpath(root);
   const inodes = new Map<string, number>();
@@ -181,6 +191,7 @@ export async function snapshotDirectory(
           if (!inodes.has(key)) inodes.set(key, nextLinkGroup++);
           hardlinkGroup = inodes.get(key) ?? null;
         }
+        const sparsePart = checkSparse ? { isSparseOnDisk: info.blocks * 512 < info.size } : {};
         entries.push({
           path: rel,
           type: 'file',
@@ -189,6 +200,7 @@ export async function snapshotDirectory(
           sha256: sha256(data),
           hardlinkGroup,
           ...mtimePart,
+          ...sparsePart,
         });
       } else {
         entries.push({ path: rel, type: 'other', mode: info.mode & 0o777 });
@@ -203,10 +215,18 @@ export async function snapshotDirectory(
 export function decodeUuencode(text: string): Buffer {
   const lines = text.split(/\r?\n/);
   const chunks: Buffer[] = [];
-  let active = false;
+  const base64Lines: string[] = [];
+  let mode: 'uu' | 'base64' | null = null;
   for (const line of lines) {
-    if (!active) {
-      if (/^begin\s+[0-7]{3,4}\s+.+$/.test(line)) active = true;
+    if (!mode) {
+      if (/^begin\s+[0-7]{3,4}\s+.+$/.test(line)) mode = 'uu';
+      else if (/^begin-base64\s+[0-7]{3,4}\s+.+$/.test(line)) mode = 'base64';
+      continue;
+    }
+    if (mode === 'base64') {
+      if (line === '====') break;
+      const trimmed = line.trim();
+      if (trimmed.length > 0) base64Lines.push(trimmed);
       continue;
     }
     if (line === 'end') break;
@@ -226,8 +246,8 @@ export function decodeUuencode(text: string): Buffer {
     }
     chunks.push(out);
   }
-  if (!active) throw new SetupError('Invalid uuencoded payload: missing begin header');
-  return Buffer.concat(chunks);
+  if (!mode) throw new SetupError('Invalid uuencoded payload: missing begin header');
+  return mode === 'base64' ? Buffer.from(base64Lines.join(''), 'base64') : Buffer.concat(chunks);
 }
 
 export function encodeUuencode(name: string, buffer: Buffer): Buffer {
