@@ -3,7 +3,14 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { z } from 'zod';
 import { id as idSchema } from '../contracts.ts';
 import { lorePathForRun, readLoreOverview } from '../knowledge/index.ts';
-import type { ControlPlane, ControlStateResponse, ControlStatus, DashboardCapabilities } from './model.ts';
+import type {
+  ConfigDocument,
+  ConfigSummary,
+  ControlPlane,
+  ControlStateResponse,
+  ControlStatus,
+  DashboardCapabilities,
+} from './model.ts';
 import { createObservations } from './observations.ts';
 import { renderDashboardPage } from './page.ts';
 import { createEventStreamHub } from './sse.ts';
@@ -178,6 +185,8 @@ function parseBody<T>(schema: z.ZodType<T>, raw: unknown): T {
 export interface ServeOptions extends DashboardCapabilities {
   readonly entryPoints?: readonly string[];
   readonly control?: ControlPlane;
+  readonly configSummary?: ConfigSummary;
+  readonly configDocument?: ConfigDocument;
 }
 
 export async function serve(
@@ -194,8 +203,13 @@ export async function serve(
   const lorePath = lorePathForRun(dbPath);
   const eventStreams = createEventStreamHub(observations, 500);
 
+  const resolvedConfigSummary = (): ConfigSummary | null =>
+    control?.configSummary() ?? options.configSummary ?? null;
+  const resolvedConfigDocument = (): ConfigDocument | null =>
+    control?.configDocument() ?? options.configDocument ?? null;
+
   const currentControlState = (): ControlStateResponse => ({
-    config: control?.configSummary() ?? null,
+    config: resolvedConfigSummary(),
     status: control?.status() ?? READ_ONLY_STATUS,
   });
 
@@ -245,6 +259,15 @@ export async function serve(
       }
       if (pathname === '/api/control') {
         sendJson(res, 200, currentControlState());
+        return;
+      }
+      if (pathname === '/api/config') {
+        const doc = resolvedConfigDocument();
+        if (!doc) {
+          sendJson(res, 404, { error: 'Configuration document is unavailable' });
+          return;
+        }
+        sendJson(res, 200, doc);
         return;
       }
       if (pathname === '/api/events') {

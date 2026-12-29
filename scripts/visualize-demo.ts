@@ -456,6 +456,10 @@ function createDemoControl(spec: Spec): ControlPlane {
       maxReviewRounds: spec.budgets.maxReviewRounds,
       onExhausted: spec.budgets.onExhausted,
     }),
+    configDocument: () => ({
+      path: null,
+      config: { ...spec },
+    }),
     status: () => status,
     async preflight() {
       return {

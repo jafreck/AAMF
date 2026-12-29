@@ -291,6 +291,12 @@ html, body, #app { margin: 0; height: 100%; background: var(--bg-canvas); color:
 .modal-backdrop { position: fixed; inset: 0; z-index: 50; background: rgba(1, 4, 9, 0.76); display: flex; align-items: center; justify-content: center; padding: 20px; }
 .code-modal { width: min(1320px, 96vw); height: min(86vh, 900px); background: var(--bg-surface); border: 1px solid var(--border-default); border-radius: 10px; display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 16px 48px rgba(0, 0, 0, 0.55); }
 .export-modal { width: min(520px, 94vw); background: var(--bg-surface); border: 1px solid var(--border-default); border-radius: 10px; display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 16px 48px rgba(0, 0, 0, 0.55); }
+.config-modal { width: min(760px, 95vw); max-height: min(86vh, 840px); background: var(--bg-surface); border: 1px solid var(--border-default); border-radius: 10px; display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 16px 48px rgba(0, 0, 0, 0.55); }
+.config-path-bar { padding: 7px 16px; border-bottom: 1px solid var(--border-subtle); background: var(--bg-subtle); font-size: 11px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.config-modal-body { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px 18px; font-size: 12px; display: flex; flex-direction: column; gap: 10px; }
+.config-modal-body h4 { margin: 8px 0 2px; font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; }
+.config-modal-body h4:first-child { margin-top: 0; }
+.config-json-pre { margin: 0; padding: 12px; border-radius: 6px; background: var(--bg-canvas); border: 1px solid var(--border-default); font-family: var(--font-mono); font-size: 11.5px; line-height: 1.5; color: var(--text-secondary); overflow: auto; white-space: pre; }
 .modal-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--border-default); }
 .modal-head h3 { margin: 0; font-size: 15px; }
 .modal-title-group { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }

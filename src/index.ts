@@ -10,6 +10,7 @@ import {
   database,
   inspectViews,
   runAvailability,
+  type ConfigDocument,
   type ConfigSummary,
   type ControlPlane,
   type ControlStatus,
@@ -47,6 +48,30 @@ const stopSchema = z.union([
   z.enum(['init', 'plan', 'skeleton', 'final']),
   z.templateLiteral(['unit:', id]),
 ]);
+
+function redactEnvMap(env: Readonly<Record<string, string>>): Record<string, string> {
+  return Object.fromEntries(Object.keys(env).sort().map(key => [key, '[redacted]']));
+}
+
+export function sanitizeSpecForDisplay(spec: MigrationSpec): Readonly<Record<string, unknown>> {
+  const indexers = Object.fromEntries(
+    Object.entries(spec.source.indexers).map(([lang, entry]) => [
+      lang,
+      { ...entry, env: redactEnvMap(entry.env) },
+    ]),
+  );
+  return {
+    ...spec,
+    source: {
+      ...spec.source,
+      indexers,
+    },
+    agents: {
+      ...spec.agents,
+      env: redactEnvMap(spec.agents.env),
+    },
+  };
+}
 
 function summarizeConfig(spec: MigrationSpec): ConfigSummary {
   return {
@@ -167,6 +192,10 @@ export function createProcessControlPlane(
 
   return {
     configSummary: () => summarizeConfig(spec),
+    configDocument: (): ConfigDocument => ({
+      path: configPath,
+      config: sanitizeSpecForDisplay(spec),
+    }),
     status: currentStatus,
     async preflight(skipIndex?: boolean): Promise<PreflightSummary> {
       try {
@@ -557,8 +586,9 @@ export async function main(argv: string[]): Promise<number> {
     .option('--open', 'open dashboard in the default browser')
     .option('--read-only', 'serve the dashboard without control-plane mutations')
     .action(async opts => {
+      const resolvedConfigPath = configPath();
       const spec = config();
-      const control = opts.readOnly ? undefined : createProcessControlPlane(configPath(), spec, backend);
+      const control = opts.readOnly ? undefined : createProcessControlPlane(resolvedConfigPath, spec, backend);
       const server = await serve(
         database(spec),
         z.coerce.number().int().min(0).max(65535).parse(opts.port),
@@ -567,6 +597,8 @@ export async function main(argv: string[]): Promise<number> {
           hasOracle: Boolean(spec.target.oracle),
           reviewMode: spec.checks.review,
           control,
+          configSummary: summarizeConfig(spec),
+          configDocument: { path: resolvedConfigPath, config: sanitizeSpecForDisplay(spec) },
         },
       );
       const address = server.address();

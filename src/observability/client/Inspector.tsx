@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import type { GuidanceScope, Stop } from '../../contracts.ts';
-import type { DashboardSnapshot, DashboardStageStep, RetryPreview } from '../model.ts';
+import type { ConfigSummary, DashboardSnapshot, DashboardStageStep, RetryPreview } from '../model.ts';
 import {
   attemptDurationMs,
   formatAttemptKind,
@@ -60,11 +60,13 @@ export interface InspectorActions {
   }) => Promise<void>;
   readonly onOpenTaskCode: (taskId: string, initialFile?: string) => void;
   readonly onOpenExport: () => void;
+  readonly onOpenConfig?: () => void;
 }
 
 export interface InspectorProps {
   readonly snapshot: DashboardSnapshot;
   readonly selection: Selection;
+  readonly config?: ConfigSummary | null;
   readonly nowMs?: number;
   readonly actions?: InspectorActions;
   readonly onSelect: (selection: Selection) => void;
@@ -72,10 +74,12 @@ export interface InspectorProps {
 
 function RunOverviewInspector({
   snapshot,
+  config,
   actions,
   onSelect,
 }: {
   readonly snapshot: DashboardSnapshot;
+  readonly config?: ConfigSummary | null;
   readonly actions?: InspectorActions;
   readonly onSelect: (selection: Selection) => void;
 }) {
@@ -127,6 +131,26 @@ function RunOverviewInspector({
         <span>Cost</span><strong>{formatCost(snapshot.totals.cost)}</strong>
       </div>
       <DiagnosticsBox title="Run Error" text={snapshot.run?.error ?? null} />
+      {config ? (
+        <>
+          <div className="section-head-row">
+            <h4>Repository Config</h4>
+            {actions?.onOpenConfig ? (
+              <button type="button" className="inspector-action" onClick={actions.onOpenConfig}>
+                View Full Config
+              </button>
+            ) : null}
+          </div>
+          <div className="kv tabular-nums">
+            <span>Source</span><code>{config.sourcePath}</code>
+            <span>Target</span><code>{config.targetPath}</code>
+            <span>Languages</span><span>{config.sourceLanguages.join(', ')} → {config.targetLanguage}</span>
+            <span>Runtime</span><code>{config.runtime}</code>
+            <span>Concurrency</span><span>{config.concurrency}</span>
+            <span>Checks</span><span>lint: {config.lintMode} · review: {config.reviewMode}</span>
+          </div>
+        </>
+      ) : null}
       {snapshot.run?.architecture ? (
         <>
           <h4>Architecture</h4>
@@ -629,9 +653,9 @@ function AttemptInspector({
   );
 }
 
-function InspectorContent({ snapshot, selection, nowMs, actions, onSelect }: InspectorProps) {
+function InspectorContent({ snapshot, selection, config, nowMs, actions, onSelect }: InspectorProps) {
   if (!selection) {
-    return <RunOverviewInspector snapshot={snapshot} actions={actions} onSelect={onSelect} />;
+    return <RunOverviewInspector snapshot={snapshot} config={config} actions={actions} onSelect={onSelect} />;
   }
   switch (selection.kind) {
     case 'setup':
