@@ -40,7 +40,7 @@ export const JVM_FLAGS: readonly string[] = Object.freeze([
 export type SubjectKind = 'rust' | 'jvm';
 export type ClientKind = 'jvm' | 'wire';
 export type ClientMode = 'both' | 'jvm' | 'wire';
-export const VALID_CLIENT_MODES: readonly ClientMode[] = ['both', 'jvm', 'wire'];
+export const VALID_CLIENT_MODES: readonly ClientMode[] = ['jvm', 'wire', 'both'];
 export type WorkerPortRole = 'rpc' | 'push' | 'fetch' | 'replicate' | 'http';
 
 export interface WorkerPorts {

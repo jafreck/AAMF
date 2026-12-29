@@ -13,15 +13,31 @@ on:
       - '.github/workflows/celeborn-hdfs-qualify.yml'
   schedule:
     - cron: '0 6 * * 1'
+  workflow_call:
+    inputs:
+      case:
+        description: Optional oracle scenario id to run
+        required: false
+        type: string
+        default: ''
+      client:
+        description: Client mode (jvm, wire, or both)
+        required: false
+        type: string
+        default: 'jvm'
   workflow_dispatch:
     inputs:
       case:
         description: Optional oracle scenario id to run
         required: false
         default: ''
+      client:
+        description: Optional client mode override (jvm, wire, or both)
+        required: false
+        default: ''
 
 concurrency:
-  group: celeborn-oracle-${{ github.ref }}
+  group: celeborn-oracle-${{ inputs.client || 'jvm' }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -76,6 +92,7 @@ jobs:
           node examples/celeborn-worker/oracle/oracle.ts certify-jvm \
             --source "${RUNNER_TEMP}/celeborn-0.7.0" \
             --suite core \
+            --client "${{ inputs.client || 'jvm' }}" \
             --skip-build \
             --timeout 60000 \
             "${CASE_ARGS[@]}"
@@ -132,6 +149,7 @@ jobs:
           node examples/celeborn-worker/oracle/oracle.ts certify-jvm \
             --source "${RUNNER_TEMP}/celeborn-0.7.0" \
             --suite hdfs \
+            --client "${{ inputs.client || 'jvm' }}" \
             --skip-build \
             --container-runtime docker \
             --timeout 60000 \
@@ -146,6 +164,7 @@ jobs:
           node examples/celeborn-worker/oracle/oracle.ts certify-jvm \
             --source "${RUNNER_TEMP}/celeborn-0.7.0" \
             --suite s3 \
+            --client "${{ inputs.client || 'jvm' }}" \
             --skip-build \
             --container-runtime docker \
             --timeout 60000 \

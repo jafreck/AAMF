@@ -122,6 +122,11 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     const badClient = runOracle(['verify', '--target', target, '--profile', 'release', '--client', 'bogus']);
     expect(badClient.status).toBe(2);
     expect(badClient.stderr).toContain('Invalid --client');
+    expect(badClient.stderr).toContain('jvm, wire, both');
+
+    const help = runOracle(['--help']);
+    expect(help.status).toBe(0);
+    expect(help.stdout).toContain('--client <jvm|wire|both>');
 
     const mixedRequiresRust = runOracle([
       'certify-jvm',
