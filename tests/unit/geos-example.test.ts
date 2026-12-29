@@ -1,0 +1,236 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { expect, it } from 'vitest';
+import { parseConfig } from '../../src/config.ts';
+import { language } from '../../src/languages/index.ts';
+import {
+  GEOS_PINNED_COMMIT, PROTOCOL_VERSION,
+  canonicalizeGeometry, compareGeometries, compareNumbers, compareResponse, geometryStats, parseWkt,
+} from '../../examples/geos/oracle/lib.mjs';
+import {
+  SUITE_METADATA, UNIT_MAP, buildCapiSuites, parseXmlTestFile,
+} from '../../examples/geos/oracle/suites.mjs';
+
+it('validates the GEOS migration configuration, source scope, and policy', () => {
+  const configDir = resolve('examples/geos');
+  const raw = JSON.parse(readFileSync(resolve(configDir, 'migration.config.json'), 'utf8'));
+  const spec = parseConfig(raw, configDir);
+  expect(spec.name).toBe('geos-rs');
+  expect(spec.source.languages).toEqual(['cpp']);
+  expect(spec.target.language).toBe('rust');
+  expect(language(spec, 'cpp').id).toBe('cpp');
+  expect(language(spec, 'rust').id).toBe('rust');
+  expect(spec.policy.allowExternalDependencies).toBe(false);
+  expect(spec.source.exclude).not.toContain('include/geos/vend');
+  expect(spec.source.exclude).not.toContain('src/deps');
+  expect(spec.source.include).not.toContain('include/geos/**');
+  expect(spec.source.include).not.toContain('src/**');
+  for (const ambiguous of ['geos', 'geo', 'wkt', 'wkb', 'geojson', 'proj']) {
+    expect(spec.policy.prohibitedDependencies).not.toContain(ambiguous);
+  }
+  expect(spec.target.oracle?.command).toContain('oracle.mjs');
+  expect(spec.target.oracle?.command).toContain('verify');
+  expect(spec.target.oracle?.network).toBe('none');
+  expect(spec.guidance.join('\n')).toContain(GEOS_PINNED_COMMIT);
+  expect(spec.guidance.join('\n')).toContain(PROTOCOL_VERSION);
+});
+
+it('keeps protocol.json aligned with every C-API suite operation', () => {
+  const protocol = JSON.parse(readFileSync(resolve('examples/geos/oracle/protocol.json'), 'utf8'));
+  expect(protocol.protocol).toBe(PROTOCOL_VERSION);
+  const allDeclared = new Set([...protocol.operations.xmlTester, ...protocol.operations.capi]);
+  const specKeys = new Set(Object.keys(protocol.operationSpecs));
+  expect(specKeys).toEqual(allDeclared);
+
+  const capiSuites = buildCapiSuites();
+  const exercised = new Set();
+  for (const cases of capiSuites.values()) {
+    for (const entry of cases) {
+      expect(allDeclared.has(entry.op)).toBe(true);
+      exercised.add(entry.op);
+    }
+  }
+  for (const op of protocol.operations.capi) {
+    expect(exercised.has(op)).toBe(true);
+  }
+});
+
+it('parses OGC, 3D/ZM, EMPTY, curved arcs, and nested EMPTY WKT accurately', () => {
+  const poly = parseWkt('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 2 8, 8 8, 8 2, 2 2))');
+  const stats = geometryStats(poly);
+  expect(stats.type).toBe('POLYGON');
+  expect(stats.empty).toBe(false);
+  expect(stats.area).toBeCloseTo(64, 10);
+  expect(stats.ringsClosed).toBe(true);
+  expect(stats.bbox).toEqual([0, 0, 10, 10]);
+
+  expect(geometryStats(parseWkt('POLYGON ( EMPTY )')).empty).toBe(true);
+  expect(geometryStats(parseWkt('POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0), EMPTY)')).area).toBeCloseTo(16, 10);
+  expect(parseWkt('MULTIPOINT (EMPTY)').empty).toBe(false);
+  expect(parseWkt('MULTIPOINT (EMPTY)').geometries).toHaveLength(1);
+  expect(parseWkt('MULTIPOINT EMPTY').empty).toBe(true);
+  expect(geometryStats(parseWkt('POINT ZM (1 2 3 4)')).coordCount).toBe(1);
+
+  const curvePoly = geometryStats(parseWkt('CURVEPOLYGON (CIRCULARSTRING (0 0, 4 0, 4 4, 0 4, 0 0))'));
+  expect(curvePoly.hasCurved).toBe(true);
+  expect(curvePoly.area).toBeGreaterThan(24.5);
+  expect(curvePoly.area).toBeLessThan(25.3);
+
+  expect(geometryStats(parseWkt('COMPOUNDCURVE (CIRCULARSTRING (0 0, 1 1, 2 0), EMPTY)')).hasCurved).toBe(true);
+  expect(geometryStats(parseWkt('CURVEPOLYGON (CIRCULARSTRING (0 0, 4 0, 4 4, 0 4, 0 0), EMPTY)')).hasCurved).toBe(true);
+});
+
+it('canonicalizes rings, NaN ordinates, and CompoundCurves while preserving dim modifiers', () => {
+  const a = 'POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))';
+  const b = 'POLYGON ((10 10, 10 0, 0 0, 0 10, 10 10))';
+  expect(compareGeometries(a, b, 'exact').ok).toBe(true);
+  expect(compareGeometries(a, b, 'exact-unnormalized').ok).toBe(false);
+  expect(canonicalizeGeometry(parseWkt(a))).toEqual(canonicalizeGeometry(parseWkt(b)));
+
+  const cc1 = 'COMPOUNDCURVE (CIRCULARSTRING (0 0, 1 1, 2 0), (2 0, 4 0))';
+  const cc2 = 'COMPOUNDCURVE ((4 0, 2 0), CIRCULARSTRING (2 0, 1 1, 0 0))';
+  expect(compareGeometries(cc1, cc2, 'exact').ok).toBe(true);
+
+  const nanA = 'MULTIPOINT Z ((1 2 NaN), (1 2 3), (0 0 0))';
+  const nanB = 'MULTIPOINT Z ((0 0 0), (1 2 3), (1 2 NaN))';
+  expect(compareGeometries(nanA, nanB, 'exact').ok).toBe(true);
+
+  expect(compareGeometries('POINT Z (1 2 3)', 'POINT M (1 2 3)', 'exact').ok).toBe(false);
+  expect(compareGeometries('POINT Z EMPTY', 'POINT M EMPTY', 'overlay').ok).toBe(false);
+  expect(compareGeometries('POINT EMPTY', 'POLYGON EMPTY', 'overlay').ok).toBe(false);
+  expect(compareGeometries('LINESTRING Z (0 0 10, 10 0 20)', 'LINESTRING Z (0 0 99, 10 0 20)', 'overlay').ok).toBe(false);
+  expect(compareGeometries('LINESTRING Z (0 0 NaN, 10 0 20)', 'LINESTRING Z (0 0 10, 10 0 20)', 'overlay').ok).toBe(false);
+});
+
+it('enforces Hausdorff distance even beyond 2000 boundary segments', () => {
+  const buildRing = (n: number, dentIndex: number, dentAmount: number) => {
+    const pts = [];
+    for (let i = 0; i < n; i += 1) {
+      const ang = (2 * Math.PI * i) / n;
+      const r = i === dentIndex ? 100 - dentAmount : 100;
+      pts.push(`${(r * Math.cos(ang)).toFixed(6)} ${(r * Math.sin(ang)).toFixed(6)}`);
+    }
+    pts.push(pts[0]);
+    return `POLYGON ((${pts.join(', ')}))`;
+  };
+  const expected = buildRing(2200, -1, 0);
+  const dented = buildRing(2200, 550, 5);
+  expect(compareGeometries(expected, expected, 'buffer', { distance: 2 }).ok).toBe(true);
+  expect(compareGeometries(dented, expected, 'buffer', { distance: 2 }).ok).toBe(false);
+});
+
+it('enforces BufferResultMatcher tolerances and rejects shifted or bloated buffers', () => {
+  const expected = 'POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))';
+  const slight = 'POLYGON ((0 0, 10.001 0, 10.001 10, 0 10, 0 0))';
+  const shifted = 'POLYGON ((0.5 0, 10.5 0, 10.5 10, 0.5 10, 0.5 0))';
+  const bloated = 'POLYGON ((0 0, 11 0, 11 11, 0 11, 0 0))';
+
+  expect(compareGeometries(slight, expected, 'buffer', { distance: 2 }).ok).toBe(true);
+  expect(compareGeometries(shifted, expected, 'buffer', { distance: 2 }).ok).toBe(false);
+  expect(compareGeometries(bloated, expected, 'buffer', { distance: 2 }).ok).toBe(false);
+  expect(compareGeometries('LINESTRING (0 0, 10 0)', expected, 'buffer', { distance: 2 }).ok).toBe(false);
+});
+
+it('rejects forged nearest_points, overlayareatest, MIC/LEC, MST, clusters, ordered collections, and validity details', () => {
+  expect(compareNumbers('NaN', 'NaN')).toBe(true);
+  expect(compareNumbers('Inf', 'Inf')).toBe(true);
+  expect(compareNumbers(1e-12, 0)).toBe(true);
+  expect(compareNumbers(1.0, 1.1)).toBe(false);
+
+  const npReq = { id: 'np1', op: 'nearest_points', a: 'POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))', b: 'LINESTRING (15 0, 15 10)' };
+  const npExp = { id: 'np1', ok: true, kind: 'number_array', value: [10, 0, 15, 0] };
+  expect(compareResponse(npReq, { id: 'np1', ok: true, kind: 'number_array', value: [10, 5, 15, 5] }, npExp).ok).toBe(true);
+  expect(compareResponse(npReq, { id: 'np1', ok: true, kind: 'number_array', value: [0, 0, 5, 0] }, npExp).ok).toBe(false);
+
+  const oaReq = { id: 'oa1', op: 'overlayareatest', checkValidOutput: true };
+  const oaExp = { id: 'oa1', ok: true, kind: 'json', outputValid: true, value: { valid: true, score: 0, areaU: 15, areaI: 5, areaDab: 5, areaDba: 5, areaSD: 10 } };
+  expect(compareResponse(oaReq, oaExp, oaExp).ok).toBe(true);
+  expect(compareResponse(oaReq, { ...oaExp, value: { ...oaExp.value, areaU: 0 } }, oaExp).ok).toBe(false);
+  expect(compareResponse(oaReq, { ...oaExp, value: { ...oaExp.value, score: -0.1 } }, oaExp).ok).toBe(false);
+
+  const micReq = { id: 'mic1', op: 'maximum_inscribed_circle', a: 'POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))', params: { tolerance: 0.01 } };
+  const micExp = { id: 'mic1', ok: true, kind: 'geometry', wkt: 'LINESTRING (5 5, 5 0)' };
+  expect(compareResponse(micReq, { id: 'mic1', ok: true, kind: 'geometry', wkt: 'LINESTRING (5 5, 10 5)' }, micExp).ok).toBe(true);
+  expect(compareResponse(micReq, { id: 'mic1', ok: true, kind: 'geometry', wkt: 'LINESTRING (50 50, 55 50)' }, micExp).ok).toBe(false);
+  expect(compareResponse(micReq, { id: 'mic1', ok: true, kind: 'geometry', wkt: 'NOT WKT' }, micExp).ok).toBe(false);
+
+  const lecReq = { id: 'lec1', op: 'largest_empty_circle', a: 'MULTIPOINT ((0 0), (10 0), (10 10), (0 10))', b: 'POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))', params: { tolerance: 0.01 } };
+  const lecExp = { id: 'lec1', ok: true, kind: 'geometry', wkt: 'LINESTRING (5 5, 0 0)' };
+  expect(compareResponse(lecReq, { id: 'lec1', ok: true, kind: 'geometry', wkt: 'LINESTRING (5 5, 10 10)' }, lecExp).ok).toBe(true);
+  expect(compareResponse(lecReq, { id: 'lec1', ok: true, kind: 'geometry', wkt: 'LINESTRING (-5 5, 0 0)' }, lecExp).ok).toBe(false);
+
+  const mstReq = {
+    id: 'm1',
+    op: 'minimum_spanning_tree',
+    geoms: ['LINESTRING (0 0, 1 0)', 'LINESTRING (1 0, 1 1)', 'LINESTRING (1 1, 0 0)', 'LINESTRING (10 0, 11 0)'],
+  };
+  const mstExp = { id: 'm1', ok: true, kind: 'json', value: { selectedCount: 3, selected: [0, 1, 3], componentGroups: [[0, 1], [3]], totalLength: 3.0 } };
+  expect(compareResponse(mstReq, mstExp, mstExp).ok).toBe(true);
+  expect(compareResponse(mstReq, { id: 'm1', ok: true, kind: 'json', value: { selectedCount: 3, selected: [0, 1, 2], componentGroups: [[0, 1, 2]], totalLength: 3.0 } }, mstExp).ok).toBe(false);
+  expect(compareResponse(mstReq, { id: 'm1', ok: true, kind: 'json', value: { selectedCount: 3, selected: [0, 1, 3], componentGroups: [[0, 1], [3]], totalLength: 9.0 } }, mstExp).ok).toBe(false);
+
+  const clusterReq = { id: 'c1', op: 'cluster_dbscan' };
+  const clusterExp = { id: 'c1', ok: true, kind: 'json', value: { numClusters: 2, assignments: [0, 0, 1, 1, -1], clusters: [[0, 1], [2, 3]] } };
+  expect(compareResponse(clusterReq, { id: 'c1', ok: true, kind: 'json', value: { numClusters: 2, assignments: [1, 1, 0, 0, -1], clusters: [[3, 2], [1, 0]] } }, clusterExp).ok).toBe(true);
+  expect(compareResponse(clusterReq, { id: 'c1', ok: true, kind: 'json', value: { numClusters: 2, assignments: [0, 0, 1, 1, 1], clusters: [[0, 1], [2, 3]] } }, clusterExp).ok).toBe(false);
+
+  const spReq = { id: 'sp1', op: 'shared_paths' };
+  const spExp = { id: 'sp1', ok: true, kind: 'geometry', wkt: 'GEOMETRYCOLLECTION (MULTILINESTRING ((0 0, 10 0)), MULTILINESTRING ((20 0, 30 0)))' };
+  const spSwapped = { id: 'sp1', ok: true, kind: 'geometry', wkt: 'GEOMETRYCOLLECTION (MULTILINESTRING ((20 0, 30 0)), MULTILINESTRING ((0 0, 10 0)))' };
+  expect(compareResponse(spReq, spSwapped, spExp).ok).toBe(false);
+
+  const vorReq = { id: 'v1', op: 'voronoi_diagram', params: { preserveOrder: true } };
+  const vorExp = { id: 'v1', ok: true, kind: 'geometry', wkt: 'GEOMETRYCOLLECTION (POLYGON ((0 0, 5 0, 5 5, 0 5, 0 0)), POLYGON ((5 0, 10 0, 10 5, 5 5, 5 0)))' };
+  const vorSwapped = { id: 'v1', ok: true, kind: 'geometry', wkt: 'GEOMETRYCOLLECTION (POLYGON ((5 0, 10 0, 10 5, 5 5, 5 0)), POLYGON ((0 0, 5 0, 5 5, 0 5, 0 0)))' };
+  expect(compareResponse(vorReq, vorSwapped, vorExp).ok).toBe(false);
+
+  const gjReq = { id: 'g1', op: 'geojson_roundtrip', params: { indent: 2 } };
+  const gjExp = { id: 'g1', ok: true, kind: 'json', value: { geojson: { type: 'Point', coordinates: [1, 2] }, wkt: 'POINT (1 2)', raw: '{\n  "type": "Point"\n}' } };
+  expect(compareResponse(gjReq, { id: 'g1', ok: true, kind: 'json', value: { geojson: { type: 'Point', coordinates: [1, 2] }, wkt: 'POINT (1 2)', raw: '{"type":"Point"}' } }, gjExp).ok).toBe(false);
+
+  const vdReq = { id: 'vd1', op: 'is_valid_detail' };
+  const vdValidExp = { id: 'vd1', ok: true, kind: 'json', value: { valid: true, reason: '', location: '' } };
+  expect(compareResponse(vdReq, { id: 'vd1', ok: true, kind: 'json', value: { valid: true, reason: 'unexpected', location: '' } }, vdValidExp).ok).toBe(false);
+  const vdErrExp = { id: 'vd1', ok: true, kind: 'json', value: { valid: false, reason: 'Self-intersection', location: 'POINT (5 5)' } };
+  expect(compareResponse(vdReq, { id: 'vd1', ok: true, kind: 'json', value: { valid: false, reason: 'Hole lies outside shell', location: 'POINT (5 5)' } }, vdErrExp).ok).toBe(false);
+
+  const errExp = { id: 'e1', ok: false, error: 'ParseException' };
+  expect(compareResponse({ id: 'e1', op: 'wkt_roundtrip' }, { id: 'e1', ok: false, error: '' }, errExp).ok).toBe(false);
+  expect(compareResponse({ id: 'e1', op: 'wkt_roundtrip' }, { id: 'e1', ok: false, error: 'invalid wkt' }, errExp).ok).toBe(true);
+});
+
+it('parses XMLTester cases including reversed binary union and maintains coherent 19-suite definitions', () => {
+  const xml = `<run>
+    <precisionModel scale="10.0" />
+    <geometryOperation>com.vividsolutions.jtstest.geomop.PreparedGeometryOperation</geometryOperation>
+    <case>
+      <a>POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))</a>
+      <b>POLYGON ((5 0, 15 0, 15 10, 5 10, 5 0))</b>
+      <test><op name="union" arg1="B" arg2="A">POLYGON ((0 0, 15 0, 15 10, 0 10, 0 0))</op></test>
+      <test><op name="union" arg1="A">POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))</op></test>
+    </case>
+  </run>`;
+  const parsed = parseXmlTestFile(xml, 'xml-general-overlay', 'general/sample.xml');
+  expect(parsed).toHaveLength(2);
+  expect(parsed[0].req.precision).toEqual({ type: 'FIXED', scale: 10 });
+  expect(parsed[0].req.prepared).toBe(true);
+  expect(Object.hasOwn(parsed[0].req, 'b')).toBe(true);
+  expect(Object.hasOwn(parsed[1].req, 'b')).toBe(false);
+
+  expect(SUITE_METADATA).toHaveLength(19);
+  const capiSuites = buildCapiSuites();
+  expect(capiSuites.size).toBe(12);
+  const suiteIds = new Set(SUITE_METADATA.map(s => s.id));
+  const seenIds = new Set<string>();
+  for (const [suiteId, cases] of capiSuites) {
+    expect(suiteIds.has(suiteId)).toBe(true);
+    expect(cases.length).toBeGreaterThan(0);
+    for (const entry of cases) {
+      expect(seenIds.has(entry.id)).toBe(false);
+      seenIds.add(entry.id);
+    }
+  }
+  for (const caseIds of Object.values(UNIT_MAP)) {
+    for (const id of caseIds) expect(suiteIds.has(id)).toBe(true);
+  }
+});
