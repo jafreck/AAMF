@@ -64,6 +64,11 @@ export const REPLICATION_SCENARIOS: readonly Scenario[] = [
         replicate: true,
         splitThreshold: '16k',
         splitMode: 'HARD',
+        extraProps: {
+          'celeborn.client.fetch.maxRetriesForEachReplica': '1',
+          'celeborn.fetch.io.maxRetries': '1',
+          'celeborn.fetch.io.retryWait': '100ms',
+        },
       });
       const written = await writeStandardShuffle(client, {
         shuffleId: 7,
@@ -77,10 +82,15 @@ export const REPLICATION_SCENARIOS: readonly Scenario[] = [
         appId: client.appId,
         shuffleId: written.shuffleId,
         timeoutMs: ctx.timeoutMs,
+        requireBidirectional: true,
       });
       await verifyStandardShuffleReads(client, written, { checkSubRange: true });
+
+      await stopProcessGroup(w1.child);
+      await verifyStandardShuffleReads(client, written, { checkSubRange: true });
+
       await client.cleanupShuffle(written.shuffleId);
-      return `[${ctx.clientKind}] 2-worker primary->replica replication (${verifiedPairs} primary/replica pair(s) byte-verified) and split/revive verified`;
+      return `[${ctx.clientKind}] 2-worker primary->replica replication (${verifiedPairs} primary/replica pair(s) byte-verified), split/revive, and post-kill replica failover read verified`;
     },
   },
   {

@@ -16,7 +16,7 @@ import {
   sendNotifyRequiredSegment,
   sendReadAddCredit,
 } from '../client/worker-client.ts';
-import { assert, assertMapRecordPayloads, assertStatus, requireOpenStream } from '../harness/assert.ts';
+import { assert, assertExactMapRecords, assertStatus, requireOpenStream } from '../harness/assert.ts';
 import { createClusterHarness, makePartitionLocation } from '../harness/cluster.ts';
 import { buildMapRecord, deterministicPayload } from '../wire/batch.ts';
 import { PARTITION_TYPE, STATUS_CODE } from '../wire/frame.ts';
@@ -92,10 +92,18 @@ export const MAP_SCENARIOS: readonly Scenario[] = [
         const { data: rest, creditsAdded } = await drainCreditStream(fc, opened.streamId, ctx.timeoutMs, 1);
         assert(rest.length > 0, 'Expected remaining map partition buffers after first credit=1 pause');
         const data = Buffer.concat([firstFrame, rest]);
-        assertMapRecordPayloads(data, [r1a, r1b, rBroadcast], 'map credit stream subpartition [1,1]');
+        assertExactMapRecords(
+          data,
+          [
+            { partitionId: 1, attemptId: 0, batchId: 1, payload: r1a },
+            { partitionId: 1, attemptId: 0, batchId: 2, payload: r1b },
+            { partitionId: 0, attemptId: 0, batchId: 3, payload: rBroadcast },
+          ],
+          'map credit stream subpartition [1,1] + broadcast',
+        );
         assert(creditsAdded >= 2, 'Credit flow did not exercise subsequent ReadAddCredit');
       }
-      return 'map partition subpartition [1,1] filtering, broadcast delivery, initialCredit=0 block, and strict credit=1 step-pause backpressure verified';
+      return 'map partition subpartition [1,1] exact 16B-framed records, broadcast delivery, initialCredit=0 block, and strict credit=1 step-pause backpressure verified';
     },
   },
   {
@@ -164,13 +172,23 @@ export const MAP_SCENARIOS: readonly Scenario[] = [
           buf => buf.includes(seg0Sub1) && buf.includes(endOfSegmentMarker),
           ctx.timeoutMs,
         );
-        assertMapRecordPayloads(seg0.data, [seg0Sub1, endOfSegmentMarker], 'segment 0 subpartition 1');
+        assertExactMapRecords(
+          seg0.data,
+          [
+            { partitionId: 1, attemptId: 0, batchId: 1, payload: seg0Sub1 },
+            { partitionId: 1, attemptId: 0, batchId: 2, payload: endOfSegmentMarker },
+          ],
+          'segment 0 subpartition 1',
+        );
 
         sendNotifyRequiredSegment(fc, { streamId: opened.streamId, subPartitionId: 1, requiredSegmentId: 1 });
         const seg1 = await drainSubPartitionStream(fc, opened.streamId, [1], ctx.timeoutMs);
         assert(seg0.sawSubPartitionFrame || seg1.sawSubPartitionFrame, 'Expected SUBPARTITION_READ_DATA frames for segment-visible map partition');
-        const seg1Bytes = seg1.bySub.get(1) ?? Buffer.alloc(0);
-        assertMapRecordPayloads(seg1Bytes, [seg1Sub1], 'segment 1 subpartition 1');
+        assertExactMapRecords(
+          seg1.bySub.get(1) ?? Buffer.alloc(0),
+          [{ partitionId: 1, attemptId: 0, batchId: 3, payload: seg1Sub1 }],
+          'segment 1 subpartition 1',
+        );
       }
 
       {
@@ -190,10 +208,18 @@ export const MAP_SCENARIOS: readonly Scenario[] = [
           }
           return false;
         });
-        assertMapRecordPayloads(multi.bySub.get(0) ?? Buffer.alloc(0), [seg0Sub0], 'multi-subpartition [0,1] sub 0');
-        assertMapRecordPayloads(
+        assertExactMapRecords(
+          multi.bySub.get(0) ?? Buffer.alloc(0),
+          [{ partitionId: 0, attemptId: 0, batchId: 0, payload: seg0Sub0 }],
+          'multi-subpartition [0,1] sub 0',
+        );
+        assertExactMapRecords(
           multi.bySub.get(1) ?? Buffer.alloc(0),
-          [seg0Sub1, endOfSegmentMarker, seg1Sub1],
+          [
+            { partitionId: 1, attemptId: 0, batchId: 1, payload: seg0Sub1 },
+            { partitionId: 1, attemptId: 0, batchId: 2, payload: endOfSegmentMarker },
+            { partitionId: 1, attemptId: 0, batchId: 3, payload: seg1Sub1 },
+          ],
           'multi-subpartition [0,1] sub 1',
         );
       }

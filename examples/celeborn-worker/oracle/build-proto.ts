@@ -49,6 +49,8 @@ function convertOpenApiToJsonSchema(node: unknown): unknown {
   for (const [key, value] of Object.entries(record)) {
     if (key === '$ref' && typeof value === 'string') {
       out.$ref = value.replace('#/components/schemas/', '#/$defs/');
+    } else if (key === 'type' && value === 'integer' && record.format === 'int64') {
+      out.type = 'number';
     } else if (key === 'nullable' || key === 'format' || key === 'example' || key === 'description' || key === 'default') {
       continue;
     } else if (key === 'properties' && isRecord(value)) {

@@ -14,7 +14,7 @@ import {
   reserveSlots,
   sendBufferStreamEnd,
 } from '../client/worker-client.ts';
-import { assert, assertBytesEqual, assertMapRecordPayloads, assertStatus, requireOpenStream, waitFor } from '../harness/assert.ts';
+import { assert, assertBytesEqual, assertExactMapRecords, assertStatus, requireOpenStream, waitFor } from '../harness/assert.ts';
 import {
   type OracleContext,
   type WorkerNode,
@@ -90,8 +90,6 @@ export const HDFS_SCENARIOS: readonly Scenario[] = [
       const written = await writeStandardShuffle(client, {
         shuffleId: 101,
         tagPrefix: 'hdfs-red',
-        numMappers: 3,
-        numPartitions: 2,
         repeatPerPush: 256,
       });
       const shuffleKey = `${client.appId}-${written.shuffleId}`;
@@ -174,10 +172,14 @@ export const HDFS_SCENARIOS: readonly Scenario[] = [
         );
         const { backlogSeen } = await assertNoDataWhileBlocked(fc, 250, 'HDFS map stream sent data before credit was granted (initialCredit=0)');
         const { data: combined } = await drainCreditStream(fc, opened.streamId, ctx.timeoutMs, Math.max(4, backlogSeen));
-        assertMapRecordPayloads(
+        assertExactMapRecords(
           combined,
-          [sub1PayloadA, sub1PayloadB, bcastPayload],
-          'HDFS map credit stream subpartition [1,1]',
+          [
+            { partitionId: 1, attemptId: 0, batchId: 1, payload: sub1PayloadA },
+            { partitionId: 1, attemptId: 0, batchId: 2, payload: sub1PayloadB },
+            { partitionId: 0, attemptId: 0, batchId: 3, payload: bcastPayload },
+          ],
+          'HDFS map credit stream subpartition [1,1] + broadcast',
         );
       }
       return 'HDFS map partition data+index files, initialCredit=0 backpressure, and DfsPartitionDataReader credit stream verified';
