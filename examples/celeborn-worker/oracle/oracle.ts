@@ -434,8 +434,8 @@ async function executeOracle(subjectKind: SubjectKind, options: CliOptions): Pro
       }
     }
 
-    const parallelScenarios = rest.filter(item => item.scenario.suite === 'core');
-    const serializedScenarios = rest.filter(item => item.scenario.suite !== 'core');
+    const parallelScenarios = rest.filter(item => item.scenario.suite === 'core' && !item.scenario.serialized);
+    const serializedScenarios = rest.filter(item => item.scenario.suite !== 'core' || item.scenario.serialized);
     await runBatch(parallelScenarios, baseCtx, concurrency, logDir, outcomes);
     await runBatch(serializedScenarios, baseCtx, 1, logDir, outcomes);
 
