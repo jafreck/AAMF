@@ -2147,6 +2147,7 @@ describe('end-to-end vNext migration engine', () => {
         oracleLogDirs: [expectedLogDir],
       });
       expect(observedDiagnostics).toContain(`Logs: ${expectedLogDir}`);
+      expect(observedDiagnostics).not.toContain('FAIL [case-a]');
     } finally {
       await rm(root, { recursive: true, force: true });
     }

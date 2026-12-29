@@ -217,6 +217,7 @@ export interface VerifyMcpOptions {
   readonly oracleLogDirs?: readonly string[];
   readonly includeOracle?: boolean;
   readonly serviceSession?: OracleServiceSession;
+  readonly progressIntervalMs?: number;
 }
 
 export interface VerifyMcpServer {

@@ -24,8 +24,10 @@ function formatCheckDiagnostics(checks: readonly CheckResult[]): string {
   return checks
     .filter(item => !item.passed)
     .map(item => {
-      const logHint = item.logDir ? `\nLogs: ${item.logDir}` : '';
-      return `[${item.name} (${item.severity}, exit ${item.exitCode ?? 'n/a'})]${logHint}\n${item.output}`;
+      if (item.logDir) {
+        return `[${item.name} (${item.severity}, exit ${item.exitCode ?? 'n/a'})]\nLogs: ${item.logDir}\nFull output stored on disk; inspect via list_oracle_logs / read_oracle_log or $RAA_ORACLE_LOG_DIR.`;
+      }
+      return `[${item.name} (${item.severity}, exit ${item.exitCode ?? 'n/a'})]\n${item.output}`;
     })
     .join('\n\n');
 }

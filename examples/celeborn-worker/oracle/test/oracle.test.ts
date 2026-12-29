@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { parseConfig } from '../../../../src/config.ts';
 import { runInSandbox } from '../../../../src/verification/sandbox.ts';
+import { createClusterHarness } from '../harness/cluster.ts';
 import { allocateFreePort, releasePorts } from '../harness/listeners.ts';
 import { startGarageBackend } from '../harness/s3-container.ts';
 import {
@@ -256,5 +257,44 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     ]);
     expect(seenListPrefixes).toContain(`uploads:${backendA.runPrefix}/`);
     expect(seenListPrefixes).toContain(`keys:${backendA.runPrefix}/`);
+  });
+
+  it('streams >32 KiB worker logs untruncated directly to scenarioLogDir', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-celeborn-stream-logs-'));
+    onTestFinished(() => rm(root, { recursive: true, force: true }));
+    const logDir = join(root, 'scenario-logs');
+    const scriptPath = join(root, 'noisy-worker.mjs');
+    await writeFile(
+      scriptPath,
+      [
+        "process.stdout.write('HEAD_MARK_' + 'A'.repeat(45000) + '_TAIL_MARK\\n');",
+        'process.exit(0);',
+      ].join('\n'),
+      'utf8',
+    );
+    const cluster = createClusterHarness({
+      subjectKind: 'rust',
+      target: root,
+      binary: process.execPath,
+      timeoutMs: 5000,
+      scenarioLogDir: logDir,
+      workerLauncher: (_args, env) => ({
+        command: process.execPath,
+        args: [scriptPath],
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }),
+    });
+    const worker = await cluster.startWorker({
+      id: 'noisy',
+      waitForRegister: false,
+      extraProps: { 'celeborn.master.endpoints': '127.0.0.1:9097' },
+    });
+    await worker.exitPromise;
+    await cluster.cleanup();
+    const persisted = await readFile(join(logDir, 'noisy.log'), 'utf8');
+    expect(persisted.length).toBeGreaterThan(45_000);
+    expect(persisted).toContain('HEAD_MARK_');
+    expect(persisted).toContain('_TAIL_MARK');
   });
 });
