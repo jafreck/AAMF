@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import { Position, type Edge, type Node } from '@xyflow/react';
 import type { ClusterGraph } from '../../contracts.ts';
-import type { DashboardSnapshot, DashboardUnit } from '../model.ts';
+import { matchClusterToUnits, type DashboardSnapshot, type DashboardUnit } from '../model.ts';
 import {
   buildOrthogonalEdges,
   cardStyle,
@@ -59,11 +59,6 @@ interface LoreLinkItem {
   readonly cycleBreak: boolean;
 }
 
-function prefixOverlaps(a: string, b: string): boolean {
-  if (a === '.' || b === '.' || a === '' || b === '') return true;
-  return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
-}
-
 function addAncestorPrefixes(target: Map<string, Set<string>>, file: string, unitId: string): void {
   let key = file;
   for (;;) {
@@ -77,35 +72,6 @@ function addAncestorPrefixes(target: Map<string, Set<string>>, file: string, uni
     if (slash === -1) break;
     key = key.slice(0, slash);
   }
-}
-
-function matchClusterToUnits(
-  clusterId: string,
-  clusterPrefix: string,
-  fileCount: number,
-  totalClusters: number,
-  unplannedUnits: readonly DashboardUnit[],
-  exactFileToUnits: ReadonlyMap<string, ReadonlySet<string>>,
-  prefixToPlannedUnits: ReadonlyMap<string, ReadonlySet<string>>,
-): string[] {
-  const isOverflow = clusterId === '(other)' || clusterId.endsWith('/(other)');
-  if (isOverflow && clusterPrefix === '.' && totalClusters > 1) return [];
-  const matched = new Set<string>();
-  if (fileCount === 1) {
-    for (const owner of exactFileToUnits.get(clusterPrefix) ?? []) matched.add(owner);
-  } else if (clusterPrefix === '.' || clusterPrefix === '') {
-    for (const owners of exactFileToUnits.values()) {
-      for (const owner of owners) matched.add(owner);
-    }
-  } else {
-    for (const owner of prefixToPlannedUnits.get(clusterPrefix) ?? []) matched.add(owner);
-  }
-  for (const unit of unplannedUnits) {
-    if (unit.sourcePrefixes.some(prefix => prefixOverlaps(prefix, clusterPrefix))) {
-      matched.add(unit.id);
-    }
-  }
-  return [...matched].sort();
 }
 
 export function LoreGraph({
@@ -123,8 +89,8 @@ export function LoreGraph({
     [snapshot.units],
   );
 
-  const model = useMemo(() => {
-    if (!lore) return { items: [] as LoreNodeItem[], links: [] as LoreLinkItem[] };
+  const model = useMemo((): { readonly items: readonly LoreNodeItem[]; readonly links: readonly LoreLinkItem[] } => {
+    if (!lore) return { items: [], links: [] };
     if (mode === 'modules') {
       const cyclic = new Set(lore.cycles.flat());
       const breakHintKeys = new Set(lore.cycleBreakHints.map(hint => `${hint.from}\0${hint.to}`));

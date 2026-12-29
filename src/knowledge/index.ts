@@ -196,6 +196,42 @@ function extractCrossFileEdges(
   return { edges, unresolvedCount };
 }
 
+function extractIncidentEdgesForFile(
+  lore: LoreIndex,
+  file: string,
+  knownFileSet: ReadonlySet<string>,
+): CrossFileEdge[] {
+  let rawEdges: ReturnType<LoreIndex['relations']>['edges'];
+  try {
+    rawEdges = lore.relations({
+      file,
+      direction: 'both',
+      kinds: relationKinds,
+      depth: 1,
+      includeExternal: false,
+      limit: null,
+    }).edges;
+  } catch (error) {
+    if (error instanceof FileNotFoundError) return [];
+    throw error;
+  }
+  const edges: CrossFileEdge[] = [];
+  for (const edge of rawEdges) {
+    if (edge.targetIsExternal || !edge.targetFile) continue;
+    if (edge.sourceFile === edge.targetFile) continue;
+    if (!knownFileSet.has(edge.sourceFile) || !knownFileSet.has(edge.targetFile)) continue;
+    edges.push({
+      from: edge.sourceFile,
+      to: edge.targetFile,
+      kind: edge.kind,
+      name: edge.targetName,
+      line: edge.line !== null && edge.line >= 1 ? edge.line : 1,
+      ...(edge.targetId ? { targetId: edge.targetId } : {}),
+    });
+  }
+  return edges;
+}
+
 function extractSameFileEdges(lore: LoreIndex, files: readonly string[]): CrossFileEdge[] {
   const edges: CrossFileEdge[] = [];
   for (const file of files) {
@@ -530,7 +566,12 @@ function createSourceSnapshot(params: {
   const fileSet = new Set(files);
   const declCache = new Map<string, readonly SourceDeclaration[]>();
   const sameFileEdgeCache = new Map<string, readonly CrossFileEdge[]>();
-  let edgeCache: { readonly edges: readonly CrossFileEdge[]; readonly unresolvedCount: number } | null = null;
+  const fileIncidentEdgeCache = new Map<string, readonly CrossFileEdge[]>();
+  let edgeCache: {
+    readonly edges: readonly CrossFileEdge[];
+    readonly byFile: ReadonlyMap<string, readonly CrossFileEdge[]>;
+    readonly unresolvedCount: number;
+  } | null = null;
   let summaryCache: ClusterGraphSymbolSummary | null = null;
 
   function ensureActive() {
@@ -580,16 +621,64 @@ function createSourceSnapshot(params: {
     return result;
   }
 
-  function loadEdges(): { readonly edges: readonly CrossFileEdge[]; readonly unresolvedCount: number } {
+  function loadEdges(): {
+    readonly edges: readonly CrossFileEdge[];
+    readonly byFile: ReadonlyMap<string, readonly CrossFileEdge[]>;
+    readonly unresolvedCount: number;
+  } {
     ensureActive();
     if (edgeCache) return edgeCache;
     const lore = openLore(dbPath);
     try {
-      edgeCache = extractCrossFileEdges(lore, files, fileSet);
+      const { edges, unresolvedCount } = extractCrossFileEdges(lore, files, fileSet);
+      const byFile = new Map<string, CrossFileEdge[]>();
+      for (const edge of edges) {
+        const fromList = byFile.get(edge.from);
+        if (fromList) fromList.push(edge);
+        else byFile.set(edge.from, [edge]);
+        const toList = byFile.get(edge.to);
+        if (toList) toList.push(edge);
+        else byFile.set(edge.to, [edge]);
+      }
+      edgeCache = { edges, byFile, unresolvedCount };
       return edgeCache;
     } finally {
       lore.close();
     }
+  }
+
+  function loadIncidentEdges(requested: readonly string[]): CrossFileEdge[] {
+    ensureActive();
+    const unique = [...new Set(requested)].filter(file => fileSet.has(file));
+    if (!unique.length) return [];
+    const uniqueSet = new Set(unique);
+    if (edgeCache) {
+      const result: CrossFileEdge[] = [];
+      for (const file of unique) {
+        for (const edge of edgeCache.byFile.get(file) ?? []) {
+          if (edge.from === file || !uniqueSet.has(edge.from)) result.push(edge);
+        }
+      }
+      return result;
+    }
+    const missing = unique.filter(file => !fileIncidentEdgeCache.has(file));
+    if (missing.length) {
+      const lore = openLore(dbPath);
+      try {
+        for (const file of missing) {
+          fileIncidentEdgeCache.set(file, extractIncidentEdgesForFile(lore, file, fileSet));
+        }
+      } finally {
+        lore.close();
+      }
+    }
+    const result: CrossFileEdge[] = [];
+    for (const file of unique) {
+      for (const edge of fileIncidentEdgeCache.get(file) ?? []) {
+        if (edge.from === file || !uniqueSet.has(edge.from)) result.push(edge);
+      }
+    }
+    return result;
   }
 
   function loadSymbolSummary(): ClusterGraphSymbolSummary {
@@ -636,10 +725,10 @@ function createSourceSnapshot(params: {
     async unitGraph(unitFiles, ranges) {
       ensureActive();
       const declarations = loadDeclarations(unitFiles);
-      const { edges } = loadEdges();
+      const incident = loadIncidentEdges(unitFiles);
       const allEdges = ranges?.length
-        ? [...edges, ...loadSameFileEdges(ranges.map(r => r.path))]
-        : edges;
+        ? [...incident, ...loadSameFileEdges(ranges.map(r => r.path))]
+        : incident;
       return buildUnitGraph(unitFiles, ranges, lines, declarations, allEdges, entryPoints);
     },
     async declarationsFor(requested) {
@@ -647,6 +736,12 @@ function createSourceSnapshot(params: {
     },
     async crossFileEdges() {
       return loadEdges().edges;
+    },
+    async incidentEdgesFor(requested) {
+      return loadIncidentEdges(requested);
+    },
+    async sameFileEdgesFor(requested) {
+      return loadSameFileEdges(requested);
     },
     async context(requested, ranges) {
       ensureActive();
@@ -661,6 +756,7 @@ function createSourceSnapshot(params: {
     release: async () => {
       declCache.clear();
       sameFileEdgeCache.clear();
+      fileIncidentEdgeCache.clear();
       edgeCache = null;
       summaryCache = null;
       await release();

@@ -2,10 +2,11 @@ import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import {
   checkResultSchema,
+  deduplicateSkippedSymbols,
   dependencyBreakSchema,
   issue,
+  mergeSkippedSources,
   planStateSchema,
-  skippedScopeSchema,
   skippedSourceSchema,
   skippedSymbolSchema,
   sourceRange,
@@ -19,7 +20,6 @@ import {
   type PlanState,
   type Revision,
   type Role,
-  type SkippedScope,
   type SkippedSource,
   type SkippedSymbol,
   type SourceRange,
@@ -62,7 +62,6 @@ export interface RunRecord {
   readonly sourceManifest: string | null;
   readonly architecture: string | null;
   readonly skippedSources: readonly SkippedSource[];
-  readonly skippedScopes: readonly SkippedScope[];
   readonly skippedSymbols: readonly SkippedSymbol[];
   readonly dependencyBreaks: readonly DependencyBreak[];
   readonly error: string | null;
@@ -170,7 +169,6 @@ const runRowSchema = z.object({
   source_manifest: z.string().nullable(),
   architecture: z.string().nullable(),
   skipped_sources_json: z.string(),
-  skipped_scopes_json: z.string(),
   skipped_symbols_json: z.string(),
   dependency_breaks_json: z.string(),
   error: z.string().nullable(),
@@ -307,7 +305,6 @@ export function mapRun(raw: unknown): RunRecord {
     sourceManifest: row.source_manifest,
     architecture: row.architecture,
     skippedSources: z.array(skippedSourceSchema).parse(JSON.parse(row.skipped_sources_json)),
-    skippedScopes: z.array(skippedScopeSchema).parse(JSON.parse(row.skipped_scopes_json)),
     skippedSymbols: z.array(skippedSymbolSchema).parse(JSON.parse(row.skipped_symbols_json)),
     dependencyBreaks: z.array(dependencyBreakSchema).parse(JSON.parse(row.dependency_breaks_json)),
     error: row.error,
@@ -546,7 +543,6 @@ export function loadPlan(db: Statements): Plan | undefined {
   return {
     architecture: run.architecture,
     skippedSources: [...run.skippedSources],
-    skippedScopes: [...run.skippedScopes],
     skippedSymbols: [...run.skippedSymbols],
     dependencyBreaks: [...run.dependencyBreaks],
     units: units.map((unit): Unit => ({
@@ -641,7 +637,6 @@ function writePlan(
     db.prepare(sql.UPDATE_RUN_PLAN).run(
       plan.architecture,
       JSON.stringify(plan.skippedSources),
-      JSON.stringify(plan.skippedScopes),
       JSON.stringify(plan.skippedSymbols),
       JSON.stringify(plan.dependencyBreaks),
       options.status ?? null,
@@ -679,7 +674,6 @@ export function spliceUnitSplit(
     readonly children: readonly Unit[];
     readonly rewiredDeps: ReadonlyMap<string, readonly string[]>;
     readonly skippedSources: readonly SkippedSource[];
-    readonly skippedScopes: readonly SkippedScope[];
     readonly skippedSymbols: readonly SkippedSymbol[];
     readonly dependencyBreaks: readonly DependencyBreak[];
   },
@@ -727,7 +721,6 @@ export function spliceUnitSplit(
     db.prepare('DELETE FROM units WHERE id = ?').run(input.parentId);
     db.prepare(sql.UPDATE_RUN_SKIPS).run(
       JSON.stringify(input.skippedSources),
-      JSON.stringify(input.skippedScopes),
       JSON.stringify(input.skippedSymbols),
       JSON.stringify(input.dependencyBreaks),
       now,
@@ -767,20 +760,11 @@ export function saveUnitTasks(
       .run(now, input.unitId);
 
     if (input.skippedSources.length || input.skippedSymbols.length) {
-      const skippedByPath = new Map(run.skippedSources.map(item => [item.path, item]));
-      for (const item of input.skippedSources) skippedByPath.set(item.path, item);
-      const nextSkippedSources = [...skippedByPath.values()].sort((a, b) => a.path.localeCompare(b.path));
-
-      const symKey = (item: SkippedSymbol) => `${item.path}\0${item.name}\0${item.startLine}\0${item.endLine}`;
-      const symMap = new Map(run.skippedSymbols.map(item => [symKey(item), item]));
-      for (const item of input.skippedSymbols) symMap.set(symKey(item), item);
-      const nextSkippedSymbols = [...symMap.values()].sort((a, b) =>
-        a.path.localeCompare(b.path) || a.startLine - b.startLine || a.name.localeCompare(b.name),
-      );
+      const nextSkippedSources = mergeSkippedSources(run.skippedSources, input.skippedSources);
+      const nextSkippedSymbols = deduplicateSkippedSymbols([...run.skippedSymbols, ...input.skippedSymbols]);
 
       db.prepare(sql.UPDATE_RUN_SKIPS).run(
         JSON.stringify(nextSkippedSources),
-        JSON.stringify(run.skippedScopes),
         JSON.stringify(nextSkippedSymbols),
         JSON.stringify(run.dependencyBreaks),
         now,

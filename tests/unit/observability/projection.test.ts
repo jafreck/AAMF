@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { ClusterGraph } from '../../../src/contracts.ts';
 import { formatAttemptKind } from '../../../src/observability/client/format.ts';
-import { invalidationKey, isClusterGraph } from '../../../src/observability/model.ts';
+import { invalidationKey, isClusterGraph, matchClusterToUnits, type DashboardUnit } from '../../../src/observability/model.ts';
 import { renderDashboardPage } from '../../../src/observability/page.ts';
 import { projectFacts } from '../../../src/observability/projection.ts';
 import { ReportGenerator } from '../../../src/reporting/index.ts';
@@ -152,7 +152,6 @@ describe('observability projection and reporting', () => {
     saveUnitPartition(writer, {
       architecture: 'JIT architecture',
       skippedSources: [],
-      skippedScopes: [],
       skippedSymbols: [],
       dependencyBreaks: [{ fromUnit: 'core', toUnit: 'app', reason: 'Trait inversion' }],
       units: [
@@ -217,5 +216,44 @@ describe('observability projection and reporting', () => {
     const html = renderDashboardPage(snapshot, clusterGraph, true);
     expect(html).toContain('id="lore"');
     expect(html).toContain('"canDrillDown":true');
+  });
+
+  it('excludes drilled-in (other) overflow clusters from fanning out to all units under that prefix', () => {
+    const unplanned: DashboardUnit[] = [{
+      id: 'big-a',
+      root: 'out/big-a',
+      packageName: null,
+      contract: 'Big A',
+      planState: 'leaf',
+      sourceCount: 3,
+      sourceLines: 100,
+      sourcePrefixes: ['src/big/a'],
+      status: 'pending',
+      dependsOn: [],
+      baseCommit: null,
+      branchCommit: null,
+      mergedCommit: null,
+      needsReverify: false,
+      repairAttempts: 0,
+      reviewRounds: 0,
+      taskTotal: 0,
+      taskDone: 0,
+      attemptCount: 0,
+      cost: 0,
+    }];
+    const exactFileToUnits = new Map<string, ReadonlySet<string>>([
+      ['src/big/b/one.ts', new Set(['big-b'])],
+    ]);
+    const prefixToPlannedUnits = new Map<string, ReadonlySet<string>>([
+      ['src/big', new Set(['big-b'])],
+      ['src/big/b', new Set(['big-b'])],
+    ]);
+
+    expect(
+      matchClusterToUnits('src/big/(other)', 'src/big', 10, 4, unplanned, exactFileToUnits, prefixToPlannedUnits),
+    ).toEqual([]);
+    expect(
+      matchClusterToUnits('src/big/b', 'src/big/b', 2, 4, unplanned, exactFileToUnits, prefixToPlannedUnits),
+    ).toEqual(['big-b']);
   });
 });

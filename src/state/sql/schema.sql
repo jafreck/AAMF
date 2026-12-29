@@ -11,7 +11,6 @@ CREATE TABLE runs (
   source_manifest TEXT,
   architecture TEXT,
   skipped_sources_json TEXT NOT NULL DEFAULT '[]',
-  skipped_scopes_json TEXT NOT NULL DEFAULT '[]',
   skipped_symbols_json TEXT NOT NULL DEFAULT '[]',
   dependency_breaks_json TEXT NOT NULL DEFAULT '[]',
   error TEXT,

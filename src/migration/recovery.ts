@@ -540,7 +540,7 @@ export async function rewindTarget(
       tx.prepare('DELETE FROM units').run();
       tx.prepare("DELETE FROM guidance WHERE scope IN ('unit', 'task')").run();
       tx.prepare(
-        "UPDATE runs SET architecture = NULL, skipped_sources_json = '[]', skipped_scopes_json = '[]', skipped_symbols_json = '[]', dependency_breaks_json = '[]' WHERE id = ?",
+        "UPDATE runs SET architecture = NULL, skipped_sources_json = '[]', skipped_symbols_json = '[]', dependency_breaks_json = '[]' WHERE id = ?",
       ).run(s.writer.runId);
     }
   });

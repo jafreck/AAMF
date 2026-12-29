@@ -46,7 +46,6 @@ describe('compiled CLI full lifecycle', () => {
       const plan: Plan = {
         architecture: 'Single JS module for calc.',
         skippedSources: [],
-        skippedScopes: [],
         skippedSymbols: [],
         dependencyBreaks: [],
         units: [{

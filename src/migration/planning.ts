@@ -6,11 +6,9 @@ import {
   type Unit,
 } from '../contracts.ts';
 import { DEFAULT_MAX_CLUSTERS } from '../knowledge/graph.ts';
-import {
-  validateAndSpliceSplit,
-  validateUnitPartition,
-  validateUnitTasks,
-} from '../knowledge/plan.ts';
+import { buildAncestorsMap, isOversizedUnit } from '../knowledge/plan-audit.ts';
+import { validateAndSpliceSplit } from '../knowledge/plan-split.ts';
+import { validateUnitPartition, validateUnitTasks } from '../knowledge/plan.ts';
 import {
   activeGuidanceFor,
   getCheckpoint,
@@ -34,36 +32,6 @@ import {
 import { runGraph } from './graph.ts';
 import type { Services } from './services.ts';
 
-function isOversizedUnit(s: Services, unit: Unit): boolean {
-  if (unit.atomicReason || unit.sources.length <= 1) return false;
-  return unit.sources.length > s.spec.budgets.maxUnitFiles
-    || unit.sourceLines > s.spec.budgets.maxUnitLines;
-}
-
-function transitiveAncestors(units: readonly Unit[]): Map<string, Set<string>> {
-  const byId = new Map(units.map(unit => [unit.id, unit]));
-  const memo = new Map<string, Set<string>>();
-  function walk(id: string, visiting: Set<string>): Set<string> {
-    const cached = memo.get(id);
-    if (cached) return cached;
-    const result = new Set<string>();
-    if (visiting.has(id)) return result;
-    visiting.add(id);
-    const unit = byId.get(id);
-    if (unit) {
-      for (const dep of unit.dependsOn) {
-        result.add(dep);
-        for (const anc of walk(dep, visiting)) result.add(anc);
-      }
-    }
-    visiting.delete(id);
-    memo.set(id, result);
-    return result;
-  }
-  for (const unit of units) walk(unit.id, new Set());
-  return memo;
-}
-
 async function splitCoarseUnit(
   s: Services,
   parentId: string,
@@ -75,7 +43,7 @@ async function splitCoarseUnit(
   const initialPlan = loadPlan(s.writer.db);
   const initialParent = initialPlan?.units.find(u => u.id === parentId);
   if (!initialPlan || !initialParent || initialParent.planState !== 'coarse') return;
-  if (!isOversizedUnit(s, initialParent)) {
+  if (!isOversizedUnit(s.spec.budgets, initialParent)) {
     promoteUnitToLeaf(s.writer, initialParent.id);
     return;
   }
@@ -159,7 +127,6 @@ async function splitCoarseUnit(
         children: result.children,
         rewiredDeps: result.rewiredDeps,
         skippedSources: result.nextPlan.skippedSources,
-        skippedScopes: result.nextPlan.skippedScopes,
         skippedSymbols: result.nextPlan.skippedSymbols,
         dependencyBreaks: result.nextPlan.dependencyBreaks,
       });
@@ -234,7 +201,7 @@ export async function planMigration(s: Services, signal: AbortSignal): Promise<v
     const oversized: Unit[] = [];
     for (const unit of plan.units) {
       if (unit.planState !== 'coarse') continue;
-      if (!isOversizedUnit(s, unit)) {
+      if (!isOversizedUnit(s.spec.budgets, unit)) {
         promoteUnitToLeaf(s.writer, unit.id);
       } else {
         oversized.push(unit);
@@ -244,7 +211,7 @@ export async function planMigration(s: Services, signal: AbortSignal): Promise<v
 
     s.onPhase?.('planning', `Splitting ${oversized.length} oversized unit(s) (depth ${depth})`);
     const oversizedIds = new Set(oversized.map(u => u.id));
-    const ancestors = transitiveAncestors(plan.units);
+    const ancestors = buildAncestorsMap(plan.units);
     const nodes: GraphNode<Services>[] = oversized.map(unit => task<Services>({
       id: unit.id,
       lane: 'unit',

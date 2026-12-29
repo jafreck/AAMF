@@ -16,7 +16,6 @@ function jsScenario(): FakeCliScenario {
   const plan: Plan = {
     architecture: 'Three modular JS units (math, format, app) with node:test suites.',
     skippedSources: [],
-    skippedScopes: [],
     skippedSymbols: [],
     dependencyBreaks: [],
     units: [

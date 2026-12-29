@@ -241,4 +241,30 @@ describe('cluster graph and unit graph extraction', () => {
     expect(graph.boundarySeams.some(s => s.direction === 'inbound' && s.name === 'fail')).toBe(true);
     expect(graph.boundarySeams.every(s => s.lines.length <= 10)).toBe(true);
   });
+
+  it('omits fileDeclarations for flat (other) overflow graphs even when maxInlineFiles allows all files and when declarations are absent', () => {
+    const flatLines = new Map<string, number>();
+    const flatDecls = new Map<string, SourceDeclaration[]>();
+    for (let i = 0; i < 15; i++) {
+      const name = `flat_${String(i).padStart(2, '0')}.ts`;
+      flatLines.set(name, 10 + i);
+      flatDecls.set(name, [decl(`s${i}`, `fn${i}`, 'function', 1, 10)]);
+    }
+
+    const overflowed = buildClusterGraph(flatLines, flatDecls, [], {
+      maxClusters: 5,
+      maxInlineFiles: 100,
+    });
+    expect(overflowed.clusters.some(c => c.id === '(other)')).toBe(true);
+    expect(overflowed.clusters.every(c => !c.canDrillDown)).toBe(true);
+    expect(overflowed.fileDeclarations).toBeUndefined();
+
+    const missingDecls = buildClusterGraph(
+      new Map([['a.ts', 10], ['b.ts', 10]]),
+      new Map([['a.ts', [decl('a1', 'a', 'function', 1, 10)]]]),
+      [],
+      { maxClusters: 10, maxInlineFiles: 10 },
+    );
+    expect(missingDecls.fileDeclarations).toBeUndefined();
+  });
 });

@@ -1,6 +1,7 @@
 import { dirname as posixDirname } from 'node:path/posix';
 import {
   blockingFinding,
+  compareText,
   inScope,
   type CheckResult,
   type Issue,
@@ -11,6 +12,7 @@ import {
   type Task,
   type Unit,
 } from '../contracts.ts';
+import { computeUnitSourceLines } from '../knowledge/plan-audit.ts';
 import {
   activeGuidanceFor,
   finishAttempt,
@@ -20,7 +22,7 @@ import {
   updateTask,
   updateUnit,
 } from '../state/store.ts';
-import { dispatchAttempt, toTaskRef, toUnitRef, upstreamContractsFor } from './dispatch.ts';
+import { dependencyBreaksFor, dispatchAttempt, toTaskRef, toUnitRef, upstreamContractsFor } from './dispatch.ts';
 import { MigrationPausedError, type Services } from './services.ts';
 
 function formatCheckDiagnostics(checks: readonly CheckResult[]): string {
@@ -36,20 +38,49 @@ const MAX_INLINE_DIFF_FILES = 50;
 const DIFF_SUMMARY_SAMPLE_FILES = 100;
 const DIFF_SUMMARY_TOP_DIRS = 30;
 
-async function unitSourceContext(source: Source, unit: Unit): Promise<string | undefined> {
-  const files = unit.sources.length
-    ? [...unit.sources]
-    : [...new Set(unit.tasks.flatMap(task => task.sources))];
-  if (!files.length) return undefined;
-  const totalLines = unit.sourceLines > 0
-    ? unit.sourceLines
-    : files.reduce((sum, file) => sum + (source.lines.get(file) ?? 0), 0);
-  if (files.length > MAX_INLINE_CONTEXT_FILES || totalLines > MAX_INLINE_CONTEXT_LINES) {
-    return JSON.stringify(await source.unitGraph(files, unit.sourceRanges));
+async function unitSourceContext(source: Source, plan: Plan, unit: Unit): Promise<string | undefined> {
+  const skipped = new Set(plan.skippedSources.map(item => item.path));
+  let files: string[];
+  let ranges: readonly SourceRange[] | undefined;
+  if (unit.tasks.length > 0) {
+    files = [...new Set(unit.tasks.flatMap(task => task.sources))]
+      .filter(file => !skipped.has(file))
+      .sort(compareText);
+    const taskRanges: SourceRange[] = [];
+    let hasTaskRanges = false;
+    for (const file of files) {
+      const explicit: SourceRange[] = [];
+      let hasWholeTask = false;
+      for (const task of unit.tasks) {
+        if (!task.sources.includes(file)) continue;
+        const matched = (task.ranges ?? []).filter(r => r.path === file);
+        if (matched.length) {
+          hasTaskRanges = true;
+          for (const r of matched) explicit.push(r);
+        } else {
+          hasWholeTask = true;
+        }
+      }
+      if (hasWholeTask) {
+        const count = source.lines.get(file) ?? 0;
+        if (count > 0) taskRanges.push({ path: file, start: 1, end: count });
+      } else {
+        for (const r of explicit) taskRanges.push(r);
+      }
+    }
+    ranges = hasTaskRanges ? taskRanges : unit.sourceRanges?.filter(r => !skipped.has(r.path));
+  } else {
+    files = unit.sources.filter(file => !skipped.has(file));
+    ranges = unit.sourceRanges?.filter(r => !skipped.has(r.path));
   }
-  if (!unit.sourceRanges?.length) return source.context(files);
-  const rangedFiles = new Set(unit.sourceRanges.map(range => range.path));
-  const fullRanges: SourceRange[] = [...unit.sourceRanges];
+  if (!files.length) return undefined;
+  const totalLines = computeUnitSourceLines(files, ranges, source.lines);
+  if (files.length > MAX_INLINE_CONTEXT_FILES || totalLines > MAX_INLINE_CONTEXT_LINES) {
+    return JSON.stringify(await source.unitGraph(files, ranges));
+  }
+  if (!ranges?.length) return source.context(files);
+  const rangedFiles = new Set(ranges.map(range => range.path));
+  const fullRanges: SourceRange[] = [...ranges];
   for (const file of files) {
     if (rangedFiles.has(file)) continue;
     const count = source.lines.get(file) ?? 0;
@@ -232,7 +263,8 @@ export async function runCheckAndRepair(
 
     const guidance = activeGuidanceFor(s.writer.db, params.unit?.id);
     const diff = await boundedTargetDiff(s, params.base, current, params.unit ? [params.unit.root] : undefined);
-    const sourceContext = params.unit ? await unitSourceContext(s.source, params.unit) : undefined;
+    const sourceContext = params.unit ? await unitSourceContext(s.source, params.plan, params.unit) : undefined;
+    const relevantBreaks = params.unit ? dependencyBreaksFor(params.plan, params.unit.id) : [];
 
     current = await s.git.checkout(current, async cwd => {
       const { attemptId } = await dispatchAttempt(s, {
@@ -255,6 +287,7 @@ export async function runCheckAndRepair(
           sourceContext,
           targetDiff: diff,
           diagnostics,
+          ...(relevantBreaks.length ? { details: { dependencyBreaks: relevantBreaks } } : {}),
         },
       });
       const { revision } = await s.git.commitWorktree(cwd, current, `${params.name}:repair:${round + 1}`, {
@@ -305,12 +338,13 @@ export async function runReviewLoop(
     const sourceContext = params.task
       ? await s.source.context(params.task.sources, params.task.ranges)
       : params.unit
-        ? (await unitSourceContext(s.source, params.unit)) ?? JSON.stringify(await s.source.clusterGraph())
+        ? (await unitSourceContext(s.source, params.plan, params.unit)) ?? JSON.stringify(await s.source.clusterGraph())
         : JSON.stringify(await s.source.clusterGraph());
     const guidance = activeGuidanceFor(s.writer.db, params.unit?.id, params.task?.id);
     const unitRef = params.unit ? toUnitRef(params.unit) : undefined;
     const taskRef = params.task ? toTaskRef(params.task) : undefined;
     const upstreamContracts = params.unit ? upstreamContractsFor(params.plan, params.unit) : undefined;
+    const relevantBreaks = params.unit ? dependencyBreaksFor(params.plan, params.unit.id) : [];
 
     const { output } = await s.git.checkout(current, cwd => dispatchAttempt(s, {
       kind: 'review',
@@ -333,6 +367,7 @@ export async function runReviewLoop(
         guidance,
         sourceContext,
         targetDiff: diff,
+        ...(relevantBreaks.length ? { details: { dependencyBreaks: relevantBreaks } } : {}),
       },
     }));
 
@@ -411,6 +446,7 @@ export async function runReviewLoop(
           sourceContext,
           targetDiff: diff,
           findings: actionable,
+          ...(relevantBreaks.length ? { details: { dependencyBreaks: relevantBreaks } } : {}),
         },
       });
       const { revision } = await s.git.commitWorktree(cwd, current, commitMessage, {

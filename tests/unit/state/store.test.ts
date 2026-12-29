@@ -248,7 +248,6 @@ describe('relational SQLite plan and guidance store', () => {
     saveUnitPartition(writer, {
       architecture: 'Coarse partition with break',
       skippedSources: [],
-      skippedScopes: [{ pattern: 'legacy/**', reason: 'Dropped' }],
       skippedSymbols: [],
       dependencyBreaks: [{ fromUnit: 'core', toUnit: 'app', reason: 'Inverted callback' }],
       units: [
@@ -309,7 +308,6 @@ describe('relational SQLite plan and guidance store', () => {
       ],
       rewiredDeps: new Map([['app', ['core-b']]]),
       skippedSources: [],
-      skippedScopes: [{ pattern: 'legacy/**', reason: 'Dropped' }],
       skippedSymbols: [],
       dependencyBreaks: [{ fromUnit: 'core-b', toUnit: 'app', reason: 'Inverted callback' }],
     });

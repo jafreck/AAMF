@@ -45,7 +45,6 @@ export const crossFileEdgeSchema = z.strictObject({
   name: z.string(),
   line,
   targetId: z.string().optional(),
-  targetLine: line.optional(),
 });
 export type CrossFileEdge = z.infer<typeof crossFileEdgeSchema>;
 
@@ -160,6 +159,13 @@ export const skippedScopeSchema = z.strictObject({
 });
 export type SkippedScope = z.infer<typeof skippedScopeSchema>;
 
+export const skippedSymbolRefSchema = z.strictObject({
+  path,
+  name: z.string().trim().min(1),
+  startLine: line,
+  endLine: line,
+}).refine(item => item.endLine >= item.startLine, 'Skipped symbol ends before its first line');
+
 export const skippedSymbolSchema = z.strictObject({
   path,
   name: z.string().trim().min(1),
@@ -168,6 +174,11 @@ export const skippedSymbolSchema = z.strictObject({
   reason: z.string().trim().min(1),
 }).refine(item => item.endLine >= item.startLine, 'Skipped symbol ends before its first line');
 export type SkippedSymbol = z.infer<typeof skippedSymbolSchema>;
+
+export const dependencyBreakRefSchema = z.strictObject({
+  fromUnit: id,
+  toUnit: id,
+}).refine(item => item.fromUnit !== item.toUnit, 'Dependency break must connect distinct units');
 
 export const dependencyBreakSchema = z.strictObject({
   fromUnit: id,
@@ -235,21 +246,34 @@ export const planSchema = z.strictObject({
   architecture: z.string().min(1),
   units: z.array(unitSchema).min(1),
   skippedSources: z.array(skippedSourceSchema).default([]),
-  skippedScopes: z.array(skippedScopeSchema).default([]),
   skippedSymbols: z.array(skippedSymbolSchema).default([]),
   dependencyBreaks: z.array(dependencyBreakSchema).default([]),
 });
 export type Plan = z.infer<typeof planSchema>;
 
+export const unitPatchSchema = z.strictObject({
+  id,
+  root: scope,
+  contract: z.string().min(1),
+  dependsOn: z.array(id).default([]),
+  tasks: z.array(taskSchema).default([]),
+  packageName: packageName.optional(),
+  sources: z.array(path).optional(),
+  sourceRanges: z.array(sourceRange).min(1).optional(),
+  atomicReason: z.string().trim().min(1).optional(),
+});
+export type UnitPatch = z.infer<typeof unitPatchSchema>;
+
 export const planPatchSchema = z.strictObject({
   architecture: z.string().min(1).optional(),
-  units: z.array(unitSchema).default([]),
+  units: z.array(unitPatchSchema).default([]),
   removeUnits: z.array(id).default([]),
   skippedSources: z.array(skippedSourceSchema).default([]),
   removeSkippedSources: z.array(path).default([]),
-  skippedScopes: z.array(skippedScopeSchema).default([]),
   skippedSymbols: z.array(skippedSymbolSchema).default([]),
+  removeSkippedSymbols: z.array(skippedSymbolRefSchema).default([]),
   dependencyBreaks: z.array(dependencyBreakSchema).default([]),
+  removeDependencyBreaks: z.array(dependencyBreakRefSchema).default([]),
 });
 export type PlanPatch = z.infer<typeof planPatchSchema>;
 
@@ -332,6 +356,8 @@ export interface Source {
   unitGraph(files: readonly string[], ranges?: readonly SourceRange[]): Promise<UnitSourceGraph>;
   declarationsFor(files: readonly string[]): Promise<ReadonlyMap<string, readonly SourceDeclaration[]>>;
   crossFileEdges(): Promise<readonly CrossFileEdge[]>;
+  incidentEdgesFor(files: readonly string[]): Promise<readonly CrossFileEdge[]>;
+  sameFileEdgesFor(files: readonly string[]): Promise<readonly CrossFileEdge[]>;
   context(files: readonly string[], ranges?: readonly SourceRange[]): Promise<string>;
 }
 
@@ -493,4 +519,29 @@ export function canonical(value: unknown): string {
 export function digest(domain: string, value: unknown): string {
   if (!domain.trim()) throw new TypeError('A digest domain is required');
   return createHash('sha256').update(canonical(['raa', 2, domain, value]), 'utf8').digest('hex');
+}
+
+export function compareText(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+export function skippedSymbolKey(item: Pick<SkippedSymbol, 'path' | 'name' | 'startLine' | 'endLine'>): string {
+  return `${item.path}\0${item.name}\0${item.startLine}\0${item.endLine}`;
+}
+
+export function mergeSkippedSources(
+  existing: readonly SkippedSource[],
+  added: readonly SkippedSource[],
+): SkippedSource[] {
+  const byPath = new Map(existing.map(item => [item.path, item]));
+  for (const item of added) byPath.set(item.path, item);
+  return [...byPath.values()].sort((a, b) => compareText(a.path, b.path));
+}
+
+export function deduplicateSkippedSymbols(symbols: readonly SkippedSymbol[]): SkippedSymbol[] {
+  const byKey = new Map<string, SkippedSymbol>();
+  for (const sym of symbols) byKey.set(skippedSymbolKey(sym), sym);
+  return [...byKey.values()].sort((a, b) =>
+    compareText(a.path, b.path) || a.startLine - b.startLine || a.endLine - b.endLine || compareText(a.name, b.name),
+  );
 }

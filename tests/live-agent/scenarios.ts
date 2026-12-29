@@ -83,7 +83,6 @@ export function makeSeededJsPlan(): Plan {
   return {
     architecture: 'Four modular JS ESM units (math, format, validator, app) tested with node:test.',
     skippedSources: [],
-    skippedScopes: [],
     skippedSymbols: [],
     dependencyBreaks: [],
     units: [

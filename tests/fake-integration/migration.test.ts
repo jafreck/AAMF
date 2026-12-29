@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import type { CheckResult, Dispatch } from '../../src/contracts.ts';
+import type { CheckRequest, CheckResult, Dispatch } from '../../src/contracts.ts';
 import { checkDependencyPolicy, language } from '../../src/languages/index.ts';
 import { MigrationPausedError, TokenBudgetExceededError } from '../../src/migration/services.ts';
 import { addRunGuidance, database, migrate, replan, rewind, undo } from '../../src/run.ts';
@@ -394,16 +394,15 @@ describe('end-to-end vNext migration engine', () => {
                 contract: 'Updated beta contract',
                 dependsOn: [],
                 sources: ['c.ts'],
-                sourceLines: 1,
-                planState: 'planned',
                 tasks: [{ id: 'beta-c2', description: 'Port c v2', sources: ['c.ts'], paths: ['src/beta/c2.js'], dependsOn: [] }],
               }],
               removeUnits: [],
               skippedSources: [],
               removeSkippedSources: [],
-              skippedScopes: [],
               skippedSymbols: [],
+              removeSkippedSymbols: [],
               dependencyBreaks: [],
+              removeDependencyBreaks: [],
             },
           };
         }
@@ -688,7 +687,6 @@ describe('end-to-end vNext migration engine', () => {
       const plan = {
         architecture: 'beta runs before alpha so alpha forks from beta head',
         skippedSources: [],
-        skippedScopes: [],
         skippedSymbols: [],
         dependencyBreaks: [],
         units: [
@@ -1367,16 +1365,15 @@ describe('end-to-end vNext migration engine', () => {
                 contract: 'Revised beta contract',
                 dependsOn: [],
                 sources: ['c.ts'],
-                sourceLines: 1,
-                planState: 'planned',
                 tasks: [{ id: 'beta-c-v2', description: 'Port c v2', sources: ['c.ts'], paths: ['src/beta/c.js'], dependsOn: [] }],
               }],
               removeUnits: [],
               skippedSources: [],
               removeSkippedSources: [],
-              skippedScopes: [],
               skippedSymbols: [],
+              removeSkippedSymbols: [],
               dependencyBreaks: [],
+              removeDependencyBreaks: [],
             },
           };
         }
@@ -1842,13 +1839,21 @@ describe('end-to-end vNext migration engine', () => {
             summary: 'Replanned alpha',
             findings: [],
             planPatch: {
-              units: [{ ...alpha, contract: `${alpha.contract} (revised)` }],
+              units: [{
+                id: alpha.id,
+                root: alpha.root,
+                contract: `${alpha.contract} (revised)`,
+                dependsOn: alpha.dependsOn,
+                sources: alpha.sources,
+                tasks: alpha.tasks,
+              }],
               removeUnits: [],
               skippedSources: [],
               removeSkippedSources: [],
-              skippedScopes: [],
               skippedSymbols: [],
+              removeSkippedSymbols: [],
               dependencyBreaks: [],
+              removeDependencyBreaks: [],
             },
           };
         }
@@ -2055,13 +2060,21 @@ describe('end-to-end vNext migration engine', () => {
             summary: 'Replanned alpha',
             findings: [],
             planPatch: {
-              units: [{ ...alpha, contract: `${alpha.contract} (revised)` }],
+              units: [{
+                id: alpha.id,
+                root: alpha.root,
+                contract: `${alpha.contract} (revised)`,
+                dependsOn: alpha.dependsOn,
+                sources: alpha.sources,
+                tasks: alpha.tasks,
+              }],
               removeUnits: [],
               skippedSources: [],
               removeSkippedSources: [],
-              skippedScopes: [],
               skippedSymbols: [],
+              removeSkippedSymbols: [],
               dependencyBreaks: [],
+              removeDependencyBreaks: [],
             },
           };
         }
@@ -2512,8 +2525,6 @@ describe('end-to-end vNext migration engine', () => {
                 contract: 'Solo v2',
                 dependsOn: ['u-a', 'u-b'],
                 sources: ['c.ts'],
-                sourceLines: 1,
-                planState: 'planned',
                 tasks: [{
                   id: 'solo-t2',
                   description: 'Port c v2',
@@ -2525,9 +2536,10 @@ describe('end-to-end vNext migration engine', () => {
               removeUnits: [],
               skippedSources: [],
               removeSkippedSources: [],
-              skippedScopes: [],
               skippedSymbols: [],
+              removeSkippedSymbols: [],
               dependencyBreaks: [],
+              removeDependencyBreaks: [],
             },
           };
         }
@@ -2674,16 +2686,15 @@ describe('end-to-end vNext migration engine', () => {
                 contract: 'Mid v2',
                 dependsOn: ['base-a', 'base-b'],
                 sources: ['mid/m.ts'],
-                sourceLines: 0,
-                planState: 'planned',
                 tasks: [],
               }],
               removeUnits: [],
               skippedSources: [],
               removeSkippedSources: [],
-              skippedScopes: [],
               skippedSymbols: [],
+              removeSkippedSymbols: [],
               dependencyBreaks: [],
+              removeDependencyBreaks: [],
             },
           };
         }
@@ -2767,6 +2778,236 @@ describe('end-to-end vNext migration engine', () => {
       expect(facts.run.status).toBe('completed');
       expect(facts.units.every(u => u.status === 'done' && u.planState === 'planned')).toBe(true);
       expect(facts.tasks.some(t => t.id === 'mid-task' && t.status === 'done')).toBe(true);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('resumes crashed batched scaffold from saved root and batch refs and cleans up temporary refs after skeleton checkpoint', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-batched-scaffold-resume-'));
+    try {
+      const spec = makeSpec(root, {
+        checks: { review: 'none' },
+        budgets: { scaffoldBatchSize: 2, maxUnitFiles: 10, maxUnitLines: 500 },
+        agents: { concurrency: 1 },
+      });
+      const source = makeSource(root, {
+        'u1.ts': 'export const u1 = 1;\n',
+        'u2.ts': 'export const u2 = 2;\n',
+        'u3.ts': 'export const u3 = 3;\n',
+        'u4.ts': 'export const u4 = 4;\n',
+      });
+      const git = new FakeGit('batched-scaffold-resume');
+      const scaffoldCalls: string[] = [];
+      let failBatch2Once = true;
+
+      const dispatch: Dispatch = async (assignment, env) => {
+        if (assignment.job === 'plan-architecture') {
+          return {
+            status: 'pass',
+            summary: 'Four units for batched scaffold',
+            findings: [],
+            architecturePlan: {
+              architecture: 'Four independent units',
+              units: ['u1', 'u2', 'u3', 'u4'].map(id => ({
+                id,
+                root: `src/${id}`,
+                contract: `Unit ${id}`,
+                dependsOn: [],
+                sourceScopes: [{ include: [`${id}.ts`], exclude: [] }],
+                tasks: [{ id: `${id}-t1`, description: `Port ${id}`, sources: [`${id}.ts`], paths: [`src/${id}/index.js`], dependsOn: [] }],
+              })),
+              skippedScopes: [],
+              skippedSymbols: [],
+              dependencyBreaks: [],
+            },
+          };
+        }
+        if (assignment.job === 'scaffold') {
+          scaffoldCalls.push(assignment.workId);
+          if (assignment.details?.mode === 'workspace-root') {
+            await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
+            return { status: 'pass', summary: 'Root scaffolded', findings: [] };
+          }
+          if (assignment.workId === 'skeleton:batch-2' && failBatch2Once) {
+            failBatch2Once = false;
+            return { status: 'failed', summary: 'Simulated crash on batch 2', findings: [] };
+          }
+          for (const dir of assignment.scope) {
+            await writeTargetFile(env.cwd, `${dir}/index.js`, 'export const stub = true;\n');
+          }
+          return { status: 'pass', summary: `Scaffolded ${assignment.workId}`, findings: [] };
+        }
+        return { status: 'pass', summary: 'OK', findings: [] };
+      };
+      const check = async (): Promise<CheckResult[]> => [
+        { name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' },
+      ];
+
+      await expect(
+        migrate(spec, 'run', 'skeleton', new AbortController().signal, {
+          index: async () => source,
+          dispatch,
+          check,
+          git,
+        }),
+      ).rejects.toThrow(/Scaffold batch 2 failed/);
+
+      expect(scaffoldCalls).toEqual(['skeleton:root', 'skeleton:batch-1', 'skeleton:batch-2']);
+      expect(await git.getRef(`${git.runPrefix}/scaffold/root`)).not.toBeNull();
+      expect(await git.getRef(`${git.runPrefix}/scaffold/batch-1`)).not.toBeNull();
+      expect(await git.getRef(`${git.runPrefix}/scaffold/batch-2`)).toBeNull();
+
+      scaffoldCalls.length = 0;
+      const cp = await migrate(spec, 'resume', 'skeleton', new AbortController().signal, {
+        index: async () => source,
+        dispatch,
+        check,
+        git,
+      });
+      expect(cp.name).toBe('skeleton');
+      expect(scaffoldCalls).toEqual(['skeleton:batch-2']);
+      expect(await git.getRef(`${git.runPrefix}/scaffold/root`)).toBeNull();
+      expect(await git.getRef(`${git.runPrefix}/scaffold/batch-1`)).toBeNull();
+      expect(await git.getRef(`${git.runPrefix}/scaffold/batch-2`)).toBeNull();
+
+      const files = git.readFiles(cp.commit);
+      expect(Object.keys(files).sort()).toEqual([
+        'package.json',
+        'src/u1/index.js',
+        'src/u2/index.js',
+        'src/u3/index.js',
+        'src/u4/index.js',
+      ]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('excludes unit-skipped files from verify sourceContext and forwards dependencyBreaks to repair and review', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-verify-skips-breaks-'));
+    try {
+      const spec = makeSpec(root, {
+        checks: { review: 'unit' },
+        budgets: { maxRepairAttempts: 2, maxReviewRounds: 1 },
+      });
+      const source = makeSource(
+        root,
+        {
+          'a/live.ts': 'export function liveA() { return 1; }\n',
+          'a/unused.ts': 'export function skippedSecretMarker() { return 2; }\n',
+          'b/main.ts': 'export function runB() { return 3; }\n',
+        },
+        {
+          edges: [
+            { from: 'a/live.ts', to: 'b/main.ts', kind: 'call', name: 'runB', line: 1 },
+            { from: 'b/main.ts', to: 'a/live.ts', kind: 'call', name: 'liveA', line: 1 },
+          ],
+        },
+      );
+      const git = new FakeGit('verify-skips-breaks');
+      let unitAFailedCheckOnce = true;
+      let unitAFailedReviewOnce = true;
+      const observedRepairContexts: Array<{ sourceContext?: string; details?: Record<string, unknown> }> = [];
+      const observedReviewContexts: Array<{ sourceContext?: string; details?: Record<string, unknown> }> = [];
+
+      const dispatch: Dispatch = async (assignment, env) => {
+        if (assignment.job === 'plan-architecture') {
+          return {
+            status: 'pass',
+            summary: 'Two leaf units with dependencyBreak',
+            findings: [],
+            architecturePlan: {
+              architecture: 'Unit b depends on unit a; legacy back-edge inverted',
+              units: [
+                { id: 'unit-a', root: 'src/a', contract: 'A', dependsOn: [], sourceScopes: [{ include: ['a/**'], exclude: [] }] },
+                { id: 'unit-b', root: 'src/b', contract: 'B', dependsOn: ['unit-a'], sourceScopes: [{ include: ['b/**'], exclude: [] }] },
+              ],
+              skippedScopes: [],
+              skippedSymbols: [],
+              dependencyBreaks: [{ fromUnit: 'unit-a', toUnit: 'unit-b', reason: 'Callback inversion' }],
+            },
+          };
+        }
+        if (assignment.job === 'plan-unit') {
+          if (assignment.unit?.id === 'unit-a') {
+            return {
+              status: 'pass',
+              summary: 'Port live.ts and skip unused.ts',
+              findings: [],
+              unitTaskPlan: {
+                tasks: [{ id: 'a-t1', description: 'Port live.ts', sources: ['a/live.ts'], paths: ['src/a/live.js'], dependsOn: [] }],
+                skippedSources: [{ path: 'a/unused.ts', reason: 'Unused helper' }],
+                skippedSymbols: [],
+              },
+            };
+          }
+          return {
+            status: 'pass',
+            summary: 'Port main.ts',
+            findings: [],
+            unitTaskPlan: {
+              tasks: [{ id: 'b-t1', description: 'Port main.ts', sources: ['b/main.ts'], paths: ['src/b/main.js'], dependsOn: [] }],
+              skippedSources: [],
+              skippedSymbols: [],
+            },
+          };
+        }
+        if (assignment.job === 'scaffold') {
+          await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
+          return { status: 'pass', summary: 'Scaffolded', findings: [] };
+        }
+        if (assignment.job === 'task') {
+          for (const file of assignment.scope) {
+            await writeTargetFile(env.cwd, file, 'export const ok = true;\n');
+          }
+          return { status: 'pass', summary: 'Task done', findings: [] };
+        }
+        if (assignment.job === 'repair' && assignment.unit?.id === 'unit-a') {
+          observedRepairContexts.push({ sourceContext: assignment.sourceContext, details: assignment.details });
+          await writeTargetFile(env.cwd, 'src/a/live.js', 'export const ok = true;\nexport const fixed = true;\n');
+          return { status: 'pass', summary: 'Repaired unit-a', findings: [] };
+        }
+        if (assignment.job === 'review' && assignment.unit?.id === 'unit-a') {
+          observedReviewContexts.push({ sourceContext: assignment.sourceContext, details: assignment.details });
+          if (unitAFailedReviewOnce) {
+            unitAFailedReviewOnce = false;
+            return {
+              status: 'pass',
+              summary: 'Needs minor adjustment',
+              findings: [{ id: 'f1', message: 'Fix export', paths: ['src/a/live.js'], severity: 'major' }],
+            };
+          }
+          return { status: 'pass', summary: 'Looks good', findings: [] };
+        }
+        return { status: 'pass', summary: 'OK', findings: [] };
+      };
+
+      const check = async (req: CheckRequest): Promise<CheckResult[]> => {
+        if (req.scope === 'unit' && req.unit?.id === 'unit-a' && unitAFailedCheckOnce) {
+          unitAFailedCheckOnce = false;
+          return [{ name: 'test', passed: false, severity: 'hard', exitCode: 1, durationMs: 5, output: 'unit-a test failed' }];
+        }
+        return [{ name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' }];
+      };
+
+      const finalCp = await migrate(spec, 'run', 'final', new AbortController().signal, {
+        index: async () => source,
+        dispatch,
+        check,
+        git,
+      });
+      expect(finalCp.name).toBe('final');
+      expect(observedRepairContexts.length).toBeGreaterThanOrEqual(2);
+      expect(observedReviewContexts.length).toBeGreaterThanOrEqual(2);
+      for (const ctx of [...observedRepairContexts, ...observedReviewContexts]) {
+        expect(ctx.sourceContext).toContain('a/live.ts');
+        expect(ctx.sourceContext).not.toContain('a/unused.ts');
+        expect(ctx.sourceContext).not.toContain('skippedSecretMarker');
+        expect(ctx.details?.dependencyBreaks).toEqual([
+          { fromUnit: 'unit-a', toUnit: 'unit-b', reason: 'Callback inversion' },
+        ]);
+      }
     } finally {
       await rm(root, { recursive: true, force: true });
     }

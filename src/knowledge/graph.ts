@@ -12,7 +12,7 @@ import {
 } from '../contracts.ts';
 
 export const DEFAULT_MAX_CLUSTERS = 120;
-export const DEFAULT_MAX_INLINE_BYTES = 32 * 1024;
+export const DEFAULT_MAX_INLINE_BYTES = 48 * 1024;
 export const MAX_CLUSTER_EDGES = 400;
 export const MAX_UNIT_INTERNAL_EDGES = 400;
 export const MAX_UNIT_BOUNDARY_SEAMS = 250;
@@ -439,8 +439,8 @@ export function buildClusterGraph(
   }
 
   let fileDeclarations: Record<string, SourceDeclaration[]> | undefined;
-  const allLeaf = clusters.every(cluster => !cluster.canDrillDown);
-  if (allLeaf && filteredFiles.length <= maxInlineFiles) {
+  const allLeaf = active.every(node => node.isFile);
+  if (allLeaf && filteredFiles.length <= maxInlineFiles && filteredFiles.every(file => declarations.has(file))) {
     const candidate: Record<string, SourceDeclaration[]> = {};
     for (const file of filteredFiles) {
       candidate[file] = [...(declarations.get(file) ?? [])];
@@ -517,7 +517,6 @@ export function buildUnitGraph(
     if (!unitFileSet.has(edge.to)) return false;
     const fileRanges = rangesByFile.get(edge.to);
     if (!fileRanges?.length) return true;
-    if (edge.targetLine !== undefined) return rangeCoversLine(fileRanges, edge.targetLine);
     const targetDecls = declarations.get(edge.to) ?? [];
     if (edge.targetId) {
       const matched = targetDecls.find(decl => decl.id === edge.targetId);

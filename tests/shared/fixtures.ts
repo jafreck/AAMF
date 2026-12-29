@@ -41,10 +41,22 @@ export function makeSource(
   const names = Object.keys(files).sort();
   const lines = new Map<string, number>(names.map(name => [name, countLines(files[name] ?? '')]));
   const declMap = new Map<string, readonly SourceDeclaration[]>(
-    Object.entries(options.declarations ?? {}),
+    names.map(name => [name, options.declarations?.[name] ?? []]),
   );
   const edges = options.edges ?? [];
+  const crossEdges = edges.filter(edge => edge.from !== edge.to);
+  const sameEdges = edges.filter(edge => edge.from === edge.to);
   const entryPoints = options.entryPoints ?? [];
+
+  function incidentCrossEdges(requested: readonly string[]): CrossFileEdge[] {
+    const set = new Set(requested);
+    return crossEdges.filter(edge => set.has(edge.from) || set.has(edge.to));
+  }
+
+  function sameFileEdges(requested: readonly string[]): CrossFileEdge[] {
+    const set = new Set(requested);
+    return sameEdges.filter(edge => set.has(edge.from));
+  }
 
   return {
     fingerprint: digest('fake-source', files),
@@ -52,7 +64,7 @@ export function makeSource(
     files: names,
     lines,
     async clusterGraph(query) {
-      return buildClusterGraph(lines, declMap, edges, {
+      return buildClusterGraph(lines, declMap, crossEdges, {
         files: query?.files ?? names,
         prefix: query?.prefix,
         entryPoints,
@@ -62,7 +74,11 @@ export function makeSource(
       });
     },
     async unitGraph(unitFiles, ranges) {
-      return buildUnitGraph(unitFiles, ranges, lines, declMap, edges, entryPoints);
+      const incident = incidentCrossEdges(unitFiles);
+      const allEdges = ranges?.length
+        ? [...incident, ...sameFileEdges(ranges.map(r => r.path))]
+        : incident;
+      return buildUnitGraph(unitFiles, ranges, lines, declMap, allEdges, entryPoints);
     },
     async declarationsFor(requested) {
       const result = new Map<string, readonly SourceDeclaration[]>();
@@ -73,7 +89,13 @@ export function makeSource(
       return result;
     },
     async crossFileEdges() {
-      return edges;
+      return crossEdges;
+    },
+    async incidentEdgesFor(requested) {
+      return incidentCrossEdges(requested);
+    },
+    async sameFileEdgesFor(requested) {
+      return sameFileEdges(requested);
     },
     async context(requested, ranges) {
       if (!ranges?.length) {
@@ -111,9 +133,7 @@ export function planToArchitecturePlan(plan: Plan): ArchitecturePlan {
         ...(unit.tasks.length ? { tasks: structuredClone(unit.tasks) } : {}),
       };
     }),
-    skippedScopes: plan.skippedScopes.length
-      ? [...plan.skippedScopes]
-      : plan.skippedSources.map(item => ({ pattern: item.path, reason: item.reason })),
+    skippedScopes: plan.skippedSources.map(item => ({ pattern: item.path, reason: item.reason })),
     skippedSymbols: [...plan.skippedSymbols],
     dependencyBreaks: [...plan.dependencyBreaks],
   };
@@ -123,7 +143,6 @@ export function makeMultiUnitPlan(): Plan {
   return {
     architecture: 'Two independent leaf units (alpha, beta) feeding a top-level app unit.',
     skippedSources: [],
-    skippedScopes: [],
     skippedSymbols: [],
     dependencyBreaks: [],
     units: [

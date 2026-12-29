@@ -89,17 +89,54 @@ export function invalidationKey(inv: RunInvalidation): string {
   ]);
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
 export function isClusterGraph(value: unknown): value is ClusterGraph {
-  if (typeof value !== 'object' || value === null) return false;
-  const record = value as Record<string, unknown>;
-  return typeof record.prefix === 'string'
-    && typeof record.totalFiles === 'number'
-    && typeof record.totalLines === 'number'
-    && typeof record.totalSymbols === 'number'
-    && Array.isArray(record.entryPoints)
-    && Array.isArray(record.clusters)
-    && Array.isArray(record.edges)
-    && Array.isArray(record.cycles)
-    && Array.isArray(record.cycleBreakHints)
-    && typeof record.unresolvedCount === 'number';
+  if (!isRecord(value)) return false;
+  return typeof value.prefix === 'string'
+    && typeof value.totalFiles === 'number'
+    && typeof value.totalLines === 'number'
+    && typeof value.totalSymbols === 'number'
+    && Array.isArray(value.entryPoints)
+    && Array.isArray(value.clusters)
+    && Array.isArray(value.edges)
+    && Array.isArray(value.cycles)
+    && Array.isArray(value.cycleBreakHints)
+    && typeof value.unresolvedCount === 'number';
+}
+
+function prefixOverlaps(a: string, b: string): boolean {
+  if (a === '.' || b === '.' || a === '' || b === '') return true;
+  return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+
+export function matchClusterToUnits(
+  clusterId: string,
+  clusterPrefix: string,
+  fileCount: number,
+  totalClusters: number,
+  unplannedUnits: readonly DashboardUnit[],
+  exactFileToUnits: ReadonlyMap<string, ReadonlySet<string>>,
+  prefixToPlannedUnits: ReadonlyMap<string, ReadonlySet<string>>,
+): string[] {
+  const isOverflow = clusterId === '(other)' || clusterId.endsWith('/(other)');
+  if (isOverflow && totalClusters > 1) return [];
+  const matched = new Set<string>();
+  if (fileCount === 1) {
+    for (const owner of exactFileToUnits.get(clusterPrefix) ?? []) matched.add(owner);
+  } else if (clusterPrefix === '.' || clusterPrefix === '') {
+    for (const owners of exactFileToUnits.values()) {
+      for (const owner of owners) matched.add(owner);
+    }
+  } else {
+    for (const owner of prefixToPlannedUnits.get(clusterPrefix) ?? []) matched.add(owner);
+  }
+  for (const unit of unplannedUnits) {
+    if (unit.sourcePrefixes.some(prefix => prefixOverlaps(prefix, clusterPrefix))) {
+      matched.add(unit.id);
+    }
+  }
+  return [...matched].sort();
 }

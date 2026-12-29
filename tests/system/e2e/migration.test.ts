@@ -87,7 +87,6 @@ function makeJsScenario(): { readonly plan: Plan; readonly scenario: FakeCliScen
   const plan: Plan = {
     architecture: 'Three modular JS units mirroring math, format, and app.',
     skippedSources: [],
-    skippedScopes: [],
     skippedSymbols: [],
     dependencyBreaks: [],
     units: [
@@ -226,7 +225,6 @@ function makeRustScenario(): FakeCliScenario {
   const plan: Plan = {
     architecture: 'Two-crate Cargo workspace (math, app).',
     skippedSources: [],
-    skippedScopes: [],
     skippedSymbols: [],
     dependencyBreaks: [],
     units: [
@@ -334,7 +332,6 @@ function makePythonScenario(): FakeCliScenario {
   const plan: Plan = {
     architecture: 'Two Python packages (pkg_math, pkg_app) with stdlib unittest.',
     skippedSources: [],
-    skippedScopes: [],
     skippedSymbols: [],
     dependencyBreaks: [],
     units: [

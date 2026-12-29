@@ -255,7 +255,7 @@ const SCRIPT_SOURCE = [
   '        ...(u.tasks?.length ? { tasks: u.tasks } : {}),',
   '      };',
   '    }),',
-  '    skippedScopes: plan.skippedScopes?.length ? plan.skippedScopes : (plan.skippedSources ?? []).map(s => ({ pattern: s.path, reason: s.reason })),',
+  '    skippedScopes: (plan.skippedSources ?? []).map(s => ({ pattern: s.path, reason: s.reason })),',
   '    skippedSymbols: plan.skippedSymbols ?? [],',
   '    dependencyBreaks: plan.dependencyBreaks ?? [],',
   '  };',

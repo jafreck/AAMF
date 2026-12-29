@@ -66,7 +66,7 @@ export const ROLES: Record<Role, RoleDefinition> = {
       'Partition source files using POSIX sourceScopes globs (include/exclude) and choose natural target unit boundaries with strictly disjoint roots.',
       'When splitting declarations from a shared source file across units, supply explicit line sourceRanges on every owning unit so every leaf declaration (including nested class/struct/module methods and members) is mapped or recorded in skippedSymbols with a reason.',
       'Keep unit.dependsOn strictly acyclic; whenever cross-unit Lore edges deviate from unit.dependsOn (for example when breaking a source cycle), record an explicit dependencyBreaks entry explaining the architectural break.',
-      'Account for every source file via unit sourceScopes or skippedScopes; never skip entry points or files/symbols referenced by other units.',
+      'Account for every source file via unit sourceScopes or skippedScopes, and never skip entry points. During macro plan-architecture you may drop out-of-scope or stdlib-replaced code in skippedScopes/skippedSymbols with an explicit reason; during split-unit and JIT plan-unit you may not skip files or symbols referenced by other non-skipped units.',
       'For right-sized units (within maxUnitFiles and maxUnitLines) whenever details.canInlineTasks is true and fileDeclarations are provided inline, emit concrete inline tasks directly on those units so planning completes in a single call with zero extra plan-unit calls; omit tasks (deferring to split-unit or JIT plan-unit) only for oversized units or when fileDeclarations are not provided inline.',
       'Keep every task path inside its unit root and ensure concurrent tasks do not overlap on target paths.',
     ].join('\n'),

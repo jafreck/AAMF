@@ -1,11 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import type { ArchitecturePlan, CrossFileEdge, SourceDeclaration } from '../../../src/contracts.ts';
+import { isOversizedUnit, leafDeclarations } from '../../../src/knowledge/plan-audit.ts';
+import { validateAndSpliceSplit } from '../../../src/knowledge/plan-split.ts';
 import {
+  expandSkippedScopes,
   expandUnitScopes,
-  leafDeclarations,
   mergePlanPatch,
   validate,
-  validateAndSpliceSplit,
   validateUnitPartition,
   validateUnitTasks,
 } from '../../../src/knowledge/plan.ts';
@@ -63,29 +64,36 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
         root: 'src/beta',
         contract: 'Updated beta contract',
         dependsOn: [],
-        sources: ['c.ts'],
-        sourceLines: 1,
-        planState: 'planned',
         tasks: [{ id: 'beta-v2', description: 'New beta', sources: ['c.ts'], paths: ['src/beta/c2.js'], dependsOn: [] }],
       }],
       removeUnits: [],
       skippedSources: [],
       removeSkippedSources: [],
-      skippedScopes: [],
       skippedSymbols: [],
+      removeSkippedSymbols: [],
       dependencyBreaks: [],
+      removeDependencyBreaks: [],
     });
     expect(patched.units.find(u => u.id === 'beta')?.tasks[0]?.id).toBe('beta-v2');
     expect((await validate(spec, source, patched)).units).toHaveLength(3);
 
+    const beta = current.units[1]!;
     expect(() => mergePlanPatch(current, {
-      units: [structuredClone(current.units[1]!)],
+      units: [{
+        id: beta.id,
+        root: beta.root,
+        contract: beta.contract,
+        dependsOn: beta.dependsOn,
+        sources: beta.sources,
+        tasks: beta.tasks,
+      }],
       removeUnits: ['beta'],
       skippedSources: [],
       removeSkippedSources: [],
-      skippedScopes: [],
       skippedSymbols: [],
+      removeSkippedSymbols: [],
       dependencyBreaks: [],
+      removeDependencyBreaks: [],
     })).toThrow(/both removed and updated: beta/);
 
     expect(() => mergePlanPatch(current, {
@@ -93,9 +101,10 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
       removeUnits: [],
       skippedSources: [],
       removeSkippedSources: ['missing.ts'],
-      skippedScopes: [],
       skippedSymbols: [],
+      removeSkippedSymbols: [],
       dependencyBreaks: [],
+      removeDependencyBreaks: [],
     })).toThrow(/unknown skipped source: missing\.ts/i);
 
     const withSkipped = {
@@ -107,9 +116,10 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
       removeUnits: [],
       skippedSources: [{ path: 'c.ts', reason: 'Updated reason' }],
       removeSkippedSources: ['c.ts'],
-      skippedScopes: [],
       skippedSymbols: [],
+      removeSkippedSymbols: [],
       dependencyBreaks: [],
+      removeDependencyBreaks: [],
     })).toThrow(/both removed and updated: c\.ts/);
   });
 
@@ -752,16 +762,15 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
         contract: 'U1 revised',
         dependsOn: [],
         sources: ['a.ts', 'b.ts'],
-        sourceLines: 0,
-        planState: 'planned',
         tasks: [],
       }],
       removeUnits: [],
       skippedSources: [],
       removeSkippedSources: [],
-      skippedScopes: [],
       skippedSymbols: [],
+      removeSkippedSymbols: [],
       dependencyBreaks: [],
+      removeDependencyBreaks: [],
     });
     expect(patchedLeaf.units.find(u => u.id === 'u1')?.planState).toBe('leaf');
     const validatedLeaf = await validate(spec, source, patchedLeaf);
@@ -774,16 +783,15 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
         contract: 'U2 new',
         dependsOn: [],
         sources: ['c.ts', 'main.ts'],
-        sourceLines: 0,
-        planState: 'leaf',
         tasks: [],
       }],
       removeUnits: ['u2'],
       skippedSources: [],
       removeSkippedSources: [],
-      skippedScopes: [],
       skippedSymbols: [],
+      removeSkippedSymbols: [],
       dependencyBreaks: [],
+      removeDependencyBreaks: [],
     });
     expect(removedBreak.dependencyBreaks).toEqual([]);
     await expect(validate(spec, source, removedBreak)).resolves.toBeDefined();
@@ -809,5 +817,286 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
       ],
     };
     await expect(validate(spec, source, plannedWithSkippedFile)).resolves.toBeDefined();
+  });
+
+  it('rejects straddling leaf declarations and overlapping cross-unit sourceRanges on shared files', async () => {
+    const fiftyLines = Array.from({ length: 50 }, (_, i) => `export const l${i + 1} = ${i + 1};`).join('\n') + '\n';
+    const sharedSource = makeSource(
+      '/tmp/straddle-test',
+      { 'shared.ts': fiftyLines },
+      {
+        declarations: {
+          'shared.ts': [
+            decl('f1', 'topFn', 'function', 1, 15),
+            decl('f2', 'straddleFn', 'function', 20, 30),
+            decl('f3', 'bottomFn', 'function', 35, 50),
+          ],
+        },
+      },
+    );
+
+    await expect(validateUnitPartition(spec, sharedSource, {
+      architecture: 'Straddling split across adjacent ranges',
+      units: [
+        {
+          id: 'u1',
+          root: 'src/u1',
+          contract: 'U1',
+          dependsOn: [],
+          sourceScopes: [{ include: ['shared.ts'], exclude: [] }],
+          sourceRanges: [{ path: 'shared.ts', start: 1, end: 25 }],
+        },
+        {
+          id: 'u2',
+          root: 'src/u2',
+          contract: 'U2',
+          dependsOn: [],
+          sourceScopes: [{ include: ['shared.ts'], exclude: [] }],
+          sourceRanges: [{ path: 'shared.ts', start: 26, end: 50 }],
+        },
+      ],
+      skippedScopes: [],
+      skippedSymbols: [],
+      dependencyBreaks: [],
+    })).rejects.toThrow(/Uncovered symbol straddleFn/);
+
+    await expect(validateUnitPartition(spec, sharedSource, {
+      architecture: 'Overlapping sourceRanges across distinct units',
+      units: [
+        {
+          id: 'u1',
+          root: 'src/u1',
+          contract: 'U1',
+          dependsOn: [],
+          sourceScopes: [{ include: ['shared.ts'], exclude: [] }],
+          sourceRanges: [{ path: 'shared.ts', start: 1, end: 32 }],
+        },
+        {
+          id: 'u2',
+          root: 'src/u2',
+          contract: 'U2',
+          dependsOn: [],
+          sourceScopes: [{ include: ['shared.ts'], exclude: [] }],
+          sourceRanges: [{ path: 'shared.ts', start: 20, end: 50 }],
+        },
+      ],
+      skippedScopes: [],
+      skippedSymbols: [],
+      dependencyBreaks: [],
+    })).rejects.toThrow(/Overlapping sourceRanges on shared file shared\.ts between units u1 .* and u2/);
+  });
+
+  it('preserves transitive dependencies during validateAndSpliceSplit while ignoring skipped edges', async () => {
+    const tightSpec = makeSpec('/tmp/transitive-split', { budgets: { maxUnitFiles: 1, maxUnitLines: 50 } });
+    const splitSource = makeSource(
+      '/tmp/transitive-split',
+      {
+        'core/a.ts': 'export function a() {}\n',
+        'core/b.ts': 'export function b() {}\n',
+        'core/dead.ts': 'export function dead() {}\n',
+        'mid/m.ts': 'export function m() { a(); }\n',
+        'app/main.ts': 'export function main() { m(); b(); }\n',
+      },
+      {
+        edges: [
+          { from: 'mid/m.ts', to: 'core/a.ts', kind: 'call', name: 'a', line: 1 },
+          { from: 'app/main.ts', to: 'mid/m.ts', kind: 'call', name: 'm', line: 1 },
+          { from: 'app/main.ts', to: 'core/b.ts', kind: 'call', name: 'b', line: 1 },
+          { from: 'mid/m.ts', to: 'core/dead.ts', kind: 'call', name: 'dead', line: 1 },
+        ],
+      },
+    );
+
+    const coarsePlan = await validateUnitPartition(tightSpec, splitSource, {
+      architecture: 'app -> mid -> core',
+      units: [
+        { id: 'core', root: 'src/core', contract: 'Core', dependsOn: [], sourceScopes: [{ include: ['core/a.ts', 'core/b.ts'], exclude: [] }] },
+        { id: 'mid', root: 'src/mid', contract: 'Mid', dependsOn: ['core'], sourceScopes: [{ include: ['mid/**'], exclude: [] }] },
+        { id: 'app', root: 'src/app', contract: 'App', dependsOn: ['mid'], sourceScopes: [{ include: ['app/**'], exclude: [] }] },
+      ],
+      skippedScopes: [{ pattern: 'core/dead.ts', reason: 'Removed dead module' }],
+      skippedSymbols: [],
+      dependencyBreaks: [],
+    });
+
+    const spliced = await validateAndSpliceSplit(tightSpec, splitSource, coarsePlan, 'core', {
+      units: [
+        { id: 'core-a', root: 'src/core/a', contract: 'Core A', dependsOn: [], sourceScopes: [{ include: ['core/a.ts'], exclude: [] }] },
+        { id: 'core-b', root: 'src/core/b', contract: 'Core B', dependsOn: [], sourceScopes: [{ include: ['core/b.ts'], exclude: [] }] },
+      ],
+      skippedScopes: [],
+      skippedSymbols: [],
+      dependencyBreaks: [],
+    });
+
+    expect(spliced.rewiredDeps.get('mid')).toEqual(['core-a']);
+    expect(spliced.rewiredDeps.get('app')).toEqual(['core-b', 'mid']);
+    expect(spliced.nextPlan.units.find(u => u.id === 'mid')?.dependsOn).toEqual(['core-a']);
+    expect(spliced.nextPlan.units.find(u => u.id === 'app')?.dependsOn).toEqual(['core-b', 'mid']);
+  });
+
+  it('audits same-file edges across sliced shared files and blocks skipping referenced symbols in shared files', async () => {
+    const ninetyLines = Array.from({ length: 90 }, (_, i) => `export const l${i + 1} = ${i + 1};`).join('\n') + '\n';
+    const sameFileSource = makeSource(
+      '/tmp/same-file-audit',
+      { 'shared.ts': ninetyLines },
+      {
+        declarations: {
+          'shared.ts': [
+            decl('helper', 'helper', 'function', 5, 35),
+            decl('other', 'other', 'function', 36, 40),
+            decl('caller', 'caller', 'function', 45, 90),
+          ],
+        },
+        edges: [
+          { from: 'shared.ts', to: 'shared.ts', kind: 'call', name: 'helper', line: 60, targetId: 'helper' },
+        ],
+      },
+    );
+
+    const missingDepArch: ArchitecturePlan = {
+      architecture: 'Sliced shared.ts without declaring dependency between slices',
+      units: [
+        {
+          id: 'u1',
+          root: 'src/u1',
+          contract: 'Helper slice',
+          dependsOn: [],
+          sourceScopes: [{ include: ['shared.ts'], exclude: [] }],
+          sourceRanges: [{ path: 'shared.ts', start: 1, end: 40 }],
+        },
+        {
+          id: 'u2',
+          root: 'src/u2',
+          contract: 'Caller slice',
+          dependsOn: [],
+          sourceScopes: [{ include: ['shared.ts'], exclude: [] }],
+          sourceRanges: [{ path: 'shared.ts', start: 45, end: 90 }],
+        },
+      ],
+      skippedScopes: [],
+      skippedSymbols: [],
+      dependencyBreaks: [],
+    };
+    await expect(validateUnitPartition(spec, sameFileSource, missingDepArch))
+      .rejects.toThrow(/Unacknowledged cross-unit Lore edges.*u2->u1/);
+
+    const validPlan = await validateUnitPartition(spec, sameFileSource, {
+      ...missingDepArch,
+      units: [
+        missingDepArch.units[0]!,
+        { ...missingDepArch.units[1]!, dependsOn: ['u1'] },
+      ],
+    });
+    const u1 = validPlan.units.find(u => u.id === 'u1')!;
+
+    await expect(validateUnitTasks(spec, sameFileSource, validPlan, u1, {
+      tasks: [{
+        id: 'u1-t1',
+        description: 'Only port other',
+        sources: ['shared.ts'],
+        paths: ['src/u1/other.js'],
+        dependsOn: [],
+        ranges: [{ path: 'shared.ts', start: 36, end: 40 }],
+      }],
+      skippedSources: [],
+      skippedSymbols: [{ path: 'shared.ts', name: 'helper', startLine: 5, endLine: 35, reason: 'Try skipping' }],
+    })).rejects.toThrow(/cannot skip symbol helper in shared\.ts: referenced by unit u2/);
+  });
+
+  it('supports un-skipping symbols and removing dependencyBreaks in mergePlanPatch', () => {
+    const basePlan = {
+      ...makeMultiUnitPlan(),
+      skippedSymbols: [
+        { path: 'a.ts', name: 'oldHelper', startLine: 1, endLine: 1, reason: 'Initially dropped' },
+      ],
+      dependencyBreaks: [
+        { fromUnit: 'alpha', toUnit: 'beta', reason: 'Temporary inversion' },
+      ],
+    };
+
+    const unskipped = mergePlanPatch(basePlan, {
+      units: [],
+      removeUnits: [],
+      skippedSources: [],
+      removeSkippedSources: [],
+      skippedSymbols: [],
+      removeSkippedSymbols: [{ path: 'a.ts', name: 'oldHelper', startLine: 1, endLine: 1 }],
+      dependencyBreaks: [],
+      removeDependencyBreaks: [{ fromUnit: 'alpha', toUnit: 'beta' }],
+    });
+    expect(unskipped.skippedSymbols).toEqual([]);
+    expect(unskipped.dependencyBreaks).toEqual([]);
+
+    expect(() => mergePlanPatch(basePlan, {
+      units: [],
+      removeUnits: [],
+      skippedSources: [],
+      removeSkippedSources: [],
+      skippedSymbols: [],
+      removeSkippedSymbols: [{ path: 'a.ts', name: 'missing', startLine: 1, endLine: 1 }],
+      dependencyBreaks: [],
+      removeDependencyBreaks: [],
+    })).toThrow(/unknown skipped symbol/i);
+
+    expect(() => mergePlanPatch(basePlan, {
+      units: [],
+      removeUnits: [],
+      skippedSources: [],
+      removeSkippedSources: [],
+      skippedSymbols: [{ path: 'a.ts', name: 'oldHelper', startLine: 1, endLine: 1, reason: 'Re-skip' }],
+      removeSkippedSymbols: [{ path: 'a.ts', name: 'oldHelper', startLine: 1, endLine: 1 }],
+      dependencyBreaks: [],
+      removeDependencyBreaks: [],
+    })).toThrow(/both removed and updated/i);
+
+    expect(() => mergePlanPatch(basePlan, {
+      units: [],
+      removeUnits: [],
+      skippedSources: [],
+      removeSkippedSources: [],
+      skippedSymbols: [],
+      removeSkippedSymbols: [],
+      dependencyBreaks: [],
+      removeDependencyBreaks: [{ fromUnit: 'beta', toUnit: 'alpha' }],
+    })).toThrow(/unknown dependencyBreak/i);
+  });
+
+  it('treats single-file oversized units consistently across isOversizedUnit and validateUnitPartition and fast-paths scope expansion', async () => {
+    const tightSpec = makeSpec('/tmp/single-file-budget', { budgets: { maxUnitFiles: 1, maxUnitLines: 5 } });
+    const longFile = Array.from({ length: 30 }, (_, i) => `export const x${i} = ${i};`).join('\n') + '\n';
+    const singleFileSource = makeSource('/tmp/single-file-budget', { 'solo.ts': longFile });
+
+    expect(isOversizedUnit(tightSpec.budgets, { sources: ['solo.ts'], sourceLines: 30 })).toBe(false);
+    expect(isOversizedUnit(tightSpec.budgets, { sources: ['a.ts', 'b.ts'], sourceLines: 30 })).toBe(true);
+    expect(isOversizedUnit(tightSpec.budgets, { sources: ['a.ts', 'b.ts'], sourceLines: 30, atomicReason: 'Tightly coupled' })).toBe(false);
+
+    const planned = await validateUnitPartition(tightSpec, singleFileSource, {
+      architecture: 'Single long file with inline task',
+      units: [{
+        id: 'solo',
+        root: 'src/solo',
+        contract: 'Solo module',
+        dependsOn: [],
+        sourceScopes: [{ include: ['solo.ts'], exclude: [] }],
+        tasks: [{ id: 'solo-t1', description: 'Port solo', sources: ['solo.ts'], paths: ['src/solo/solo.js'], dependsOn: [] }],
+      }],
+      skippedScopes: [],
+      skippedSymbols: [],
+      dependencyBreaks: [],
+    });
+    expect(planned.units[0]?.planState).toBe('planned');
+
+    const sortedFiles = ['pkg/a.ts', 'pkg/b.ts', 'pkg/.hidden.ts', 'pkg/sub/c.ts', 'pkg2/d.ts'].sort();
+    expect(expandUnitScopes(sortedFiles, [{ include: ['pkg/**'], exclude: ['pkg/b.ts'] }]))
+      .toEqual(['pkg/a.ts', 'pkg/sub/c.ts']);
+    expect(expandUnitScopes(sortedFiles, [{ include: ['pkg/a.ts', 'pkg2/d.ts'], exclude: [] }]))
+      .toEqual(['pkg/a.ts', 'pkg2/d.ts']);
+    const skipped = expandSkippedScopes(sortedFiles, [
+      { pattern: 'pkg/b.ts', reason: 'Literal skip' },
+      { pattern: 'pkg2/**', reason: 'Prefix skip' },
+    ]);
+    expect([...skipped.byFile.keys()].sort()).toEqual(['pkg/b.ts', 'pkg2/d.ts']);
+    expect(skipped.unmatched).toEqual([]);
   });
 });
