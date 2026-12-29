@@ -194,56 +194,64 @@ export async function verifyReplicaByteParity(options: {
     );
   }
 
-  let verifiedPairs = 0;
+  const byPart = new Map<
+    string,
+    Array<{
+      readonly idEpoch: string;
+      readonly primaryWorker: WorkerNode;
+      readonly replicaWorker: WorkerNode;
+      readonly replicaSet: ReadonlySet<string>;
+    }>
+  >();
   for (const [primaryWorker, primarySet, replicaWorker, replicaSet] of [
     [workerA, filesA.primaries, workerB, filesB.replicas],
     [workerB, filesB.primaries, workerA, filesA.replicas],
   ] as const) {
-    const byPart = new Map<string, string[]>();
     for (const idEpoch of [...primarySet].sort()) {
       const partId = idEpoch.slice(0, idEpoch.indexOf('-'));
       const list = byPart.get(partId) ?? [];
-      list.push(idEpoch);
+      list.push({ idEpoch, primaryWorker, replicaWorker, replicaSet });
       byPart.set(partId, list);
     }
+  }
 
-    for (const [partId, epochs] of byPart) {
-      const primaryUnique = new Set<string>();
-      const replicaUnique = new Set<string>();
-      for (const idEpoch of epochs) {
+  let verifiedPairs = 0;
+  for (const [partId, entries] of byPart) {
+    const primaryUnique = new Set<string>();
+    const replicaUnique = new Set<string>();
+    for (const { idEpoch, primaryWorker, replicaWorker, replicaSet } of entries) {
+      assert(
+        replicaSet.has(idEpoch),
+        `Missing replica ${idEpoch}-1 on ${replicaWorker.id} for primary ${idEpoch}-0 on ${primaryWorker.id} (${shuffleKey})`,
+      );
+      const primaryBytes = await fetchRawPartition(primaryWorker, shuffleKey, `${idEpoch}-0`, timeoutMs, tls);
+      const replicaBytes = await fetchRawPartition(replicaWorker, shuffleKey, `${idEpoch}-1`, timeoutMs, tls);
+      const primaryBatches = batchFingerprints(primaryBytes);
+      const replicaBatches = batchFingerprints(replicaBytes);
+      if (entries.length === 1) {
         assert(
-          replicaSet.has(idEpoch),
-          `Missing replica ${idEpoch}-1 on ${replicaWorker.id} for primary ${idEpoch}-0 on ${primaryWorker.id} (${shuffleKey})`,
+          primaryBytes.length === replicaBytes.length,
+          `Primary/replica byte length mismatch for ${shuffleKey} ${idEpoch}: ${primaryWorker.id}=${primaryBytes.length}B vs ${replicaWorker.id}=${replicaBytes.length}B`,
         );
-        const primaryBytes = await fetchRawPartition(primaryWorker, shuffleKey, `${idEpoch}-0`, timeoutMs, tls);
-        const replicaBytes = await fetchRawPartition(replicaWorker, shuffleKey, `${idEpoch}-1`, timeoutMs, tls);
-        const primaryBatches = batchFingerprints(primaryBytes);
-        const replicaBatches = batchFingerprints(replicaBytes);
-        if (epochs.length === 1) {
-          assert(
-            primaryBytes.length === replicaBytes.length,
-            `Primary/replica byte length mismatch for ${shuffleKey} ${idEpoch}: ${primaryWorker.id}=${primaryBytes.length}B vs ${replicaWorker.id}=${replicaBytes.length}B`,
-          );
-          assert(
-            primaryBatches.length === replicaBatches.length &&
-              primaryBatches.every((entry, idx) => entry === replicaBatches[idx]),
-            `Primary/replica batch payload mismatch for ${shuffleKey} ${idEpoch} (${primaryWorker.id} -> ${replicaWorker.id})`,
-          );
-        } else {
-          for (const fp of primaryBatches) primaryUnique.add(fp);
-          for (const fp of replicaBatches) replicaUnique.add(fp);
-        }
-        verifiedPairs += 1;
-      }
-      if (epochs.length > 1) {
-        const primarySorted = [...primaryUnique].sort();
-        const replicaSorted = [...replicaUnique].sort();
         assert(
-          primarySorted.length === replicaSorted.length &&
-            primarySorted.every((entry, idx) => entry === replicaSorted[idx]),
-          `Split partition ${partId} primary/replica batch set mismatch for ${shuffleKey} (${primaryWorker.id} -> ${replicaWorker.id})`,
+          primaryBatches.length === replicaBatches.length &&
+            primaryBatches.every((entry, idx) => entry === replicaBatches[idx]),
+          `Primary/replica batch payload mismatch for ${shuffleKey} ${idEpoch} (${primaryWorker.id} -> ${replicaWorker.id})`,
         );
+      } else {
+        for (const fp of primaryBatches) primaryUnique.add(fp);
+        for (const fp of replicaBatches) replicaUnique.add(fp);
       }
+      verifiedPairs += 1;
+    }
+    if (entries.length > 1) {
+      const primarySorted = [...primaryUnique].sort();
+      const replicaSorted = [...replicaUnique].sort();
+      assert(
+        primarySorted.length === replicaSorted.length &&
+          primarySorted.every((entry, idx) => entry === replicaSorted[idx]),
+        `Split partition ${partId} primary/replica batch set mismatch for ${shuffleKey}`,
+      );
     }
   }
   return verifiedPairs;
