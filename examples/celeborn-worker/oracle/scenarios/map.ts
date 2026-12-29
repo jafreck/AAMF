@@ -16,7 +16,7 @@ import {
   sendNotifyRequiredSegment,
   sendReadAddCredit,
 } from '../client/worker-client.ts';
-import { assert, assertStatus, requireOpenStream } from '../harness/assert.ts';
+import { assert, assertMapRecordPayloads, assertStatus, requireOpenStream } from '../harness/assert.ts';
 import { createClusterHarness, makePartitionLocation } from '../harness/cluster.ts';
 import { buildMapRecord, deterministicPayload } from '../wire/batch.ts';
 import { PARTITION_TYPE, STATUS_CODE } from '../wire/frame.ts';
@@ -92,10 +92,7 @@ export const MAP_SCENARIOS: readonly Scenario[] = [
         const { data: rest, creditsAdded } = await drainCreditStream(fc, opened.streamId, ctx.timeoutMs, 1);
         assert(rest.length > 0, 'Expected remaining map partition buffers after first credit=1 pause');
         const data = Buffer.concat([firstFrame, rest]);
-        assert(data.length >= r1a.length + r1b.length + rBroadcast.length, `Credit stream returned too few bytes: ${data.length}`);
-        assert(data.includes(r1a) && data.includes(r1b), 'Credit stream missing subpartition 1 payloads');
-        assert(data.includes(rBroadcast), 'Credit stream missing broadcast region payload');
-        assert(!data.includes(r0), 'Credit stream for subpartition [1,1] leaked subpartition 0 payload');
+        assertMapRecordPayloads(data, [r1a, r1b, rBroadcast], 'map credit stream subpartition [1,1]');
         assert(creditsAdded >= 2, 'Credit flow did not exercise subsequent ReadAddCredit');
       }
       return 'map partition subpartition [1,1] filtering, broadcast delivery, initialCredit=0 block, and strict credit=1 step-pause backpressure verified';
@@ -160,16 +157,20 @@ export const MAP_SCENARIOS: readonly Scenario[] = [
         await assertNoDataWhileBlocked(fc, 250, 'Worker sent segment data before NotifyRequiredSegment');
 
         sendNotifyRequiredSegment(fc, { streamId: opened.streamId, subPartitionId: 1, requiredSegmentId: 0 });
-        const seg0 = await readSegmentBatch(fc, opened.streamId, 1, buf => buf.includes(seg0Sub1), ctx.timeoutMs);
-        assert(seg0.data.includes(seg0Sub1), 'Missing segment 0 payload for subpartition 1');
-        assert(!seg0.data.includes(seg1Sub1), 'Worker sent segment 1 payload before NotifyRequiredSegment(1)');
+        const seg0 = await readSegmentBatch(
+          fc,
+          opened.streamId,
+          1,
+          buf => buf.includes(seg0Sub1) && buf.includes(endOfSegmentMarker),
+          ctx.timeoutMs,
+        );
+        assertMapRecordPayloads(seg0.data, [seg0Sub1, endOfSegmentMarker], 'segment 0 subpartition 1');
 
         sendNotifyRequiredSegment(fc, { streamId: opened.streamId, subPartitionId: 1, requiredSegmentId: 1 });
         const seg1 = await drainSubPartitionStream(fc, opened.streamId, [1], ctx.timeoutMs);
         assert(seg0.sawSubPartitionFrame || seg1.sawSubPartitionFrame, 'Expected SUBPARTITION_READ_DATA frames for segment-visible map partition');
         const seg1Bytes = seg1.bySub.get(1) ?? Buffer.alloc(0);
-        assert(seg1Bytes.includes(seg1Sub1), 'Missing segment 1 payload for subpartition 1');
-        assert(!seg0.data.includes(seg0Sub0) && !seg1Bytes.includes(seg0Sub0), 'Leaked subpartition 0 payload');
+        assertMapRecordPayloads(seg1Bytes, [seg1Sub1], 'segment 1 subpartition 1');
       }
 
       {
@@ -189,9 +190,12 @@ export const MAP_SCENARIOS: readonly Scenario[] = [
           }
           return false;
         });
-        assert((multi.bySub.get(0) ?? Buffer.alloc(0)).includes(seg0Sub0), 'Multi-subpartition [0,1] missing subPartitionId=0 payload');
-        const sub1All = multi.bySub.get(1) ?? Buffer.alloc(0);
-        assert(sub1All.includes(seg0Sub1) && sub1All.includes(seg1Sub1), 'Multi-subpartition [0,1] missing subPartitionId=1 payloads');
+        assertMapRecordPayloads(multi.bySub.get(0) ?? Buffer.alloc(0), [seg0Sub0], 'multi-subpartition [0,1] sub 0');
+        assertMapRecordPayloads(
+          multi.bySub.get(1) ?? Buffer.alloc(0),
+          [seg0Sub1, endOfSegmentMarker, seg1Sub1],
+          'multi-subpartition [0,1] sub 1',
+        );
       }
       return 'segment-granular map partition (SegmentStart, NotifyRequiredSegment 0->1 gating, single & multi-subpartition SUBPARTITION_READ_DATA) verified';
     },

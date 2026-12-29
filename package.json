@@ -93,6 +93,7 @@
     "roaring-wasm": "^1.1.0",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
     "vitest": "5.1.2",
-    "xxhash-wasm": "^1.1.0"
+    "xxhash-wasm": "^1.1.0",
+    "yaml": "^2.9.1"
   }
 }

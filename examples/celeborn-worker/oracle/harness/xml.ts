@@ -1,4 +1,4 @@
-import { SaxesParser } from '../generated/vendor.mjs';
+import { SaxesParser } from 'saxes';
 
 export function parseXmlRecords(xmlText: string, recordTag: string): Array<Record<string, string>> | null {
   const parser = new SaxesParser({ xmlns: false });

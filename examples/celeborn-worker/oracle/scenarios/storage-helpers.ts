@@ -1,5 +1,5 @@
-import { MismatchError, type TlsConnectionOptions, openSession } from '../client/session.ts';
-import type { OracleShuffleClient } from '../client/shuffle-client.ts';
+import { type TlsConnectionOptions, openSession } from '../client/session.ts';
+import { type OracleShuffleClient, assertExactTaggedRecords } from '../client/shuffle-client.ts';
 import { openStream, readAllChunks, sendBufferStreamEnd } from '../client/worker-client.ts';
 import { assert, listFilesRecursive, requireOpenStream } from '../harness/assert.ts';
 import type { WorkerNode } from '../harness/cluster.ts';
@@ -43,7 +43,9 @@ export interface MemoryEvictionShuffleResult {
   readonly shuffleId: number;
   readonly shuffleKey: string;
   readonly smallToken: string;
+  readonly smallRepeat: number;
   readonly largeTokens: readonly string[];
+  readonly largeRepeat: number;
 }
 
 export function matchesShufflePath(filePath: string, appId: string, shuffleId: number): boolean {
@@ -57,6 +59,8 @@ export async function writeMemoryEvictionShuffle(
   const { shuffleId, tagPrefix } = options;
   const numMappers = 3;
   const numPartitions = 2;
+  const smallRepeat = 16;
+  const largeRepeat = 512;
   const smallToken = `${tagPrefix}-SMALL-P0`;
   const largeTokens: string[] = [];
 
@@ -69,7 +73,7 @@ export async function writeMemoryEvictionShuffle(
         partitionId: 0,
         numMappers,
         numPartitions,
-        data: makeEvictionPayload(smallToken, 16),
+        data: makeEvictionPayload(smallToken, smallRepeat),
       });
     }
     for (let round = 0; round < 2; round += 1) {
@@ -82,7 +86,7 @@ export async function writeMemoryEvictionShuffle(
         partitionId: 1,
         numMappers,
         numPartitions,
-        data: makeEvictionPayload(token, 512),
+        data: makeEvictionPayload(token, largeRepeat),
       });
     }
     await client.mapperEnd({ shuffleId, mapId, attemptId: 0, numMappers, numPartitions });
@@ -93,7 +97,9 @@ export async function writeMemoryEvictionShuffle(
     shuffleId,
     shuffleKey: `${client.appId}-${shuffleId}`,
     smallToken,
+    smallRepeat,
     largeTokens,
+    largeRepeat,
   };
 }
 
@@ -102,29 +108,25 @@ export async function verifyMemoryEvictionReads(
   written: MemoryEvictionShuffleResult,
   { checkSubRange = true }: { checkSubRange?: boolean } = {},
 ): Promise<void> {
-  const smallText = (await client.read({ shuffleId: written.shuffleId, partitionId: 0 })).toString('utf8');
-  if (!smallText.includes(written.smallToken)) {
-    throw new MismatchError(`[${client.kind}] MEMORY-resident partition 0 missing token ${written.smallToken}`);
-  }
-  const largeText = (await client.read({ shuffleId: written.shuffleId, partitionId: 1 })).toString('utf8');
-  for (const token of written.largeTokens) {
-    if (!largeText.includes(token)) {
-      throw new MismatchError(`[${client.kind}] Evicted partition 1 missing token ${token}`);
-    }
-  }
+  const small = await client.read({ shuffleId: written.shuffleId, partitionId: 0 });
+  assertExactTaggedRecords(
+    small,
+    [{ token: written.smallToken, repeat: written.smallRepeat }],
+    `[${client.kind}] MEMORY-resident partition 0`,
+  );
+  const large = await client.read({ shuffleId: written.shuffleId, partitionId: 1 });
+  assertExactTaggedRecords(
+    large,
+    written.largeTokens.map(token => ({ token, repeat: written.largeRepeat })),
+    `[${client.kind}] Evicted partition 1`,
+  );
   if (!checkSubRange) return;
-  const subText = (
-    await client.read({ shuffleId: written.shuffleId, partitionId: 1, startMapIndex: 1, endMapIndex: 2 })
-  ).toString('utf8');
-  for (const token of written.largeTokens) {
-    const isMap1 = token.includes('-M1-');
-    if (isMap1 && !subText.includes(token)) {
-      throw new MismatchError(`[${client.kind}] Evicted partition 1 sub-range [1,2) missing ${token}`);
-    }
-    if (!isMap1 && subText.includes(token)) {
-      throw new MismatchError(`[${client.kind}] Evicted partition 1 sub-range [1,2) leaked ${token}`);
-    }
-  }
+  const sub = await client.read({ shuffleId: written.shuffleId, partitionId: 1, startMapIndex: 1, endMapIndex: 2 });
+  assertExactTaggedRecords(
+    sub,
+    written.largeTokens.filter(token => token.includes('-M1-')).map(token => ({ token, repeat: written.largeRepeat })),
+    `[${client.kind}] Evicted partition 1 sub-range [1,2)`,
+  );
 }
 
 async function listShufflePartitionFiles(

@@ -14,7 +14,7 @@ import {
   reserveSlots,
   sendBufferStreamEnd,
 } from '../client/worker-client.ts';
-import { assert, assertBytesEqual, assertStatus, requireOpenStream, waitFor } from '../harness/assert.ts';
+import { assert, assertBytesEqual, assertMapRecordPayloads, assertStatus, requireOpenStream, waitFor } from '../harness/assert.ts';
 import {
   type OracleContext,
   type WorkerNode,
@@ -174,9 +174,11 @@ export const HDFS_SCENARIOS: readonly Scenario[] = [
         );
         const { backlogSeen } = await assertNoDataWhileBlocked(fc, 250, 'HDFS map stream sent data before credit was granted (initialCredit=0)');
         const { data: combined } = await drainCreditStream(fc, opened.streamId, ctx.timeoutMs, Math.max(4, backlogSeen));
-        assert(combined.includes(sub1PayloadA) && combined.includes(sub1PayloadB), 'HDFS map credit stream missing subpartition 1 payloads');
-        assert(combined.includes(bcastPayload), 'HDFS map credit stream missing broadcast payload');
-        assert(!combined.includes(sub0Payload), 'HDFS map credit stream leaked subpartition 0 payload');
+        assertMapRecordPayloads(
+          combined,
+          [sub1PayloadA, sub1PayloadB, bcastPayload],
+          'HDFS map credit stream subpartition [1,1]',
+        );
       }
       return 'HDFS map partition data+index files, initialCredit=0 backpressure, and DfsPartitionDataReader credit stream verified';
     },

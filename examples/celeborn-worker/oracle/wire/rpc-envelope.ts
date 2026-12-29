@@ -1,4 +1,4 @@
-import { MessageType } from '../generated/transport-messages.mjs';
+import { MessageType } from '../generated/TransportMessages_pb.js';
 
 export interface DecodedTransportMessage {
   messageType: number;

@@ -4,17 +4,8 @@ import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import {
-  HandleResponseSchema,
-  MasterInfoResponseSchema,
-  MasterWorkersResponseSchema,
-  ShufflesResponseSchema,
-  type MasterInfoResponse,
-  type MasterWorkersResponse,
-  type WorkerData,
-  parseApiJson,
-} from '../client/openapi.ts';
-import { MismatchError, SetupError, httpRequest } from '../client/session.ts';
+import { MismatchError, SetupError, httpRequest, parseMasterApi, validateMasterApi } from '../client/session.ts';
+import type { MasterSchemas } from '../generated/openapi.d.mts';
 import { sha256 } from '../wire/batch.ts';
 import { STORAGE_MASK, STORAGE_TYPE } from '../wire/frame.ts';
 import type { PartitionLocationInit } from '../wire/transport.ts';
@@ -121,9 +112,9 @@ export interface MasterPorts {
 export interface LiveMasterNode extends ManagedProcess {
   nodeId?: string;
   ports: MasterPorts;
-  getWorkers(): Promise<MasterWorkersResponse>;
+  getWorkers(): Promise<MasterSchemas['WorkersResponse']>;
   getShuffles(): Promise<string[]>;
-  getGroupInfo(): Promise<MasterInfoResponse>;
+  getGroupInfo(): Promise<MasterSchemas['MasterInfoResponse']>;
   sendWorkerEvent(eventType: string, workers: WorkerNode[]): Promise<void>;
 }
 
@@ -172,10 +163,17 @@ export function verifyPinnedCelebornSource(source: string): void {
   if (status.status !== 0 || status.stdout.trim() !== '') {
     throw new SetupError(`Celeborn source at ${source} has tracked modifications`);
   }
-  const oracleProto = join(dirname(fileURLToPath(import.meta.url)), '..', 'TransportMessages.proto');
-  const sourceProto = join(source, 'common/src/main/proto/TransportMessages.proto');
-  if (sha256(readFileSync(oracleProto)) !== sha256(readFileSync(sourceProto))) {
-    throw new SetupError(`Oracle TransportMessages.proto drifted from pinned Celeborn source at ${sourceProto}`);
+  const oracleDir = join(dirname(fileURLToPath(import.meta.url)), '..');
+  for (const [oracleRel, sourceRel] of [
+    ['TransportMessages.proto', 'common/src/main/proto/TransportMessages.proto'],
+    ['worker_rest_v1.yaml', 'openapi/openapi-client/src/main/openapi3/worker_rest_v1.yaml'],
+    ['master_rest_v1.yaml', 'openapi/openapi-client/src/main/openapi3/master_rest_v1.yaml'],
+  ] as const) {
+    const oracleSpec = join(oracleDir, oracleRel);
+    const sourceSpec = join(source, sourceRel);
+    if (sha256(readFileSync(oracleSpec)) !== sha256(readFileSync(sourceSpec))) {
+      throw new SetupError(`Oracle ${oracleRel} drifted from pinned Celeborn source at ${sourceSpec}`);
+    }
   }
 }
 
@@ -395,7 +393,7 @@ export function assertProcessAlive(proc: ManagedProcess): void {
   }
 }
 
-export function matchWorkerEntry(entry: WorkerData | undefined, worker: WorkerNode): boolean {
+export function matchWorkerEntry(entry: MasterSchemas['WorkerData'] | undefined, worker: WorkerNode): boolean {
   return Boolean(entry && entry.rpcPort === worker.ports.rpc && entry.pushPort === worker.ports.push);
 }
 
@@ -513,15 +511,15 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
         },
         async getWorkers() {
           const res = await httpRequest(http, { path: '/api/v1/workers' }, Math.min(ctx.timeoutMs, 5000));
-          return parseApiJson(res, MasterWorkersResponseSchema, 'Master GET /api/v1/workers');
+          return parseMasterApi(res, 'GET /api/v1/workers', 'Master GET /api/v1/workers');
         },
         async getShuffles() {
           const res = await httpRequest(http, { path: '/api/v1/shuffles' }, Math.min(ctx.timeoutMs, 5000));
-          return parseApiJson(res, ShufflesResponseSchema, 'Master GET /api/v1/shuffles').shuffleIds;
+          return parseMasterApi(res, 'GET /api/v1/shuffles', 'Master GET /api/v1/shuffles').shuffleIds ?? [];
         },
         async getGroupInfo() {
           const res = await httpRequest(http, { path: '/api/v1/masters' }, Math.min(ctx.timeoutMs, 5000));
-          return parseApiJson(res, MasterInfoResponseSchema, 'Master GET /api/v1/masters');
+          return parseMasterApi(res, 'GET /api/v1/masters', 'Master GET /api/v1/masters');
         },
         async sendWorkerEvent(eventType: string, targetWorkers: WorkerNode[]) {
           const res = await httpRequest(
@@ -543,7 +541,7 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
             },
             Math.min(ctx.timeoutMs, 5000),
           );
-          const parsed = parseApiJson(res, HandleResponseSchema, `Master POST /api/v1/workers/events (${eventType})`);
+          const parsed = parseMasterApi(res, 'POST /api/v1/workers/events', `Master POST /api/v1/workers/events (${eventType})`);
           if (!parsed.success) {
             throw new MismatchError(
               `Master POST /api/v1/workers/events (${eventType}) returned success=false: ${res.body}`,
@@ -559,7 +557,7 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
       await waitFor(
         async () => {
           const res = await httpRequest(http, { path: '/api/v1/workers' }, 2000);
-          return res.status === 200 && MasterWorkersResponseSchema.safeParse(res.json).success;
+          return res.status === 200 && validateMasterApi('GET /api/v1/workers', res.json).ok;
         },
         {
           timeoutMs: ctx.timeoutMs,
