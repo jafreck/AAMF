@@ -1,5 +1,6 @@
 import { requestSlots, unregisterShuffle } from '../client/master-client.ts';
-import { MismatchError, openSession } from '../client/session.ts';
+import { MismatchError, httpRequest, openSession } from '../client/session.ts';
+import { createShuffleClient, verifyStandardShuffleReads, writeStandardShuffle } from '../client/shuffle-client.ts';
 import {
   assertNoDataWhileBlocked,
   commitFiles,
@@ -10,7 +11,6 @@ import {
   mapPartitionRegionStart,
   openStream,
   pushData,
-  pushMergedData,
   reserveSlots,
   sendBufferStreamEnd,
 } from '../client/worker-client.ts';
@@ -21,10 +21,16 @@ import {
   createClusterHarness,
   makePartitionLocation,
 } from '../harness/cluster.ts';
-import { buildBatch, buildMapRecord, decodeRoaringBitmap, deterministicPayload } from '../wire/batch.ts';
+import { buildBatch, buildMapRecord, decodeRoaringBitmap, deterministicPayload, parsePrometheusMetrics } from '../wire/batch.ts';
 import { PARTITION_TYPE, STATUS_CODE, STORAGE_MASK, STORAGE_TYPE } from '../wire/frame.ts';
 import { type PartitionLocationInit, StreamType } from '../wire/transport.ts';
-import { PROMETHEUS_METRICS_PROPS, memoryEvictionProps, runMemoryEvictionFlow } from './storage-helpers.ts';
+import {
+  PROMETHEUS_METRICS_PROPS,
+  matchesShufflePath,
+  memoryEvictionProps,
+  verifyMemoryEvictionReads,
+  writeMemoryEvictionShuffle,
+} from './storage-helpers.ts';
 import type { Scenario } from './types.ts';
 
 function hdfsBaseProps(ctx: OracleContext, extra: Record<string, string> = {}): Record<string, string> {
@@ -56,56 +62,44 @@ export const HDFS_SCENARIOS: readonly Scenario[] = [
   {
     id: 'hdfs-reduce-push-commit-read',
     suite: 'hdfs',
+    dualClient: true,
     tags: ['hdfs', 'reduce'],
     async run(ctx) {
       assert(ctx.hdfs, 'HDFS backend required');
       await using cluster = createClusterHarness(ctx);
-      const worker = await cluster.startWorker({ id: 'hdfs-reduce-worker', prefix: 'worker', extraProps: hdfsBaseProps(ctx) });
-      const appId = 'oracle-hdfs-reduce';
-      const shuffleId = 101;
-      const shuffleKey = `${appId}-${shuffleId}`;
+      const hdfsEnv = { HADOOP_USER_NAME: 'celeborn' };
+      const master = await cluster.startMaster({
+        extraProps: hdfsBaseProps(ctx),
+        extraEnv: hdfsEnv,
+      });
+      const worker = await cluster.startWorker({
+        id: 'hdfs-reduce-worker',
+        prefix: 'worker',
+        master,
+        extraProps: hdfsBaseProps(ctx),
+        extraEnv: hdfsEnv,
+      });
 
-      assertStatus(
-        (
-          await reserveSlots(worker.ports.rpc, {
-            applicationId: appId,
-            shuffleId,
-            primaryLocations: [makeHdfsLocation(worker, { id: 0 }), makeHdfsLocation(worker, { id: 1 })],
-            availableStorageTypes: STORAGE_MASK.HDFS,
-          })
-        ).status,
-        STATUS_CODE.SUCCESS,
-        'ReserveSlots(HDFS reduce)',
+      await using client = await createShuffleClient(ctx, {
+        masters: master,
+        codec: 'LZ4',
+        availableStorageTypes: STORAGE_MASK.HDFS,
+        extraProps: hdfsBaseProps(ctx),
+        env: hdfsEnv,
+      });
+      const written = await writeStandardShuffle(client, {
+        shuffleId: 101,
+        tagPrefix: 'hdfs-red',
+        numMappers: 3,
+        numPartitions: 2,
+        repeatPerPush: 256,
+      });
+      const shuffleKey = `${client.appId}-${written.shuffleId}`;
+      const hdfsPaths = await ctx.hdfs.listPaths(ctx.hdfs.baseDir);
+      assert(
+        hdfsPaths.some(p => matchesShufflePath(p, client.appId, written.shuffleId) && p.endsWith('/0-0-0')),
+        `Expected committed HDFS partition 0-0-0 under ${ctx.hdfs.baseDir}, got ${JSON.stringify(hdfsPaths)}`,
       );
-
-      const b0 = buildBatch(0, 0, 0, deterministicPayload('hdfs-red-0', 40960));
-      const b1 = buildBatch(1, 0, 0, deterministicPayload('hdfs-red-1', 40960));
-      const b2 = buildBatch(0, 0, 1, deterministicPayload('hdfs-red-2', 24576));
-      const b3 = buildBatch(0, 0, 0, deterministicPayload('hdfs-red-p1', 36864));
-
-      {
-        using pc = await openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs });
-        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: b0 }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(HDFS 0-0 part 1)');
-        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: b1 }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(HDFS 0-0 part 2)');
-        assertStatus(
-          (await pushMergedData(pc, { shuffleKey, partitionUniqueIds: ['0-0', '1-0'], batchOffsets: [0, b2.length], body: Buffer.concat([b2, b3]) }, ctx.timeoutMs)).status,
-          STATUS_CODE.SUCCESS,
-          'PushMergedData(HDFS 0-0, 1-0)',
-        );
-      }
-
-      const commit = await commitFiles(worker.ports.rpc, { applicationId: appId, shuffleId, primaryIds: ['0-0', '1-0'], mapAttempts: [0, 0], epoch: 1 });
-      assertStatus(commit.status, STATUS_CODE.SUCCESS, 'CommitFiles(HDFS reduce)');
-      const info0 = commit.committedPrimaryStorageInfos['0-0'];
-      const info1 = commit.committedPrimaryStorageInfos['1-0'];
-      if (info0?.type !== STORAGE_TYPE.HDFS) throw new MismatchError(`Expected 0-0 storage type HDFS (${STORAGE_TYPE.HDFS}), got ${info0?.type}`);
-      if (info1?.type !== STORAGE_TYPE.HDFS) throw new MismatchError(`Expected 1-0 storage type HDFS (${STORAGE_TYPE.HDFS}), got ${info1?.type}`);
-      assert(info0.filePath.startsWith('hdfs://') && info1.filePath.startsWith('hdfs://'), 'Expected hdfs:// filePaths');
-
-      const expected0 = Buffer.concat([b0, b1, b2]);
-      assertBytesEqual(expected0, await ctx.hdfs.readFile(info0.filePath), 'HDFS committed partition 0-0-0 bytes');
-      assertBytesEqual(b3, await ctx.hdfs.readFile(info1.filePath), 'HDFS committed partition 1-0-0 bytes');
-
       {
         using fc = await openSession(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
         const opened = requireOpenStream(
@@ -115,7 +109,9 @@ export const HDFS_SCENARIOS: readonly Scenario[] = [
         assert(opened.numChunks === 0, `Expected OpenStream(HDFS reduce) numChunks=0, got ${opened.numChunks}`);
         sendBufferStreamEnd(fc, { streamType: StreamType.ChunkStream, streamId: opened.streamId });
       }
-      return `HDFS reduce PushData/PushMergedData/CommitFiles (${expected0.length + b3.length}B verified) and OpenStream(numChunks=0) verified`;
+      await verifyStandardShuffleReads(client, written, { checkSubRange: true });
+      await client.cleanupShuffle(written.shuffleId);
+      return `[${ctx.clientKind}] HDFS reduce push/merge/commit, OpenStream(numChunks=0), sub-range read, and cleanup verified`;
     },
   },
   {
@@ -188,28 +184,54 @@ export const HDFS_SCENARIOS: readonly Scenario[] = [
   {
     id: 'hdfs-memory-eviction-to-hdfs',
     suite: 'hdfs',
+    dualClient: true,
     tags: ['hdfs', 'tiering'],
     async run(ctx) {
       assert(ctx.hdfs, 'HDFS backend required');
       await using cluster = createClusterHarness(ctx);
+      const hdfsEnv = { HADOOP_USER_NAME: 'celeborn' };
+      const master = await cluster.startMaster({
+        extraProps: hdfsBaseProps(ctx, { 'celeborn.storage.availableTypes': 'MEMORY,HDFS' }),
+        extraEnv: hdfsEnv,
+      });
       const worker = await cluster.startWorker({
         id: 'hdfs-evict-worker',
         prefix: 'worker',
+        master,
         extraProps: hdfsBaseProps(ctx, memoryEvictionProps('MEMORY,HDFS', PROMETHEUS_METRICS_PROPS)),
+        extraEnv: hdfsEnv,
       });
-      const { largeExpected, largeInfo } = await runMemoryEvictionFlow({
-        ctx,
-        worker,
-        appId: 'oracle-hdfs-evict',
+
+      await using client = await createShuffleClient(ctx, {
+        masters: master,
+        codec: 'NONE',
+        availableStorageTypes: STORAGE_MASK.MEMORY | STORAGE_MASK.HDFS,
+        extraProps: hdfsBaseProps(ctx, { 'celeborn.storage.availableTypes': 'MEMORY,HDFS' }),
+        env: hdfsEnv,
+      });
+      const written = await writeMemoryEvictionShuffle(client, {
         shuffleId: 103,
         tagPrefix: 'hdfs-evict',
-        storageMask: STORAGE_MASK.MEMORY | STORAGE_MASK.HDFS,
-        expectedEvictedType: STORAGE_TYPE.HDFS,
-        evictedMetricNames: ['metrics_EvictedFileCount_Value', 'metrics_EvictedDfsFileCount_Value'],
       });
-      assert(largeInfo.filePath.startsWith('hdfs://'), `Expected evicted 1-0 filePath to start with hdfs://, got ${largeInfo.filePath}`);
-      assertBytesEqual(largeExpected, await ctx.hdfs.readFile(largeInfo.filePath), 'Evicted HDFS partition 1-0-0 bytes');
-      return 'MEMORY->HDFS eviction (small stays in MEMORY, large evicted to HDFS with byte-exact persistence and metrics) verified';
+      const hdfsPaths = await ctx.hdfs.listPaths(ctx.hdfs.baseDir);
+      assert(
+        hdfsPaths.some(p => matchesShufflePath(p, written.appId, written.shuffleId) && p.endsWith('/1-0-0')),
+        `Expected evicted partition 1-0-0 on HDFS, got ${JSON.stringify(hdfsPaths)}`,
+      );
+      assert(
+        !hdfsPaths.some(p => matchesShufflePath(p, written.appId, written.shuffleId) && p.endsWith('/0-0-0')),
+        `Expected small partition 0-0-0 to stay in MEMORY rather than HDFS, got ${JSON.stringify(hdfsPaths)}`,
+      );
+      await verifyMemoryEvictionReads(client, written);
+
+      const prom = await httpRequest(worker.ports.http, { path: '/metrics/prometheus' }, ctx.timeoutMs);
+      assert(prom.status === 200, `Expected 200 from /metrics/prometheus, got ${prom.status}`);
+      const evicted = parsePrometheusMetrics(prom.body).find(
+        s => s.name === 'metrics_EvictedFileCount_Value' || s.name === 'metrics_EvictedDfsFileCount_Value',
+      );
+      assert(evicted && typeof evicted.value === 'number' && evicted.value >= 1, 'Expected evicted DFS file metric >= 1');
+      await client.cleanupShuffle(written.shuffleId);
+      return `[${ctx.clientKind}] MEMORY->HDFS eviction (small in MEMORY, large evicted to HDFS), eviction metrics, and byte-exact read verified`;
     },
   },
   {

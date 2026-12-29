@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { applicationLost, requestSlots, unregisterShuffle } from '../client/master-client.ts';
 import { HandleResponseSchema, WorkerInfoResponseSchema, parseApiJson } from '../client/openapi.ts';
 import { httpRequest, nextRequestId, openSession } from '../client/session.ts';
+import { createShuffleClient, verifyStandardShuffleReads, writeStandardShuffle } from '../client/shuffle-client.ts';
 import {
   commitFiles,
   openStream,
@@ -54,6 +55,83 @@ async function findActiveLeader(candidates: readonly LiveMasterNode[]): Promise<
 export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
   {
     id: 'crash-recovery-durability',
+    suite: 'core',
+    dualClient: true,
+    tags: ['lifecycle', 'recovery', 'fault'],
+    async run(ctx) {
+      await using cluster = createClusterHarness(ctx);
+      const master = await cluster.startMaster();
+      const baseDir = await cluster.ensureWorkDir();
+      const storageDir = join(baseDir, 'crash-storage');
+      const recoveryDir = join(baseDir, 'crash-recovery');
+      await mkdir(storageDir, { recursive: true });
+      await mkdir(recoveryDir, { recursive: true });
+
+      const recoveryProps = {
+        'celeborn.worker.graceful.shutdown.enabled': 'true',
+        'celeborn.worker.graceful.shutdown.recoverPath': recoveryDir,
+        'celeborn.worker.graceful.shutdown.saveCommittedFileInfo.interval': '50ms',
+        'celeborn.worker.graceful.shutdown.saveCommittedFileInfo.sync': 'true',
+        'celeborn.worker.heartbeat.timeout': '2000',
+      };
+      const [rpc, push, fetchPort, replicate, http] = await allocateFreePorts(5);
+      const fixedPorts = { rpc, push, fetch: fetchPort, replicate, http };
+
+      try {
+        const w1 = await cluster.startWorker({
+          id: 'worker-before-crash',
+          prefix: 'worker',
+          master,
+          storageDir,
+          recoveryDir,
+          ports: fixedPorts,
+          extraProps: recoveryProps,
+        });
+
+        await using client = await createShuffleClient(ctx, { masters: master, codec: 'LZ4' });
+        const written = await writeStandardShuffle(client, {
+          shuffleId: 1,
+          tagPrefix: 'crash-durable',
+          numMappers: 3,
+          numPartitions: 2,
+          repeatPerPush: 256,
+        });
+        await delay(250);
+
+        sendSignal(w1, 'SIGKILL');
+        const exited = await waitForExitOrTimeout(w1.child, 5000);
+        assert(exited && w1.exit?.signal === 'SIGKILL', 'Worker did not terminate with SIGKILL');
+
+        const recoveryFiles = await listFilesRecursive(recoveryDir);
+        assert(recoveryFiles.length > 0, 'Expected recovery metadata under celeborn.worker.graceful.shutdown.recoverPath');
+        const storageFiles = await listFilesRecursive(storageDir);
+        assert(
+          !storageFiles.some(file => file.endsWith('.redb') || file.includes('recovery')),
+          `Recovery metadata must not be stored inside celeborn.worker.storage.dirs: ${storageFiles.join(', ')}`,
+        );
+
+        await cluster.startWorker({
+          id: 'worker-after-crash',
+          prefix: 'worker',
+          master,
+          storageDir,
+          recoveryDir,
+          ports: fixedPorts,
+          extraProps: recoveryProps,
+        });
+
+        await verifyStandardShuffleReads(client, written, { checkSubRange: true });
+        await client.cleanupShuffle(written.shuffleId);
+      } finally {
+        await cluster.cleanup();
+        releasePorts([rpc, push, fetchPort, replicate, http]);
+      }
+
+      return `[${ctx.clientKind}] SIGKILL crash recovery preserved committed partitions and sub-range reads across worker restart`;
+    },
+  },
+  {
+    id: 'crash-recovery-uncommitted-and-expired',
     suite: 'core',
     tags: ['lifecycle', 'recovery', 'fault'],
     async run(ctx) {
@@ -129,20 +207,14 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
           'ReserveSlots(expired before crash)',
         );
 
-        const m2Payload = deterministicPayload('durable-m2', 6144);
-        const m0Payload = deterministicPayload('durable-m0', 6144);
-        const m1Payload = deterministicPayload('durable-m1', 6144);
-        const committedBatches = [buildBatch(2, 0, 0, m2Payload), buildBatch(0, 0, 0, m0Payload), buildBatch(1, 0, 0, m1Payload)];
-        const committedAll = Buffer.concat(committedBatches);
+        const committedBatch = buildBatch(0, 0, 0, deterministicPayload('durable-primary', 6144));
         const replicaBatch = buildBatch(0, 0, 0, deterministicPayload('durable-replica', 4096));
         const uncommittedBatch = buildBatch(0, 0, 0, deterministicPayload('ephemeral-uncommitted', 4096));
         const expiredBatch = buildBatch(0, 0, 0, deterministicPayload('expired-before-crash', 2048));
 
         {
           using pc = await openSession(w1.ports.push, { timeoutMs: ctx.timeoutMs });
-          for (const batch of committedBatches) {
-            assertStatus((await pushData(pc, { shuffleKey: committedKey, partitionUniqueId: '0-0', body: batch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(committed)');
-          }
+          assertStatus((await pushData(pc, { shuffleKey: committedKey, partitionUniqueId: '0-0', body: committedBatch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(committed)');
           assertStatus((await pushData(pc, { shuffleKey: uncommittedKey, partitionUniqueId: '0-0', body: uncommittedBatch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(uncommitted)');
           assertStatus((await pushData(pc, { shuffleKey: expiredKey, partitionUniqueId: '0-0', body: expiredBatch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(expired before crash)');
         }
@@ -152,9 +224,9 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
         }
 
         assertStatus(
-          (await commitFiles(w1.ports.rpc, { applicationId: appId, shuffleId: 1, primaryIds: ['0-0'], replicaIds: ['0-0'], mapAttempts: [0, 0, 0], epoch: 1 })).status,
+          (await commitFiles(w1.ports.rpc, { applicationId: appId, shuffleId: 1, primaryIds: ['0-0'], replicaIds: ['0-0'], mapAttempts: [0], epoch: 1 })).status,
           STATUS_CODE.SUCCESS,
-          'CommitFiles(reduce + replica before SIGKILL)',
+          'CommitFiles(primary + replica before SIGKILL)',
         );
         assertStatus((await commitFiles(w1.ports.rpc, { applicationId: appId, shuffleId: 4, primaryIds: ['0-0'], mapAttempts: [0], epoch: 1 })).status, STATUS_CODE.SUCCESS, 'CommitFiles(expiring before SIGKILL)');
 
@@ -162,7 +234,10 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
         await waitFor(
           async () => {
             using fcCheck = await openSession(w1.ports.fetch, { timeoutMs: ctx.timeoutMs });
-            return !(await openStream(fcCheck, { shuffleKey: expiredKey, fileName: '0-0-0' }, ctx.timeoutMs)).ok;
+            const closed = !(await openStream(fcCheck, { shuffleKey: expiredKey, fileName: '0-0-0' }, ctx.timeoutMs)).ok;
+            if (!closed) return false;
+            const diskFiles = await listFilesRecursive(storageDir);
+            return diskFiles.every(file => !file.includes(`${appId}/4/`) && !file.includes(`${appId}\\4\\`));
           },
           {
             timeoutMs: Math.min(ctx.timeoutMs, 15000),
@@ -174,7 +249,7 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
             },
           },
         );
-        await delay(250);
+        await delay(500);
 
         const tornPc = await openSession(w1.ports.push, { timeoutMs: ctx.timeoutMs });
         try {
@@ -191,14 +266,6 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
         const exited = await waitForExitOrTimeout(w1.child, 5000);
         assert(exited && w1.exit?.signal === 'SIGKILL', 'Worker did not terminate with SIGKILL');
 
-        const recoveryFiles = await listFilesRecursive(recoveryDir);
-        assert(recoveryFiles.length > 0, 'Expected recovery metadata under celeborn.worker.graceful.shutdown.recoverPath');
-        const storageFiles = await listFilesRecursive(storageDir);
-        assert(
-          !storageFiles.some(file => file.endsWith('.redb') || file.includes('recovery')),
-          `Recovery metadata must not be stored inside celeborn.worker.storage.dirs: ${storageFiles.join(', ')}`,
-        );
-
         const w2 = await cluster.startWorker({
           id: 'worker-after-crash',
           prefix: 'worker',
@@ -211,26 +278,11 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
 
         {
           using fc = await openSession(w2.ports.fetch, { timeoutMs: ctx.timeoutMs });
-          const okOpen = requireOpenStream(
-            await openStream(fc, { shuffleKey: committedKey, fileName: '0-0-0' }, ctx.timeoutMs),
-            'Committed partition lost after SIGKILL + restart',
-          );
-          assertBytesEqual(committedAll, await readAllChunks(fc, okOpen, ctx.timeoutMs), 'recovered committed reduce partition');
-
           const repOpen = requireOpenStream(
             await openStream(fc, { shuffleKey: committedKey, fileName: '0-0-1' }, ctx.timeoutMs),
             'Committed replica partition 0-0-1 lost after SIGKILL + restart',
           );
           assertBytesEqual(replicaBatch, await readAllChunks(fc, repOpen, ctx.timeoutMs), 'recovered committed replica partition');
-
-          const subOpen = requireOpenStream(
-            await openStream(fc, { shuffleKey: committedKey, fileName: '0-0-0', startIndex: 1, endIndex: 2 }, ctx.timeoutMs),
-            'Recovered reduce partition sub-range [1,2) failed',
-          );
-          const subBatches = parseBatches(await readAllChunks(fc, subOpen, ctx.timeoutMs));
-          assert(subBatches.length === 1 && subBatches[0].mapId === 1, 'Recovered sub-range [1,2) expected single mapId=1 batch');
-          assertBytesEqual(m1Payload, subBatches[0].payload, 'recovered sub-range [1,2) payload');
-
           assert(!(await openStream(fc, { shuffleKey: uncommittedKey, fileName: '0-0-0' }, ctx.timeoutMs)).ok, 'Uncommitted partition must be rejected after crash recovery');
           assert(!(await openStream(fc, { shuffleKey: expiredKey, fileName: '0-0-0' }, ctx.timeoutMs)).ok, `Expired shuffle ${expiredKey} resurrected from recovery DB after SIGKILL + restart`);
         }
@@ -239,12 +291,13 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
         releasePorts([rpc, push, fetchPort, replicate, http]);
       }
 
-      return 'SIGKILL during active write preserved primary/replica/sub-range partitions, re-registered with live Master, and rejected uncommitted/expired data';
+      return 'SIGKILL during active write preserved replica partition and rejected uncommitted/expired shuffles';
     },
   },
   {
     id: 'ha-master-failover-and-expiry',
     suite: 'core',
+    dualClient: true,
     tags: ['lifecycle', 'ha', 'expiry'],
     async run(ctx) {
       await using cluster = createClusterHarness(ctx);
@@ -252,51 +305,30 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
       const leader1 = await findActiveLeader(masters);
       assert(leader1 !== null, 'Ratis HA Master cluster has no elected leader');
 
+      const fastRpcProps = {
+        'celeborn.rpc.askTimeout': '2s',
+        'celeborn.rpc.lookupTimeout': '2s',
+        'celeborn.masterClient.rpc.askTimeout': '2s',
+      };
       const worker = await cluster.startWorker({
         id: 'worker',
         prefix: 'worker',
         masters,
-        extraProps: {
-          'celeborn.worker.heartbeat.timeout': '2000',
-          'celeborn.rpc.askTimeout': '2s',
-          'celeborn.rpc.lookupTimeout': '2s',
-          'celeborn.masterClient.rpc.askTimeout': '2s',
-        },
+        extraProps: { 'celeborn.worker.heartbeat.timeout': '2000', ...fastRpcProps },
       });
 
-      const appId = 'oracle-ha';
-      const shuffleId = 8;
-      const shuffleKey = `${appId}-${shuffleId}`;
-      await waitFor(
-        async () => {
-          try {
-            const resp = await requestSlots(
-              leader1.ports.rpc,
-              { applicationId: appId, shuffleId, partitionIdList: [0], availableStorageTypes: STORAGE_MASK.LOCAL_DISK },
-              { timeoutMs: 5000 },
-            );
-            return resp.status === STATUS_CODE.SUCCESS;
-          } catch {
-            return false;
-          }
-        },
-        {
-          timeoutMs: Math.min(ctx.timeoutMs, 15000),
-          intervalMs: 250,
-          description: `HA Leader (node ${leader1.nodeId}) ready for RequestSlots`,
-          checkAlive: () => {
-            assertProcessAlive(leader1);
-            assertProcessAlive(worker);
-          },
-        },
-      );
-      assertStatus((await reserveSlots(worker.ports.rpc, { applicationId: appId, shuffleId, primaryLocations: [makePartitionLocation(worker)] })).status, STATUS_CODE.SUCCESS, 'ReserveSlots(HA)');
-      const batch = buildBatch(0, 0, 0, deterministicPayload('ha-data', 4096));
-      {
-        using pc = await openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs });
-        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: batch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(HA)');
-      }
-      assertStatus((await commitFiles(worker.ports.rpc, { applicationId: appId, shuffleId, primaryIds: ['0-0'], mapAttempts: [0], epoch: 1 })).status, STATUS_CODE.SUCCESS, 'CommitFiles(HA)');
+      await using client = await createShuffleClient(ctx, {
+        masters,
+        codec: 'LZ4',
+        extraProps: fastRpcProps,
+      });
+      const written = await writeStandardShuffle(client, {
+        shuffleId: 8,
+        tagPrefix: 'ha',
+        numMappers: 3,
+        numPartitions: 2,
+      });
+      const shuffleKey = `${client.appId}-${written.shuffleId}`;
 
       await stopProcessGroup(leader1.child);
       const survivors = masters.filter(m => m !== leader1);
@@ -343,40 +375,13 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
         },
       );
 
-      {
-        using fc1 = await openSession(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
-        const opened = requireOpenStream(await openStream(fc1, { shuffleKey, fileName: '0-0-0' }, ctx.timeoutMs), 'Post-failover fetch failed');
-        assertBytesEqual(batch, await readAllChunks(fc1, opened, ctx.timeoutMs), 'post-failover fetched bytes');
-      }
-
-      await waitFor(
-        async () => {
-          try {
-            const resp = await applicationLost(activeLeader.ports.rpc, { appId }, { timeoutMs: 5000 });
-            return resp.status === STATUS_CODE.SUCCESS;
-          } catch {
-            return false;
-          }
-        },
-        {
-          timeoutMs: Math.min(ctx.timeoutMs, 15000),
-          intervalMs: 250,
-          description: `New HA Leader (node ${activeLeader.nodeId}) accepting ApplicationLost`,
-          checkAlive,
-        },
-      );
-      await waitFor(
-        async () => {
-          using fc2 = await openSession(worker.ports.fetch, { timeoutMs: 3000 });
-          return !(await openStream(fc2, { shuffleKey, fileName: '0-0-0' }, 3000)).ok;
-        },
-        { timeoutMs: Math.min(ctx.timeoutMs, 15000), intervalMs: 150, description: `Worker cleanup of expired shuffle ${shuffleKey} after HA failover`, checkAlive },
-      );
+      await verifyStandardShuffleReads(client, written, { checkSubRange: true });
+      await client.cleanupShuffle(written.shuffleId);
       await waitFor(
         async () => !(await listFilesRecursive(worker.storage)).some(f => f.includes(shuffleKey)),
-        { timeoutMs: Math.min(ctx.timeoutMs, 10000), intervalMs: 150, description: `On-disk file deletion for expired shuffle ${shuffleKey}`, checkAlive },
+        { timeoutMs: Math.min(ctx.timeoutMs, 15000), intervalMs: 150, description: `On-disk file deletion for expired shuffle ${shuffleKey}`, checkAlive },
       );
-      return `3-node Ratis HA failover (node ${leader1.nodeId}->node ${activeLeader.nodeId}), post-failover heartbeat & fetch, and ApplicationLost disk cleanup verified`;
+      return `[${ctx.clientKind}] 3-node Ratis HA failover (node ${leader1.nodeId}->node ${activeLeader.nodeId}), post-failover heartbeat & read, and disk cleanup verified`;
     },
   },
   {

@@ -5,9 +5,12 @@ import { parseArgs } from 'node:util';
 import { MismatchError, SetupError } from './client/session.ts';
 import { tailLog } from './harness/assert.ts';
 import {
+  type ClientKind,
+  type ClientMode,
   type OracleContext,
   type ProcessLogSnapshot,
   type SubjectKind,
+  VALID_CLIENT_MODES,
   buildCelebornJvmClasspath,
   createClusterHarness,
   createDirectBinaryLauncher,
@@ -32,6 +35,7 @@ const FLAGS = {
   suite: { type: 'string' },
   case: { type: 'string' },
   tag: { type: 'string' },
+  client: { type: 'string', default: 'both' },
   timeout: { type: 'string', default: '30000' },
   concurrency: { type: 'string' },
   'log-dir': { type: 'string' },
@@ -57,6 +61,7 @@ interface CliOptions {
   suite?: string;
   case?: string;
   tag?: string;
+  client?: string;
   timeout?: string;
   concurrency?: string;
   'log-dir'?: string;
@@ -73,9 +78,16 @@ interface CliOptions {
   'container-runtime'?: string;
 }
 
+interface ScenarioRunItem {
+  readonly scenario: Scenario;
+  readonly runId: string;
+  readonly clientKind: ClientKind;
+}
+
 interface ScenarioOutcome {
   id: string;
   suite: ScenarioSuite;
+  client?: ClientKind;
   tags: readonly string[];
   ok: boolean;
   elapsedMs: number;
@@ -98,8 +110,8 @@ class ReportedSuiteError extends Error {
 function usage(): string {
   return [
     'oracle.ts <verify|certify-jvm|list> [options]',
-    '  verify [--target <rust-dir>] --source <celeborn-0.7.0-dir> [--suite <core|hdfs|s3>] [--case <id>] [--tag <tag>] [--binary <path>] [--profile <debug|release>] [--concurrency <n>] [--log-dir <dir>] [--skip-build] [--container-runtime <docker|podman|nerdctl|colima>] [--hdfs-image <image>] [--hdfs-uri <uri>] [--webhdfs-uri <uri>] [--garage-image <image>] [--s3-endpoint <url>] [--s3-bucket <name>] [--s3-region <region>] [--s3-access-key <key>] [--s3-secret-key <secret>] [--timeout <ms>]',
-    '  certify-jvm --source <celeborn-0.7.0-dir> [--suite <core|hdfs|s3>] [--case <id>] [--tag <tag>] [--concurrency <n>] [--log-dir <dir>] [--skip-build] [--container-runtime <docker|podman|nerdctl|colima>] [--hdfs-image <image>] [--hdfs-uri <uri>] [--webhdfs-uri <uri>] [--garage-image <image>] [--s3-endpoint <url>] [--s3-bucket <name>] [--s3-region <region>] [--s3-access-key <key>] [--s3-secret-key <secret>] [--timeout <ms>]',
+    '  verify [--target <rust-dir>] --source <celeborn-0.7.0-dir> [--suite <core|hdfs|s3>] [--case <id>] [--tag <tag>] [--client <both|jvm|wire>] [--binary <path>] [--profile <debug|release>] [--concurrency <n>] [--log-dir <dir>] [--skip-build] [--container-runtime <docker|podman|nerdctl|colima>] [--hdfs-image <image>] [--hdfs-uri <uri>] [--webhdfs-uri <uri>] [--garage-image <image>] [--s3-endpoint <url>] [--s3-bucket <name>] [--s3-region <region>] [--s3-access-key <key>] [--s3-secret-key <secret>] [--timeout <ms>]',
+    '  certify-jvm --source <celeborn-0.7.0-dir> [--suite <core|hdfs|s3>] [--case <id>] [--tag <tag>] [--client <both|jvm|wire>] [--concurrency <n>] [--log-dir <dir>] [--skip-build] [--container-runtime <docker|podman|nerdctl|colima>] [--hdfs-image <image>] [--hdfs-uri <uri>] [--webhdfs-uri <uri>] [--garage-image <image>] [--s3-endpoint <url>] [--s3-bucket <name>] [--s3-region <region>] [--s3-access-key <key>] [--s3-secret-key <secret>] [--timeout <ms>]',
     '  list [--suite <core|hdfs|s3>] [--tag <tag>]',
   ].join('\n');
 }
@@ -138,9 +150,42 @@ function parseSuite(raw: string | undefined): ScenarioSuite | undefined {
   throw new SetupError(`Invalid --suite: ${raw} (expected one of: ${VALID_SUITES.join(', ')})`);
 }
 
+function parseClientMode(raw: string | undefined): ClientMode {
+  const mode = raw ?? 'both';
+  if ((VALID_CLIENT_MODES as readonly string[]).includes(mode)) return mode as ClientMode;
+  throw new SetupError(`Invalid --client: ${mode} (expected one of: ${VALID_CLIENT_MODES.join(', ')})`);
+}
+
+function expandScenarioRuns(scenarios: readonly Scenario[], clientMode: ClientMode): ScenarioRunItem[] {
+  const items: ScenarioRunItem[] = [];
+  for (const scenario of scenarios) {
+    if (!scenario.dualClient) {
+      items.push({ scenario, runId: scenario.id, clientKind: 'wire' });
+      continue;
+    }
+    const kinds: readonly ClientKind[] = clientMode === 'both' ? ['jvm', 'wire'] : [clientMode];
+    for (const clientKind of kinds) {
+      const runId = clientMode === 'both' ? `${scenario.id}:${clientKind}` : scenario.id;
+      items.push({ scenario, runId, clientKind });
+    }
+  }
+  return items;
+}
+
 function resolveLogDir(raw: string | undefined): string | undefined {
   const value = raw ?? process.env.RAA_ORACLE_LOG_DIR;
   return value ? resolve(value) : undefined;
+}
+
+function sanitizeLogName(raw: string, fallback: string): string {
+  return raw.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || fallback;
+}
+
+function parseCaseFilter(raw: string | undefined): { readonly caseId?: string; readonly clientOverride?: ClientKind } {
+  if (raw === undefined) return {};
+  if (raw.endsWith(':jvm')) return { caseId: raw.slice(0, -4), clientOverride: 'jvm' };
+  if (raw.endsWith(':wire')) return { caseId: raw.slice(0, -5), clientOverride: 'wire' };
+  return { caseId: raw };
 }
 
 async function persistProcessLogs(
@@ -150,11 +195,11 @@ async function persistProcessLogs(
 ): Promise<string | null> {
   const nonEmpty = logs.filter(entry => entry.output.trim().length > 0);
   if (nonEmpty.length === 0) return null;
-  const scenarioDir = join(logDir, scenarioId);
+  const scenarioDir = join(logDir, sanitizeLogName(scenarioId, 'scenario'));
   await mkdir(scenarioDir, { recursive: true });
   const counts = new Map<string, number>();
   for (const entry of nonEmpty) {
-    const safe = entry.label.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'process';
+    const safe = sanitizeLogName(entry.label, 'process');
     const seen = (counts.get(safe) ?? 0) + 1;
     counts.set(safe, seen);
     const fileName = seen === 1 ? `${safe}.log` : `${safe}-${seen}.log`;
@@ -174,11 +219,13 @@ function formatLogSnippet(logs: readonly ProcessLogSnapshot[], existingMessage: 
 }
 
 async function runSingleScenario(
-  scenario: Scenario,
+  item: ScenarioRunItem,
   baseCtx: OracleContext,
   logDir: string | undefined,
 ): Promise<ScenarioOutcome> {
-  const scenarioLogDir = logDir ? join(logDir, scenario.id) : undefined;
+  const { scenario, runId, clientKind } = item;
+  const scenarioDirName = sanitizeLogName(runId, 'scenario');
+  const scenarioLogDir = logDir ? join(logDir, scenarioDirName) : undefined;
   const capturedLogs: ProcessLogSnapshot[] = [];
   const start = Date.now();
   try {
@@ -190,6 +237,7 @@ async function runSingleScenario(
         : baseCtx.workerLauncher;
     const scenarioCtx: OracleContext = {
       ...baseCtx,
+      clientKind,
       workerLauncher,
       scenarioLogDir,
       recordProcessLogs: logs => {
@@ -201,8 +249,8 @@ async function runSingleScenario(
       await rm(scenarioLogDir, { recursive: true, force: true });
     }
     const elapsedMs = Date.now() - start;
-    console.log(`PASS [${scenario.id}] (${elapsedMs}ms): ${detail}`);
-    return { id: scenario.id, suite: scenario.suite, tags: scenario.tags, ok: true, detail, elapsedMs };
+    console.log(`PASS [${runId}] (${elapsedMs}ms): ${detail}`);
+    return { id: runId, suite: scenario.suite, client: clientKind, tags: scenario.tags, ok: true, detail, elapsedMs };
   } catch (error) {
     const elapsedMs = Date.now() - start;
     const rawMessage = error instanceof Error ? error.message : String(error);
@@ -213,17 +261,18 @@ async function runSingleScenario(
       if (streamedFiles.length > 0) {
         savedDir = scenarioLogDir;
       } else if (capturedLogs.length > 0) {
-        savedDir = (await persistProcessLogs(logDir!, scenario.id, capturedLogs)) ?? undefined;
+        savedDir = (await persistProcessLogs(logDir!, scenarioDirName, capturedLogs)) ?? undefined;
       }
       if (savedDir) displayMessage = `${rawMessage}\nProcess logs: ${savedDir}`;
     } else if (capturedLogs.length > 0) {
       const snippet = formatLogSnippet(capturedLogs, rawMessage);
       if (snippet) displayMessage = `${rawMessage}\n${snippet}`;
     }
-    console.error(`FAIL [${scenario.id}] (${elapsedMs}ms): ${displayMessage}`);
+    console.error(`FAIL [${runId}] (${elapsedMs}ms): ${displayMessage}`);
     return {
-      id: scenario.id,
+      id: runId,
       suite: scenario.suite,
+      client: clientKind,
       tags: scenario.tags,
       ok: false,
       message: rawMessage,
@@ -235,20 +284,20 @@ async function runSingleScenario(
 }
 
 async function runBatch(
-  scenarios: readonly Scenario[],
+  items: readonly ScenarioRunItem[],
   baseCtx: OracleContext,
   concurrency: number,
   logDir: string | undefined,
   outcomes: ScenarioOutcome[],
 ): Promise<void> {
-  if (scenarios.length === 0) return;
-  const workerCount = Math.min(Math.max(1, concurrency), scenarios.length);
+  if (items.length === 0) return;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
   let cursor = 0;
   await Promise.all(
     Array.from({ length: workerCount }, async () => {
-      while (cursor < scenarios.length) {
-        const scenario = scenarios[cursor++];
-        outcomes.push(await runSingleScenario(scenario, baseCtx, logDir));
+      while (cursor < items.length) {
+        const item = items[cursor++];
+        outcomes.push(await runSingleScenario(item, baseCtx, logDir));
       }
     }),
   );
@@ -277,22 +326,24 @@ async function persistReport(logDir: string, outcomes: readonly ScenarioOutcome[
 function resolveFilterSelection(
   suiteRaw: string | undefined,
   caseRaw: string | undefined,
-): { readonly suite?: ScenarioSuite; readonly caseId?: string } {
+): { readonly suite?: ScenarioSuite; readonly caseId?: string; readonly clientOverride?: ClientKind } {
   const explicitSuite = parseSuite(suiteRaw);
   if (explicitSuite !== undefined || caseRaw !== undefined) {
-    return { suite: explicitSuite, caseId: caseRaw };
+    return { suite: explicitSuite, ...parseCaseFilter(caseRaw) };
   }
   const envFilter = process.env.RAA_ORACLE_FILTER?.trim();
   if (!envFilter) return {};
   if ((VALID_SUITES as readonly string[]).includes(envFilter)) {
     return { suite: envFilter as ScenarioSuite };
   }
-  return { caseId: envFilter };
+  return parseCaseFilter(envFilter);
 }
 
 async function executeOracle(subjectKind: SubjectKind, options: CliOptions): Promise<void> {
   const timeoutMs = parseTimeout(options.timeout);
-  const { suite, caseId } = resolveFilterSelection(options.suite, options.case);
+  const parsedClientMode = parseClientMode(options.client);
+  const { suite, caseId, clientOverride } = resolveFilterSelection(options.suite, options.case);
+  const clientMode = clientOverride ?? parsedClientMode;
   const logDir = resolveLogDir(options['log-dir']);
   const selected = selectScenarios({
     suite,
@@ -353,9 +404,7 @@ async function executeOracle(subjectKind: SubjectKind, options: CliOptions): Pro
       });
     }
 
-    const sharedMaster = await sharedCluster.startMaster({
-      extraProps: { 'celeborn.master.heartbeat.worker.timeout': '60000' },
-    });
+    const sharedMaster = await sharedCluster.startMaster();
 
     const baseCtx: OracleContext = {
       subjectKind,
@@ -371,31 +420,32 @@ async function executeOracle(subjectKind: SubjectKind, options: CliOptions): Pro
     };
 
     const outcomes: ScenarioOutcome[] = [];
-    let rest = selected;
-    if (rest.length > 0 && rest[0].gate) {
+    let rest = expandScenarioRuns(selected, clientMode);
+    const totalRuns = rest.length;
+    if (rest.length > 0 && rest[0].scenario.gate) {
       const gateResult = await runSingleScenario(rest[0], baseCtx, logDir);
       outcomes.push(gateResult);
       rest = rest.slice(1);
       if (!gateResult.ok && rest.length > 0) {
         console.error(
-          `Gate scenario [${selected[0].id}] failed; skipping remaining ${rest.length} scenarios until startup and registration succeeds.`,
+          `Gate scenario [${selected[0].id}] failed; skipping remaining ${rest.length} run(s) until startup and registration succeeds.`,
         );
         rest = [];
       }
     }
 
-    const parallelScenarios = rest.filter(s => s.suite === 'core');
-    const serializedScenarios = rest.filter(s => s.suite !== 'core');
+    const parallelScenarios = rest.filter(item => item.scenario.suite === 'core');
+    const serializedScenarios = rest.filter(item => item.scenario.suite !== 'core');
     await runBatch(parallelScenarios, baseCtx, concurrency, logDir, outcomes);
     await runBatch(serializedScenarios, baseCtx, 1, logDir, outcomes);
 
     const passedCount = outcomes.filter(item => item.ok).length;
     const failed = outcomes.filter(item => !item.ok);
     if (logDir) {
-      const reportPath = await persistReport(logDir, outcomes, selected.length);
+      const reportPath = await persistReport(logDir, outcomes, totalRuns);
       console.log(`Oracle report: ${reportPath}`);
     }
-    console.log(`\nOracle summary: ${passedCount} passed, ${failed.length} failed (of ${selected.length} selected)`);
+    console.log(`\nOracle summary: ${passedCount} passed, ${failed.length} failed (of ${totalRuns} runs)`);
     if (failed.length > 0) {
       const anySetup = failed.some(item => item.setup);
       throw new ReportedSuiteError(`${failed.length} scenario(s) failed`, anySetup ? 2 : 1);

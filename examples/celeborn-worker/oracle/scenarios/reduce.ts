@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { MismatchError, httpRequest, openSession } from '../client/session.ts';
+import { createShuffleClient, verifyStandardShuffleReads, writeStandardShuffle } from '../client/shuffle-client.ts';
 import {
   batchOpenStream,
   commitFiles,
@@ -16,12 +17,8 @@ import { assert, assertBytesEqual, assertStatus, listFilesRecursive, requireOpen
 import { createClusterHarness, makePartitionLocation } from '../harness/cluster.ts';
 import {
   buildBatch,
-  decodeCelebornLz4Block,
-  decodeCelebornZstdBlock,
   decodeRoaringBitmap,
   deterministicPayload,
-  encodeCelebornLz4Block,
-  encodeCelebornZstdBlock,
   parseBatches,
   parsePrometheusMetrics,
 } from '../wire/batch.ts';
@@ -204,61 +201,82 @@ export const REDUCE_SCENARIOS: readonly Scenario[] = [
   {
     id: 'reduce-compression-lz4-zstd',
     suite: 'core',
+    dualClient: true,
     tags: ['reduce', 'compression'],
     async run(ctx) {
       await using cluster = createClusterHarness(ctx);
-      const worker = await cluster.startWorker({
+      const master = await cluster.startMaster();
+      await cluster.startWorker({
         id: 'worker',
         prefix: 'worker',
+        master,
         extraProps: { 'celeborn.shuffle.minPartitionSizeToEstimate': '1b' },
       });
-      const appId = 'oracle-compression';
-      const shuffleId = 2;
-      const shuffleKey = `${appId}-${shuffleId}`;
 
-      assertStatus(
-        (
-          await reserveSlots(worker.ports.rpc, {
-            applicationId: appId,
-            shuffleId,
-            primaryLocations: [makePartitionLocation(worker, { id: 0 }), makePartitionLocation(worker, { id: 1 })],
-            partitionType: PARTITION_TYPE.REDUCE,
-          })
-        ).status,
-        STATUS_CODE.SUCCESS,
-        'ReserveSlots(compression)',
-      );
-
-      const plainLz4 = Buffer.concat([Buffer.from('celeborn-lz4-compressible-record-'.repeat(256)), deterministicPayload('lz4', 2048)]);
-      const plainZstd = Buffer.concat([Buffer.from('celeborn-zstd-compressible-record-'.repeat(256)), deterministicPayload('zstd', 2048)]);
-      const batchLz4 = buildBatch(0, 0, 0, encodeCelebornLz4Block(plainLz4));
-      const batchZstd = buildBatch(0, 0, 0, encodeCelebornZstdBlock(plainZstd));
-
-      {
-        using pc = await openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs });
-        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: batchLz4 }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(LZ4)');
-        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '1-0', body: batchZstd }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(ZSTD)');
+      for (const [idx, codec] of (['NONE', 'LZ4', 'ZSTD'] as const).entries()) {
+        await using client = await createShuffleClient(ctx, { masters: master, codec });
+        const written = await writeStandardShuffle(client, {
+          shuffleId: idx + 1,
+          tagPrefix: codec.toLowerCase(),
+          numMappers: 3,
+          numPartitions: 2,
+          repeatPerPush: 128,
+        });
+        await verifyStandardShuffleReads(client, written, { checkSubRange: true, checkEmptyRange: true });
+        await client.cleanupShuffle(written.shuffleId);
       }
+      return `[${ctx.clientKind}] NONE, LZ4, and ZSTD push/merge/commit, sub-range [1,2), and empty range verified`;
+    },
+  },
+  {
+    id: 'reduce-client-split-revive-and-attempts',
+    suite: 'core',
+    dualClient: true,
+    tags: ['reduce', 'split', 'attempts'],
+    async run(ctx) {
+      await using cluster = createClusterHarness(ctx);
+      const master = await cluster.startMaster();
+      await cluster.startWorker({
+        id: 'worker',
+        prefix: 'worker',
+        master,
+        extraProps: {
+          'celeborn.worker.flusher.buffer.size': '4k',
+          'celeborn.worker.shuffle.partitionSplit.min': '4k',
+        },
+      });
 
-      assertStatus(
-        (await commitFiles(worker.ports.rpc, { applicationId: appId, shuffleId, primaryIds: ['0-0', '1-0'], mapAttempts: [0], epoch: 1 })).status,
-        STATUS_CODE.SUCCESS,
-        'CommitFiles(compression)',
-      );
+      await using hardClient = await createShuffleClient(ctx, {
+        masters: master,
+        codec: 'LZ4',
+        splitThreshold: '16k',
+        splitMode: 'HARD',
+      });
+      const hardWritten = await writeStandardShuffle(hardClient, {
+        shuffleId: 1,
+        tagPrefix: 'hard-split',
+        rounds: 3,
+        repeatPerPush: 512,
+        multiAttempt: true,
+      });
+      await verifyStandardShuffleReads(hardClient, hardWritten, { checkSubRange: true });
+      await hardClient.cleanupShuffle(hardWritten.shuffleId);
 
-      {
-        using fc = await openSession(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
-        const openLz4 = requireOpenStream(await openStream(fc, { shuffleKey, fileName: '0-0-0' }, ctx.timeoutMs), 'OpenStream(LZ4) failed');
-        const lz4Batches = parseBatches(await readAllChunks(fc, openLz4, ctx.timeoutMs));
-        assert(lz4Batches.length === 1, `Expected 1 LZ4 batch, got ${lz4Batches.length}`);
-        assertBytesEqual(plainLz4, decodeCelebornLz4Block(lz4Batches[0].payload), 'LZ4 decompressed payload');
-
-        const openZstd = requireOpenStream(await openStream(fc, { shuffleKey, fileName: '1-0-0' }, ctx.timeoutMs), 'OpenStream(ZSTD) failed');
-        const zstdBatches = parseBatches(await readAllChunks(fc, openZstd, ctx.timeoutMs));
-        assert(zstdBatches.length === 1, `Expected 1 ZSTD batch, got ${zstdBatches.length}`);
-        assertBytesEqual(plainZstd, decodeCelebornZstdBlock(zstdBatches[0].payload), 'ZSTD decompressed payload');
-      }
-      return 'LZ4Block and ZSTDBlock push, commit, fetch, and checksum/decompression round-trip verified';
+      await using softClient = await createShuffleClient(ctx, {
+        masters: master,
+        codec: 'LZ4',
+        splitThreshold: '16k',
+        splitMode: 'SOFT',
+      });
+      const softWritten = await writeStandardShuffle(softClient, {
+        shuffleId: 2,
+        tagPrefix: 'soft-split',
+        rounds: 2,
+        repeatPerPush: 512,
+      });
+      await verifyStandardShuffleReads(softClient, softWritten, { checkSubRange: true });
+      await softClient.cleanupShuffle(softWritten.shuffleId);
+      return `[${ctx.clientKind}] HARD_SPLIT revive, SOFT_SPLIT, and multi-attempt uncommitted attempt filtering verified`;
     },
   },
   {
