@@ -12,6 +12,7 @@ const MAX_BODY_BYTES = 256 * 1024;
 const MAX_READ_BYTES = 64 * 1024;
 const DEFAULT_LIMIT_LINES = 200;
 const MAX_LIMIT_LINES = 500;
+const DEFAULT_PROGRESS_INTERVAL_MS = 15_000;
 
 export type { VerifyMcpOptions, VerifyMcpServer };
 
@@ -190,9 +191,12 @@ function sliceLogContent(
   };
 }
 
-export function createVerifyMcpHandler(
+function createVerifyMcpRuntime(
   options: VerifyMcpOptions,
-): (rawRequest: unknown) => Promise<JsonRpcResponse | null> {
+): {
+  readonly handleRpc: (rawRequest: unknown) => Promise<JsonRpcResponse | null>;
+  readonly waitIdle: () => Promise<void>;
+} {
   const allowedLogDirs: string[] = [];
   const rememberLogDir = (dir: string | undefined): void => {
     if (!dir) return;
@@ -232,7 +236,7 @@ export function createVerifyMcpHandler(
     }
   };
 
-  return async (rawRequest: unknown): Promise<JsonRpcResponse | null> => {
+  const handleRpc = async (rawRequest: unknown): Promise<JsonRpcResponse | null> => {
     const parsed = jsonRpcRequestSchema.safeParse(rawRequest);
     if (!parsed.success) {
       return {
@@ -399,6 +403,19 @@ export function createVerifyMcpHandler(
       error: { code: -32601, message: `Method not found: ${req.method}` },
     };
   };
+
+  return {
+    handleRpc,
+    waitIdle: async () => {
+      await verifyChain;
+    },
+  };
+}
+
+export function createVerifyMcpHandler(
+  options: VerifyMcpOptions,
+): (rawRequest: unknown) => Promise<JsonRpcResponse | null> {
+  return createVerifyMcpRuntime(options).handleRpc;
 }
 
 function checkBearerAuth(header: string | undefined, expectedToken: Buffer): boolean {
@@ -440,10 +457,49 @@ function writeJson(res: ServerResponse, status: number, payload: unknown): void 
   res.end(body);
 }
 
+function extractProgressToken(body: unknown): string | number | undefined {
+  if (typeof body !== 'object' || body === null) return undefined;
+  const params = 'params' in body ? (body as { params?: unknown }).params : undefined;
+  if (typeof params !== 'object' || params === null) return undefined;
+  const meta = '_meta' in params ? (params as { _meta?: unknown })._meta : undefined;
+  if (typeof meta !== 'object' || meta === null) return undefined;
+  const token = 'progressToken' in meta ? (meta as { progressToken?: unknown }).progressToken : undefined;
+  return typeof token === 'string' || typeof token === 'number' ? token : undefined;
+}
+
+function isVerifyWorkspaceCall(body: unknown): boolean {
+  if (typeof body !== 'object' || body === null) return false;
+  const record = body as { jsonrpc?: unknown; id?: unknown; method?: unknown; params?: unknown };
+  if (record.jsonrpc !== '2.0' || record.id === undefined || record.method !== 'tools/call') return false;
+  return typeof record.params === 'object'
+    && record.params !== null
+    && (record.params as { name?: unknown }).name === 'verify_workspace';
+}
+
+function writeSseEvent(res: ServerResponse, payload: unknown): void {
+  if (res.writableEnded || res.destroyed) return;
+  res.write(`event: message\ndata: ${JSON.stringify(payload)}\n\n`);
+}
+
+function writeSseKeepalive(res: ServerResponse): void {
+  if (res.writableEnded || res.destroyed) return;
+  res.write(': keepalive\n\n');
+}
+
 export async function startVerifyMcpServer(options: VerifyMcpOptions): Promise<VerifyMcpServer> {
   const token = randomBytes(32).toString('hex');
   const expectedToken = Buffer.from(token, 'utf8');
-  const handleRpc = createVerifyMcpHandler(options);
+  const mcpAbort = new AbortController();
+  const onParentAbort = (): void => {
+    mcpAbort.abort(options.signal.reason);
+  };
+  if (options.signal.aborted) {
+    mcpAbort.abort(options.signal.reason);
+  } else {
+    options.signal.addEventListener('abort', onParentAbort, { once: true });
+  }
+  const { handleRpc, waitIdle } = createVerifyMcpRuntime({ ...options, signal: mcpAbort.signal });
+  const progressIntervalMs = Math.max(10, options.progressIntervalMs ?? DEFAULT_PROGRESS_INTERVAL_MS);
   const sockets = new Set<Socket>();
 
   const server = createServer((req, res) => {
@@ -464,9 +520,47 @@ export async function startVerifyMcpServer(options: VerifyMcpOptions): Promise<V
       res.writeHead(405, { allow: 'POST, DELETE' }).end();
       return;
     }
+    const acceptsSse = String(req.headers.accept ?? '').toLowerCase().includes('text/event-stream');
     void readJsonBody(req)
-      .then(body => handleRpc(body))
-      .then(response => {
+      .then(async body => {
+        if (acceptsSse && isVerifyWorkspaceCall(body)) {
+          const progressToken = extractProgressToken(body);
+          res.writeHead(200, {
+            'content-type': 'text/event-stream',
+            'cache-control': 'no-cache',
+            connection: 'keep-alive',
+          });
+          let step = 0;
+          const sendHeartbeat = (message: string): void => {
+            if (progressToken === undefined) {
+              writeSseKeepalive(res);
+              return;
+            }
+            step += 1;
+            writeSseEvent(res, {
+              jsonrpc: '2.0',
+              method: 'notifications/progress',
+              params: { progressToken, progress: step, message },
+            });
+          };
+          sendHeartbeat('Verification started');
+          const timer = setInterval(() => {
+            sendHeartbeat('Verification in progress');
+          }, progressIntervalMs);
+          timer.unref();
+          const stopTimer = (): void => clearInterval(timer);
+          res.once('close', stopTimer);
+          try {
+            const response = await handleRpc(body);
+            if (response !== null) writeSseEvent(res, response);
+          } finally {
+            res.off('close', stopTimer);
+            clearInterval(timer);
+            if (!res.writableEnded) res.end();
+          }
+          return;
+        }
+        const response = await handleRpc(body);
         if (response === null) {
           res.writeHead(202).end();
           return;
@@ -474,6 +568,10 @@ export async function startVerifyMcpServer(options: VerifyMcpOptions): Promise<V
         writeJson(res, 200, response);
       })
       .catch(error => {
+        if (res.headersSent) {
+          if (!res.writableEnded) res.end();
+          return;
+        }
         writeJson(res, 400, {
           jsonrpc: '2.0',
           id: null,
@@ -497,6 +595,7 @@ export async function startVerifyMcpServer(options: VerifyMcpOptions): Promise<V
 
   const addr = server.address();
   if (!addr || typeof addr === 'string') {
+    options.signal.removeEventListener('abort', onParentAbort);
     server.close();
     throw new Error('Verify MCP server failed to bind TCP port');
   }
@@ -512,9 +611,14 @@ export async function startVerifyMcpServer(options: VerifyMcpOptions): Promise<V
     close: async () => {
       if (closed) return;
       closed = true;
+      options.signal.removeEventListener('abort', onParentAbort);
+      mcpAbort.abort(new Error('Verify MCP server closed'));
       for (const socket of sockets) socket.destroy();
       sockets.clear();
-      await new Promise<void>(resolveClose => server.close(() => resolveClose()));
+      await Promise.all([
+        new Promise<void>(resolveClose => server.close(() => resolveClose())),
+        waitIdle(),
+      ]);
     },
   };
 }

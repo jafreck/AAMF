@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { MismatchError, SetupError } from './client/session.ts';
@@ -178,6 +178,7 @@ async function runSingleScenario(
   baseCtx: OracleContext,
   logDir: string | undefined,
 ): Promise<ScenarioOutcome> {
+  const scenarioLogDir = logDir ? join(logDir, scenario.id) : undefined;
   const capturedLogs: ProcessLogSnapshot[] = [];
   const start = Date.now();
   try {
@@ -190,11 +191,15 @@ async function runSingleScenario(
     const scenarioCtx: OracleContext = {
       ...baseCtx,
       workerLauncher,
+      scenarioLogDir,
       recordProcessLogs: logs => {
         capturedLogs.push(...logs);
       },
     };
     const detail = await scenario.run(scenarioCtx);
+    if (scenarioLogDir) {
+      await rm(scenarioLogDir, { recursive: true, force: true });
+    }
     const elapsedMs = Date.now() - start;
     console.log(`PASS [${scenario.id}] (${elapsedMs}ms): ${detail}`);
     return { id: scenario.id, suite: scenario.suite, tags: scenario.tags, ok: true, detail, elapsedMs };
@@ -203,8 +208,13 @@ async function runSingleScenario(
     const rawMessage = error instanceof Error ? error.message : String(error);
     let savedDir: string | undefined;
     let displayMessage = rawMessage;
-    if (logDir && capturedLogs.length > 0) {
-      savedDir = (await persistProcessLogs(logDir, scenario.id, capturedLogs)) ?? undefined;
+    if (scenarioLogDir) {
+      const streamedFiles = await readdir(scenarioLogDir).catch(() => [] as string[]);
+      if (streamedFiles.length > 0) {
+        savedDir = scenarioLogDir;
+      } else if (capturedLogs.length > 0) {
+        savedDir = (await persistProcessLogs(logDir!, scenario.id, capturedLogs)) ?? undefined;
+      }
       if (savedDir) displayMessage = `${rawMessage}\nProcess logs: ${savedDir}`;
     } else if (capturedLogs.length > 0) {
       const snippet = formatLogSnippet(capturedLogs, rawMessage);

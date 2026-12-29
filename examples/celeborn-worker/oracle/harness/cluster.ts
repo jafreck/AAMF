@@ -1,5 +1,5 @@
 import { type ChildProcess, type StdioOptions, spawn, spawnSync } from 'node:child_process';
-import { constants, existsSync, readFileSync } from 'node:fs';
+import { type WriteStream, constants, createWriteStream, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -79,6 +79,7 @@ export interface OracleContext {
   classpath?: string;
   timeoutMs: number;
   workerLauncher?: WorkerLauncher;
+  scenarioLogDir?: string;
   recordProcessLogs?: (logs: readonly ProcessLogSnapshot[]) => void;
 }
 
@@ -86,10 +87,13 @@ export interface ManagedProcess {
   label: string;
   child: ChildProcess;
   output: string;
+  logFile?: string;
+  logStream?: WriteStream;
   exited: boolean;
   exit: ProcessExitInfo | null;
   error: Error | null;
   exitPromise: Promise<ProcessExitInfo>;
+  closePromise: Promise<void>;
 }
 
 export interface WorkerNode extends ManagedProcess {
@@ -305,12 +309,23 @@ export function sendSignal(proc: ManagedProcess, signal: NodeJS.Signals): void {
   }
 }
 
+function sanitizeLogLabel(label: string): string {
+  return label.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'process';
+}
+
 function attachManagedProcess<T extends object>(
   label: string,
   spec: WorkerLaunchSpec,
   cwd: string,
   extra: T,
+  logFile?: string,
 ): ManagedProcess & T {
+  let logStream: WriteStream | undefined;
+  if (logFile) {
+    mkdirSync(dirname(logFile), { recursive: true });
+    logStream = createWriteStream(logFile, { flags: 'a' });
+    logStream.on('error', () => undefined);
+  }
   const child = spawn(spec.command, spec.args, {
     cwd,
     env: spec.env,
@@ -321,15 +336,22 @@ function attachManagedProcess<T extends object>(
   const exitPromise = new Promise<ProcessExitInfo>(r => {
     resolveExit = r;
   });
+  let resolveClose!: () => void;
+  const closePromise = new Promise<void>(r => {
+    resolveClose = r;
+  });
   const managed: ManagedProcess & T = Object.assign(
     {
       label,
       child,
       output: '',
+      logFile,
+      logStream,
       exited: false,
       exit: null,
       error: null,
       exitPromise,
+      closePromise,
     } satisfies ManagedProcess,
     extra,
   );
@@ -338,11 +360,18 @@ function attachManagedProcess<T extends object>(
     managed.exit = { code, signal };
     resolveExit(managed.exit);
   });
+  child.once('close', () => {
+    resolveClose();
+  });
   child.once('error', error => {
     managed.error = error;
     managed.exited = true;
+    resolveClose();
   });
   const collect = (chunk: Uint8Array | string): void => {
+    if (logStream && !logStream.destroyed && !logStream.writableEnded) {
+      logStream.write(chunk);
+    }
     const text = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
     managed.output = `${managed.output}${text}`.slice(-MAX_CAPTURED_LOG_BYTES);
   };
@@ -398,7 +427,16 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
   const processes: ManagedProcess[] = [];
   const workers: WorkerNode[] = [];
   const ownedPorts: number[] = [];
+  const logLabelCounts = new Map<string, number>();
   let workDir: string | null = null;
+
+  function allocateLogFile(label: string): string | undefined {
+    if (!ctx.scenarioLogDir) return undefined;
+    const safe = sanitizeLogLabel(label);
+    const seen = (logLabelCounts.get(safe) ?? 0) + 1;
+    logLabelCounts.set(safe, seen);
+    return join(ctx.scenarioLogDir, seen === 1 ? `${safe}.log` : `${safe}-${seen}.log`);
+  }
 
   async function ensureWorkDir(): Promise<string> {
     if (!workDir) workDir = await mkdtemp(join(tmpdir(), 'celeborn-oracle-'));
@@ -507,6 +545,7 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
           }
         },
       },
+      allocateLogFile(masterLabel),
     );
     processes.push(master);
 
@@ -638,12 +677,17 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
     }
 
     const targetMasters = masters && masters.length > 0 ? masters : master ? [master] : ctx.master ? [ctx.master] : [];
-    if (targetMasters.length === 0) {
+    const hasExplicitEndpoints = Boolean(extraProps['celeborn.master.endpoints']);
+    if (targetMasters.length === 0 && (waitForRegister || !hasExplicitEndpoints)) {
       throw new SetupError('startWorker requires a live JVM Master (pass master/masters or configure ctx.master)');
     }
-    const masterEndpoints = targetMasters.map(m => `127.0.0.1:${m.ports.rpc}`).join(',');
-    const internalEndpoints = targetMasters.map(m => `127.0.0.1:${m.ports.internal ?? m.ports.rpc}`).join(',');
-    const primaryMasterPort = targetMasters[0].ports.rpc;
+    const masterEndpoints = targetMasters.length > 0
+      ? targetMasters.map(m => `127.0.0.1:${m.ports.rpc}`).join(',')
+      : extraProps['celeborn.master.endpoints'];
+    const internalEndpoints = targetMasters.length > 0
+      ? targetMasters.map(m => `127.0.0.1:${m.ports.internal ?? m.ports.rpc}`).join(',')
+      : (extraProps['celeborn.master.internal.endpoints'] ?? masterEndpoints);
+    const primaryMasterPort = targetMasters[0]?.ports.rpc ?? 9097;
 
     const props: Record<string, string> = {
       'celeborn.master.endpoints': masterEndpoints,
@@ -685,16 +729,22 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
       cwd = ctx.target;
     }
 
-    const worker: WorkerNode = attachManagedProcess(id, spawnSpec, cwd, {
+    const worker: WorkerNode = attachManagedProcess(
       id,
-      kind,
-      prefix,
-      ports,
-      storage,
-      recovery,
-      confPath,
-      mountPoint: null as string | null,
-    });
+      spawnSpec,
+      cwd,
+      {
+        id,
+        kind,
+        prefix,
+        ports,
+        storage,
+        recovery,
+        confPath,
+        mountPoint: null as string | null,
+      },
+      allocateLogFile(id),
+    );
     processes.push(worker);
     workers.push(worker);
 
@@ -750,10 +800,29 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
   }
 
   async function cleanup(): Promise<void> {
-    await Promise.all(processes.map(proc => stopProcessGroup(proc.child)));
+    await Promise.all(
+      processes.map(async proc => {
+        await stopProcessGroup(proc.child);
+        await proc.closePromise;
+      }),
+    );
+    await Promise.all(
+      processes.map(
+        proc =>
+          new Promise<void>(resolveStream => {
+            if (!proc.logStream || proc.logStream.closed) {
+              resolveStream();
+              return;
+            }
+            proc.logStream.once('close', () => resolveStream());
+            proc.logStream.once('error', () => resolveStream());
+            proc.logStream.end();
+          }),
+      ),
+    );
     releasePorts(ownedPorts);
     ownedPorts.length = 0;
-    if (processes.length > 0) {
+    if (!ctx.scenarioLogDir && processes.length > 0) {
       ctx.recordProcessLogs?.(processes.map(proc => ({ label: proc.label, output: proc.output })));
     }
     processes.length = 0;
