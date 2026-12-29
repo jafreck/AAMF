@@ -1,10 +1,24 @@
-import { spawnSync } from 'node:child_process';
+import { type SpawnSyncReturns, spawnSync } from 'node:child_process';
 import { X509Certificate } from 'node:crypto';
-import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { rmSync } from 'node:fs';
+import { mkdir, mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { SetupError } from './client.mjs';
+import { SetupError } from '../client/session.ts';
 
-function runTool(command, args, cwd) {
+export interface TlsFixtures {
+  workerDir: string;
+  serverKeyStore: string;
+  trustStore: string;
+  ca: string;
+  clientCert: string;
+  clientKey: string;
+  untrustedCert: string;
+  untrustedKey: string;
+  serverFingerprint: string;
+}
+
+function runTool(command: string, args: string[], cwd: string): SpawnSyncReturns<string> {
   const res = spawnSync(command, args, { cwd, encoding: 'utf8' });
   if (res.error) throw new SetupError(`Failed to run ${command}: ${res.error.message}`);
   if (res.status !== 0) {
@@ -13,7 +27,7 @@ function runTool(command, args, cwd) {
   return res;
 }
 
-function buildTrustStore(caPemPath, trustStorePath, workDir) {
+function buildTrustStore(caPemPath: string, trustStorePath: string, workDir: string): void {
   const kt = spawnSync(
     'keytool',
     [
@@ -55,22 +69,12 @@ function buildTrustStore(caPemPath, trustStorePath, workDir) {
 
   runTool(
     'openssl',
-    [
-      'pkcs12',
-      '-export',
-      '-nokeys',
-      '-in',
-      caPemPath,
-      '-out',
-      trustStorePath,
-      '-passout',
-      'pass:password',
-    ],
+    ['pkcs12', '-export', '-nokeys', '-in', caPemPath, '-out', trustStorePath, '-passout', 'pass:password'],
     workDir,
   );
 }
 
-export async function generateTlsFixtures(baseDir) {
+export async function generateTlsFixtures(baseDir: string): Promise<TlsFixtures> {
   const workerDir = join(baseDir, 'tls-worker');
   const clientDir = join(baseDir, 'tls-client');
   await mkdir(workerDir, { recursive: true });
@@ -120,11 +124,7 @@ export async function generateTlsFixtures(baseDir) {
   );
   await writeFile(
     clientExt,
-    [
-      'basicConstraints=CA:FALSE',
-      'keyUsage=digitalSignature',
-      'extendedKeyUsage=clientAuth',
-    ].join('\n') + '\n',
+    ['basicConstraints=CA:FALSE', 'keyUsage=digitalSignature', 'extendedKeyUsage=clientAuth'].join('\n') + '\n',
     'utf8',
   );
 
@@ -176,4 +176,42 @@ export async function generateTlsFixtures(baseDir) {
     untrustedKey: await readFile(untrustedKey, 'utf8'),
     serverFingerprint,
   };
+}
+
+let cachedTlsFixtures: Promise<TlsFixtures> | null = null;
+
+export function getSharedTlsFixtures(): Promise<TlsFixtures> {
+  if (!cachedTlsFixtures) {
+    cachedTlsFixtures = (async () => {
+      const cacheDir = await mkdtemp(join(tmpdir(), 'celeborn-oracle-tls-'));
+      process.once('exit', () => {
+        try {
+          rmSync(cacheDir, { recursive: true, force: true });
+        } catch {
+          return;
+        }
+      });
+      return generateTlsFixtures(cacheDir);
+    })();
+  }
+  return cachedTlsFixtures;
+}
+
+export function sslPropsFor(
+  keyStore: string,
+  trustStore: string,
+  protocol: 'TLSv1.2' | 'TLSv1.3' = 'TLSv1.3',
+  modules: readonly string[] = ['push', 'fetch', 'replicate'],
+): Record<string, string> {
+  const props: Record<string, string> = {};
+  for (const mod of modules) {
+    props[`celeborn.ssl.${mod}.enabled`] = 'true';
+    props[`celeborn.ssl.${mod}.protocol`] = protocol;
+    props[`celeborn.ssl.${mod}.keyStore`] = keyStore;
+    props[`celeborn.ssl.${mod}.keyStorePassword`] = 'password';
+    props[`celeborn.ssl.${mod}.trustStore`] = trustStore;
+    props[`celeborn.ssl.${mod}.trustStorePassword`] = 'password';
+    props[`celeborn.ssl.${mod}.trustStoreReloadingEnabled`] = 'false';
+  }
+  return props;
 }

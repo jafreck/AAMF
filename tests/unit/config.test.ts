@@ -96,8 +96,39 @@ describe('config schema', () => {
     }, '/workspace/project');
 
     expect(first.target.oracle?.assetsPath).toBe('/workspace/fixtures/oracle-data');
+    expect(first.target.oracle?.confinement).toBe('confined');
     const roundTripped = parseConfig(first, '/workspace/project');
     expect(roundTripped).toEqual(first);
+  });
+
+  it('supports oracle network loopback and confinement modes while rejecting invalid combinations', () => {
+    const parseOracle = (oracle: Record<string, unknown>) => parseConfig({
+      name: 'demo',
+      source: { path: './src', languages: ['python'] },
+      target: { path: './out', language: 'rust', oracle: { command: 'run-oracle', ...oracle } },
+    }, '/workspace');
+
+    expect(parseOracle({ network: 'loopback' }).target.oracle).toMatchObject({
+      network: 'loopback',
+      confinement: 'confined',
+    });
+    expect(parseOracle({ confinement: 'none' }).target.oracle?.confinement).toBe('none');
+
+    for (const invalid of [
+      { network: 'loopback', loopbackListeners: [{ name: 'api' }] },
+      { confinement: 'none', loopbackListeners: [{ name: 'api' }] },
+    ]) {
+      let caught: unknown;
+      try {
+        parseOracle(invalid);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(ConfigurationError);
+      expect((caught as ConfigurationError).issues).toContainEqual(
+        expect.objectContaining({ path: ['target', 'oracle', 'loopbackListeners'] }),
+      );
+    }
   });
 
   it('rejects removed target.oracle.differentialCommand', () => {
@@ -132,5 +163,95 @@ describe('config schema', () => {
       target: { path: './out', language: 'javascript' },
     }, '/workspace');
     expect(withCwd.source.indexers.typescript?.cwd).toBe('sub');
+  });
+
+  it('validates target.oracle.services and requires loopback networking when confined', () => {
+    const spec = parseConfig({
+      name: 'demo',
+      source: { path: './src', languages: ['scala'] },
+      target: {
+        path: './out',
+        language: 'rust',
+        oracle: {
+          command: 'run-oracle',
+          network: 'loopback',
+          services: [
+            { name: 'hdfs', command: 'node services.ts hdfs', readyTimeoutMs: 60000, matchFilters: ['hdfs', 'hdfs-*'] },
+            { name: 's3', command: 'node services.ts s3' },
+          ],
+        },
+      },
+    }, '/workspace');
+    expect(spec.target.oracle?.services).toEqual([
+      { name: 'hdfs', command: 'node services.ts hdfs', readyTimeoutMs: 60000, matchFilters: ['hdfs', 'hdfs-*'] },
+      { name: 's3', command: 'node services.ts s3' },
+    ]);
+
+    expect(() => parseConfig({
+      name: 'demo',
+      source: { path: './src', languages: ['scala'] },
+      target: {
+        path: './out',
+        language: 'rust',
+        oracle: {
+          command: 'run-oracle',
+          services: [{ name: 'hdfs', command: 'node services.ts hdfs' }],
+        },
+      },
+    }, '/workspace')).toThrow(ConfigurationError);
+
+    expect(() => parseConfig({
+      name: 'demo',
+      source: { path: './src', languages: ['scala'] },
+      target: {
+        path: './out',
+        language: 'rust',
+        oracle: {
+          command: 'run-oracle',
+          network: 'loopback',
+          services: [
+            { name: 'hdfs', command: 'node services.ts hdfs' },
+            { name: 'hdfs', command: 'node services.ts s3' },
+          ],
+        },
+      },
+    }, '/workspace')).toThrow(ConfigurationError);
+  });
+
+  it('resolves and deduplicates target.oracle.readablePaths while rejecting overlap with stateDir', () => {
+    const spec = parseConfig({
+      name: 'demo',
+      stateDir: './state',
+      source: { path: './src', languages: ['scala'] },
+      target: {
+        path: './out',
+        language: 'rust',
+        oracle: {
+          command: 'run-oracle',
+          assetsPath: './oracle',
+          readablePaths: ['../shared-deps', '../shared-deps', './fixtures'],
+        },
+      },
+    }, '/workspace/project');
+    expect(spec.target.oracle?.readablePaths).toEqual([
+      '/workspace/shared-deps',
+      '/workspace/project/fixtures',
+    ]);
+
+    for (const overlapping of ['./state', './state/nested', '.']) {
+      expect(() => parseConfig({
+        name: 'demo',
+        stateDir: './state',
+        source: { path: './src', languages: ['scala'] },
+        target: {
+          path: './out',
+          language: 'rust',
+          oracle: {
+            command: 'run-oracle',
+            readablePaths: [overlapping],
+          },
+        },
+      }, '/workspace/project')).toThrow(ConfigurationError);
+    }
   });
 });

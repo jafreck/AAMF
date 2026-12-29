@@ -7,10 +7,12 @@ build/
 *.js
 *.d.ts
 !src/observability/client/css.d.ts
+!examples/celeborn-worker/oracle/wire/ambient.d.ts
 *.js.map
 src/observability/client.generated.ts
 src/state/sql.generated.ts
 tests/sql.generated.ts
+examples/celeborn-worker/oracle/generated/
 
 # Environment
 .env

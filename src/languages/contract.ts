@@ -67,6 +67,7 @@ export interface LanguageEnv {
   readonly sharedCache: Readonly<Record<string, string>>;
   readonly offline: Readonly<Record<string, string>>;
   readonly localBinDirs: readonly string[];
+  readonly hostPathVars: readonly string[];
 }
 
 export interface LanguageAdapter {

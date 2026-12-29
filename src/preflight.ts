@@ -59,6 +59,16 @@ export async function checkPaths(spec: Spec) {
     if (!(await stat(dir)).isDirectory()) throw new Error(`Missing oracle assets directory: ${dir}`);
     await access(dir, readMode);
   }
+  if (spec.target.oracle?.readablePaths?.length) {
+    for (const entry of spec.target.oracle.readablePaths) {
+      const info = await stat(entry);
+      const canonical = await realpath(entry);
+      if (containsPath(state.path, canonical) || containsPath(canonical, state.path)) {
+        throw new Error(`Oracle readablePaths cannot overlap stateDir: ${entry}`);
+      }
+      await access(canonical, info.isDirectory() ? readMode : constants.R_OK);
+    }
+  }
   if (spec.agents.runtime === 'replay') {
     const dir = spec.agents.replayDir;
     if (!dir || !(await stat(dir)).isDirectory()) throw new Error('Missing replay directory');
@@ -108,6 +118,7 @@ export function targetTools(spec: Spec): string[] {
     ...(spec.checks.autoFormat ? [commands.format?.fix] : []),
     commands.format?.check,
     spec.target.oracle?.command,
+    ...(spec.target.oracle?.services?.map(service => service.command) ?? []),
   ].filter((cmd): cmd is string => Boolean(cmd));
   const env = adapter.env.localBinDirs.length
     ? {

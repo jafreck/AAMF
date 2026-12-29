@@ -1,10 +1,11 @@
-import { constants } from 'node:fs';
+import { constants, type WriteStream } from 'node:fs';
 import {
   chmod,
   copyFile,
   lstat,
   mkdir,
   mkdtemp,
+  open,
   readdir,
   readFile,
   readlink,
@@ -14,9 +15,9 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { basename, delimiter, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
-import { Sandbox, type LoopbackListener, type SandboxExecResult } from '@cadre-dev/framework/sandbox';
+import { Sandbox, type LoopbackListener, type NetworkPolicy, type SandboxExecResult } from '@cadre-dev/framework/sandbox';
 import { cloneDirCow } from '@cadre-dev/workspace';
-import type { Spec } from '../config.ts';
+import type { OracleConfinement, OracleNetwork, Spec } from '../config.ts';
 import { path as relPath, type Environment } from '../contracts.ts';
 import {
   cacheEnvironment,
@@ -28,6 +29,7 @@ import {
   type SandboxCommandRunner,
 } from '../languages/index.ts';
 import { containsPath, errorCode, makeWritableRecursive, preservesPosixMode, verifyConfinement } from '../platform.ts';
+import { selectOracleServices, startOracleServices, type OracleServiceCluster } from './services.ts';
 
 const SHELL_BUILTINS = new Set([
   'assoc', 'break', 'call', 'cd', 'chdir', 'cls', 'color', 'copy', 'date', 'del', 'dir',
@@ -245,6 +247,10 @@ async function listFiles(root: string, adapter?: LanguageAdapter): Promise<strin
   return result.sort();
 }
 
+export interface SandboxJobResult extends SandboxExecResult {
+  readonly logDir?: string;
+}
+
 export interface SandboxJob {
   readonly cwd: string;
   readonly files: readonly string[];
@@ -256,7 +262,23 @@ export interface SandboxJob {
       readonly oracle?: boolean;
       readonly readableRoots?: readonly string[];
     },
-  ): Promise<SandboxExecResult>;
+  ): Promise<SandboxJobResult>;
+}
+
+function resolveSandboxNetwork(
+  network: OracleNetwork | undefined,
+  loopbackListeners: readonly LoopbackListener[] | undefined,
+  forwardHostPorts?: readonly number[],
+): NetworkPolicy {
+  if (network === 'loopback') {
+    if (loopbackListeners?.length) {
+      throw new Error('loopback network mode cannot be combined with explicit loopbackListeners');
+    }
+    return forwardHostPorts?.length
+      ? { mode: 'loopback', forwardHostPorts }
+      : { mode: 'loopback' };
+  }
+  return { mode: 'none', listeners: loopbackListeners };
 }
 
 interface SandboxContext {
@@ -267,12 +289,18 @@ interface SandboxContext {
   exec(
     command: string,
     options?: {
+      readonly defaultVars?: Record<string, string | undefined>;
       readonly vars?: Record<string, string | undefined>;
       readonly writableRoots?: readonly string[];
       readonly readableRoots?: readonly string[];
       readonly timeoutMs?: number;
+      readonly network?: OracleNetwork;
+      readonly confinement?: OracleConfinement;
       readonly unixSocketDir?: string;
       readonly loopbackListeners?: readonly LoopbackListener[];
+      readonly forwardHostPorts?: readonly number[];
+      readonly onOutput?: (chunk: string, stream: 'stdout' | 'stderr') => void;
+      readonly maxBuffer?: number;
     },
   ): Promise<SandboxExecResult>;
 }
@@ -331,6 +359,7 @@ async function withSandbox<T>(
       },
     });
     await verifyConfinement(sandbox, state);
+    let unconfinedSandbox: Sandbox | undefined;
     return await fn({
       root,
       cwd,
@@ -339,13 +368,48 @@ async function withSandbox<T>(
       async exec(command, execOptions = {}) {
         signal.throwIfAborted();
         const direct = directCommand(command);
+        const env = {
+          ...execOptions.defaultVars,
+          CI: '1',
+          ...cacheEnvironment(adapter, scratch),
+          ...sharedCache,
+          PATH: [
+            ...adapter.env.localBinDirs.map(dir => join(cwd, dir)),
+            dirname(process.execPath),
+            process.env.PATH ?? '',
+          ].join(delimiter),
+          ...(execOptions.confinement === 'none' && !spec.checks.offline ? undefined : adapter.env.offline),
+          ...execOptions.vars,
+        };
+        if (execOptions.confinement === 'none') {
+          if (execOptions.loopbackListeners?.length) {
+            throw new Error('loopbackListeners requires OS confinement');
+          }
+          unconfinedSandbox ??= new Sandbox({ mode: 'disabled', scratchBaseDir: scratch });
+          return unconfinedSandbox.exec({
+            command: direct ? direct.command : command,
+            args: direct?.args,
+            cwd,
+            shell: !direct,
+            signal,
+            network: { mode: 'none' },
+            timeout: { totalMs: execOptions.timeoutMs ?? spec.checks.timeoutMs },
+            onOutput: execOptions.onOutput,
+            maxBuffer: execOptions.maxBuffer,
+            env,
+          });
+        }
         return sandbox.exec({
           command: direct ? direct.command : command,
           args: direct?.args,
           cwd,
           shell: !direct,
           signal,
-          network: { mode: 'none', listeners: execOptions.loopbackListeners },
+          network: resolveSandboxNetwork(
+            execOptions.network,
+            execOptions.loopbackListeners,
+            execOptions.forwardHostPorts,
+          ),
           writableRoots: [
             scratch,
             ...(sharedCacheRoot ? [sharedCacheRoot] : []),
@@ -354,24 +418,123 @@ async function withSandbox<T>(
           readableRoots: [root, ...(execOptions.readableRoots ?? [])],
           timeout: { totalMs: execOptions.timeoutMs ?? spec.checks.timeoutMs },
           unixSocketDir: execOptions.unixSocketDir,
-          env: {
-            CI: '1',
-            ...cacheEnvironment(adapter, scratch),
-            ...sharedCache,
-            PATH: [
-              ...adapter.env.localBinDirs.map(dir => join(cwd, dir)),
-              dirname(process.execPath),
-              process.env.PATH ?? '',
-            ].join(delimiter),
-            ...adapter.env.offline,
-            ...execOptions.vars,
-          },
+          onOutput: execOptions.onOutput,
+          maxBuffer: execOptions.maxBuffer,
+          env,
         });
       },
     });
   } finally {
     await removeTree(root);
   }
+}
+
+async function resolveReadablePathRoots(
+  paths: readonly string[],
+  stateDir: string,
+  options: { readonly ignoreMissing?: boolean } = {},
+): Promise<string[]> {
+  const canonicalState = await realpath(resolve(stateDir)).catch((error: unknown) => {
+    if (errorCode(error) === 'ENOENT') return resolve(stateDir);
+    throw error;
+  });
+  const roots: string[] = [];
+  for (const rawPath of paths) {
+    const resolved = resolve(rawPath);
+    let canonical: string;
+    try {
+      canonical = await realpath(resolved);
+    } catch (error) {
+      const code = errorCode(error);
+      if (options.ignoreMissing && (code === 'ENOENT' || code === 'ENOTDIR')) continue;
+      throw error;
+    }
+    if (
+      containsPath(canonicalState, resolved)
+      || containsPath(resolved, canonicalState)
+      || containsPath(canonicalState, canonical)
+      || containsPath(canonical, canonicalState)
+    ) {
+      throw new Error(`Oracle readable path cannot overlap stateDir: ${rawPath}`);
+    }
+    roots.push(resolved);
+    if (canonical !== resolved) roots.push(canonical);
+  }
+  return [...new Set(roots)];
+}
+
+async function resolveLanguageHostPaths(
+  spec: Spec,
+): Promise<{ readonly roots: readonly string[]; readonly env: Record<string, string> }> {
+  const varNames = new Set<string>();
+  for (const name of [...spec.source.languages, spec.target.language]) {
+    for (const envVar of language(spec, name).env.hostPathVars) {
+      varNames.add(envVar);
+    }
+  }
+  const roots: string[] = [];
+  const env: Record<string, string> = {};
+  for (const varName of varNames) {
+    const value = process.env[varName];
+    if (!value) continue;
+    const resolved = await resolveReadablePathRoots([value], spec.stateDir, { ignoreMissing: true });
+    if (resolved.length > 0) {
+      roots.push(...resolved);
+      env[varName] = value;
+    }
+  }
+  return { roots: [...new Set(roots)], env };
+}
+
+const ORACLE_SUMMARY_BUFFER_BYTES = 32 * 1024;
+
+interface OracleLogStream {
+  write(chunk: string): void;
+  close(): Promise<void>;
+}
+
+async function openExclusiveLogStream(filePath: string): Promise<OracleLogStream> {
+  const noFollow = typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0;
+  const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | noFollow;
+  const handle = await open(filePath, flags, 0o600);
+  const stream: WriteStream = handle.createWriteStream({ autoClose: true });
+  let streamError: Error | undefined;
+  stream.on('error', error => {
+    streamError ??= error;
+  });
+  let closed = false;
+  return {
+    write(chunk: string) {
+      if (!closed && !stream.destroyed && !stream.writableEnded) {
+        stream.write(chunk, 'utf8');
+      }
+    },
+    close() {
+      if (closed) return Promise.resolve();
+      closed = true;
+      return new Promise<void>((resolveClose, rejectClose) => {
+        if (streamError) {
+          rejectClose(streamError);
+          return;
+        }
+        if (stream.writableFinished || stream.destroyed) {
+          resolveClose();
+          return;
+        }
+        const onFinish = (): void => {
+          stream.off('error', onError);
+          resolveClose();
+        };
+        const onError = (error: Error): void => {
+          stream.off('finish', onFinish);
+          rejectClose(error);
+        };
+        stream.once('finish', onFinish);
+        stream.once('error', onError);
+        stream.end();
+      });
+    },
+  };
 }
 
 export async function runInSandbox<T>(
@@ -381,6 +544,8 @@ export async function runInSandbox<T>(
 ): Promise<T> {
   const oracleAssets = spec.target.oracle?.assetsPath;
   const oracleNetwork = spec.target.oracle?.network === 'unix-socket';
+  const languageHostPaths = await resolveLanguageHostPaths(spec);
+  const oracleLogsBase = join(resolve(spec.stateDir), 'oracle-logs');
   let oracleSocketDir: string | undefined;
   let oracleNetworkDir: string | undefined;
   return withSandbox(spec, 'check-', env.cwd, env.signal, {
@@ -396,28 +561,101 @@ export async function runInSandbox<T>(
       cwd: ctx.cwd,
       files,
       adapter: ctx.adapter,
-      exec(command, vars, options = {}) {
-        return ctx.exec(command, {
-          writableRoots: [
-            ctx.cwd,
-            ...(options.oracle && oracleNetworkDir ? [oracleNetworkDir] : []),
-          ],
-          readableRoots: [
-            env.sourceRoot,
-            ...(oracleAssets ? [oracleAssets] : []),
-            ...(options.readableRoots ?? []),
-          ],
-          timeoutMs: options.oracle ? spec.target.oracle?.timeoutMs : undefined,
-          unixSocketDir: options.oracle ? oracleSocketDir : undefined,
-          loopbackListeners: options.oracle ? spec.target.oracle?.loopbackListeners : undefined,
-          vars: {
-            RAA_SOURCE_PATH: env.sourceRoot,
-            RAA_TARGET_PATH: ctx.cwd,
-            RAA_ORACLE_ASSETS: oracleAssets,
-            RAA_ORACLE_SOCKET_DIR: options.oracle ? oracleSocketDir : undefined,
-            ...vars,
-          },
-        });
+      async exec(command, vars, options = {}) {
+        let oracleLogDir: string | undefined;
+        let stdoutLog: OracleLogStream | undefined;
+        let stderrLog: OracleLogStream | undefined;
+        let oracleReadableRoots: string[] = [];
+        let services: OracleServiceCluster | undefined;
+        let result: SandboxExecResult;
+        try {
+          if (options.oracle) {
+            if (spec.target.oracle?.readablePaths?.length) {
+              oracleReadableRoots = await resolveReadablePathRoots(
+                spec.target.oracle.readablePaths,
+                spec.stateDir,
+              );
+            }
+            await mkdir(oracleLogsBase, { recursive: true, mode: 0o700 });
+            oracleLogDir = await mkdtemp(join(oracleLogsBase, 'run-'));
+            [stdoutLog, stderrLog] = await Promise.all([
+              openExclusiveLogStream(join(oracleLogDir, 'oracle.stdout.log')),
+              openExclusiveLogStream(join(oracleLogDir, 'oracle.stderr.log')),
+            ]);
+            const selectedServices = selectOracleServices(
+              spec.target.oracle?.services ?? [],
+              vars?.RAA_ORACLE_FILTER,
+            );
+            if (selectedServices.length) {
+              services = await startOracleServices(selectedServices, {
+                cwd: ctx.cwd,
+                env: {
+                  ...process.env,
+                  RAA_SOURCE_PATH: env.sourceRoot,
+                  RAA_TARGET_PATH: ctx.cwd,
+                  RAA_ORACLE_ASSETS: oracleAssets,
+                  RAA_ORACLE_LOG_DIR: oracleLogDir,
+                },
+                signal: env.signal,
+              });
+            }
+          }
+          result = await ctx.exec(command, {
+            writableRoots: [
+              ctx.cwd,
+              ...(options.oracle && oracleNetworkDir ? [oracleNetworkDir] : []),
+              ...(oracleLogDir ? [oracleLogDir] : []),
+            ],
+            readableRoots: [
+              env.sourceRoot,
+              ...(oracleAssets ? [oracleAssets] : []),
+              ...(options.oracle ? languageHostPaths.roots : []),
+              ...(options.oracle ? oracleReadableRoots : []),
+              ...(oracleLogDir ? [oracleLogDir] : []),
+              ...(options.readableRoots ?? []),
+            ],
+            timeoutMs: options.oracle ? spec.target.oracle?.timeoutMs : undefined,
+            network: options.oracle ? spec.target.oracle?.network : undefined,
+            confinement: options.oracle ? spec.target.oracle?.confinement : undefined,
+            unixSocketDir: options.oracle ? oracleSocketDir : undefined,
+            loopbackListeners: options.oracle ? spec.target.oracle?.loopbackListeners : undefined,
+            forwardHostPorts: options.oracle ? services?.ports : undefined,
+            defaultVars: options.oracle ? services?.env : undefined,
+            onOutput: oracleLogDir
+              ? (chunk, stream) => {
+                  if (stream === 'stdout') stdoutLog?.write(chunk);
+                  else stderrLog?.write(chunk);
+                }
+              : undefined,
+            maxBuffer: oracleLogDir ? ORACLE_SUMMARY_BUFFER_BYTES : undefined,
+            vars: {
+              ...(options.oracle ? languageHostPaths.env : undefined),
+              RAA_SOURCE_PATH: env.sourceRoot,
+              RAA_TARGET_PATH: ctx.cwd,
+              RAA_ORACLE_ASSETS: oracleAssets,
+              RAA_ORACLE_SOCKET_DIR: options.oracle ? oracleSocketDir : undefined,
+              RAA_ORACLE_LOG_DIR: oracleLogDir,
+              ...vars,
+            },
+          });
+        } catch (error) {
+          await Promise.allSettled([stdoutLog?.close(), stderrLog?.close()]);
+          if (oracleLogDir) await removeTree(oracleLogDir);
+          throw error;
+        } finally {
+          await services?.close();
+        }
+        if (oracleLogDir) {
+          await Promise.all([stdoutLog?.close(), stderrLog?.close()]);
+          const shouldDiscard = result.cancelled
+            || (!result.timedOut && !result.signal && result.exitCode === 0);
+          if (shouldDiscard) {
+            await removeTree(oracleLogDir);
+            return result;
+          }
+          return { ...result, logDir: oracleLogDir };
+        }
+        return result;
       },
     });
   });

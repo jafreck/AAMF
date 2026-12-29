@@ -157,6 +157,7 @@ export const checkResultSchema = z.strictObject({
   exitCode: z.number().int().nullable(),
   durationMs: z.number(),
   output: z.string(),
+  logDir: z.string().optional(),
   skipped: z.boolean().optional(),
 });
 export type CheckResult = z.infer<typeof checkResultSchema>;
@@ -186,6 +187,26 @@ export interface SourceRetrieval {
   readonly command: string;
   readonly args: readonly string[];
   readonly readable: readonly string[];
+}
+
+export interface HttpMcpServer {
+  readonly url: string;
+  readonly headers?: Readonly<Record<string, string>>;
+}
+
+export interface VerifyMcpOptions {
+  readonly cwd: string;
+  readonly sourceRoot: string;
+  readonly check: CheckRunner;
+  readonly signal: AbortSignal;
+  readonly oracleLogDirs?: readonly string[];
+  readonly includeOracle?: boolean;
+  readonly progressIntervalMs?: number;
+}
+
+export interface VerifyMcpServer extends HttpMcpServer {
+  readonly headers: Readonly<Record<string, string>>;
+  close(): Promise<void>;
 }
 
 export const usageCoverage = z.enum(['unknown', 'complete', 'partial', 'estimated']);
@@ -226,6 +247,8 @@ export interface Environment {
 export interface DispatchEnvironment extends Environment {
   readonly validateResponse?: (response: AgentResult) => Promise<void> | void;
   readonly retrieval?: SourceRetrieval;
+  readonly verifyMcp?: HttpMcpServer;
+  readonly oracleLogDir?: string;
 }
 
 export interface AgentAssignment {
@@ -275,9 +298,11 @@ export interface CheckProgressEvent {
 export interface CheckRequest extends Environment {
   readonly scope: 'scaffold' | 'unit' | 'workspace';
   readonly unit?: Pick<Unit, 'id' | 'root' | 'packageName'>;
+  readonly includeTest?: boolean;
   readonly includeLint?: boolean;
   readonly includeFormatCheck?: boolean;
   readonly includeOracle?: boolean;
+  readonly oracleFilter?: string;
   readonly onCheck?: (event: CheckProgressEvent) => void;
 }
 

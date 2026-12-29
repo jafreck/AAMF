@@ -11,6 +11,7 @@ import {
 import { formatInSandbox, reconcileInSandbox, runInSandbox, type SandboxJob } from './sandbox.ts';
 
 const MAX_OUTPUT_BYTES = 32 * 1024;
+const MAX_ORACLE_SUMMARY_BYTES = 4 * 1024;
 const TRUNCATION_MARKER = '\n... [truncated] ...\n';
 const MARKER_BYTES = Buffer.byteLength(TRUNCATION_MARKER, 'utf8');
 const SAFE_UNIT_PATH = /^[a-zA-Z0-9_./-]+$/;
@@ -50,11 +51,16 @@ function sliceTailUtf8(text: string, maxBytes: number): string {
   return text.slice(index);
 }
 
-export function trimOutput(stdout: string, stderr: string, prefix?: string): string {
+export function trimOutput(
+  stdout: string,
+  stderr: string,
+  prefix?: string,
+  maxBytes = MAX_OUTPUT_BYTES,
+): string {
   const combined = [prefix, stderr.trim(), stdout.trim()].filter(Boolean).join('\n').trim();
   if (!combined) return 'Exit 0';
-  if (Buffer.byteLength(combined, 'utf8') <= MAX_OUTPUT_BYTES) return combined;
-  const budget = MAX_OUTPUT_BYTES - MARKER_BYTES;
+  if (Buffer.byteLength(combined, 'utf8') <= maxBytes) return combined;
+  const budget = Math.max(0, maxBytes - MARKER_BYTES);
   const headBudget = Math.floor(budget / 2);
   const tailBudget = budget - headBudget;
   return `${sliceHeadUtf8(combined, headBudget)}${TRUNCATION_MARKER}${sliceTailUtf8(combined, tailBudget)}`;
@@ -104,6 +110,17 @@ function expandCommand(command: string, unitPkg: string | undefined, unitPath: s
     .replaceAll('{unitPath}', safePath);
 }
 
+function formatCheckOutput(
+  stdout: string,
+  stderr: string,
+  prefix: string | undefined,
+  logDir: string | undefined,
+): string {
+  if (!logDir) return trimOutput(stdout, stderr, prefix);
+  const summary = trimOutput(stdout, stderr, prefix, MAX_ORACLE_SUMMARY_BYTES);
+  return `${summary}\nFull logs: ${logDir}`;
+}
+
 async function runCommandCheck(
   job: SandboxJob,
   name: CheckName,
@@ -115,6 +132,7 @@ async function runCommandCheck(
   const start = performance.now();
   const result = await job.exec(command, vars, { oracle });
   const durationMs = Math.round(performance.now() - start);
+  const logDir = result.logDir ? { logDir: result.logDir } : {};
   if (result.timedOut) {
     return {
       name,
@@ -122,7 +140,8 @@ async function runCommandCheck(
       severity,
       exitCode: result.exitCode,
       durationMs,
-      output: trimOutput(result.stdout, result.stderr, 'Timed out'),
+      output: formatCheckOutput(result.stdout, result.stderr, 'Timed out', result.logDir),
+      ...logDir,
     };
   }
   if (result.cancelled) {
@@ -135,7 +154,8 @@ async function runCommandCheck(
       severity,
       exitCode: result.exitCode,
       durationMs,
-      output: trimOutput(result.stdout, result.stderr, `Signal ${result.signal}`),
+      output: formatCheckOutput(result.stdout, result.stderr, `Signal ${result.signal}`, result.logDir),
+      ...logDir,
     };
   }
   const passed = result.exitCode === 0;
@@ -145,7 +165,13 @@ async function runCommandCheck(
     severity,
     exitCode: result.exitCode,
     durationMs,
-    output: trimOutput(result.stdout, result.stderr, passed ? undefined : `Exit ${result.exitCode}`),
+    output: formatCheckOutput(
+      result.stdout,
+      result.stderr,
+      passed ? undefined : `Exit ${result.exitCode}`,
+      passed ? undefined : result.logDir,
+    ),
+    ...(passed ? {} : logDir),
   };
 }
 
@@ -208,9 +234,10 @@ export function createChecker(spec: Spec): CheckRunner {
         command: string,
         severity: 'hard' | 'advisory',
         oracle = false,
+        checkVars: Record<string, string> = vars,
       ): Promise<CheckResult> => {
         emitCheck('start', name);
-        const result = await runCommandCheck(job, name, command, severity, vars, oracle);
+        const result = await runCommandCheck(job, name, command, severity, checkVars, oracle);
         results.push(result);
         emitCheck('finish', name);
         return result;
@@ -247,7 +274,7 @@ export function createChecker(spec: Spec): CheckRunner {
       if (request.scope === 'scaffold') return;
 
       const testCmd = scoped ? (commands.test?.unit ?? commands.test?.workspace) : commands.test?.workspace;
-      if (testCmd) {
+      if (request.includeTest !== false && testCmd) {
         await recordCheck(
           'test',
           expandCommand(testCmd, unitPkg, unitPath),
@@ -275,7 +302,10 @@ export function createChecker(spec: Spec): CheckRunner {
       }
 
       if (request.scope === 'workspace' && request.includeOracle !== false && spec.target.oracle) {
-        await recordCheck('oracle', spec.target.oracle.command, 'hard', true);
+        const oracleVars = request.oracleFilter
+          ? { ...vars, RAA_ORACLE_FILTER: request.oracleFilter }
+          : vars;
+        await recordCheck('oracle', spec.target.oracle.command, 'hard', true, oracleVars);
       }
     });
     return results;

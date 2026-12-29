@@ -1,0 +1,443 @@
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
+import { trackProcess } from '@cadre-dev/framework/sandbox';
+import { z } from 'zod';
+import type { OracleService } from '../config.ts';
+import { errorCode } from '../platform.ts';
+
+const DEFAULT_READY_TIMEOUT_MS = 120_000;
+const SHUTDOWN_GRACE_MS = 5_000;
+const SIGKILL_REAP_MS = 1_000;
+const MAX_STDERR_TAIL = 4096;
+
+const RESERVED_SERVICE_ENV_KEYS = new Set([
+  'CI',
+  'HOME',
+  'NODE_EXTRA_CA_CERTS',
+  'NODE_OPTIONS',
+  'PATH',
+  'RAA_INPUT_PATH',
+  'RAA_ORACLE_ASSETS',
+  'RAA_ORACLE_FILTER',
+  'RAA_ORACLE_LOG_DIR',
+  'RAA_ORACLE_SOCKET_DIR',
+  'RAA_SCOPE',
+  'RAA_SOURCE_PATH',
+  'RAA_TARGET_PATH',
+  'RAA_UNIT_ID',
+  'RAA_UNIT_PACKAGE',
+  'RAA_UNIT_PATH',
+  'SSL_CERT_DIR',
+  'SSL_CERT_FILE',
+  'TEMP',
+  'TMP',
+  'TMPDIR',
+  'USERPROFILE',
+]);
+
+function isReservedServiceEnvKey(key: string): boolean {
+  const upper = key.toUpperCase();
+  return RESERVED_SERVICE_ENV_KEYS.has(upper) || upper.startsWith('LD_') || upper.startsWith('DYLD_');
+}
+
+const serviceEnvKeySchema = z
+  .string()
+  .regex(/^[A-Z_][A-Z_0-9]*$/i)
+  .refine(key => !isReservedServiceEnvKey(key), 'Reserved environment variable cannot be set by an oracle service');
+
+const serviceReadySchema = z.strictObject({
+  ready: z.literal(true),
+  env: z.record(serviceEnvKeySchema, z.string()).default({}),
+  ports: z.array(z.int().min(1).max(65535)).default([]),
+});
+
+export type OracleServiceReady = z.infer<typeof serviceReadySchema>;
+
+export type OracleServiceErrorCode =
+  | 'SERVICE_STARTUP_FAILED'
+  | 'SERVICE_READY_TIMEOUT'
+  | 'SERVICE_INVALID_READY'
+  | 'SERVICE_CONFLICTING_ENV';
+
+export class OracleServiceError extends Error {
+  readonly code: OracleServiceErrorCode;
+  readonly serviceName: string;
+
+  constructor(code: OracleServiceErrorCode, serviceName: string, message: string) {
+    super(`Oracle service "${serviceName}": ${message}`);
+    this.name = 'OracleServiceError';
+    this.code = code;
+    this.serviceName = serviceName;
+  }
+}
+
+export interface OracleServiceCluster {
+  readonly env: Readonly<Record<string, string>>;
+  readonly ports: readonly number[];
+  close(): Promise<void>;
+}
+
+function matchesOracleFilter(pattern: string, filter: string): boolean {
+  if (pattern.endsWith('*')) {
+    return filter.startsWith(pattern.slice(0, -1));
+  }
+  return filter === pattern;
+}
+
+export function selectOracleServices(
+  services: readonly OracleService[],
+  filter?: string,
+): readonly OracleService[] {
+  const normalized = filter?.trim();
+  if (!normalized) return services;
+  return services.filter(service => {
+    if (!service.matchFilters?.length) return true;
+    return service.matchFilters.some(pattern => matchesOracleFilter(pattern, normalized));
+  });
+}
+
+export function parseServiceReadyLine(
+  serviceName: string,
+  line: string,
+): OracleServiceReady | undefined {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('{')) return undefined;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(trimmed);
+  } catch {
+    return undefined;
+  }
+  if (typeof raw !== 'object' || raw === null || !('ready' in raw) || raw.ready !== true) {
+    return undefined;
+  }
+  const parsed = serviceReadySchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new OracleServiceError(
+      'SERVICE_INVALID_READY',
+      serviceName,
+      parsed.error.issues.map(issue => `${issue.path.join('.')}: ${issue.message}`).join('; '),
+    );
+  }
+  return parsed.data;
+}
+
+export function mergeServiceReadiness(
+  entries: readonly { readonly name: string; readonly ready: OracleServiceReady }[],
+): { readonly env: Record<string, string>; readonly ports: number[] } {
+  const env: Record<string, string> = {};
+  const ports = new Set<number>();
+  for (const entry of entries) {
+    for (const [key, value] of Object.entries(entry.ready.env)) {
+      if (isReservedServiceEnvKey(key)) {
+        throw new OracleServiceError(
+          'SERVICE_INVALID_READY',
+          entry.name,
+          `reserved environment variable ${key}`,
+        );
+      }
+      if (key in env && env[key] !== value) {
+        throw new OracleServiceError(
+          'SERVICE_CONFLICTING_ENV',
+          entry.name,
+          `conflicting environment variable ${key}`,
+        );
+      }
+      env[key] = value;
+    }
+    for (const port of entry.ready.ports) {
+      ports.add(port);
+    }
+  }
+  return { env, ports: [...ports] };
+}
+
+interface StartedService {
+  readonly name: string;
+  readonly ready: OracleServiceReady;
+  close(): Promise<void>;
+}
+
+function sendSignal(child: ChildProcess, signal: NodeJS.Signals): void {
+  const pid = child.pid;
+  if (process.platform !== 'win32' && pid !== undefined && pid > 0) {
+    try {
+      process.kill(-pid, signal);
+      return;
+    } catch (error) {
+      const code = errorCode(error);
+      if (code === 'ESRCH') return;
+      if (code !== 'EPERM') throw error;
+    }
+  }
+  if (child.exitCode === null && child.signalCode === null) {
+    try {
+      child.kill(signal);
+    } catch (error) {
+      if (errorCode(error) !== 'ESRCH') throw error;
+    }
+  }
+}
+
+function waitWithTimeout(promise: Promise<void>, timeoutMs: number): Promise<void> {
+  return new Promise<void>(resolve => {
+    let settled = false;
+    const finish = (): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    timer.unref();
+    void promise.then(finish);
+  });
+}
+
+async function stopProcess(child: ChildProcess, exitPromise: Promise<void>): Promise<void> {
+  const pid = child.pid;
+  const alreadyExited = child.exitCode !== null || child.signalCode !== null;
+  if (process.platform === 'win32') {
+    if (alreadyExited) {
+      await waitWithTimeout(exitPromise, SIGKILL_REAP_MS);
+      return;
+    }
+    if (pid !== undefined && pid > 0) {
+      execFile('taskkill', ['/T', '/F', '/PID', String(pid)], error => {
+        if (error && child.exitCode === null && child.signalCode === null) {
+          sendSignal(child, 'SIGKILL');
+        }
+      });
+    } else {
+      sendSignal(child, 'SIGKILL');
+    }
+  } else {
+    sendSignal(child, 'SIGTERM');
+  }
+
+  let closed = false;
+  const trackedExit = exitPromise.then(() => {
+    closed = true;
+  });
+  await waitWithTimeout(trackedExit, SHUTDOWN_GRACE_MS);
+  if (closed) return;
+
+  sendSignal(child, 'SIGKILL');
+  child.stdout?.destroy();
+  child.stderr?.destroy();
+  await waitWithTimeout(trackedExit, SIGKILL_REAP_MS);
+}
+
+async function startOneService(
+  service: OracleService,
+  options: {
+    readonly cwd: string;
+    readonly env: Readonly<Record<string, string | undefined>>;
+    readonly signal: AbortSignal;
+  },
+): Promise<StartedService> {
+  options.signal.throwIfAborted();
+  const useProcessGroup = process.platform !== 'win32';
+  const child = spawn(service.command, {
+    cwd: options.cwd,
+    env: options.env,
+    detached: useProcessGroup,
+    shell: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  trackProcess(child);
+
+  let exited = false;
+  const exitPromise = new Promise<void>(resolve => {
+    const done = (): void => {
+      exited = true;
+      resolve();
+    };
+    child.once('close', done);
+    child.once('error', done);
+  });
+
+  let closed = false;
+  const close = async (): Promise<void> => {
+    if (closed) return;
+    closed = true;
+    await stopProcess(child, exitPromise);
+  };
+
+  const stdoutDecoder = new StringDecoder('utf8');
+  const stderrDecoder = new StringDecoder('utf8');
+  let stderrTail = '';
+  const onStderr = (chunk: Buffer): void => {
+    stderrTail = (stderrTail + stderrDecoder.write(chunk)).slice(-MAX_STDERR_TAIL);
+  };
+  child.stderr.on('data', onStderr);
+
+  const timeoutMs = service.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS;
+  const ready = await new Promise<OracleServiceReady>((resolveReady, rejectReady) => {
+    let settled = false;
+    let stdoutBuffer = '';
+
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      options.signal.removeEventListener('abort', onAbort);
+      child.stdout.off('data', onStdout);
+      child.stderr.off('data', onStderr);
+      child.off('error', onError);
+      child.off('close', onClose);
+    };
+
+    const fail = (error: Error): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      void close().finally(() => rejectReady(error));
+    };
+
+    const succeed = (payload: OracleServiceReady): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      child.stdout.resume();
+      child.stderr.resume();
+      resolveReady(payload);
+    };
+
+    const onStdout = (chunk: Buffer): void => {
+      stdoutBuffer += stdoutDecoder.write(chunk);
+      for (;;) {
+        const newlineIndex = stdoutBuffer.indexOf('\n');
+        if (newlineIndex < 0) break;
+        const line = stdoutBuffer.slice(0, newlineIndex);
+        stdoutBuffer = stdoutBuffer.slice(newlineIndex + 1);
+        try {
+          const parsed = parseServiceReadyLine(service.name, line);
+          if (parsed) {
+            succeed(parsed);
+            return;
+          }
+        } catch (error) {
+          fail(error instanceof Error ? error : new Error(String(error)));
+          return;
+        }
+      }
+    };
+
+    const onError = (error: Error): void => {
+      fail(new OracleServiceError('SERVICE_STARTUP_FAILED', service.name, error.message));
+    };
+
+    const onClose = (code: number | null, signal: NodeJS.Signals | null): void => {
+      stderrTail = (stderrTail + stderrDecoder.end()).slice(-MAX_STDERR_TAIL);
+      const detail = stderrTail.trim() ? `: ${stderrTail.trim()}` : '';
+      const status = signal ? `signal ${signal}` : `exit ${code ?? 1}`;
+      fail(
+        new OracleServiceError(
+          'SERVICE_STARTUP_FAILED',
+          service.name,
+          `exited before reporting ready (${status})${detail}`,
+        ),
+      );
+    };
+
+    const onAbort = (): void => {
+      fail(
+        new OracleServiceError(
+          'SERVICE_STARTUP_FAILED',
+          service.name,
+          'aborted during startup',
+        ),
+      );
+    };
+
+    const timer = setTimeout(() => {
+      const detail = stderrTail.trim() ? `: ${stderrTail.trim()}` : '';
+      fail(
+        new OracleServiceError(
+          'SERVICE_READY_TIMEOUT',
+          service.name,
+          `did not report ready within ${timeoutMs}ms${detail}`,
+        ),
+      );
+    }, timeoutMs);
+    timer.unref();
+
+    child.stdout.on('data', onStdout);
+    child.once('error', onError);
+    child.once('close', onClose);
+    options.signal.addEventListener('abort', onAbort, { once: true });
+    if (options.signal.aborted) onAbort();
+    if (exited) onClose(child.exitCode, child.signalCode);
+  });
+
+  return { name: service.name, ready, close };
+}
+
+export async function startOracleServices(
+  services: readonly OracleService[],
+  options: {
+    readonly cwd: string;
+    readonly env: Readonly<Record<string, string | undefined>>;
+    readonly signal: AbortSignal;
+  },
+): Promise<OracleServiceCluster> {
+  if (services.length === 0) {
+    return { env: {}, ports: [], close: async () => undefined };
+  }
+
+  const startupAbort = new AbortController();
+  const onParentAbort = (): void => startupAbort.abort(options.signal.reason);
+  if (options.signal.aborted) {
+    startupAbort.abort(options.signal.reason);
+  } else {
+    options.signal.addEventListener('abort', onParentAbort, { once: true });
+  }
+
+  const started: StartedService[] = [];
+  let firstError: unknown;
+  try {
+    const settled = await Promise.allSettled(
+      services.map(service =>
+        startOneService(service, { ...options, signal: startupAbort.signal }).catch(error => {
+          if (firstError === undefined) firstError = error;
+          startupAbort.abort(error);
+          throw error;
+        }),
+      ),
+    );
+    for (const result of settled) {
+      if (result.status === 'fulfilled') {
+        started.push(result.value);
+      } else if (firstError === undefined) {
+        firstError = result.reason;
+      }
+    }
+  } finally {
+    options.signal.removeEventListener('abort', onParentAbort);
+  }
+
+  const closeAll = async (): Promise<void> => {
+    await Promise.allSettled(started.map(service => service.close()));
+  };
+
+  if (firstError !== undefined) {
+    await closeAll();
+    throw firstError;
+  }
+
+  try {
+    const merged = mergeServiceReadiness(started);
+    let closed = false;
+    return {
+      env: merged.env,
+      ports: merged.ports,
+      async close() {
+        if (closed) return;
+        closed = true;
+        await closeAll();
+      },
+    };
+  } catch (error) {
+    await closeAll();
+    throw error;
+  }
+}

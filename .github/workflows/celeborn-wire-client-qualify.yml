@@ -1,0 +1,23 @@
+name: Celeborn Wire Client Certification
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'examples/celeborn-worker/oracle/client/shuffle-client.ts'
+      - '.github/workflows/celeborn-wire-client-qualify.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'examples/celeborn-worker/oracle/client/shuffle-client.ts'
+      - '.github/workflows/celeborn-wire-client-qualify.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  certify-wire:
+    uses: ./.github/workflows/celeborn-hdfs-qualify.yml
+    with:
+      client: wire
