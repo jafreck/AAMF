@@ -28,6 +28,47 @@
 - **Verified with your real toolchain:** Start with 21 built-in languages or configure your own. Each module is built, tested, and optionally checked against an oracle inside an isolated sandbox, and real failures feed directly into bounded repair loops.
 - **Real-time visibility:** Watch migrations unfold in a local dashboard (`raa visualize`). Explore module dependencies, source-to-target mappings, attempt timelines, errors, and token cost live, or pull snapshots and summary reports from the CLI.
 
+## Projects Ported Using RAA
+
+| Project | Source | Target | Repository |
+|---------|--------|--------|------------|
+| [GEOS](https://libgeos.org/) 3.15.1 | C++ | Rust (100% safe) | [jafreck/geos-rs](https://github.com/jafreck/geos-rs) |
+| [SQLite](https://www.sqlite.org/) 3.55.0 | C | Rust | [jafreck/sqlite-rs](https://github.com/jafreck/sqlite-rs) |
+| [zstd](https://github.com/facebook/zstd) 1.5.7 | C | Rust (100% safe) | [jafreck/zstdr](https://github.com/jafreck/zstdr) |
+| [lz4](https://github.com/lz4/lz4) | C | Rust | [jafreck/lz4r](https://github.com/jafreck/lz4r) |
+
+<details>
+<summary>GEOS (geos-rs) migration details</summary>
+
+- **Model:** `gemini-4-neon-high` (effort `high`, Antigravity runtime, concurrency 12)
+- **Tokens spent:** 500.4M total (494.0M input [464.6M cached, 29.4M uncached] / 6.4M output across 108 agent calls)
+- **Migration time:** 8h 37m 54s (18 units, 70 tasks, 1 finalization repair)
+- **Scale &amp; safety:** 974 C++ files (173.2k lines) ported to ~190k lines of 100% safe Rust (`#![forbid(unsafe_code)]`), zero external dependencies, `wasm32`-compatible.
+- **Verification:** 991 Rust unit tests and 19/19 differential oracle suites (12,305/12,305 checks against C++ GEOS 3.15.1).
+
+</details>
+
+<details>
+<summary>Previous migration stats &amp; highlights (SQLite, zstd, lz4)</summary>
+
+**SQLite**
+
+- **Scale:** 13 crates, 259 Rust files (~348k lines), and zero external dependencies.
+- **Safety:** 12 crates forbid `unsafe`; the `capi` crate isolates it.
+- **Compatibility:** 343 exported `sqlite3_*` symbols; bidirectional on-disk compatibility (B-tree, WAL, `WITHOUT ROWID`, `VACUUM`); FTS3/4/5, R-tree, JSON/JSONB, and session support.
+- **Verification:** 2,070 tests. [SQLite port architecture](https://github.com/jafreck/sqlite-rs/blob/main/docs/architecture.md)
+
+**zstd**
+
+- **Scale:** 114 C files ported to 5 crates and 91 Rust files (75.5k lines), with no `unsafe` code.
+- **Verification:** 734 tests and bit-for-bit output parity for levels `-1` through `-19`, multithreading (`-T4`), long-distance matching (`--long`), and dictionaries (`--train`/`-D`). [Benchmarks](https://github.com/jafreck/zstdr/blob/main/docs/benchmarks.md)
+
+**lz4**
+
+- **Verification:** Bit-for-bit compressed-output parity across block, high-compression (HC), and frame modes.
+
+</details>
+
 ## Requirements
 
 - **Node.js** `>= 26`
