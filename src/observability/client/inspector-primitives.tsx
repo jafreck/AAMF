@@ -17,7 +17,7 @@ export function InspectorShell({
   readonly children: ReactNode;
 }) {
   return (
-    <aside className="inspector">
+    <>
       <div className="inspector-head">
         <h3>{title}</h3>
         {actionLabel && onAction ? (
@@ -25,7 +25,7 @@ export function InspectorShell({
         ) : null}
       </div>
       {children}
-    </aside>
+    </>
   );
 }
 

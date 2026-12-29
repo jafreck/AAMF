@@ -24,7 +24,7 @@ export function renderDashboardPage(
   const controlTag = control ? `\n<script type="application/json" id="control">${encoded(control)}</script>` : '';
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>RAA · ${escapeHtml(titleName)}</title>
+<title>RewriteAlmostAnything · ${escapeHtml(titleName)}</title>
 <style>${clientCss}${dashboardCss}</style></head>
 <body><div id="app"><noscript>Enable JavaScript to view the RAA dashboard.</noscript></div>
 <script type="application/json" id="snapshot">${encoded(snapshot)}</script>${loreTag}${controlTag}
