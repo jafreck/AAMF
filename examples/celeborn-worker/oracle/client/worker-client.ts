@@ -451,16 +451,17 @@ export async function fetchChunk(
   timeoutMs = 15000,
 ): Promise<FetchChunkResult> {
   const sid = BigInt(streamId);
-  const wireFrame = usePb
+  const reqId = usePb ? nextRequestId() : undefined;
+  const wireFrame = reqId !== undefined
     ? encodeRpcRequestFrame(
-        nextRequestId(),
+        reqId,
         encodeTransportMessage(
           MessageType.CHUNK_FETCH_REQUEST,
           encodeProto(PbChunkFetchRequestSchema, { streamChunkSlice: { streamId: sid, chunkIndex, offset, len } }),
         ),
       )
     : encodeChunkFetchRequestFrame({ streamId: sid, chunkIndex, offset, len });
-  const frame = await session.sendChunkFetch(sid, chunkIndex, wireFrame, timeoutMs);
+  const frame = await session.sendChunkFetch(sid, chunkIndex, wireFrame, timeoutMs, reqId);
   const decoded = decodeFrame(frame);
   if (decoded.frameType === FRAME_TYPE.CHUNK_FETCH_FAILURE) {
     return { ok: false, error: decodeChunkFetchFailureFrame(frame).errorString };

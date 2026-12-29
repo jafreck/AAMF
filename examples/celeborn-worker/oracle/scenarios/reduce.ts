@@ -909,7 +909,7 @@ export const REDUCE_SCENARIOS: readonly Scenario[] = [
 
         assertBytesEqual(batch, await readAllChunks(fc, mixed[0].streamHandler, ctx.timeoutMs), 'valid chunk before close');
         await waitFor(
-          async () => !(await fetchChunk(fc, { streamId: sid, chunkIndex: 0 }, 3000)).ok,
+          async () => !(await fetchChunk(fc, { streamId: sid, chunkIndex: 0, usePb: true }, 3000)).ok,
           {
             timeoutMs: Math.min(ctx.timeoutMs, 5000),
             intervalMs: 50,

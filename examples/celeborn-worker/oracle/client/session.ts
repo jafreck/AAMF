@@ -158,15 +158,40 @@ export class TransportSession implements Disposable {
     return reply;
   }
 
-  sendChunkFetch(streamId: bigint, chunkIndex: number, frame: Buffer, timeoutMs: number): Promise<Buffer> {
+  sendChunkFetch(
+    streamId: bigint,
+    chunkIndex: number,
+    frame: Buffer,
+    timeoutMs: number,
+    requestId?: bigint,
+  ): Promise<Buffer> {
     if (this.ended) return Promise.reject(this.ended);
     const key = `${streamId}:${chunkIndex}`;
     return new Promise<Buffer>((resolveFrame, rejectFrame) => {
-      const timer = setTimeout(() => {
+      let settled = false;
+      const cleanup = (): void => {
+        clearTimeout(timer);
         this.chunkWaiters.delete(key);
-        rejectFrame(new MismatchError(`Timed out after ${timeoutMs}ms waiting for chunk ${key}`));
+        if (requestId !== undefined) this.rpcWaiters.delete(requestId);
+      };
+      const settleResolve = (reply: Buffer): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolveFrame(reply);
+      };
+      const settleReject = (error: Error): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        rejectFrame(error);
+      };
+      const timer = setTimeout(() => {
+        settleReject(new MismatchError(`Timed out after ${timeoutMs}ms waiting for chunk ${key}`));
       }, timeoutMs);
-      this.chunkWaiters.set(key, { resolve: resolveFrame, reject: rejectFrame, timer });
+      const waiter: PendingWaiter = { resolve: settleResolve, reject: settleReject, timer };
+      this.chunkWaiters.set(key, waiter);
+      if (requestId !== undefined) this.rpcWaiters.set(requestId, waiter);
       this.socket.write(frame);
     });
   }
