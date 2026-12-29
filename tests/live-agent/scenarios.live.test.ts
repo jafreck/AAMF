@@ -81,7 +81,7 @@ describe('tight single-invocation live agent scenarios', () => {
       await planMigration(ctx.services, signal);
       const plan = loadPlan(ctx.services.writer.db);
       expect(plan).not.toBeNull();
-      const validated = validatePlan(ctx.spec, ctx.source, plan!);
+      const validated = await validatePlan(ctx.spec, ctx.source, plan!);
       expect(validated.units.length).toBeGreaterThanOrEqual(1);
       expect(validated.skippedSources.some(s => s.path === 'app.ts')).toBe(false);
       expect(ctx.session.stats.physicalCalls).toBeLessThanOrEqual(2);

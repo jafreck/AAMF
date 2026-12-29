@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { invalidationKey } from '../../../src/observability/model.ts';
+import type { ClusterGraph } from '../../../src/contracts.ts';
+import { formatAttemptKind } from '../../../src/observability/client/format.ts';
+import { invalidationKey, isClusterGraph } from '../../../src/observability/model.ts';
 import { renderDashboardPage } from '../../../src/observability/page.ts';
 import { projectFacts } from '../../../src/observability/projection.ts';
 import { ReportGenerator } from '../../../src/reporting/index.ts';
@@ -9,6 +11,7 @@ import {
   addGuidance,
   recordCheckpoint,
   savePlan,
+  saveUnitPartition,
   setRunHead,
   updateTask,
   updateUnit,
@@ -140,5 +143,79 @@ describe('observability projection and reporting', () => {
     expect(html).toContain('<title>RAA · demo &lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt; &amp; co</title>');
     expect(html).not.toContain('<title>RAA · demo <script>');
     expect(html).toContain('.pill-verifying');
+  });
+
+  it('projects planState, source counts, dependencyBreaks, ClusterGraph embedding, and hierarchical attempt labels', () => {
+    const spec = makeSpec('/tmp/obs-cluster');
+    using db = open(':memory:');
+    const writer = claim(db, spec);
+    saveUnitPartition(writer, {
+      architecture: 'JIT architecture',
+      skippedSources: [],
+      skippedScopes: [],
+      skippedSymbols: [],
+      dependencyBreaks: [{ fromUnit: 'core', toUnit: 'app', reason: 'Trait inversion' }],
+      units: [
+        {
+          id: 'core',
+          root: 'src/core',
+          contract: 'Core',
+          dependsOn: [],
+          sources: ['src/core/a.ts', 'src/core/b.ts'],
+          sourceLines: 120,
+          planState: 'leaf',
+          tasks: [],
+        },
+        {
+          id: 'app',
+          root: 'src/app',
+          contract: 'App',
+          dependsOn: ['core'],
+          sources: ['src/app/main.ts'],
+          sourceLines: 45,
+          planState: 'leaf',
+          tasks: [],
+        },
+      ],
+    });
+    finish(writer, 'planned');
+
+    const snapshot = projectFacts(readFacts(db)!, { active: false, status: null });
+    expect(snapshot.run?.dependencyBreaks).toEqual([
+      { fromUnit: 'core', toUnit: 'app', reason: 'Trait inversion' },
+    ]);
+    const core = snapshot.units.find(u => u.id === 'core')!;
+    expect(core.planState).toBe('leaf');
+    expect(core.sourceCount).toBe(2);
+    expect(core.sourceLines).toBe(120);
+    expect(core.sourcePrefixes).toEqual(['src/core']);
+
+    const clusterGraph: ClusterGraph = {
+      prefix: '',
+      totalFiles: 3,
+      totalLines: 165,
+      totalSymbols: 4,
+      entryPoints: ['src/app/main.ts'],
+      clusters: [{
+        id: 'src/core',
+        prefix: 'src/core',
+        fileCount: 2,
+        totalLines: 120,
+        symbolCount: 3,
+        hasEntryPoint: false,
+        topSymbols: ['alpha'],
+        canDrillDown: true,
+      }],
+      edges: [],
+      cycles: [],
+      cycleBreakHints: [],
+      unresolvedCount: 0,
+    };
+    expect(isClusterGraph(clusterGraph)).toBe(true);
+    expect(formatAttemptKind('split-unit')).toBe('Split Unit');
+    expect(formatAttemptKind('plan-unit')).toBe('Plan Unit');
+    const html = renderDashboardPage(snapshot, clusterGraph, true);
+    expect(html).toContain('id="lore"');
+    expect(html).toContain('"canDrillDown":true');
   });
 });

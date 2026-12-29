@@ -10,7 +10,7 @@ import { queryRun, readFacts } from '../../src/state/read-model.ts';
 import { claim, open } from '../../src/state/schema.ts';
 import { setRunHead } from '../../src/state/store.ts';
 import { FakeGit } from '../shared/fake-git.ts';
-import { makeMultiUnitPlan, makeSource, makeSpec } from '../shared/fixtures.ts';
+import { makeMultiUnitPlan, makeSource, makeSpec, planToArchitecturePlan } from '../shared/fixtures.ts';
 
 async function writeTargetFile(cwd: string, relPath: string, content: string) {
   const dest = join(cwd, relPath);
@@ -47,8 +47,8 @@ describe('end-to-end vNext migration engine', () => {
       const dispatch: Dispatch = async (assignment, env, accounting) => {
         const inv = accounting.start('fake-model', `hash:${assignment.workId}`);
         accounting.finish(inv, { input: 500, output: 100, cost: 0.01 });
-        if (assignment.job === 'plan') {
-          return { status: 'pass', summary: 'Planned 3 units', findings: [], plan };
+        if (assignment.job === 'plan-architecture') {
+          return { status: 'pass', summary: 'Planned 3 units', findings: [], architecturePlan: planToArchitecturePlan(plan) };
         }
         if (assignment.job === 'scaffold') {
           await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
@@ -120,7 +120,7 @@ describe('end-to-end vNext migration engine', () => {
       let seenOperatorGuidance = false;
 
       const dispatch: Dispatch = async (assignment, env) => {
-        if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+        if (assignment.job === 'plan-architecture') return { status: 'pass', summary: 'Planned', findings: [], architecturePlan: planToArchitecturePlan(plan) };
         if (assignment.job === 'scaffold') {
           await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
           return { status: 'pass', summary: 'Scaffolded', findings: [] };
@@ -203,7 +203,7 @@ describe('end-to-end vNext migration engine', () => {
       let conflictResolvedCount = 0;
 
       const dispatch: Dispatch = async (assignment, env) => {
-        if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+        if (assignment.job === 'plan-architecture') return { status: 'pass', summary: 'Planned', findings: [], architecturePlan: planToArchitecturePlan(plan) };
         if (assignment.job === 'scaffold') {
           await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
           return { status: 'pass', summary: 'Scaffolded', findings: [] };
@@ -292,7 +292,7 @@ describe('end-to-end vNext migration engine', () => {
       const dispatch: Dispatch = async (assignment, env, accounting) => {
         const inv = accounting.start('fake-model', `hash:${assignment.workId}`);
         accounting.finish(inv, { input: 100, output: 20, cost: 0.001 });
-        if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+        if (assignment.job === 'plan-architecture') return { status: 'pass', summary: 'Planned', findings: [], architecturePlan: planToArchitecturePlan(plan) };
         if (assignment.job === 'scaffold') {
           await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
           return { status: 'pass', summary: 'Scaffolded', findings: [] };
@@ -381,7 +381,7 @@ describe('end-to-end vNext migration engine', () => {
 
       const dispatch: Dispatch = async (assignment, env) => {
         observedGuidance.push([...assignment.guidance]);
-        if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+        if (assignment.job === 'plan-architecture') return { status: 'pass', summary: 'Planned', findings: [], architecturePlan: planToArchitecturePlan(plan) };
         if (assignment.job === 'replan') {
           return {
             status: 'pass',
@@ -393,11 +393,17 @@ describe('end-to-end vNext migration engine', () => {
                 root: 'src/beta',
                 contract: 'Updated beta contract',
                 dependsOn: [],
+                sources: ['c.ts'],
+                sourceLines: 1,
+                planState: 'planned',
                 tasks: [{ id: 'beta-c2', description: 'Port c v2', sources: ['c.ts'], paths: ['src/beta/c2.js'], dependsOn: [] }],
               }],
               removeUnits: [],
               skippedSources: [],
               removeSkippedSources: [],
+              skippedScopes: [],
+              skippedSymbols: [],
+              dependencyBreaks: [],
             },
           };
         }
@@ -508,7 +514,7 @@ describe('end-to-end vNext migration engine', () => {
         accounting.finish(inv1, { input: 50, output: 10, cost: 0.002 });
         const inv2 = accounting.start('fake-model', `hash:${assignment.workId}:2`);
         accounting.finish(inv2, { input: 70, output: 30, cost: 0.003 });
-        if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+        if (assignment.job === 'plan-architecture') return { status: 'pass', summary: 'Planned', findings: [], architecturePlan: planToArchitecturePlan(plan) };
         if (assignment.job === 'scaffold') {
           await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
           return { status: 'pass', summary: 'Scaffolded', findings: [] };
@@ -569,7 +575,7 @@ describe('end-to-end vNext migration engine', () => {
       let allowBetaReverifyPass = false;
 
       const dispatch: Dispatch = async (assignment, env) => {
-        if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+        if (assignment.job === 'plan-architecture') return { status: 'pass', summary: 'Planned', findings: [], architecturePlan: planToArchitecturePlan(plan) };
         if (assignment.job === 'scaffold') {
           await writeTargetFile(env.cwd, 'package.json', '{"name":"demo","type":"module"}\n');
           await writeTargetFile(env.cwd, 'src/shared.js', 'export const entries = [];\n');
@@ -676,18 +682,24 @@ describe('end-to-end vNext migration engine', () => {
       const source = makeSource(root, {
         'a.ts': 'export const a = 1;\n',
         'b.ts': 'export const b = 2;\n',
-        'c.ts': 'export const c = 3;\n',
+        'c.ts': 'export const c = 3;\n'.repeat(10),
         'main.ts': 'export const main = 4;\n',
       });
       const plan = {
         architecture: 'beta runs before alpha so alpha forks from beta head',
         skippedSources: [],
+        skippedScopes: [],
+        skippedSymbols: [],
+        dependencyBreaks: [],
         units: [
           {
             id: 'beta',
             root: 'src/beta',
             contract: 'Beta module',
             dependsOn: [],
+            sources: ['c.ts'],
+            sourceLines: 10,
+            planState: 'planned' as const,
             tasks: [{ id: 'beta-c', description: 'Port c', sources: ['c.ts'], paths: ['src/beta/c.js'], dependsOn: [], estimatedLines: 100 }],
           },
           {
@@ -695,6 +707,9 @@ describe('end-to-end vNext migration engine', () => {
             root: 'src/alpha',
             contract: 'Alpha module',
             dependsOn: [],
+            sources: ['a.ts', 'b.ts'],
+            sourceLines: 2,
+            planState: 'planned' as const,
             tasks: [
               { id: 'alpha-a', description: 'Port a', sources: ['a.ts'], paths: ['src/alpha/a.js'], dependsOn: [], estimatedLines: 10 },
               { id: 'alpha-b', description: 'Port b', sources: ['b.ts'], paths: ['src/alpha/b.js'], dependsOn: ['alpha-a'], estimatedLines: 10 },
@@ -705,6 +720,9 @@ describe('end-to-end vNext migration engine', () => {
             root: 'src/app',
             contract: 'App module',
             dependsOn: ['alpha', 'beta'],
+            sources: ['main.ts'],
+            sourceLines: 1,
+            planState: 'planned' as const,
             tasks: [{ id: 'app-main', description: 'Port main', sources: ['main.ts'], paths: ['src/app/main.js'], dependsOn: [], estimatedLines: 5 }],
           },
         ],
@@ -712,7 +730,7 @@ describe('end-to-end vNext migration engine', () => {
       const git = new FakeGit('reanchor-run');
 
       const dispatch: Dispatch = async (assignment, env) => {
-        if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+        if (assignment.job === 'plan-architecture') return { status: 'pass', summary: 'Planned', findings: [], architecturePlan: planToArchitecturePlan(plan) };
         if (assignment.job === 'scaffold') {
           await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
           return { status: 'pass', summary: 'Scaffolded', findings: [] };
@@ -791,7 +809,7 @@ describe('end-to-end vNext migration engine', () => {
       let throwOnBeta = false;
 
       const dispatch: Dispatch = async (assignment, env) => {
-        if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+        if (assignment.job === 'plan-architecture') return { status: 'pass', summary: 'Planned', findings: [], architecturePlan: planToArchitecturePlan(plan) };
         if (assignment.job === 'scaffold') {
           await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
           return { status: 'pass', summary: 'Scaffolded', findings: [] };
@@ -870,7 +888,7 @@ describe('end-to-end vNext migration engine', () => {
       let repairSawManifestError = false;
 
       const dispatch: Dispatch = async (assignment, env) => {
-        if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+        if (assignment.job === 'plan-architecture') return { status: 'pass', summary: 'Planned', findings: [], architecturePlan: planToArchitecturePlan(plan) };
         if (assignment.job === 'scaffold') {
           await writeTargetFile(env.cwd, 'package.json', '{ broken json');
           return { status: 'pass', summary: 'Scaffolded', findings: [] };
@@ -938,7 +956,7 @@ describe('end-to-end vNext migration engine', () => {
       let postMergeRepairs = 0;
 
       const dispatch: Dispatch = async (assignment, env) => {
-        if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+        if (assignment.job === 'plan-architecture') return { status: 'pass', summary: 'Planned', findings: [], architecturePlan: planToArchitecturePlan(plan) };
         if (assignment.job === 'scaffold') {
           await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
           await writeTargetFile(env.cwd, 'src/registry.js', 'export const items = [];\n');
@@ -1027,7 +1045,7 @@ describe('end-to-end vNext migration engine', () => {
         const git = new FakeGit(`continue-${mode}`);
 
         const dispatch: Dispatch = async (assignment, env) => {
-          if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+          if (assignment.job === 'plan-architecture') return { status: 'pass', summary: 'Planned', findings: [], architecturePlan: planToArchitecturePlan(plan) };
           if (assignment.job === 'scaffold') {
             await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
             return { status: 'pass', summary: 'Scaffolded', findings: [] };
@@ -1102,9 +1120,9 @@ describe('end-to-end vNext migration engine', () => {
 
       const dispatch: Dispatch = async (assignment, env, accounting) => {
         const inv = accounting.start('fake-model', `hash:${assignment.workId}`);
-        if (assignment.job === 'plan') {
+        if (assignment.job === 'plan-architecture') {
           accounting.finish(inv, { input: 10, output: 10 });
-          return { status: 'pass', summary: 'Planned', findings: [], plan };
+          return { status: 'pass', summary: 'Planned', findings: [], architecturePlan: planToArchitecturePlan(plan) };
         }
         if (assignment.job === 'scaffold') {
           accounting.finish(inv, { input: 10, output: 10 });
@@ -1170,7 +1188,7 @@ describe('end-to-end vNext migration engine', () => {
       let alphaAReviewCalls = 0;
 
       const dispatch: Dispatch = async (assignment, env) => {
-        if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+        if (assignment.job === 'plan-architecture') return { status: 'pass', summary: 'Planned', findings: [], architecturePlan: planToArchitecturePlan(plan) };
         if (assignment.job === 'scaffold') {
           await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
           return { status: 'pass', summary: 'Scaffolded', findings: [] };
@@ -1240,7 +1258,7 @@ describe('end-to-end vNext migration engine', () => {
       const git = new FakeGit('rewind-edge-run');
 
       const dispatch: Dispatch = async (assignment, env) => {
-        if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+        if (assignment.job === 'plan-architecture') return { status: 'pass', summary: 'Planned', findings: [], architecturePlan: planToArchitecturePlan(plan) };
         if (assignment.job === 'scaffold') {
           await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
           return { status: 'pass', summary: 'Scaffolded', findings: [] };
@@ -1323,7 +1341,7 @@ describe('end-to-end vNext migration engine', () => {
       let customValidateCalls = 0;
 
       const dispatch: Dispatch = async (assignment, env) => {
-        if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+        if (assignment.job === 'plan-architecture') return { status: 'pass', summary: 'Planned', findings: [], architecturePlan: planToArchitecturePlan(plan) };
         if (assignment.job === 'scaffold') {
           await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
           return { status: 'pass', summary: 'Scaffolded', findings: [] };
@@ -1348,11 +1366,17 @@ describe('end-to-end vNext migration engine', () => {
                 root: 'src/beta',
                 contract: 'Revised beta contract',
                 dependsOn: [],
+                sources: ['c.ts'],
+                sourceLines: 1,
+                planState: 'planned',
                 tasks: [{ id: 'beta-c-v2', description: 'Port c v2', sources: ['c.ts'], paths: ['src/beta/c.js'], dependsOn: [] }],
               }],
               removeUnits: [],
               skippedSources: [],
               removeSkippedSources: [],
+              skippedScopes: [],
+              skippedSymbols: [],
+              dependencyBreaks: [],
             },
           };
         }
@@ -1435,7 +1459,7 @@ describe('end-to-end vNext migration engine', () => {
       let postMergeTriggered = false;
 
       const dispatch: Dispatch = async (assignment, env) => {
-        if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+        if (assignment.job === 'plan-architecture') return { status: 'pass', summary: 'Planned', findings: [], architecturePlan: planToArchitecturePlan(plan) };
         if (assignment.job === 'scaffold') {
           await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
           await writeTargetFile(env.cwd, 'shared.config.js', 'export const mode = "init";\n');
@@ -1548,7 +1572,7 @@ describe('end-to-end vNext migration engine', () => {
       const conflictPreviousErrors: (string | undefined)[] = [];
 
       const dispatch: Dispatch = async (assignment, env) => {
-        if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+        if (assignment.job === 'plan-architecture') return { status: 'pass', summary: 'Planned', findings: [], architecturePlan: planToArchitecturePlan(plan) };
         if (assignment.job === 'scaffold') {
           await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
           await writeTargetFile(env.cwd, 'NOTES.md', 'Notes\n=======\n\ninitial\n');
@@ -1623,7 +1647,7 @@ describe('end-to-end vNext migration engine', () => {
       const executedTasks: string[] = [];
 
       const dispatch: Dispatch = async (assignment, env) => {
-        if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+        if (assignment.job === 'plan-architecture') return { status: 'pass', summary: 'Planned', findings: [], architecturePlan: planToArchitecturePlan(plan) };
         if (assignment.job === 'scaffold') {
           await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
           return { status: 'pass', summary: 'Scaffolded', findings: [] };
@@ -1695,7 +1719,7 @@ describe('end-to-end vNext migration engine', () => {
       const git = new FakeGit('preserve-run-cases');
 
       const dispatch: Dispatch = async (assignment, env) => {
-        if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+        if (assignment.job === 'plan-architecture') return { status: 'pass', summary: 'Planned', findings: [], architecturePlan: planToArchitecturePlan(plan) };
         if (assignment.job === 'scaffold') {
           await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
           return { status: 'pass', summary: 'Scaffolded', findings: [] };
@@ -1795,7 +1819,7 @@ describe('end-to-end vNext migration engine', () => {
       let reviewRefMatched = false;
 
       const dispatch: Dispatch = async (assignment, env) => {
-        if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+        if (assignment.job === 'plan-architecture') return { status: 'pass', summary: 'Planned', findings: [], architecturePlan: planToArchitecturePlan(plan) };
         if (assignment.job === 'scaffold') {
           await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
           return { status: 'pass', summary: 'Scaffolded', findings: [] };
@@ -1822,6 +1846,9 @@ describe('end-to-end vNext migration engine', () => {
               removeUnits: [],
               skippedSources: [],
               removeSkippedSources: [],
+              skippedScopes: [],
+              skippedSymbols: [],
+              dependencyBreaks: [],
             },
           };
         }
@@ -1914,9 +1941,9 @@ describe('end-to-end vNext migration engine', () => {
 
       const dispatch: Dispatch = async (assignment, env, accounting) => {
         const inv = accounting.start('fake-model', `hash:${assignment.workId}`);
-        if (assignment.job === 'plan') {
+        if (assignment.job === 'plan-architecture') {
           accounting.finish(inv, { input: 5, output: 5 });
-          return { status: 'pass', summary: 'Planned', findings: [], plan };
+          return { status: 'pass', summary: 'Planned', findings: [], architecturePlan: planToArchitecturePlan(plan) };
         }
         if (assignment.job === 'scaffold') {
           accounting.finish(inv, { input: 5, output: 5 });
@@ -1997,7 +2024,7 @@ describe('end-to-end vNext migration engine', () => {
       let replanned = false;
 
       const dispatch: Dispatch = async (assignment, env) => {
-        if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+        if (assignment.job === 'plan-architecture') return { status: 'pass', summary: 'Planned', findings: [], architecturePlan: planToArchitecturePlan(plan) };
         if (assignment.job === 'scaffold') {
           await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
           return { status: 'pass', summary: 'Scaffolded', findings: [] };
@@ -2032,6 +2059,9 @@ describe('end-to-end vNext migration engine', () => {
               removeUnits: [],
               skippedSources: [],
               removeSkippedSources: [],
+              skippedScopes: [],
+              skippedSymbols: [],
+              dependencyBreaks: [],
             },
           };
         }
@@ -2056,6 +2086,687 @@ describe('end-to-end vNext migration engine', () => {
       expect(betaAttempts.some(a => a.status === 'cancelled')).toBe(true);
       expect(betaAttempts.some(a => a.status === 'failed')).toBe(false);
       expect(betaAttempts.some(a => a.status === 'passed')).toBe(true);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('runs multi-level recursive split-unit, batched parallel scaffold, and JIT plan-unit on merged head', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-hier-split-'));
+    try {
+      const spec = makeSpec(root, {
+        checks: { review: 'none' },
+        budgets: { maxUnitFiles: 2, maxUnitLines: 50, maxSplitDepth: 4, scaffoldBatchSize: 2 },
+        agents: { concurrency: 2 },
+      });
+      const source = makeSource(
+        root,
+        {
+          'core/a.ts': 'export const a = 1;\n',
+          'core/b.ts': 'export const b = 2;\n',
+          'core/c.ts': 'export const c = 3;\n',
+          'core/d.ts': 'export const d = 4;\n',
+          'app/main.ts': 'export const main = 5;\n',
+        },
+        {
+          edges: [
+            { from: 'core/b.ts', to: 'core/a.ts', kind: 'call', name: 'a', line: 1 },
+            { from: 'core/c.ts', to: 'core/b.ts', kind: 'call', name: 'b', line: 1 },
+            { from: 'core/d.ts', to: 'core/c.ts', kind: 'call', name: 'c', line: 1 },
+            { from: 'app/main.ts', to: 'core/d.ts', kind: 'call', name: 'd', line: 1 },
+          ],
+        },
+      );
+      const git = new FakeGit('hier-split-run');
+      const seenJobs: string[] = [];
+      const scaffoldModes: string[] = [];
+
+      const dispatch: Dispatch = async (assignment, env) => {
+        seenJobs.push(`${assignment.job}:${assignment.unit?.id ?? assignment.workId}`);
+        if (assignment.job === 'plan-architecture') {
+          return {
+            status: 'pass',
+            summary: 'Coarse partition',
+            findings: [],
+            architecturePlan: {
+              architecture: 'Layered workspace split recursively',
+              units: [
+                {
+                  id: 'core',
+                  root: 'src/core',
+                  contract: 'Core subsystem',
+                  dependsOn: [],
+                  sourceScopes: [{ include: ['core/**'], exclude: [] }],
+                },
+                {
+                  id: 'app',
+                  root: 'src/app',
+                  contract: 'App entry',
+                  dependsOn: ['core'],
+                  sourceScopes: [{ include: ['app/**'], exclude: [] }],
+                },
+              ],
+              skippedScopes: [],
+              skippedSymbols: [],
+              dependencyBreaks: [],
+            },
+          };
+        }
+        if (assignment.job === 'split-unit') {
+          if (assignment.unit?.id === 'core') {
+            return {
+              status: 'pass',
+              summary: 'Split core into low and high',
+              findings: [],
+              unitSplit: {
+                units: [
+                  {
+                    id: 'core-low',
+                    root: 'src/core/low',
+                    contract: 'Core low',
+                    dependsOn: [],
+                    sourceScopes: [{ include: ['core/a.ts', 'core/b.ts', 'core/c.ts'], exclude: [] }],
+                  },
+                  {
+                    id: 'core-high',
+                    root: 'src/core/high',
+                    contract: 'Core high',
+                    dependsOn: ['core-low'],
+                    sourceScopes: [{ include: ['core/d.ts'], exclude: [] }],
+                  },
+                ],
+                skippedScopes: [],
+                skippedSymbols: [],
+                dependencyBreaks: [],
+              },
+            };
+          }
+          if (assignment.unit?.id === 'core-low') {
+            return {
+              status: 'pass',
+              summary: 'Split core-low at depth 2',
+              findings: [],
+              unitSplit: {
+                units: [
+                  {
+                    id: 'core-ab',
+                    root: 'src/core/low/ab',
+                    contract: 'Core A+B',
+                    dependsOn: [],
+                    sourceScopes: [{ include: ['core/a.ts', 'core/b.ts'], exclude: [] }],
+                  },
+                  {
+                    id: 'core-c',
+                    root: 'src/core/low/c',
+                    contract: 'Core C',
+                    dependsOn: ['core-ab'],
+                    sourceScopes: [{ include: ['core/c.ts'], exclude: [] }],
+                  },
+                ],
+                skippedScopes: [],
+                skippedSymbols: [],
+                dependencyBreaks: [],
+              },
+            };
+          }
+        }
+        if (assignment.job === 'scaffold') {
+          const mode = typeof assignment.details?.mode === 'string' ? assignment.details.mode : 'unknown';
+          scaffoldModes.push(mode);
+          if (mode === 'workspace-root') {
+            await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
+          } else {
+            for (const rootPath of assignment.scope) {
+              await writeTargetFile(env.cwd, `${rootPath}/index.js`, 'export const stub = true;\n');
+            }
+          }
+          return { status: 'pass', summary: `Scaffold ${mode}`, findings: [] };
+        }
+        if (assignment.job === 'plan-unit') {
+          const unitId = assignment.unit!.id;
+          const unitRoot = assignment.unit!.root;
+          const unitSources = assignment.details?.unitSources as string[];
+          if (unitId === 'app') {
+            const upstreamFile = await readOptionalFile(join(env.cwd, 'src/core/high/d.js'));
+            expect(upstreamFile).toContain('core-high');
+          }
+          return {
+            status: 'pass',
+            summary: `JIT tasks for ${unitId}`,
+            findings: [],
+            unitTaskPlan: {
+              tasks: unitSources.map((src, idx) => ({
+                id: `${unitId}-t${idx + 1}`,
+                description: `Port ${src}`,
+                sources: [src],
+                paths: [`${unitRoot}/${src.split('/').at(-1)!.replace('.ts', '.js')}`],
+                dependsOn: [],
+              })),
+              skippedSources: [],
+              skippedSymbols: [],
+            },
+          };
+        }
+        if (assignment.job === 'task') {
+          for (const file of assignment.scope) {
+            await writeTargetFile(env.cwd, file, `export const owner = ${JSON.stringify(assignment.unit!.id)};\n`);
+          }
+          return { status: 'pass', summary: 'Implemented', findings: [] };
+        }
+        return { status: 'pass', summary: 'OK', findings: [] };
+      };
+
+      const check = async (): Promise<CheckResult[]> => [
+        { name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' },
+      ];
+
+      const head = await migrate(spec, 'run', 'final', new AbortController().signal, {
+        index: async () => source,
+        dispatch,
+        check,
+        git,
+      });
+
+      expect(head.name).toBe('final');
+      expect(seenJobs).toContain('split-unit:core');
+      expect(seenJobs).toContain('split-unit:core-low');
+      expect(scaffoldModes[0]).toBe('workspace-root');
+      expect(scaffoldModes.filter(m => m === 'batch')).toHaveLength(2);
+      expect(seenJobs.filter(j => j.startsWith('plan-unit:')).sort()).toEqual([
+        'plan-unit:app',
+        'plan-unit:core-ab',
+        'plan-unit:core-c',
+        'plan-unit:core-high',
+      ]);
+      const facts = queryRun(database(spec), readFacts)!;
+      expect(facts.run.status).toBe('completed');
+      expect(facts.units.map(u => u.id).sort()).toEqual(['app', 'core-ab', 'core-c', 'core-high']);
+      expect(facts.units.every(u => u.planState === 'planned' && u.status === 'done')).toBe(true);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('supports shared-file nested-method splitting via sourceRanges and forwards explicit dependencyBreaks to plan-unit and workers', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-shared-breaks-'));
+    try {
+      const spec = makeSpec(root, { checks: { review: 'none' }, agents: { concurrency: 1 } });
+      const serviceLines = Array.from({ length: 40 }, (_, i) => `export const line${i + 1} = ${i + 1};`).join('\n') + '\n';
+      const source = makeSource(
+        root,
+        { 'service.ts': serviceLines },
+        {
+          declarations: {
+            'service.ts': [
+              { id: 'cls', name: 'Engine', kind: 'class', signature: null, startLine: 1, endLine: 40, parentId: null },
+              { id: 'm1', name: 'read', kind: 'method', signature: null, startLine: 2, endLine: 18, parentId: 'cls' },
+              { id: 'm2', name: 'write', kind: 'method', signature: null, startLine: 21, endLine: 38, parentId: 'cls' },
+            ],
+          },
+          edges: [
+            { from: 'service.ts', to: 'service.ts', kind: 'call', name: 'write', line: 10, targetId: 'm2' },
+          ],
+        },
+      );
+      const git = new FakeGit('shared-breaks-run');
+      const seenPlanUnitBreaks: unknown[] = [];
+      const seenTaskBreaks: unknown[] = [];
+
+      const dispatch: Dispatch = async (assignment, env) => {
+        if (assignment.job === 'plan-architecture') {
+          return {
+            status: 'pass',
+            summary: 'Split Engine methods across reader and writer',
+            findings: [],
+            architecturePlan: {
+              architecture: 'Separate reader and writer units',
+              units: [
+                {
+                  id: 'reader',
+                  root: 'src/reader',
+                  contract: 'Reader slice',
+                  dependsOn: [],
+                  sourceScopes: [{ include: ['service.ts'], exclude: [] }],
+                  sourceRanges: [{ path: 'service.ts', start: 2, end: 18 }],
+                },
+                {
+                  id: 'writer',
+                  root: 'src/writer',
+                  contract: 'Writer slice',
+                  dependsOn: ['reader'],
+                  sourceScopes: [{ include: ['service.ts'], exclude: [] }],
+                  sourceRanges: [{ path: 'service.ts', start: 21, end: 38 }],
+                },
+              ],
+              skippedScopes: [],
+              skippedSymbols: [],
+              dependencyBreaks: [{ fromUnit: 'reader', toUnit: 'writer', reason: 'Use event callback instead of direct write call' }],
+            },
+          };
+        }
+        if (assignment.job === 'scaffold') {
+          await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
+          return { status: 'pass', summary: 'Scaffolded', findings: [] };
+        }
+        if (assignment.job === 'plan-unit') {
+          seenPlanUnitBreaks.push(assignment.details?.dependencyBreaks);
+          const unitId = assignment.unit!.id;
+          const range = unitId === 'reader'
+            ? { path: 'service.ts', start: 2, end: 18 }
+            : { path: 'service.ts', start: 21, end: 38 };
+          return {
+            status: 'pass',
+            summary: `Tasks for ${unitId}`,
+            findings: [],
+            unitTaskPlan: {
+              tasks: [{
+                id: `${unitId}-impl`,
+                description: `Port ${unitId}`,
+                sources: ['service.ts'],
+                paths: [`src/${unitId}/index.js`],
+                dependsOn: [],
+                ranges: [range],
+              }],
+              skippedSources: [],
+              skippedSymbols: [],
+            },
+          };
+        }
+        if (assignment.job === 'task') {
+          seenTaskBreaks.push(assignment.details?.dependencyBreaks);
+          for (const file of assignment.scope) {
+            await writeTargetFile(env.cwd, file, `export const slice = ${JSON.stringify(assignment.unit!.id)};\n`);
+          }
+          return { status: 'pass', summary: 'Done', findings: [] };
+        }
+        return { status: 'pass', summary: 'OK', findings: [] };
+      };
+
+      const check = async (): Promise<CheckResult[]> => [
+        { name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' },
+      ];
+
+      const head = await migrate(spec, 'run', 'final', new AbortController().signal, {
+        index: async () => source,
+        dispatch,
+        check,
+        git,
+      });
+
+      expect(head.name).toBe('final');
+      expect(seenPlanUnitBreaks).toHaveLength(2);
+      expect(seenTaskBreaks).toHaveLength(2);
+      for (const list of [...seenPlanUnitBreaks, ...seenTaskBreaks]) {
+        expect(list).toEqual([{ fromUnit: 'reader', toUnit: 'writer', reason: 'Use event callback instead of direct write call' }]);
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('resumes cleanly after crash mid-split and mid-JIT without repeating committed planning work, and scopes replanUnit context', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-crash-resume-hier-'));
+    try {
+      const spec = makeSpec(root, {
+        checks: { review: 'none' },
+        budgets: { maxUnitFiles: 1, maxUnitLines: 50, maxRepairAttempts: 0 },
+        agents: { concurrency: 1 },
+      });
+      const source = makeSource(root, {
+        'a.ts': 'export const a = 1;\n',
+        'b.ts': 'export const b = 2;\n',
+        'c.ts': 'export const c = 3;\n',
+      });
+      const git = new FakeGit('crash-resume-hier');
+      let archCalls = 0;
+      let splitCalls = 0;
+      const planUnitCalls: string[] = [];
+      let failSplitOnce = true;
+      let failJitOnce = true;
+      let replanDetails: Record<string, unknown> | undefined;
+
+      const dispatch: Dispatch = async (assignment, env) => {
+        if (assignment.job === 'plan-architecture') {
+          archCalls += 1;
+          return {
+            status: 'pass',
+            summary: 'Coarse',
+            findings: [],
+            architecturePlan: {
+              architecture: 'Split and JIT test',
+              units: [
+                { id: 'pair', root: 'src/pair', contract: 'Pair', dependsOn: [], sourceScopes: [{ include: ['a.ts', 'b.ts'], exclude: [] }] },
+                { id: 'solo', root: 'src/solo', contract: 'Solo', dependsOn: ['pair'], sourceScopes: [{ include: ['c.ts'], exclude: [] }] },
+              ],
+              skippedScopes: [],
+              skippedSymbols: [],
+              dependencyBreaks: [],
+            },
+          };
+        }
+        if (assignment.job === 'split-unit') {
+          splitCalls += 1;
+          if (failSplitOnce) {
+            failSplitOnce = false;
+            throw new Error('Simulated crash during split-unit');
+          }
+          return {
+            status: 'pass',
+            summary: 'Split pair',
+            findings: [],
+            unitSplit: {
+              units: [
+                { id: 'u-a', root: 'src/pair/a', contract: 'A', dependsOn: [], sourceScopes: [{ include: ['a.ts'], exclude: [] }] },
+                { id: 'u-b', root: 'src/pair/b', contract: 'B', dependsOn: [], sourceScopes: [{ include: ['b.ts'], exclude: [] }] },
+              ],
+              skippedScopes: [],
+              skippedSymbols: [],
+              dependencyBreaks: [],
+            },
+          };
+        }
+        if (assignment.job === 'scaffold') {
+          await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
+          await writeTargetFile(env.cwd, 'src/solo/existing.js', 'export const s = 1;\n');
+          await writeTargetFile(env.cwd, 'src/pair/a/other.js', 'export const o = 1;\n');
+          return { status: 'pass', summary: 'Scaffolded', findings: [] };
+        }
+        if (assignment.job === 'plan-unit') {
+          const unitId = assignment.unit!.id;
+          planUnitCalls.push(unitId);
+          if (unitId === 'solo' && failJitOnce) {
+            failJitOnce = false;
+            throw new Error('Simulated crash during JIT plan-unit');
+          }
+          const unitSources = Array.isArray(assignment.details?.unitSources)
+            ? assignment.details.unitSources.filter((item): item is string => typeof item === 'string')
+            : [];
+          const src = unitSources[0]!;
+          return {
+            status: 'pass',
+            summary: `Tasks for ${unitId}`,
+            findings: [],
+            unitTaskPlan: {
+              tasks: [{
+                id: `${unitId}-t1`,
+                description: `Port ${src}`,
+                sources: [src],
+                paths: [`${assignment.unit!.root}/impl.js`],
+                dependsOn: [],
+              }],
+              skippedSources: [],
+              skippedSymbols: [],
+            },
+          };
+        }
+        if (assignment.job === 'replan') {
+          replanDetails = assignment.details;
+          return {
+            status: 'pass',
+            summary: 'Updated solo',
+            findings: [],
+            planPatch: {
+              units: [{
+                id: 'solo',
+                root: 'src/solo',
+                contract: 'Solo v2',
+                dependsOn: ['u-a', 'u-b'],
+                sources: ['c.ts'],
+                sourceLines: 1,
+                planState: 'planned',
+                tasks: [{
+                  id: 'solo-t2',
+                  description: 'Port c v2',
+                  sources: ['c.ts'],
+                  paths: ['src/solo/impl.js'],
+                  dependsOn: [],
+                }],
+              }],
+              removeUnits: [],
+              skippedSources: [],
+              removeSkippedSources: [],
+              skippedScopes: [],
+              skippedSymbols: [],
+              dependencyBreaks: [],
+            },
+          };
+        }
+        if (assignment.job === 'task') {
+          for (const file of assignment.scope) {
+            await writeTargetFile(env.cwd, file, `export const v = ${JSON.stringify(assignment.task!.id)};\n`);
+          }
+          return { status: 'pass', summary: 'Done', findings: [] };
+        }
+        return { status: 'pass', summary: 'OK', findings: [] };
+      };
+      const check = async (): Promise<CheckResult[]> => [
+        { name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' },
+      ];
+
+      await expect(
+        migrate(spec, 'run', 'final', new AbortController().signal, { index: async () => source, dispatch, check, git }),
+      ).rejects.toThrow(/Simulated crash during split-unit/);
+      expect(archCalls).toBe(1);
+      expect(splitCalls).toBe(1);
+
+      await expect(
+        migrate(spec, 'resume', 'final', new AbortController().signal, { index: async () => source, dispatch, check, git }),
+      ).rejects.toThrow(/Simulated crash during JIT plan-unit/);
+      expect(archCalls).toBe(1);
+      expect(splitCalls).toBe(2);
+      expect(planUnitCalls).toEqual(['u-a', 'u-b', 'solo']);
+
+      await replan(spec, 'solo', { reason: 'Scoped replan check' }, new AbortController().signal, {
+        index: async () => source,
+        dispatch,
+        check,
+        git,
+      });
+      expect(replanDetails).toBeDefined();
+      expect('currentPlan' in replanDetails!).toBe(false);
+      const summaries = replanDetails!.unitSummaries as Array<Record<string, unknown>>;
+      expect(summaries.every(u => !('tasks' in u))).toBe(true);
+      expect(replanDetails!.targetFiles).toEqual(['src/solo/existing.js']);
+
+      const finalCp = await migrate(spec, 'resume', 'final', new AbortController().signal, {
+        index: async () => source,
+        dispatch,
+        check,
+        git,
+      });
+      expect(finalCp.name).toBe('final');
+      expect(planUnitCalls).toEqual(['u-a', 'u-b', 'solo']);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('orders transitive oversized splits, retries concurrent plan-unit task-ID collisions, and keeps leaf units plannable after replanUnit', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-concurrency-leaf-replan-'));
+    try {
+      const spec = makeSpec(root, {
+        checks: { review: 'none' },
+        budgets: { maxUnitFiles: 1, maxUnitLines: 50, maxRepairAttempts: 2 },
+        agents: { concurrency: 2 },
+      });
+      const source = makeSource(root, {
+        'base/a.ts': 'export const a = 1;\n',
+        'base/b.ts': 'export const b = 2;\n',
+        'mid/m.ts': 'export const m = 3;\n',
+        'top/x.ts': 'export const x = 4;\n',
+        'top/y.ts': 'export const y = 5;\n',
+      });
+      const git = new FakeGit('concurrency-leaf-replan');
+      const splitOrder: string[] = [];
+      let bothPlanUnitsStarted: (() => void) | undefined;
+      const planUnitBarrier = new Promise<void>(resolve => { bothPlanUnitsStarted = resolve; });
+      let enteredPlanUnits = 0;
+
+      const dispatch: Dispatch = async (assignment, env) => {
+        if (assignment.job === 'plan-architecture') {
+          expect(assignment.details?.canInlineTasks).toBe(true);
+          return {
+            status: 'pass',
+            summary: 'Transitive coarse chain',
+            findings: [],
+            architecturePlan: {
+              architecture: 'base -> mid -> top',
+              units: [
+                { id: 'base', root: 'src/base', contract: 'Base', dependsOn: [], sourceScopes: [{ include: ['base/**'], exclude: [] }] },
+                { id: 'mid', root: 'src/mid', contract: 'Mid', dependsOn: ['base'], sourceScopes: [{ include: ['mid/**'], exclude: [] }] },
+                { id: 'top', root: 'src/top', contract: 'Top', dependsOn: ['mid'], sourceScopes: [{ include: ['top/**'], exclude: [] }] },
+              ],
+              skippedScopes: [],
+              skippedSymbols: [],
+              dependencyBreaks: [],
+            },
+          };
+        }
+        if (assignment.job === 'split-unit') {
+          const parentId = assignment.unit!.id;
+          splitOrder.push(parentId);
+          if (parentId === 'base') {
+            return {
+              status: 'pass',
+              summary: 'Split base',
+              findings: [],
+              unitSplit: {
+                units: [
+                  { id: 'base-a', root: 'src/base/a', contract: 'A', dependsOn: [], sourceScopes: [{ include: ['base/a.ts'], exclude: [] }] },
+                  { id: 'base-b', root: 'src/base/b', contract: 'B', dependsOn: [], sourceScopes: [{ include: ['base/b.ts'], exclude: [] }] },
+                ],
+                skippedScopes: [],
+                skippedSymbols: [],
+                dependencyBreaks: [],
+              },
+            };
+          }
+          if (parentId === 'top') {
+            return {
+              status: 'pass',
+              summary: 'Split top',
+              findings: [],
+              unitSplit: {
+                units: [
+                  { id: 'top-x', root: 'src/top/x', contract: 'X', dependsOn: ['mid'], sourceScopes: [{ include: ['top/x.ts'], exclude: [] }] },
+                  { id: 'top-y', root: 'src/top/y', contract: 'Y', dependsOn: ['mid'], sourceScopes: [{ include: ['top/y.ts'], exclude: [] }] },
+                ],
+                skippedScopes: [],
+                skippedSymbols: [],
+                dependencyBreaks: [],
+              },
+            };
+          }
+        }
+        if (assignment.job === 'scaffold') {
+          await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
+          return { status: 'pass', summary: 'Scaffolded', findings: [] };
+        }
+        if (assignment.job === 'replan') {
+          return {
+            status: 'pass',
+            summary: 'Update leaf mid contract without emitting tasks',
+            findings: [],
+            planPatch: {
+              units: [{
+                id: 'mid',
+                root: 'src/mid',
+                contract: 'Mid v2',
+                dependsOn: ['base-a', 'base-b'],
+                sources: ['mid/m.ts'],
+                sourceLines: 0,
+                planState: 'planned',
+                tasks: [],
+              }],
+              removeUnits: [],
+              skippedSources: [],
+              removeSkippedSources: [],
+              skippedScopes: [],
+              skippedSymbols: [],
+              dependencyBreaks: [],
+            },
+          };
+        }
+        if (assignment.job === 'plan-unit') {
+          const unitId = assignment.unit!.id;
+          const unitSources = assignment.details?.unitSources as string[];
+          if ((unitId === 'base-a' || unitId === 'base-b') && assignment.attempt === 1) {
+            enteredPlanUnits += 1;
+            if (enteredPlanUnits >= 2) bothPlanUnitsStarted?.();
+            await planUnitBarrier;
+            return {
+              status: 'pass',
+              summary: `Collide task ID for ${unitId}`,
+              findings: [],
+              unitTaskPlan: {
+                tasks: [{
+                  id: 'shared-colliding-task',
+                  description: `Port ${unitSources[0]!}`,
+                  sources: [unitSources[0]!],
+                  paths: [`${assignment.unit!.root}/impl.js`],
+                  dependsOn: [],
+                }],
+                skippedSources: [],
+                skippedSymbols: [],
+              },
+            };
+          }
+          return {
+            status: 'pass',
+            summary: `Unique task for ${unitId}`,
+            findings: [],
+            unitTaskPlan: {
+              tasks: [{
+                id: `${unitId}-task`,
+                description: `Port ${unitSources[0]!}`,
+                sources: [unitSources[0]!],
+                paths: [`${assignment.unit!.root}/impl.js`],
+                dependsOn: [],
+              }],
+              skippedSources: [],
+              skippedSymbols: [],
+            },
+          };
+        }
+        if (assignment.job === 'task') {
+          for (const file of assignment.scope) {
+            await writeTargetFile(env.cwd, file, `export const unit = ${JSON.stringify(assignment.unit!.id)};\n`);
+          }
+          return { status: 'pass', summary: 'Done', findings: [] };
+        }
+        return { status: 'pass', summary: 'OK', findings: [] };
+      };
+      const check = async (): Promise<CheckResult[]> => [
+        { name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' },
+      ];
+
+      await migrate(spec, 'run', 'skeleton', new AbortController().signal, {
+        index: async () => source,
+        dispatch,
+        check,
+        git,
+      });
+      expect(splitOrder).toEqual(['base', 'top']);
+
+      const updatedPlan = await replan(spec, 'mid', { reason: 'Refine mid leaf contract' }, new AbortController().signal, {
+        index: async () => source,
+        dispatch,
+        check,
+        git,
+      });
+      expect(updatedPlan.units.find(u => u.id === 'mid')?.planState).toBe('leaf');
+
+      const finalCp = await migrate(spec, 'resume', 'final', new AbortController().signal, {
+        index: async () => source,
+        dispatch,
+        check,
+        git,
+      });
+      expect(finalCp.name).toBe('final');
+      const facts = queryRun(database(spec), readFacts)!;
+      expect(facts.run.status).toBe('completed');
+      expect(facts.units.every(u => u.status === 'done' && u.planState === 'planned')).toBe(true);
+      expect(facts.tasks.some(t => t.id === 'mid-task' && t.status === 'done')).toBe(true);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

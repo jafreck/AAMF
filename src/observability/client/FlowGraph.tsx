@@ -23,9 +23,9 @@ import {
   type Point,
 } from './layout.ts';
 
-const COLLAPSED_W = 240;
-const COLLAPSED_H = 84;
-const COLLAPSED_FLAGS_H = 98;
+const COLLAPSED_W = 248;
+const COLLAPSED_H = 98;
+const COLLAPSED_FLAGS_H = 112;
 const TASK_W = 216;
 const TASK_H = 68;
 const UNIT_PADDING = { top: 48, right: 20, bottom: 20, left: 20 } as const;
@@ -112,7 +112,11 @@ function buildCollapsedUnitNode(
           </div>
           <div className="rf-node-meta">
             <span>{unit.root}</span>
-            <span>{unit.taskDone}/{unit.taskTotal} tasks</span>
+            <span>{unit.planState === 'planned' ? `${unit.taskDone}/${unit.taskTotal} tasks` : 'JIT pending'}</span>
+          </div>
+          <div className="rf-node-meta">
+            <span>{unit.sourceCount} files</span>
+            <span>{unit.sourceLines} LOC</span>
           </div>
           {(unit.repairAttempts > 0 || unit.needsReverify) ? (
             <div className="rf-node-flags">

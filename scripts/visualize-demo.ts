@@ -5,7 +5,7 @@ import { parseArgs } from 'node:util';
 import { indexCodebase } from '@jafreck/lore';
 import { parseConfig } from '../src/config.ts';
 import { planSchema } from '../src/contracts.ts';
-import { readLoreOverview } from '../src/knowledge/index.ts';
+import { readLoreClusterGraph } from '../src/knowledge/index.ts';
 import { serve } from '../src/observability/server.ts';
 import { claim, finish, open } from '../src/state/schema.ts';
 import {
@@ -242,8 +242,8 @@ async function main() {
   const demoSourceDir = join(outDir, 'source');
   await seedLoreDb(loreDbPath, demoSourceDir);
   seedRunDb(runDbPath, outDir);
-  const overview = readLoreOverview(loreDbPath, ENTRY_POINTS);
-  if (!overview) throw new Error(`Failed to read seeded lore.db at ${loreDbPath}`);
+  const clusterGraph = readLoreClusterGraph(loreDbPath, { entryPoints: ENTRY_POINTS });
+  if (!clusterGraph) throw new Error(`Failed to read seeded lore.db at ${loreDbPath}`);
 
   writeFileSync(join(outDir, 'migration.config.json'), JSON.stringify({
     name: 'visualize-demo',

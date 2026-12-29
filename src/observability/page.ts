@@ -1,4 +1,4 @@
-import type { SourceOverview } from '../contracts.ts';
+import type { ClusterGraph } from '../contracts.ts';
 import client, { css as clientCss } from './client.generated.ts';
 import type { DashboardSnapshot } from './model.ts';
 import { style as dashboardCss } from './style.ts';
@@ -16,7 +16,7 @@ function escapeHtml(text: string): string {
 
 export function renderDashboardPage(
   snapshot: DashboardSnapshot,
-  lore: SourceOverview | null,
+  lore: ClusterGraph | null,
   live = true,
 ): string {
   const loreTag = lore ? `\n<script type="application/json" id="lore">${encoded(lore)}</script>` : '';

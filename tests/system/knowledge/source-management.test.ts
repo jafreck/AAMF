@@ -58,7 +58,9 @@ async function seedReusableSource(root: string) {
     runIndexers: false,
   });
 
-  const structure = sha256(JSON.stringify(['index.ts', [], []]));
+  const structure = sha256(
+    `${JSON.stringify(['index.ts', sha256(codeBytes), 1, false])}${JSON.stringify([0, 0, 0])}`,
+  );
   const manifest = canonical({
     files: ['index.ts'],
     inputs: {
@@ -156,7 +158,7 @@ describe('knowledge source management', () => {
     }
   });
 
-  it('reuses Source.overview and bound assets on reuseSource without duplicating assets in overview', async () => {
+  it('reuses lazy clusterGraph, unitGraph, and bound assets on reuseSource without duplicating assets', async () => {
     const root = await mkdtemp(join(tmpdir(), 'raa-sys-reuse-assets-'));
     try {
       const { spec, binding } = await seedReusableSource(root);
@@ -165,10 +167,15 @@ describe('knowledge source management', () => {
       const source = await reuseSource(spec, binding, signal);
       expect(source).not.toBeNull();
 
-      const parsedOverview = JSON.parse(source!.overview) as Record<string, unknown>;
-      expect('assets' in parsedOverview).toBe(false);
-      expect(parsedOverview.files).toEqual({ 'index.ts': 1 });
-      expect(parsedOverview.entryPoints).toEqual(['index.ts']);
+      const graph = await source!.clusterGraph();
+      expect(graph.totalFiles).toBe(1);
+      expect(graph.clusters.map(c => c.id)).toEqual(['index.ts']);
+      expect(graph.entryPoints).toEqual(['index.ts']);
+      expect(graph.fileDeclarations).toEqual({ 'index.ts': [] });
+
+      const unitGraph = await source!.unitGraph(['index.ts']);
+      expect(unitGraph.files).toEqual({ 'index.ts': 1 });
+      expect(unitGraph.entryPoints).toEqual(['index.ts']);
 
       expect(sourceManifest(source!)).toBe(binding.manifest);
       expect(sourceRetrieval(source!)).toBeDefined();

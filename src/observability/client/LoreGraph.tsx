@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
 import { Position, type Edge, type Node } from '@xyflow/react';
-import type { SourceOverview } from '../../contracts.ts';
+import type { ClusterGraph } from '../../contracts.ts';
 import type { DashboardSnapshot, DashboardUnit } from '../model.ts';
 import {
   buildOrthogonalEdges,
@@ -15,15 +15,17 @@ import { layoutGraph } from './layout.ts';
 export type LoreViewMode = 'modules' | 'mapping';
 
 export interface LoreGraphProps {
-  readonly lore: SourceOverview | null;
+  readonly lore: ClusterGraph | null;
   readonly snapshot: DashboardSnapshot;
   readonly mode: LoreViewMode;
   readonly search: string;
+  readonly canDrillDown: boolean;
+  readonly onDrillDown: (prefix: string) => void;
   readonly onSelectUnit: (unitId: string) => void;
 }
 
-const LORE_NODE_W = 240;
-const LORE_NODE_H = 74;
+const LORE_NODE_W = 248;
+const LORE_NODE_H = 78;
 
 const loreEdgeStyle: EdgeStyleConfig = {
   color: '#6e7681',
@@ -31,18 +33,90 @@ const loreEdgeStyle: EdgeStyleConfig = {
   strokeWidth: 1.5,
 };
 
+const cycleHintEdgeStyle: EdgeStyleConfig = {
+  color: '#f85149',
+  marker: '#f85149',
+  strokeWidth: 1.8,
+  dash: '4 3',
+};
+
 interface LoreNodeItem {
   readonly id: string;
-  readonly kind: 'module' | 'unit' | 'source';
+  readonly kind: 'cluster' | 'unit';
   readonly title: string;
   readonly subtitle: string;
   readonly detail: string;
   readonly border: string;
   readonly bg: string;
   readonly unitId: string | null;
+  readonly drillPrefix: string | null;
 }
 
-export function LoreGraph({ lore, snapshot, mode, search, onSelectUnit }: LoreGraphProps) {
+interface LoreLinkItem {
+  readonly id: string;
+  readonly source: string;
+  readonly target: string;
+  readonly cycleBreak: boolean;
+}
+
+function prefixOverlaps(a: string, b: string): boolean {
+  if (a === '.' || b === '.' || a === '' || b === '') return true;
+  return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+
+function addAncestorPrefixes(target: Map<string, Set<string>>, file: string, unitId: string): void {
+  let key = file;
+  for (;;) {
+    let set = target.get(key);
+    if (!set) {
+      set = new Set<string>();
+      target.set(key, set);
+    }
+    set.add(unitId);
+    const slash = key.lastIndexOf('/');
+    if (slash === -1) break;
+    key = key.slice(0, slash);
+  }
+}
+
+function matchClusterToUnits(
+  clusterId: string,
+  clusterPrefix: string,
+  fileCount: number,
+  totalClusters: number,
+  unplannedUnits: readonly DashboardUnit[],
+  exactFileToUnits: ReadonlyMap<string, ReadonlySet<string>>,
+  prefixToPlannedUnits: ReadonlyMap<string, ReadonlySet<string>>,
+): string[] {
+  const isOverflow = clusterId === '(other)' || clusterId.endsWith('/(other)');
+  if (isOverflow && clusterPrefix === '.' && totalClusters > 1) return [];
+  const matched = new Set<string>();
+  if (fileCount === 1) {
+    for (const owner of exactFileToUnits.get(clusterPrefix) ?? []) matched.add(owner);
+  } else if (clusterPrefix === '.' || clusterPrefix === '') {
+    for (const owners of exactFileToUnits.values()) {
+      for (const owner of owners) matched.add(owner);
+    }
+  } else {
+    for (const owner of prefixToPlannedUnits.get(clusterPrefix) ?? []) matched.add(owner);
+  }
+  for (const unit of unplannedUnits) {
+    if (unit.sourcePrefixes.some(prefix => prefixOverlaps(prefix, clusterPrefix))) {
+      matched.add(unit.id);
+    }
+  }
+  return [...matched].sort();
+}
+
+export function LoreGraph({
+  lore,
+  snapshot,
+  mode,
+  search,
+  canDrillDown,
+  onDrillDown,
+  onSelectUnit,
+}: LoreGraphProps) {
   const query = search.trim().toLowerCase();
   const unitById = useMemo(
     () => new Map<string, DashboardUnit>(snapshot.units.map(u => [u.id, u])),
@@ -50,87 +124,118 @@ export function LoreGraph({ lore, snapshot, mode, search, onSelectUnit }: LoreGr
   );
 
   const model = useMemo(() => {
-    if (!lore) return { items: [] as LoreNodeItem[], links: [] as { id: string; source: string; target: string }[] };
+    if (!lore) return { items: [] as LoreNodeItem[], links: [] as LoreLinkItem[] };
     if (mode === 'modules') {
       const cyclic = new Set(lore.cycles.flat());
-      const entrySet = new Set(lore.entryPoints);
-      const visible = lore.modules.filter(m =>
-        !query || m.files.some(file => file.toLowerCase().includes(query)) || `module-${m.id}`.includes(query),
+      const breakHintKeys = new Set(lore.cycleBreakHints.map(hint => `${hint.from}\0${hint.to}`));
+      const visible = lore.clusters.filter(cluster =>
+        !query
+        || cluster.id.toLowerCase().includes(query)
+        || cluster.prefix.toLowerCase().includes(query)
+        || cluster.topSymbols.some(sym => sym.toLowerCase().includes(query)),
       );
-      const ids = new Set(visible.map(m => m.id));
+      const visibleIds = new Set(visible.map(c => c.id));
       const failedPalette = paletteFor('failed');
       const runningPalette = paletteFor('running');
       const donePalette = paletteFor('done');
-      const items: LoreNodeItem[] = visible.map(m => {
-        const hasEntry = m.files.some(f => entrySet.has(f));
-        const inCycle = cyclic.has(m.id);
+      const items: LoreNodeItem[] = visible.map(cluster => {
+        const inCycle = cyclic.has(cluster.id);
+        const drillMark = cluster.canDrillDown && canDrillDown ? ' ▸' : '';
         return {
-          id: `mod:${m.id}`,
-          kind: 'module',
-          title: `Module ${m.id}`,
-          subtitle: `${m.files.length} files · ${m.totalLines} lines · ${m.symbolCount} syms`,
-          detail: m.files.slice(0, 2).join(', '),
-          border: inCycle ? failedPalette.border : hasEntry ? runningPalette.border : donePalette.border,
-          bg: inCycle ? failedPalette.bg : hasEntry ? runningPalette.bg : '#161b22',
+          id: `cluster:${cluster.id}`,
+          kind: 'cluster',
+          title: `${cluster.id}${drillMark}`,
+          subtitle: `${cluster.fileCount} files · ${cluster.totalLines} lines · ${cluster.symbolCount} syms`,
+          detail: cluster.topSymbols.slice(0, 3).join(', ') || (cluster.canDrillDown ? 'Click to drill down' : 'leaf'),
+          border: inCycle ? failedPalette.border : cluster.hasEntryPoint ? runningPalette.border : donePalette.border,
+          bg: inCycle ? failedPalette.bg : cluster.hasEntryPoint ? runningPalette.bg : '#161b22',
           unitId: null,
+          drillPrefix: cluster.canDrillDown ? cluster.prefix : null,
         };
       });
-      const links = visible.flatMap(m =>
-        m.dependsOn
-          .filter(dep => ids.has(dep))
-          .map(dep => ({ id: `mod:${m.id}->mod:${dep}`, source: `mod:${m.id}`, target: `mod:${dep}` })),
-      );
+      const links: LoreLinkItem[] = lore.edges
+        .filter(edge => visibleIds.has(edge.from) && visibleIds.has(edge.to))
+        .map(edge => ({
+          id: `cluster:${edge.from}->cluster:${edge.to}`,
+          source: `cluster:${edge.from}`,
+          target: `cluster:${edge.to}`,
+          cycleBreak: breakHintKeys.has(`${edge.from}\0${edge.to}`),
+        }));
       return { items, links };
     }
 
-    const fileToUnits = new Map<string, Set<string>>();
+    const exactFileToUnits = new Map<string, Set<string>>();
+    const prefixToPlannedUnits = new Map<string, Set<string>>();
     for (const task of snapshot.tasks) {
       for (const src of task.sources) {
-        const owners = fileToUnits.get(src) ?? new Set<string>();
+        const owners = exactFileToUnits.get(src) ?? new Set<string>();
         owners.add(task.unitId);
-        fileToUnits.set(src, owners);
+        exactFileToUnits.set(src, owners);
+        addAncestorPrefixes(prefixToPlannedUnits, src, task.unitId);
       }
     }
     const items: LoreNodeItem[] = [];
-    const links: { id: string; source: string; target: string }[] = [];
-    const unitIds = new Set<string>();
+    const links: LoreLinkItem[] = [];
+    const visibleUnits = snapshot.units.filter(u =>
+      !query || u.id.toLowerCase().includes(query) || u.root.toLowerCase().includes(query),
+    );
+    const unplannedVisibleUnits = visibleUnits.filter(u => u.planState !== 'planned');
+    const visibleUnitIds = new Set(visibleUnits.map(u => u.id));
     const runningPalette = paletteFor('running');
-    for (const u of snapshot.units) {
-      if (query && !u.id.toLowerCase().includes(query) && !u.root.toLowerCase().includes(query)) continue;
+    for (const u of visibleUnits) {
       const palette = paletteFor(u.status);
-      unitIds.add(u.id);
       items.push({
         id: `unit:${u.id}`,
         kind: 'unit',
         title: u.id,
         subtitle: `target: ${u.root}`,
-        detail: `${u.taskDone}/${u.taskTotal} tasks · ${u.status}`,
+        detail: u.planState === 'planned'
+          ? `${u.taskDone}/${u.taskTotal} tasks · ${u.status}`
+          : `${u.sourceCount} files · JIT pending`,
         border: palette.border,
         bg: palette.bg,
         unitId: u.id,
+        drillPrefix: null,
       });
     }
-    for (const [file, lines] of Object.entries(lore.files)) {
-      if (query && !file.toLowerCase().includes(query)) continue;
-      const owners = [...(fileToUnits.get(file) ?? [])].filter(u => unitIds.has(u));
+    for (const cluster of lore.clusters) {
+      if (query && !cluster.id.toLowerCase().includes(query) && !cluster.prefix.toLowerCase().includes(query)) {
+        continue;
+      }
+      const owners = matchClusterToUnits(
+        cluster.id,
+        cluster.prefix,
+        cluster.fileCount,
+        lore.clusters.length,
+        unplannedVisibleUnits,
+        exactFileToUnits,
+        prefixToPlannedUnits,
+      ).filter(id => visibleUnitIds.has(id));
+      const drillMark = cluster.canDrillDown && canDrillDown ? ' ▸' : '';
       items.push({
-        id: `src:${file}`,
-        kind: 'source',
-        title: file,
-        subtitle: `${lines} lines`,
-        detail: owners.length ? `-> ${owners.join(', ')}` : 'unmapped / skipped',
+        id: `src:${cluster.id}`,
+        kind: 'cluster',
+        title: `${cluster.id}${drillMark}`,
+        subtitle: `${cluster.fileCount} files · ${cluster.totalLines} lines`,
+        detail: owners.length ? `-> ${owners.slice(0, 3).join(', ')}${owners.length > 3 ? ` +${owners.length - 3}` : ''}` : 'unmapped / skipped',
         border: owners.length ? runningPalette.border : '#8b949e',
         bg: '#161b22',
-        unitId: owners[0] ?? null,
+        unitId: owners.length === 1 && !cluster.canDrillDown ? owners[0]! : null,
+        drillPrefix: cluster.canDrillDown ? cluster.prefix : null,
       });
       for (const owner of owners) {
-        links.push({ id: `src:${file}->unit:${owner}`, source: `src:${file}`, target: `unit:${owner}` });
+        links.push({
+          id: `src:${cluster.id}->unit:${owner}`,
+          source: `src:${cluster.id}`,
+          target: `unit:${owner}`,
+          cycleBreak: false,
+        });
       }
     }
     return { items, links };
-  }, [lore, snapshot.units, snapshot.tasks, mode, query]);
+  }, [lore, snapshot.units, snapshot.tasks, mode, query, canDrillDown]);
 
-  const topologyKey = `${mode}|${model.items.map(item => item.id).join(',')}|${model.links.map(link => link.id).join(',')}`;
+  const topologyKey = `${mode}|${lore?.prefix ?? ''}|${model.items.map(item => item.id).join(',')}|${model.links.map(link => link.id).join(',')}`;
   const committed = useAsyncLayout(topologyKey, model, current =>
     layoutGraph(
       current.items.map(item => ({ id: item.id, width: LORE_NODE_W, height: LORE_NODE_H })),
@@ -149,7 +254,11 @@ export function LoreGraph({ lore, snapshot, mode, search, onSelectUnit }: LoreGr
       if (item.kind === 'unit' && !freshUnit) continue;
       const palette = freshUnit ? paletteFor(freshUnit.status) : null;
       const subtitle = freshUnit ? `target: ${freshUnit.root}` : item.subtitle;
-      const detail = freshUnit ? `${freshUnit.taskDone}/${freshUnit.taskTotal} tasks · ${freshUnit.status}` : item.detail;
+      const detail = freshUnit
+        ? (freshUnit.planState === 'planned'
+            ? `${freshUnit.taskDone}/${freshUnit.taskTotal} tasks · ${freshUnit.status}`
+            : `${freshUnit.sourceCount} files · JIT pending`)
+        : item.detail;
       const bg = palette ? palette.bg : item.bg;
       const border = palette ? palette.border : item.border;
       computedNodes.push({
@@ -161,6 +270,7 @@ export function LoreGraph({ lore, snapshot, mode, search, onSelectUnit }: LoreGr
         targetPosition: Position.Left,
         data: {
           unitId: item.unitId,
+          drillPrefix: item.drillPrefix,
           label: (
             <div className="rf-node-body">
               <div className="rf-node-head"><strong>{item.title}</strong></div>
@@ -172,24 +282,60 @@ export function LoreGraph({ lore, snapshot, mode, search, onSelectUnit }: LoreGr
         style: cardStyle(LORE_NODE_W, LORE_NODE_H, bg, border, false),
       });
     }
-    const computedEdges: Edge[] = buildOrthogonalEdges(activeModel.links, committed.layout.routes, loreEdgeStyle);
+    const normalLinks = activeModel.links.filter(link => !link.cycleBreak);
+    const hintLinks = activeModel.links.filter(link => link.cycleBreak);
+    const computedEdges: Edge[] = [
+      ...buildOrthogonalEdges(normalLinks, committed.layout.routes, loreEdgeStyle),
+      ...buildOrthogonalEdges(hintLinks, committed.layout.routes, cycleHintEdgeStyle),
+    ];
     return { nodes: computedNodes, edges: computedEdges };
   }, [committed, unitById]);
 
   if (!lore) return <div className="empty-pane">No Lore SCIP index available for this run yet.</div>;
-  if (!model.items.length) return <div className="empty-pane">No Lore nodes match the filter.</div>;
+
+  const prefixParts = lore.prefix ? lore.prefix.split('/') : [];
 
   return (
-    <GraphCanvas
-      nodes={nodes}
-      edges={edges}
-      layoutKey={committed.key}
-      bounds={committed.layout.bounds}
-      layoutError={committed.error}
-      onNodeClick={node => {
-        const unitId = node.data.unitId;
-        if (typeof unitId === 'string') onSelectUnit(unitId);
-      }}
-    />
+    <div className="lore-pane">
+      <div className="lore-breadcrumb">
+        <button type="button" onClick={() => onDrillDown('')}>All</button>
+        {prefixParts.map((part, idx) => {
+          const target = prefixParts.slice(0, idx + 1).join('/');
+          return (
+            <span key={target}>
+              {' / '}
+              <button type="button" onClick={() => onDrillDown(target)}>{part}</button>
+            </span>
+          );
+        })}
+        <span>
+          {' · '}
+          {lore.totalFiles} files · {lore.totalLines} LOC · {lore.clusters.length} clusters
+          {lore.cycles.length ? ` · ${lore.cycles.length} cycle(s)` : ''}
+        </span>
+      </div>
+      <div className="lore-canvas">
+        {!model.items.length ? (
+          <div className="empty-pane">No Lore nodes match the filter.</div>
+        ) : (
+          <GraphCanvas
+            nodes={nodes}
+            edges={edges}
+            layoutKey={committed.key}
+            bounds={committed.layout.bounds}
+            layoutError={committed.error}
+            onNodeClick={node => {
+              const drillPrefix = node.data.drillPrefix;
+              if (typeof drillPrefix === 'string' && canDrillDown) {
+                onDrillDown(drillPrefix);
+                return;
+              }
+              const unitId = node.data.unitId;
+              if (typeof unitId === 'string') onSelectUnit(unitId);
+            }}
+          />
+        )}
+      </div>
+    </div>
   );
 }

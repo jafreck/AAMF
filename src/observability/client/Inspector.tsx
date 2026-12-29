@@ -62,6 +62,18 @@ export function Inspector({ snapshot, selection, onSelect }: InspectorProps) {
             <p className="prose">{snapshot.run.architecture}</p>
           </>
         ) : null}
+        {snapshot.run?.dependencyBreaks.length ? (
+          <>
+            <h4>Dependency Breaks ({snapshot.run.dependencyBreaks.length})</h4>
+            <ul className="compact-list">
+              {snapshot.run.dependencyBreaks.map((brk, idx) => (
+                <li key={`${brk.fromUnit}->${brk.toUnit}-${idx}`}>
+                  <code>{brk.fromUnit}</code> → <code>{brk.toUnit}</code>: {brk.reason}
+                </li>
+              ))}
+            </ul>
+          </>
+        ) : null}
         {snapshot.run?.error ? (
           <div className="diag-box">
             <h4>Last Error</h4>
@@ -101,6 +113,7 @@ export function Inspector({ snapshot, selection, onSelect }: InspectorProps) {
     }
     const tasks = snapshot.tasks.filter(t => t.unitId === unit.id);
     const unitGuidance = snapshot.guidance.filter(g => g.active && (g.scope === 'global' || (g.scope === 'unit' && g.targetId === unit.id)));
+    const unitBreaks = (snapshot.run?.dependencyBreaks ?? []).filter(b => b.fromUnit === unit.id || b.toUnit === unit.id);
     const unitAttempts = snapshot.attempts.filter(a => a.unitId === unit.id).slice(-12).reverse();
     return (
       <aside className="inspector">
@@ -110,6 +123,8 @@ export function Inspector({ snapshot, selection, onSelect }: InspectorProps) {
         </div>
         <div className="kv">
           <span>Status</span><strong>{unit.status}</strong>
+          <span>Plan State</span><strong>{unit.planState === 'planned' ? 'planned' : `${unit.planState} (JIT pending)`}</strong>
+          <span>Sources</span><span>{unit.sourceCount} files · {unit.sourceLines} LOC</span>
           <span>Root</span><code>{unit.root}</code>
           <span>Depends On</span><span>{unit.dependsOn.join(', ') || 'none'}</span>
           <span>Merged Commit</span><code>{shortCommit(unit.mergedCommit, 12)}</code>
@@ -118,7 +133,19 @@ export function Inspector({ snapshot, selection, onSelect }: InspectorProps) {
         </div>
         <h4>Contract</h4>
         <p className="prose">{unit.contract}</p>
-        <h4>Tasks ({tasks.filter(t => t.status === 'done').length}/{tasks.length})</h4>
+        {unitBreaks.length ? (
+          <>
+            <h4>Dependency Breaks</h4>
+            <ul className="compact-list">
+              {unitBreaks.map((brk, idx) => (
+                <li key={`${brk.fromUnit}->${brk.toUnit}-${idx}`}>
+                  <code>{brk.fromUnit}</code> → <code>{brk.toUnit}</code>: {brk.reason}
+                </li>
+              ))}
+            </ul>
+          </>
+        ) : null}
+        <h4>Tasks ({unit.planState === 'planned' ? `${tasks.filter(t => t.status === 'done').length}/${tasks.length}` : 'JIT pending'})</h4>
         <ul className="compact-list">
           {tasks.map(t => (
             <li key={t.id}>

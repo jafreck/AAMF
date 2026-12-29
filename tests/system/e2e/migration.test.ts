@@ -9,7 +9,7 @@ import { buildPrompt } from '../../../src/agents/prompt.ts';
 import { applyReplay } from '../../../src/agents/replay.ts';
 import { parseConfig, type Spec } from '../../../src/config.ts';
 import type { Plan } from '../../../src/contracts.ts';
-import { lorePathForRun, readLoreOverview } from '../../../src/knowledge/index.ts';
+import { lorePathForRun, readLoreClusterGraph } from '../../../src/knowledge/index.ts';
 import { preservesPosixMode } from '../../../src/platform.ts';
 import { preflight } from '../../../src/preflight.ts';
 import { database, deliver, migrate, preview, rewind, undo } from '../../../src/run.ts';
@@ -87,12 +87,18 @@ function makeJsScenario(): { readonly plan: Plan; readonly scenario: FakeCliScen
   const plan: Plan = {
     architecture: 'Three modular JS units mirroring math, format, and app.',
     skippedSources: [],
+    skippedScopes: [],
+    skippedSymbols: [],
+    dependencyBreaks: [],
     units: [
       {
         id: 'math',
         root: 'src/math',
         contract: 'Exports add(a, b)',
         dependsOn: [],
+        sources: ['math.ts'],
+        sourceLines: 3,
+        planState: 'planned',
         tasks: [{
           id: 'math-impl',
           description: 'Port math.ts',
@@ -106,6 +112,9 @@ function makeJsScenario(): { readonly plan: Plan; readonly scenario: FakeCliScen
         root: 'src/format',
         contract: 'Exports label(name, value)',
         dependsOn: [],
+        sources: ['format.ts'],
+        sourceLines: 3,
+        planState: 'planned',
         tasks: [{
           id: 'format-impl',
           description: 'Port format.ts',
@@ -119,6 +128,9 @@ function makeJsScenario(): { readonly plan: Plan; readonly scenario: FakeCliScen
         root: 'src/app',
         contract: 'Exports summary(a, b) using math and format',
         dependsOn: ['math', 'format'],
+        sources: ['app.ts'],
+        sourceLines: 6,
+        planState: 'planned',
         tasks: [{
           id: 'app-impl',
           description: 'Port app.ts and tests',
@@ -214,12 +226,18 @@ function makeRustScenario(): FakeCliScenario {
   const plan: Plan = {
     architecture: 'Two-crate Cargo workspace (math, app).',
     skippedSources: [],
+    skippedScopes: [],
+    skippedSymbols: [],
+    dependencyBreaks: [],
     units: [
       {
         id: 'math',
         root: 'crates/math',
         contract: 'Exports add and label helpers',
         dependsOn: [],
+        sources: ['math.ts', 'format.ts'],
+        sourceLines: 6,
+        planState: 'planned',
         tasks: [{
           id: 'math-rs',
           description: 'Port math.ts and format.ts to crates/math',
@@ -233,6 +251,9 @@ function makeRustScenario(): FakeCliScenario {
         root: 'crates/app',
         contract: 'Exports summary using math crate',
         dependsOn: ['math'],
+        sources: ['app.ts'],
+        sourceLines: 6,
+        planState: 'planned',
         tasks: [{
           id: 'app-rs',
           description: 'Port app.ts to crates/app',
@@ -313,12 +334,18 @@ function makePythonScenario(): FakeCliScenario {
   const plan: Plan = {
     architecture: 'Two Python packages (pkg_math, pkg_app) with stdlib unittest.',
     skippedSources: [],
+    skippedScopes: [],
+    skippedSymbols: [],
+    dependencyBreaks: [],
     units: [
       {
         id: 'pkg-math',
         root: 'pkg_math',
         contract: 'Exports add and label',
         dependsOn: [],
+        sources: ['math.ts', 'format.ts'],
+        sourceLines: 6,
+        planState: 'planned',
         tasks: [{
           id: 'math-py',
           description: 'Port math.ts and format.ts to Python',
@@ -332,6 +359,9 @@ function makePythonScenario(): FakeCliScenario {
         root: 'pkg_app',
         contract: 'Exports summary using pkg_math',
         dependsOn: ['pkg-math'],
+        sources: ['app.ts'],
+        sourceLines: 6,
+        planState: 'planned',
         tasks: [{
           id: 'app-py',
           description: 'Port app.ts to Python',
@@ -461,10 +491,10 @@ describe('end-to-end real-subsystem migrations', () => {
       expect(head.name).toBe('final');
       expect(recorded.recordedHashes.length).toBeGreaterThanOrEqual(8);
 
-      const overview = readLoreOverview(lorePathForRun(database(liveSpec)));
-      expect(overview).not.toBeNull();
-      expect(Object.keys(overview!.files).sort()).toEqual(['app.ts', 'format.ts', 'math.ts']);
-      expect(overview!.seams.length).toBeGreaterThanOrEqual(2);
+      const clusterGraph = readLoreClusterGraph(lorePathForRun(database(liveSpec)));
+      expect(clusterGraph).not.toBeNull();
+      expect(clusterGraph!.clusters.map(c => c.id).sort()).toEqual(['app.ts', 'format.ts', 'math.ts']);
+      expect(clusterGraph!.edges.length).toBeGreaterThanOrEqual(2);
 
       const facts = queryRun(database(liveSpec), readFacts)!;
       expect(facts.run.status).toBe('completed');

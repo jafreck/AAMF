@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { SourceOverview } from '../../contracts.ts';
-import type { DashboardSnapshot } from '../model.ts';
+import type { ClusterGraph } from '../../contracts.ts';
+import { isClusterGraph, type DashboardSnapshot } from '../model.ts';
 import { FlowGraph } from './FlowGraph.tsx';
 import { defaultExpandedUnits, expandableUnitIds } from './graph-model.ts';
 import { Inspector, type Selection } from './Inspector.tsx';
@@ -12,7 +12,7 @@ type View = 'graph' | 'lore' | 'timeline' | 'ledger';
 
 export interface AppProps {
   readonly initialRun: DashboardSnapshot;
-  readonly initialLore: SourceOverview | null;
+  readonly initialLore: ClusterGraph | null;
   readonly live: boolean;
 }
 
@@ -43,20 +43,11 @@ export function isDashboardSnapshot(value: unknown): value is DashboardSnapshot 
     && isRecord(value.totals);
 }
 
-export function isSourceOverview(value: unknown): value is SourceOverview {
-  return isRecord(value)
-    && isRecord(value.files)
-    && Array.isArray(value.entryPoints)
-    && isRecord(value.declarations)
-    && Array.isArray(value.modules)
-    && Array.isArray(value.cycles)
-    && Array.isArray(value.seams)
-    && Array.isArray(value.unresolved);
-}
-
 export function App({ initialRun, initialLore, live }: AppProps) {
   const [snapshot, setSnapshot] = useState<DashboardSnapshot>(initialRun);
-  const [lore, setLore] = useState<SourceOverview | null>(initialLore);
+  const [lore, setLore] = useState<ClusterGraph | null>(initialLore);
+  const lorePrefixRef = useRef(initialLore?.prefix ?? '');
+  const loreSeqRef = useRef(0);
   const hasLoreRef = useRef(Boolean(initialLore));
   const refreshSeqRef = useRef(0);
   const [sseError, setSseError] = useState<string | null>(null);
@@ -68,6 +59,33 @@ export function App({ initialRun, initialLore, live }: AppProps) {
   const [selection, setSelection] = useState<Selection>(null);
   const [expandedUnits, setExpandedUnits] = useState<ReadonlySet<string>>(() => defaultExpandedUnits(initialRun));
   const expandedInitRef = useRef(initialRun.tasks.length > 0);
+
+  const loadLoreForPrefix = useCallback(async (prefix: string) => {
+    const seq = ++loreSeqRef.current;
+    lorePrefixRef.current = prefix;
+    try {
+      const url = prefix ? `/api/lore?prefix=${encodeURIComponent(prefix)}` : '/api/lore';
+      const res = await fetch(url);
+      if (seq !== loreSeqRef.current) return;
+      if (!res.ok) {
+        setFetchError(`Failed to load Lore cluster graph (HTTP ${res.status})`);
+        return;
+      }
+      const parsed: unknown = await res.json();
+      if (seq !== loreSeqRef.current || parsed === null) return;
+      if (!isClusterGraph(parsed)) {
+        setFetchError('Failed to load Lore cluster graph: invalid payload');
+        return;
+      }
+      hasLoreRef.current = true;
+      setLore(parsed);
+      setFetchError(null);
+    } catch (error) {
+      if (seq === loreSeqRef.current) {
+        setFetchError(`Failed to load Lore cluster graph: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }, []);
 
   useEffect(() => {
     if (!snapshot.tasks.length) {
@@ -108,29 +126,7 @@ export function App({ initialRun, initialLore, live }: AppProps) {
         }
       }
     };
-    const loadLore = async () => {
-      try {
-        const res = await fetch('/api/lore');
-        if (cancelled) return;
-        if (!res.ok) {
-          setFetchError(`Failed to load Lore overview (HTTP ${res.status})`);
-          return;
-        }
-        const parsed: unknown = await res.json();
-        if (cancelled || parsed === null) return;
-        if (!isSourceOverview(parsed)) {
-          setFetchError('Failed to load Lore overview: invalid payload');
-          return;
-        }
-        hasLoreRef.current = true;
-        setLore(parsed);
-      } catch (error) {
-        if (!cancelled) {
-          setFetchError(`Failed to load Lore overview: ${error instanceof Error ? error.message : String(error)}`);
-        }
-      }
-    };
-    if (!hasLoreRef.current) void loadLore();
+    if (!hasLoreRef.current) void loadLoreForPrefix(lorePrefixRef.current);
     const events = new EventSource('/api/events');
     events.onopen = () => {
       if (!cancelled) setSseError(null);
@@ -140,13 +136,13 @@ export function App({ initialRun, initialLore, live }: AppProps) {
     };
     events.addEventListener('invalidation', () => {
       void refresh();
-      if (!hasLoreRef.current) void loadLore();
+      if (!hasLoreRef.current) void loadLoreForPrefix(lorePrefixRef.current);
     });
     return () => {
       cancelled = true;
       events.close();
     };
-  }, [live]);
+  }, [live, loadLoreForPrefix]);
 
   const toggleStatus = (status: string) => {
     setStatusFilter(prev => toggleSetItem(prev, status));
@@ -165,6 +161,10 @@ export function App({ initialRun, initialLore, live }: AppProps) {
   const handleGraphSelect = useCallback((kind: 'unit' | 'task', id: string) => {
     setSelection({ kind, id });
   }, []);
+  const handleDrillDown = useCallback((prefix: string) => {
+    if (!live) return;
+    void loadLoreForPrefix(prefix);
+  }, [live, loadLoreForPrefix]);
   const bannerError = fetchError ?? sseError;
 
   return (
@@ -282,6 +282,8 @@ export function App({ initialRun, initialLore, live }: AppProps) {
               snapshot={snapshot}
               mode={loreMode}
               search={search}
+              canDrillDown={live}
+              onDrillDown={handleDrillDown}
               onSelectUnit={id => setSelection({ kind: 'unit', id })}
             />
           ) : null}

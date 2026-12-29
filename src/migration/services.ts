@@ -1,11 +1,12 @@
 import type { Scheduler } from '@cadre-dev/framework/graph';
 import type { Spec } from '../config.ts';
-import type { CheckRunner, Dispatch, Revision, Source } from '../contracts.ts';
-import type { validatePlan } from '../knowledge/index.ts';
+import type { CheckRunner, Dispatch, Plan, Revision, Source } from '../contracts.ts';
 import type { LivePhase } from '../state/live.ts';
 import type { Writer } from '../state/schema.ts';
 import type { Git } from '../workspace/index.ts';
 import type { CommitQueue, FileLockManager } from './locks.ts';
+
+export type PlanValidator = (spec: Spec, source: Source, plan: Plan) => Promise<Plan> | Plan;
 
 export interface RecoverySession {
   readonly spec: Spec;
@@ -26,7 +27,7 @@ export interface Services extends UndoServices {
   readonly source: Source;
   readonly check: CheckRunner;
   readonly format?: (cwd: string, paths: readonly string[], signal: AbortSignal) => Promise<void>;
-  readonly validatePlan?: typeof validatePlan;
+  readonly validatePlan?: PlanValidator;
   readonly locks: FileLockManager;
   readonly mainQueue: CommitQueue;
 }

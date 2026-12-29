@@ -2,6 +2,8 @@ import type { AttemptRecord } from '../../state/store.ts';
 
 const kindLabels: Record<string, string> = {
   plan: 'Plan',
+  'split-unit': 'Split Unit',
+  'plan-unit': 'Plan Unit',
   replan: 'Replan',
   scaffold: 'Scaffold',
   task: 'Implement',

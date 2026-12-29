@@ -83,12 +83,18 @@ export function makeSeededJsPlan(): Plan {
   return {
     architecture: 'Four modular JS ESM units (math, format, validator, app) tested with node:test.',
     skippedSources: [],
+    skippedScopes: [],
+    skippedSymbols: [],
+    dependencyBreaks: [],
     units: [
       {
         id: 'math',
         root: 'src/math',
         contract: 'Exports add(a, b) and clamp(value, min, max)',
         dependsOn: [],
+        sources: ['math.ts'],
+        sourceLines: 6,
+        planState: 'planned',
         tasks: [{
           id: 'math-impl',
           description: 'Port math.ts with node:test unit tests',
@@ -102,6 +108,9 @@ export function makeSeededJsPlan(): Plan {
         root: 'src/format',
         contract: 'Exports label(name, value)',
         dependsOn: [],
+        sources: ['format.ts'],
+        sourceLines: 3,
+        planState: 'planned',
         tasks: [{
           id: 'format-impl',
           description: 'Port format.ts with node:test unit tests',
@@ -115,6 +124,9 @@ export function makeSeededJsPlan(): Plan {
         root: 'src/validator',
         contract: 'Exports requireFinite(n, field)',
         dependsOn: [],
+        sources: ['validator.ts'],
+        sourceLines: 4,
+        planState: 'planned',
         tasks: [{
           id: 'validator-impl',
           description: 'Port validator.ts with node:test unit tests',
@@ -128,6 +140,9 @@ export function makeSeededJsPlan(): Plan {
         root: 'src/app',
         contract: 'Exports summary(a, b)',
         dependsOn: ['math', 'format', 'validator'],
+        sources: ['app.ts'],
+        sourceLines: 8,
+        planState: 'planned',
         tasks: [{
           id: 'app-impl',
           description: 'Port app.ts with node:test unit tests',

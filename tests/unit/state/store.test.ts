@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { isSqliteBusyError } from '../../../src/advisory-lock.ts';
 import { readFacts } from '../../../src/state/read-model.ts';
-import { claim, finish, open } from '../../../src/state/schema.ts';
+import { claim, finish, open, SCHEMA_VERSION } from '../../../src/state/schema.ts';
 import {
   activeGuidanceFor,
   addGuidance,
@@ -13,11 +13,15 @@ import {
   listAttempts,
   listEvents,
   loadPlan,
+  promoteUnitToLeaf,
   recordCheckpoint,
   recordEvent,
   resolveSelector,
   savePlan,
+  saveUnitPartition,
+  saveUnitTasks,
   setGuidanceActive,
+  spliceUnitSplit,
   startAttempt,
   syncConfigGuidance,
   totalTokensUsed,
@@ -233,5 +237,112 @@ describe('relational SQLite plan and guidance store', () => {
       ['unrelated', []],
     ]);
     expect([...transitiveDependents(edges, ['alpha'])].sort()).toEqual(['alpha', 'beta', 'gamma']);
+  });
+
+  it('persists hierarchical partitions, durable split splices, JIT task saves, and schema v301 metadata', () => {
+    expect(SCHEMA_VERSION).toBe(301);
+    const spec = makeSpec('/tmp/store-hier');
+    using db = open(':memory:');
+    const writer = claim(db, spec);
+
+    saveUnitPartition(writer, {
+      architecture: 'Coarse partition with break',
+      skippedSources: [],
+      skippedScopes: [{ pattern: 'legacy/**', reason: 'Dropped' }],
+      skippedSymbols: [],
+      dependencyBreaks: [{ fromUnit: 'core', toUnit: 'app', reason: 'Inverted callback' }],
+      units: [
+        {
+          id: 'core',
+          root: 'src/core',
+          contract: 'Core module',
+          dependsOn: [],
+          sources: ['core/a.ts', 'core/b.ts'],
+          sourceLines: 500,
+          planState: 'coarse',
+          tasks: [],
+        },
+        {
+          id: 'app',
+          root: 'src/app',
+          contract: 'App module',
+          dependsOn: ['core'],
+          sources: ['app/main.ts'],
+          sourceLines: 50,
+          planState: 'leaf',
+          tasks: [],
+        },
+      ],
+    });
+
+    expect(getRun(db)?.status).toBe('init');
+    expect(getUnit(db, 'core')?.planState).toBe('coarse');
+    expect(getUnit(db, 'app')?.planState).toBe('leaf');
+
+    const splitAttempt = startAttempt(writer, { unitId: 'core', kind: 'split-unit', role: 'planner' });
+    finishAttempt(writer, splitAttempt, { status: 'passed', summary: 'Split core' });
+    addGuidance(db, { scope: 'unit', targetId: 'core', body: 'Preserve core invariants' });
+
+    spliceUnitSplit(writer, {
+      parentId: 'core',
+      children: [
+        {
+          id: 'core-a',
+          root: 'src/core/a',
+          contract: 'Core A',
+          dependsOn: [],
+          sources: ['core/a.ts'],
+          sourceLines: 250,
+          planState: 'leaf',
+          tasks: [],
+        },
+        {
+          id: 'core-b',
+          root: 'src/core/b',
+          contract: 'Core B',
+          dependsOn: ['core-a'],
+          sources: ['core/b.ts'],
+          sourceLines: 250,
+          planState: 'coarse',
+          tasks: [],
+        },
+      ],
+      rewiredDeps: new Map([['app', ['core-b']]]),
+      skippedSources: [],
+      skippedScopes: [{ pattern: 'legacy/**', reason: 'Dropped' }],
+      skippedSymbols: [],
+      dependencyBreaks: [{ fromUnit: 'core-b', toUnit: 'app', reason: 'Inverted callback' }],
+    });
+
+    expect(getUnit(db, 'core')).toBeUndefined();
+    expect(getUnit(db, 'app')?.dependsOn).toEqual(['core-b']);
+    expect(loadPlan(db)!.units.map(u => u.id)).toEqual(['core-a', 'core-b', 'app']);
+    expect(activeGuidanceFor(db, 'core-a')).toEqual(['Preserve core invariants']);
+    expect(activeGuidanceFor(db, 'core-b')).toEqual(['Preserve core invariants']);
+    promoteUnitToLeaf(writer, 'core-b');
+    expect(getUnit(db, 'core-b')?.planState).toBe('leaf');
+
+    const jitAttempt = startAttempt(writer, { unitId: 'core-a', kind: 'plan-unit', role: 'planner' });
+    finishAttempt(writer, jitAttempt, { status: 'passed', summary: 'Planned core-a' });
+    saveUnitTasks(writer, {
+      unitId: 'core-a',
+      tasks: [{
+        id: 'core-a-t1',
+        description: 'Port core/a.ts',
+        sources: ['core/a.ts'],
+        paths: ['src/core/a/a.js'],
+        dependsOn: [],
+      }],
+      skippedSources: [],
+      skippedSymbols: [{ path: 'core/a.ts', name: 'deadHelper', startLine: 1, endLine: 2, reason: 'Unused' }],
+    });
+
+    const loaded = loadPlan(db)!;
+    expect(loaded.units.find(u => u.id === 'core-a')?.planState).toBe('planned');
+    expect(loaded.units.find(u => u.id === 'core-a')?.tasks).toHaveLength(1);
+    expect(loaded.units.find(u => u.id === 'core-b')?.planState).toBe('leaf');
+    expect(loaded.skippedSymbols).toHaveLength(1);
+    expect(loaded.dependencyBreaks).toEqual([{ fromUnit: 'core-b', toUnit: 'app', reason: 'Inverted callback' }]);
+    expect(listAttempts(db).map(a => a.kind)).toEqual(['split-unit', 'plan-unit']);
   });
 });

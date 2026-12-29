@@ -11,6 +11,12 @@ export const path = z.string().min(1).refine(
     && value.split('/').every(part => part && part !== '.' && part !== '..' && part.toLowerCase() !== '.git'),
   'Expected a relative POSIX path',
 );
+export const pathOrGlob = z.string().min(1).refine(
+  value => !/[\0\\:\r\n]/.test(value)
+    && !value.startsWith('/')
+    && value.split('/').every(part => part && part !== '.' && part !== '..' && part.toLowerCase() !== '.git'),
+  'Expected a relative POSIX path or glob',
+);
 export const scope = z.union([path, z.literal('.')]);
 const line = z.int().positive();
 
@@ -21,47 +27,99 @@ export const sourceRange = z.strictObject({
 }).refine(range => range.end >= range.start, 'Source range ends before its first line');
 export type SourceRange = z.infer<typeof sourceRange>;
 
-export const sourceOverviewDeclaration = z.strictObject({
+export const sourceDeclarationSchema = z.strictObject({
   id: z.string(),
   name: z.string(),
   kind: z.string(),
   signature: z.string().nullable(),
   startLine: line,
   endLine: line,
+  parentId: z.string().nullable().default(null),
 });
-export type SourceOverviewDeclaration = z.infer<typeof sourceOverviewDeclaration>;
+export type SourceDeclaration = z.infer<typeof sourceDeclarationSchema>;
 
-export const sourceOverviewModule = z.strictObject({
-  id: z.int().nonnegative(),
-  files: z.array(z.string()),
-  symbolCount: z.int().nonnegative(),
-  symbols: z.array(z.string()),
-  totalLines: z.int().nonnegative(),
-  dependsOn: z.array(z.int().nonnegative()),
-  dependedOnBy: z.array(z.int().nonnegative()),
+export const crossFileEdgeSchema = z.strictObject({
+  from: path,
+  to: path,
+  kind: z.string(),
+  name: z.string(),
+  line,
+  targetId: z.string().optional(),
+  targetLine: line.optional(),
 });
-export type SourceOverviewModule = z.infer<typeof sourceOverviewModule>;
+export type CrossFileEdge = z.infer<typeof crossFileEdgeSchema>;
 
-export const sourceOverviewSeam = z.strictObject({
+export const clusterNodeSchema = z.strictObject({
   id: z.string(),
+  prefix: z.string(),
+  fileCount: z.int().nonnegative(),
+  totalLines: z.int().nonnegative(),
+  symbolCount: z.int().nonnegative(),
+  hasEntryPoint: z.boolean(),
+  topSymbols: z.array(z.string()),
+  canDrillDown: z.boolean(),
+});
+export type ClusterNode = z.infer<typeof clusterNodeSchema>;
+
+export const clusterEdgeSchema = z.strictObject({
   from: z.string(),
   to: z.string(),
+  count: z.int().positive(),
+  topSymbols: z.array(z.string()),
+});
+export type ClusterEdge = z.infer<typeof clusterEdgeSchema>;
+
+export const cycleBreakHintSchema = z.strictObject({
+  cycle: z.array(z.string()),
+  from: z.string(),
+  to: z.string(),
+  count: z.int().positive(),
+  topSymbols: z.array(z.string()),
+});
+export type CycleBreakHint = z.infer<typeof cycleBreakHintSchema>;
+
+export const clusterGraphSchema = z.strictObject({
+  prefix: z.string(),
+  totalFiles: z.int().nonnegative(),
+  totalLines: z.int().nonnegative(),
+  totalSymbols: z.int().nonnegative(),
+  entryPoints: z.array(path),
+  clusters: z.array(clusterNodeSchema),
+  edges: z.array(clusterEdgeSchema),
+  cycles: z.array(z.array(z.string())),
+  cycleBreakHints: z.array(cycleBreakHintSchema),
+  unresolvedCount: z.int().nonnegative(),
+  fileDeclarations: z.record(z.string(), z.array(sourceDeclarationSchema)).optional(),
+});
+export type ClusterGraph = z.infer<typeof clusterGraphSchema>;
+
+export const unitInternalEdgeSchema = z.strictObject({
+  from: path,
+  to: path,
   kind: z.string(),
   name: z.string(),
   lines: z.array(line),
 });
-export type SourceOverviewSeam = z.infer<typeof sourceOverviewSeam>;
+export type UnitInternalEdge = z.infer<typeof unitInternalEdgeSchema>;
 
-export const sourceOverview = z.strictObject({
-  files: z.record(z.string(), z.int().nonnegative()),
-  entryPoints: z.array(z.string()),
-  declarations: z.record(z.string(), z.array(sourceOverviewDeclaration)),
-  modules: z.array(sourceOverviewModule),
-  cycles: z.array(z.array(z.int().nonnegative())),
-  seams: z.array(sourceOverviewSeam),
-  unresolved: z.array(z.tuple([z.string(), z.int().nonnegative()])),
+export const unitBoundarySeamSchema = z.strictObject({
+  direction: z.enum(['outbound', 'inbound']),
+  from: path,
+  to: path,
+  kind: z.string(),
+  name: z.string(),
+  lines: z.array(line),
 });
-export type SourceOverview = z.infer<typeof sourceOverview>;
+export type UnitBoundarySeam = z.infer<typeof unitBoundarySeamSchema>;
+
+export const unitSourceGraphSchema = z.strictObject({
+  files: z.record(z.string(), z.int().nonnegative()),
+  entryPoints: z.array(path),
+  declarations: z.record(z.string(), z.array(sourceDeclarationSchema)),
+  internalEdges: z.array(unitInternalEdgeSchema),
+  boundarySeams: z.array(unitBoundarySeamSchema),
+});
+export type UnitSourceGraph = z.infer<typeof unitSourceGraphSchema>;
 
 export const issue = z.strictObject({
   id,
@@ -84,15 +142,11 @@ export const taskSchema = z.strictObject({
 });
 export type Task = z.infer<typeof taskSchema>;
 
-export const unitSchema = z.strictObject({
-  id,
-  root: scope,
-  contract: z.string().min(1),
-  dependsOn: z.array(id).default([]),
-  tasks: z.array(taskSchema).min(1),
-  packageName: packageName.optional(),
+export const sourceScopeSchema = z.strictObject({
+  include: z.array(pathOrGlob).min(1),
+  exclude: z.array(pathOrGlob).default([]),
 });
-export type Unit = z.infer<typeof unitSchema>;
+export type SourceScope = z.infer<typeof sourceScopeSchema>;
 
 export const skippedSourceSchema = z.strictObject({
   path,
@@ -100,10 +154,90 @@ export const skippedSourceSchema = z.strictObject({
 });
 export type SkippedSource = z.infer<typeof skippedSourceSchema>;
 
+export const skippedScopeSchema = z.strictObject({
+  pattern: pathOrGlob,
+  reason: z.string().trim().min(1),
+});
+export type SkippedScope = z.infer<typeof skippedScopeSchema>;
+
+export const skippedSymbolSchema = z.strictObject({
+  path,
+  name: z.string().trim().min(1),
+  startLine: line,
+  endLine: line,
+  reason: z.string().trim().min(1),
+}).refine(item => item.endLine >= item.startLine, 'Skipped symbol ends before its first line');
+export type SkippedSymbol = z.infer<typeof skippedSymbolSchema>;
+
+export const dependencyBreakSchema = z.strictObject({
+  fromUnit: id,
+  toUnit: id,
+  reason: z.string().trim().min(1),
+}).refine(item => item.fromUnit !== item.toUnit, 'Dependency break must connect distinct units');
+export type DependencyBreak = z.infer<typeof dependencyBreakSchema>;
+
+export const planStateSchema = z.enum(['coarse', 'leaf', 'planned']);
+export type PlanState = z.infer<typeof planStateSchema>;
+
+export const unitPartitionSchema = z.strictObject({
+  id,
+  root: scope,
+  packageName: packageName.optional(),
+  contract: z.string().min(1),
+  dependsOn: z.array(id).default([]),
+  sourceScopes: z.array(sourceScopeSchema).min(1),
+  sourceRanges: z.array(sourceRange).min(1).optional(),
+  atomicReason: z.string().trim().min(1).optional(),
+  tasks: z.array(taskSchema).min(1).optional(),
+});
+export type UnitPartition = z.infer<typeof unitPartitionSchema>;
+
+export const architecturePlanSchema = z.strictObject({
+  architecture: z.string().min(1),
+  units: z.array(unitPartitionSchema).min(1),
+  skippedScopes: z.array(skippedScopeSchema).default([]),
+  skippedSymbols: z.array(skippedSymbolSchema).default([]),
+  dependencyBreaks: z.array(dependencyBreakSchema).default([]),
+});
+export type ArchitecturePlan = z.infer<typeof architecturePlanSchema>;
+
+export const unitSplitSchema = z.strictObject({
+  units: z.array(unitPartitionSchema).min(1),
+  skippedScopes: z.array(skippedScopeSchema).default([]),
+  skippedSymbols: z.array(skippedSymbolSchema).default([]),
+  dependencyBreaks: z.array(dependencyBreakSchema).default([]),
+});
+export type UnitSplit = z.infer<typeof unitSplitSchema>;
+
+export const unitTaskPlanSchema = z.strictObject({
+  tasks: z.array(taskSchema).min(1),
+  skippedSources: z.array(skippedSourceSchema).default([]),
+  skippedSymbols: z.array(skippedSymbolSchema).default([]),
+});
+export type UnitTaskPlan = z.infer<typeof unitTaskPlanSchema>;
+
+export const unitSchema = z.strictObject({
+  id,
+  root: scope,
+  contract: z.string().min(1),
+  dependsOn: z.array(id).default([]),
+  tasks: z.array(taskSchema).default([]),
+  packageName: packageName.optional(),
+  sources: z.array(path).default([]),
+  sourceRanges: z.array(sourceRange).min(1).optional(),
+  sourceLines: z.int().nonnegative().default(0),
+  planState: planStateSchema.default('planned'),
+  atomicReason: z.string().trim().min(1).optional(),
+});
+export type Unit = z.infer<typeof unitSchema>;
+
 export const planSchema = z.strictObject({
   architecture: z.string().min(1),
   units: z.array(unitSchema).min(1),
   skippedSources: z.array(skippedSourceSchema).default([]),
+  skippedScopes: z.array(skippedScopeSchema).default([]),
+  skippedSymbols: z.array(skippedSymbolSchema).default([]),
+  dependencyBreaks: z.array(dependencyBreakSchema).default([]),
 });
 export type Plan = z.infer<typeof planSchema>;
 
@@ -113,6 +247,9 @@ export const planPatchSchema = z.strictObject({
   removeUnits: z.array(id).default([]),
   skippedSources: z.array(skippedSourceSchema).default([]),
   removeSkippedSources: z.array(path).default([]),
+  skippedScopes: z.array(skippedScopeSchema).default([]),
+  skippedSymbols: z.array(skippedSymbolSchema).default([]),
+  dependencyBreaks: z.array(dependencyBreakSchema).default([]),
 });
 export type PlanPatch = z.infer<typeof planPatchSchema>;
 
@@ -120,7 +257,9 @@ export const roleSchema = z.enum(['planner', 'worker', 'reviewer']);
 export type Role = z.infer<typeof roleSchema>;
 
 export const agentJobSchema = z.enum([
-  'plan',
+  'plan-architecture',
+  'split-unit',
+  'plan-unit',
   'replan',
   'scaffold',
   'task',
@@ -134,7 +273,9 @@ export const agentResultSchema = z.strictObject({
   status: z.enum(['pass', 'failed']),
   summary: z.string(),
   findings: z.array(issue).default([]),
-  plan: planSchema.optional(),
+  architecturePlan: architecturePlanSchema.optional(),
+  unitSplit: unitSplitSchema.optional(),
+  unitTaskPlan: unitTaskPlanSchema.optional(),
   planPatch: planPatchSchema.optional(),
   replanReason: z.string().trim().min(1).optional(),
 });
@@ -174,11 +315,23 @@ export interface GuidanceRecord {
   readonly createdAt: number;
 }
 
+export interface ClusterGraphQuery {
+  readonly files?: readonly string[];
+  readonly maxClusters?: number;
+  readonly prefix?: string;
+  readonly maxInlineFiles?: number;
+  readonly maxInlineBytes?: number;
+}
+
 export interface Source {
   readonly fingerprint: string;
   readonly root: string;
   readonly files: readonly string[];
-  readonly overview: string;
+  readonly lines: ReadonlyMap<string, number>;
+  clusterGraph(options?: ClusterGraphQuery): Promise<ClusterGraph>;
+  unitGraph(files: readonly string[], ranges?: readonly SourceRange[]): Promise<UnitSourceGraph>;
+  declarationsFor(files: readonly string[]): Promise<ReadonlyMap<string, readonly SourceDeclaration[]>>;
+  crossFileEdges(): Promise<readonly CrossFileEdge[]>;
   context(files: readonly string[], ranges?: readonly SourceRange[]): Promise<string>;
 }
 

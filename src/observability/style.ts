@@ -50,6 +50,11 @@ html, body, #app { margin: 0; height: 100%; background: #0d1117; color: #e6edf3;
 .search { margin-left: auto; background: #161b22; color: #e6edf3; border: 1px solid #30363d; border-radius: 6px; padding: 5px 10px; font-size: 12px; min-width: 220px; }
 .workspace { flex: 1; display: flex; min-height: 0; }
 .main-pane { flex: 1; min-width: 0; position: relative; overflow: hidden; }
+.lore-pane { display: flex; flex-direction: column; width: 100%; height: 100%; }
+.lore-breadcrumb { display: flex; align-items: center; gap: 6px; padding: 6px 12px; background: #161b22; border-bottom: 1px solid #21262d; font-size: 12px; color: #8b949e; flex-wrap: wrap; }
+.lore-breadcrumb button { background: transparent; border: 0; color: #58a6ff; cursor: pointer; padding: 0 2px; font-size: 12px; }
+.lore-breadcrumb button:hover { text-decoration: underline; }
+.lore-canvas { flex: 1; min-height: 0; position: relative; }
 .flow-pane { width: 100%; height: 100%; position: relative; }
 .flow-error-banner { position: absolute; top: 8px; left: 8px; right: 8px; z-index: 20; border: 1px solid var(--status-failed-border); border-radius: 6px; }
 .empty-pane { display: flex; align-items: center; justify-content: center; height: 100%; color: #8b949e; }

@@ -16,12 +16,18 @@ function jsScenario(): FakeCliScenario {
   const plan: Plan = {
     architecture: 'Three modular JS units (math, format, app) with node:test suites.',
     skippedSources: [],
+    skippedScopes: [],
+    skippedSymbols: [],
+    dependencyBreaks: [],
     units: [
       {
         id: 'math',
         root: 'src/math',
         contract: 'Exports add(a, b)',
         dependsOn: [],
+        sources: ['math.ts'],
+        sourceLines: 3,
+        planState: 'planned',
         tasks: [{
           id: 'math-impl',
           description: 'Port math.ts',
@@ -35,6 +41,9 @@ function jsScenario(): FakeCliScenario {
         root: 'src/format',
         contract: 'Exports label(name, value)',
         dependsOn: [],
+        sources: ['format.ts'],
+        sourceLines: 3,
+        planState: 'planned',
         tasks: [{
           id: 'format-impl',
           description: 'Port format.ts',
@@ -48,6 +57,9 @@ function jsScenario(): FakeCliScenario {
         root: 'src/app',
         contract: 'Exports summary(a, b)',
         dependsOn: ['math', 'format'],
+        sources: ['app.ts'],
+        sourceLines: 6,
+        planState: 'planned',
         tasks: [{
           id: 'app-impl',
           description: 'Port app.ts and tests',

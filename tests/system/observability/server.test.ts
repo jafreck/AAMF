@@ -1,8 +1,10 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { indexCodebase } from '@jafreck/lore';
 import { describe, expect, it } from 'vitest';
 import { acquireAdvisoryLock } from '../../../src/advisory-lock.ts';
+import type { ClusterGraph } from '../../../src/contracts.ts';
 import { serve } from '../../../src/observability/server.ts';
 import { openLiveSession } from '../../../src/state/live.ts';
 import { claim, finish, open } from '../../../src/state/schema.ts';
@@ -194,6 +196,79 @@ describe('React Flow dashboard HTTP and SSE server', () => {
     } finally {
       liveSession?.close();
       releaseLock?.();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('serves rolled-up ClusterGraph from /api/lore and supports /api/lore?prefix=... drill-down with validation', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-obs-lore-'));
+    const sourceDir = join(root, 'source');
+    const stateDir = join(root, 'state');
+    const dbPath = join(stateDir, 'run.db');
+    const loreDbPath = join(stateDir, 'lore.db');
+    const spec = makeSpec(root);
+    try {
+      await mkdir(join(sourceDir, 'src', 'parser'), { recursive: true });
+      await mkdir(join(sourceDir, 'src', 'core'), { recursive: true });
+      await mkdir(stateDir, { recursive: true });
+      await writeFile(join(sourceDir, 'src', 'parser', 'ast.ts'), 'export interface Node { kind: string; }\n', 'utf8');
+      await writeFile(join(sourceDir, 'src', 'parser', 'lexer.ts'), 'export function lex(s: string) { return s.split(" "); }\n', 'utf8');
+      await writeFile(join(sourceDir, 'src', 'core', 'main.ts'), 'export function run() { return 1; }\n', 'utf8');
+      await indexCodebase({ rootDir: sourceDir, dbPath: loreDbPath, runIndexers: false, respectGitignore: false });
+
+      {
+        using db = open(dbPath);
+        const writer = claim(db, spec);
+        finish(writer, 'paused');
+      }
+
+      const server = await serve(dbPath, 0, { entryPoints: ['src/core/main.ts'] });
+      try {
+        const addr = server.address();
+        if (!addr || typeof addr !== 'object') throw new Error('Expected TCP address');
+        const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+        const rootRes = await fetch(`${baseUrl}/api/lore`);
+        expect(rootRes.status).toBe(200);
+        const rootGraph = await rootRes.json() as ClusterGraph;
+        expect(rootGraph.prefix).toBe('');
+        expect(rootGraph.totalFiles).toBe(3);
+        expect(rootGraph.entryPoints).toEqual(['src/core/main.ts']);
+
+        const drilledRes = await fetch(`${baseUrl}/api/lore?prefix=src/parser`);
+        expect(drilledRes.status).toBe(200);
+        const drilled = await drilledRes.json() as ClusterGraph;
+        expect(drilled.prefix).toBe('src/parser');
+        expect(drilled.totalFiles).toBe(2);
+        expect(drilled.clusters.map(c => c.id)).toEqual(['src/parser/ast.ts', 'src/parser/lexer.ts']);
+
+        const badRes = await fetch(`${baseUrl}/api/lore?prefix=../etc`);
+        expect(badRes.status).toBe(400);
+
+        const trailingSlashRes = await fetch(`${baseUrl}/api/lore?prefix=src/parser/`);
+        expect(trailingSlashRes.status).toBe(200);
+        const trailingDrilled = await trailingSlashRes.json() as ClusterGraph;
+        expect(trailingDrilled.prefix).toBe('src/parser');
+        expect(trailingDrilled.totalFiles).toBe(2);
+
+        const emptyPrefixRes = await fetch(`${baseUrl}/api/lore?prefix=`);
+        expect(emptyPrefixRes.status).toBe(200);
+        expect((await emptyPrefixRes.json() as ClusterGraph).totalFiles).toBe(3);
+
+        const missingPrefixRes = await fetch(`${baseUrl}/api/lore?prefix=does/not/exist`);
+        expect(missingPrefixRes.status).toBe(200);
+        const missingGraph = await missingPrefixRes.json() as ClusterGraph;
+        expect(missingGraph.prefix).toBe('does/not/exist');
+        expect(missingGraph.totalFiles).toBe(0);
+
+        for (const badPrefix of ['/', '/etc', '%20', 'src//parser', '.git']) {
+          const invalidRes = await fetch(`${baseUrl}/api/lore?prefix=${badPrefix}`);
+          expect(invalidRes.status).toBe(400);
+        }
+      } finally {
+        await new Promise<void>(resolve => server.close(() => resolve()));
+      }
+    } finally {
       await rm(root, { recursive: true, force: true });
     }
   });

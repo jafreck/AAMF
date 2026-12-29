@@ -1,4 +1,4 @@
-import type { GuidanceRecord } from '../contracts.ts';
+import type { ClusterGraph, DependencyBreak, GuidanceRecord, PlanState } from '../contracts.ts';
 import type { LiveStatus } from '../state/live.ts';
 import type { CostTotals, RunAvailability, RunMarker } from '../state/read-model.ts';
 import type { AttemptRecord, CheckpointRecord, EventRecord, TaskRecord } from '../state/store.ts';
@@ -10,6 +10,10 @@ export interface DashboardUnit {
   readonly root: string;
   readonly packageName: string | null;
   readonly contract: string;
+  readonly planState: PlanState;
+  readonly sourceCount: number;
+  readonly sourceLines: number;
+  readonly sourcePrefixes: readonly string[];
   readonly status: NodeState;
   readonly dependsOn: readonly string[];
   readonly baseCommit: string | null;
@@ -46,6 +50,7 @@ export interface DashboardSnapshot {
     readonly status: string;
     readonly headCommit: string | null;
     readonly architecture: string | null;
+    readonly dependencyBreaks: readonly DependencyBreak[];
     readonly error: string | null;
     readonly createdAt: number;
     readonly updatedAt: number;
@@ -82,4 +87,19 @@ export function invalidationKey(inv: RunInvalidation): string {
     inv.livePhase,
     inv.liveDetail,
   ]);
+}
+
+export function isClusterGraph(value: unknown): value is ClusterGraph {
+  if (typeof value !== 'object' || value === null) return false;
+  const record = value as Record<string, unknown>;
+  return typeof record.prefix === 'string'
+    && typeof record.totalFiles === 'number'
+    && typeof record.totalLines === 'number'
+    && typeof record.totalSymbols === 'number'
+    && Array.isArray(record.entryPoints)
+    && Array.isArray(record.clusters)
+    && Array.isArray(record.edges)
+    && Array.isArray(record.cycles)
+    && Array.isArray(record.cycleBreakHints)
+    && typeof record.unresolvedCount === 'number';
 }
