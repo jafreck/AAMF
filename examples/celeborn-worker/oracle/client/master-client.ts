@@ -20,7 +20,7 @@ import {
   decodeRequestSlotsResponse,
   encodeProto,
 } from '../wire/transport.ts';
-import { MismatchError, type TransportSession, openSession } from './session.ts';
+import { MismatchError, type TlsConnectionOptions, type TransportSession, openSession } from './session.ts';
 import { type EndpointRpcOptions, sendDirectTransportRpc, sendEndpointRpc } from './worker-client.ts';
 
 export interface RequestSlotsInput {
@@ -114,8 +114,9 @@ export async function registerApplication(
   port: number,
   { appId, secret }: { appId: string; secret: string },
   timeoutMs = 15000,
+  tls?: TlsConnectionOptions,
 ): Promise<TransportSession> {
-  const session = await openSession(port, { timeoutMs });
+  const session = await openSession(port, { tls, timeoutMs });
   try {
     const initRes = await sendDirectTransportRpc(
       session,

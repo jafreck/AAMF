@@ -471,7 +471,19 @@ export const LIFECYCLE_SCENARIOS: readonly Scenario[] = [
         async () => !(await listFilesRecursive(worker.storage)).some(f => matchesShufflePath(f, client.appId, written.shuffleId)),
         { timeoutMs: Math.min(ctx.timeoutMs, 15000), intervalMs: 150, description: `On-disk file deletion for expired shuffle ${shuffleKey}`, checkAlive },
       );
-      return `[${ctx.clientKind}] 3-node Ratis HA failover (node ${leader1.nodeId}->node ${activeLeader.nodeId}), post-failover heartbeat & read, and disk cleanup verified`;
+
+      const postFailoverWritten = await writeStandardShuffle(client, {
+        shuffleId: 9,
+        tagPrefix: 'ha-post-failover',
+      });
+      const postFailoverKey = `${client.appId}-${postFailoverWritten.shuffleId}`;
+      await verifyStandardShuffleReads(client, postFailoverWritten, { checkSubRange: true });
+      await client.cleanupShuffle(postFailoverWritten.shuffleId);
+      await waitFor(
+        async () => !(await listFilesRecursive(worker.storage)).some(f => matchesShufflePath(f, client.appId, postFailoverWritten.shuffleId)),
+        { timeoutMs: Math.min(ctx.timeoutMs, 15000), intervalMs: 150, description: `On-disk file deletion for post-failover shuffle ${postFailoverKey}`, checkAlive },
+      );
+      return `[${ctx.clientKind}] 3-node Ratis HA failover (node ${leader1.nodeId}->node ${activeLeader.nodeId}), post-failover heartbeat, read, new shuffle write/read, and disk cleanup verified`;
     },
   },
   {
