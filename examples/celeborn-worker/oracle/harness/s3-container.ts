@@ -14,7 +14,7 @@ import {
   waitForContainerCondition,
 } from './container-runtime.ts';
 import { allocateFreePorts, releasePorts } from './listeners.ts';
-import { parseXmlTagValues } from './xml.ts';
+import { parseXmlRecords, parseXmlTagValues } from './xml.ts';
 
 export const DEFAULT_GARAGE_IMAGE = 'dxflrs/garage:v1.1.0';
 export const DEFAULT_GARAGE_REGION = 'us-east-1';
@@ -60,12 +60,13 @@ export interface S3Backend {
   region: string;
   accessKey: string;
   secretKey: string;
+  runPrefix: string;
   s3Dir: string;
   readObject(keyOrUri: string): Promise<Buffer>;
   headObject(keyOrUri: string): Promise<{ etag: string; contentLength: number } | null>;
   objectExists(keyOrUri: string): Promise<boolean>;
   listKeys(prefix?: string): Promise<string[]>;
-  listMultipartUploads(): Promise<string[]>;
+  listMultipartUploads(prefix?: string): Promise<string[]>;
   close(): Promise<void>;
 }
 
@@ -178,9 +179,12 @@ function createS3ClientBackend(params: {
   region: string;
   accessKey: string;
   secretKey: string;
-  close: () => Promise<void>;
+  runPrefix?: string;
+  close?: () => Promise<void>;
 }): S3Backend {
   const endpoint = params.endpoint.replace(/\/+$/, '');
+  const runPrefix = params.runPrefix ?? `run-${Date.now()}-${randomBytes(3).toString('hex')}`;
+  const defaultPrefix = `${runPrefix}/`;
   const signedFetch = async (method: string, pathWithQuery: string): Promise<Response> => {
     const url = new URL(pathWithQuery, endpoint);
     const headers = signAwsV4Headers({
@@ -191,6 +195,47 @@ function createS3ClientBackend(params: {
       secretKey: params.secretKey,
     });
     return fetch(url, { method, headers });
+  };
+
+  const listUploadRecords = async (prefix: string): Promise<Array<{ key: string; uploadId: string }>> => {
+    const q = new URLSearchParams({ uploads: '' });
+    if (prefix) q.set('prefix', prefix);
+    const res = await signedFetch('GET', `/${params.bucket}?${q.toString()}`);
+    if (!res.ok) throw new Error(`S3 ListMultipartUploads failed: HTTP ${res.status} ${await res.text()}`);
+    const records = parseXmlRecords(await res.text(), 'upload') ?? [];
+    const uploads: Array<{ key: string; uploadId: string }> = [];
+    for (const record of records) {
+      if (record.key && record.uploadid && (!prefix || record.key.startsWith(prefix))) {
+        uploads.push({ key: record.key, uploadId: record.uploadid });
+      }
+    }
+    return uploads;
+  };
+
+  const listKeys = async (prefix = defaultPrefix): Promise<string[]> => {
+    const q = new URLSearchParams({ 'list-type': '2' });
+    if (prefix) q.set('prefix', prefix);
+    const res = await signedFetch('GET', `/${params.bucket}?${q.toString()}`);
+    if (!res.ok) throw new Error(`S3 ListObjectsV2 failed: HTTP ${res.status} ${await res.text()}`);
+    return parseXmlTagValues(await res.text(), 'contents', 'key').sort();
+  };
+
+  const cleanupPrefix = async (): Promise<void> => {
+    try {
+      const uploads = await listUploadRecords(defaultPrefix);
+      for (const upload of uploads) {
+        const q = new URLSearchParams({ uploadId: upload.uploadId });
+        await signedFetch('DELETE', `/${params.bucket}/${upload.key}?${q.toString()}`);
+      }
+      const keys = await listKeys(defaultPrefix);
+      for (const key of keys) {
+        await signedFetch('DELETE', `/${params.bucket}/${key}`);
+      }
+    } catch (error) {
+      process.emitWarning(
+        `Failed to clean up S3 prefix ${defaultPrefix}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
   };
 
   return {
@@ -204,7 +249,8 @@ function createS3ClientBackend(params: {
     region: params.region,
     accessKey: params.accessKey,
     secretKey: params.secretKey,
-    s3Dir: `s3a://${params.bucket}/shuffle`,
+    runPrefix,
+    s3Dir: `s3a://${params.bucket}/${runPrefix}/shuffle`,
     async readObject(keyOrUri: string): Promise<Buffer> {
       const key = normalizeS3Key(keyOrUri, params.bucket);
       const res = await signedFetch('GET', `/${params.bucket}/${key}`);
@@ -224,19 +270,11 @@ function createS3ClientBackend(params: {
       const res = await signedFetch('HEAD', `/${params.bucket}/${key}`);
       return res.ok;
     },
-    async listKeys(prefix = ''): Promise<string[]> {
-      const q = new URLSearchParams({ 'list-type': '2' });
-      if (prefix) q.set('prefix', prefix);
-      const res = await signedFetch('GET', `/${params.bucket}?${q.toString()}`);
-      if (!res.ok) throw new Error(`S3 ListObjectsV2 failed: HTTP ${res.status} ${await res.text()}`);
-      return parseXmlTagValues(await res.text(), 'contents', 'key').sort();
+    listKeys,
+    async listMultipartUploads(prefix = defaultPrefix): Promise<string[]> {
+      return (await listUploadRecords(prefix)).map(item => item.uploadId);
     },
-    async listMultipartUploads(): Promise<string[]> {
-      const res = await signedFetch('GET', `/${params.bucket}?uploads=`);
-      if (!res.ok) throw new Error(`S3 ListMultipartUploads failed: HTTP ${res.status} ${await res.text()}`);
-      return parseXmlTagValues(await res.text(), 'upload', 'uploadid');
-    },
-    close: params.close,
+    close: params.close ?? cleanupPrefix,
   };
 }
 
@@ -264,7 +302,6 @@ export async function startGarageBackend({
       region,
       accessKey,
       secretKey,
-      close: async () => undefined,
     });
   }
 

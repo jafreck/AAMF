@@ -22,7 +22,7 @@ import {
 } from '@cadre-dev/framework/sandbox';
 import { cloneDirCow } from '@cadre-dev/workspace';
 import type { OracleConfinement, OracleNetwork, Spec } from '../config.ts';
-import { path as relPath, type Environment } from '../contracts.ts';
+import { path as relPath, type Environment, type OracleServiceLease, type OracleServiceSession } from '../contracts.ts';
 import {
   cacheEnvironment,
   isIgnoredPath,
@@ -33,7 +33,11 @@ import {
   type SandboxCommandRunner,
 } from '../languages/index.ts';
 import { containsPath, errorCode, makeWritableRecursive, preservesPosixMode, verifyConfinement } from '../platform.ts';
-import { startOracleServices, type OracleServiceCluster } from './services.ts';
+import {
+  selectServicesForFilter,
+  startOracleServices,
+  type OracleServiceCluster,
+} from './services.ts';
 
 const SHELL_BUILTINS = new Set([
   'assoc', 'break', 'call', 'cd', 'chdir', 'cls', 'color', 'copy', 'date', 'del', 'dir',
@@ -264,6 +268,8 @@ export interface SandboxJob {
     vars?: Record<string, string | undefined>,
     options?: {
       readonly oracle?: boolean;
+      readonly oracleFilter?: string;
+      readonly serviceSession?: OracleServiceSession;
       readonly readableRoots?: readonly string[];
     },
   ): Promise<SandboxJobResult>;
@@ -464,24 +470,43 @@ export async function runInSandbox<T>(
       adapter: ctx.adapter,
       async exec(command, vars, options = {}) {
         let oracleLogDir: string | undefined;
-        let services: OracleServiceCluster | undefined;
+        let transientServices: OracleServiceCluster | undefined;
+        let serviceLease: OracleServiceLease | undefined;
         let result: SandboxExecResult;
         try {
           if (options.oracle) {
             await mkdir(oracleLogsBase, { recursive: true, mode: 0o700 });
             oracleLogDir = await mkdtemp(join(oracleLogsBase, 'run-'));
-            if (spec.target.oracle?.services?.length) {
-              services = await startOracleServices(spec.target.oracle.services, {
-                cwd: env.cwd,
-                env: {
-                  ...process.env,
-                  RAA_SOURCE_PATH: env.sourceRoot,
-                  RAA_TARGET_PATH: ctx.cwd,
-                  RAA_ORACLE_ASSETS: oracleAssets,
-                  RAA_ORACLE_LOG_DIR: oracleLogDir,
-                },
-                signal: env.signal,
-              });
+            const configuredServices = spec.target.oracle?.services;
+            if (configuredServices?.length) {
+              if (options.serviceSession) {
+                serviceLease = await options.serviceSession.acquire({
+                  cwd: env.sourceRoot,
+                  env: {
+                    ...process.env,
+                    RAA_SOURCE_PATH: env.sourceRoot,
+                    RAA_ORACLE_ASSETS: oracleAssets,
+                  },
+                  oracleFilter: options.oracleFilter,
+                  signal: env.signal,
+                });
+              } else {
+                const selectedServices = selectServicesForFilter(configuredServices, options.oracleFilter);
+                if (selectedServices.length > 0) {
+                  transientServices = await startOracleServices(selectedServices, {
+                    cwd: env.cwd,
+                    env: {
+                      ...process.env,
+                      RAA_SOURCE_PATH: env.sourceRoot,
+                      RAA_TARGET_PATH: ctx.cwd,
+                      RAA_ORACLE_ASSETS: oracleAssets,
+                      RAA_ORACLE_LOG_DIR: oracleLogDir,
+                    },
+                    signal: env.signal,
+                  });
+                  serviceLease = transientServices;
+                }
+              }
             }
           }
           result = await ctx.exec(command, {
@@ -502,7 +527,7 @@ export async function runInSandbox<T>(
             confinement: options.oracle ? spec.target.oracle?.confinement : undefined,
             unixSocketDir: options.oracle ? oracleSocketDir : undefined,
             loopbackListeners: options.oracle ? spec.target.oracle?.loopbackListeners : undefined,
-            forwardHostPorts: options.oracle ? services?.ports : undefined,
+            forwardHostPorts: options.oracle ? serviceLease?.ports : undefined,
             vars: {
               RAA_SOURCE_PATH: env.sourceRoot,
               RAA_TARGET_PATH: ctx.cwd,
@@ -510,7 +535,7 @@ export async function runInSandbox<T>(
               RAA_ORACLE_SOCKET_DIR: options.oracle ? oracleSocketDir : undefined,
               RAA_ORACLE_LOG_DIR: oracleLogDir,
               ...(options.oracle && javaHomeRoots.length > 0 ? { JAVA_HOME: process.env.JAVA_HOME } : undefined),
-              ...services?.env,
+              ...serviceLease?.env,
               ...vars,
             },
           });
@@ -518,7 +543,7 @@ export async function runInSandbox<T>(
           if (oracleLogDir) await removeTree(oracleLogDir);
           throw error;
         } finally {
-          await services?.close();
+          await transientServices?.close();
         }
         if (oracleLogDir) {
           if (

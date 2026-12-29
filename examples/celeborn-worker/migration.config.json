@@ -120,12 +120,20 @@
         {
           "name": "hdfs",
           "command": "node \"$RAA_ORACLE_ASSETS/services.ts\" hdfs",
-          "readyTimeoutMs": 300000
+          "readyTimeoutMs": 300000,
+          "shutdownTimeoutMs": 20000,
+          "filters": [
+            "hdfs"
+          ]
         },
         {
           "name": "s3",
           "command": "node \"$RAA_ORACLE_ASSETS/services.ts\" s3",
-          "readyTimeoutMs": 180000
+          "readyTimeoutMs": 180000,
+          "shutdownTimeoutMs": 20000,
+          "filters": [
+            "s3"
+          ]
         }
       ]
     }

@@ -125,6 +125,8 @@ const oracleServiceSchema = z.strictObject({
   name: z.string().regex(/^[A-Za-z][A-Za-z0-9_.-]{0,63}$/),
   command: text,
   readyTimeoutMs: timeout.optional(),
+  shutdownTimeoutMs: timeout.optional(),
+  filters: z.array(z.string().regex(/^[A-Za-z0-9_.:/-]{1,64}$/)).nonempty().optional(),
 });
 export type OracleService = z.infer<typeof oracleServiceSchema>;
 

@@ -120,187 +120,199 @@ export async function runCheckAndRepair(
   const hasFinalOracle = params.scope === 'workspace'
     && params.includeOracle !== false
     && Boolean(s.spec.target.oracle?.finalCommand);
+  const serviceSession = params.scope === 'workspace'
+    && params.includeOracle !== false
+    && s.createOracleServiceSession
+    ? s.createOracleServiceSession()
+    : undefined;
   let current = params.subject;
   let lastFormatted = params.scope === 'workspace' || pauseMode !== 'branch' ? params.subject : params.base;
 
-  for (let round = 0; round <= maxRepairs; round++) {
-    signal.throwIfAborted();
-    const changed = await s.git.changed(lastFormatted, current);
-    if (changed.length) {
-      current = await formatAndReconcile(
-        s,
-        current,
-        changed,
-        `${params.name}:format:${round}`,
-        signal,
-        params.unit?.id,
-        formatKind,
-      );
-      lastFormatted = current;
-    }
-
-    const primary = await runCheckAttempt(
-      s,
-      {
-        revision: current,
-        unitId: params.unit?.id ?? null,
-        priority: params.priority,
-        passLabel: 'Checks passed',
-        failLabel: 'check(s) failed',
-        buildRequest: cwd => ({
-          cwd,
-          sourceRoot: s.source.root,
+  try {
+    for (let round = 0; round <= maxRepairs; round++) {
+      signal.throwIfAborted();
+      const changed = await s.git.changed(lastFormatted, current);
+      if (changed.length) {
+        current = await formatAndReconcile(
+          s,
+          current,
+          changed,
+          `${params.name}:format:${round}`,
           signal,
-          scope: params.scope,
-          unit: params.unit,
-          includeLint: params.includeLint,
-          includeFormatCheck: params.includeFormatCheck,
-          includeOracle: params.includeOracle,
-          ...(hasFinalOracle ? { oracleMode: 'default' as const } : {}),
-        }),
-      },
-      signal,
-    );
+          params.unit?.id,
+          formatKind,
+        );
+        lastFormatted = current;
+      }
 
-    let checks = primary.checks;
-    let hardFailures = primary.hardFailures;
-    let diagnostics = primary.diagnostics;
-
-    if (hardFailures.length === 0 && hasFinalOracle) {
-      const finalGate = await runCheckAttempt(
+      const primary = await runCheckAttempt(
         s,
         {
           revision: current,
           unitId: params.unit?.id ?? null,
           priority: params.priority,
-          passLabel: 'Final oracle gate passed',
-          failLabel: 'final gate check(s) failed',
+          passLabel: 'Checks passed',
+          failLabel: 'check(s) failed',
           buildRequest: cwd => ({
             cwd,
             sourceRoot: s.source.root,
             signal,
-            scope: 'workspace',
-            includeBuild: false,
-            includeTest: false,
-            includeLint: false,
-            includeFormatCheck: false,
-            includeOracle: true,
-            oracleMode: 'final',
+            scope: params.scope,
+            unit: params.unit,
+            includeLint: params.includeLint,
+            includeFormatCheck: params.includeFormatCheck,
+            includeOracle: params.includeOracle,
+            ...(hasFinalOracle ? { oracleMode: 'default' as const } : {}),
+            ...(serviceSession ? { serviceSession } : {}),
           }),
         },
         signal,
       );
-      checks = [...checks, ...finalGate.checks];
-      hardFailures = finalGate.hardFailures;
-      diagnostics = finalGate.diagnostics;
-    }
 
-    if (hardFailures.length === 0) {
-      return { passed: true, revision: current, checks };
-    }
+      let checks = primary.checks;
+      let hardFailures = primary.hardFailures;
+      let diagnostics = primary.diagnostics;
 
-    if (round >= maxRepairs) {
-      if (s.spec.budgets.onExhausted === 'pause') {
-        if (params.unit) {
-          const totalRepairs = priorRepairs + round;
-          if (pauseMode === 'reverify') {
-            updateUnit(s.writer, params.unit.id, { repairAttempts: totalRepairs });
-          } else if (pauseMode === 'post-merge') {
-            await s.git.setRef(`${s.git.runPrefix}/units/${params.unit.id}`, current);
-            updateUnit(s.writer, params.unit.id, {
-              status: 'paused',
-              baseCommit: params.base.commit,
-              branch: current,
-              repairAttempts: totalRepairs,
-            });
-          } else {
-            await s.git.setRef(`${s.git.runPrefix}/units/${params.unit.id}`, current);
-            updateUnit(s.writer, params.unit.id, {
-              status: 'paused',
-              branch: current,
-              repairAttempts: totalRepairs,
-            });
-          }
-        }
-        throw new MigrationPausedError(params.scope, params.unit?.id ?? null, round, diagnostics.slice(0, 500));
-      }
-      return { passed: false, revision: current, checks };
-    }
-
-    if (params.unit) {
-      const nextRepairs = priorRepairs + round + 1;
-      if (pauseMode === 'branch') {
-        await s.git.setRef(`${s.git.runPrefix}/units/${params.unit.id}`, current);
-        updateUnit(s.writer, params.unit.id, { repairAttempts: nextRepairs, branch: current });
-      } else {
-        updateUnit(s.writer, params.unit.id, { repairAttempts: nextRepairs });
-      }
-    }
-
-    const guidance = activeGuidanceFor(s.writer.db, params.unit?.id);
-    const diff = await s.git.diff(params.base, current, params.unit ? [params.unit.root] : undefined);
-    const sourceFiles = params.unit
-      ? [...new Set(params.unit.tasks.flatMap(t => t.sources))]
-      : [];
-    const sourceContext = sourceFiles.length ? await s.source.context(sourceFiles) : undefined;
-    const oracleLogDirs = [...new Set(checks.filter(item => !item.passed && item.logDir).map(item => item.logDir!))];
-    const oracleLogDir = oracleLogDirs.at(-1);
-
-    current = await s.git.checkout(current, async cwd => {
-      const verifyMcp = params.scope === 'workspace' && s.startVerifyMcp
-        ? await s.startVerifyMcp({
-            cwd,
-            sourceRoot: s.source.root,
-            check: s.check,
-            signal,
-            oracleLogDirs,
-            includeOracle: params.includeOracle,
-          })
-        : undefined;
-      const details: Record<string, unknown> = {
-        ...(oracleLogDir ? { oracleLogDir, oracleLogDirs } : {}),
-        ...(verifyMcp ? { verifyMcp: true } : {}),
-      };
-      try {
-        const { attemptId } = await dispatchAttempt(s, {
-          kind: 'repair',
-          unitId: params.unit?.id ?? null,
-          base: current,
-          cwd,
-          priority: params.priority,
-          readableRoots: oracleLogDirs.length ? oracleLogDirs : undefined,
-          oracleLogDir,
-          verifyMcp: verifyMcp?.endpoint,
-          signal,
-          assignment: {
-            role: 'worker',
-            job: 'repair',
-            workId: `${params.name}:repair:${round + 1}`,
-            attempt: round + 1,
-            architecture: params.plan.architecture,
-            unit: params.unit ? toUnitRef(params.unit) : undefined,
-            upstreamContracts: params.unit ? upstreamContractsFor(params.plan, params.unit) : undefined,
-            scope: params.unit ? [params.unit.root] : ['.'],
-            guidance,
-            sourceContext,
-            targetDiff: diff,
-            diagnostics,
-            ...(Object.keys(details).length ? { details } : {}),
+      if (hardFailures.length === 0 && hasFinalOracle) {
+        const finalGate = await runCheckAttempt(
+          s,
+          {
+            revision: current,
+            unitId: params.unit?.id ?? null,
+            priority: params.priority,
+            passLabel: 'Final oracle gate passed',
+            failLabel: 'final gate check(s) failed',
+            buildRequest: cwd => ({
+              cwd,
+              sourceRoot: s.source.root,
+              signal,
+              scope: 'workspace',
+              includeBuild: false,
+              includeTest: false,
+              includeLint: false,
+              includeFormatCheck: false,
+              includeOracle: true,
+              oracleMode: 'final',
+              ...(serviceSession ? { serviceSession } : {}),
+            }),
           },
-        });
-        const { revision } = await s.git.commitWorktree(cwd, current, `${params.name}:repair:${round + 1}`, {
-          unitId: params.unit?.id,
-          attemptId,
-          kind: repairKind,
-        });
-        if (revision.commit !== current.commit) setAttemptCommit(s.writer, attemptId, revision.commit);
-        return revision;
-      } finally {
-        await verifyMcp?.close();
+          signal,
+        );
+        checks = [...checks, ...finalGate.checks];
+        hardFailures = finalGate.hardFailures;
+        diagnostics = finalGate.diagnostics;
       }
-    });
+
+      if (hardFailures.length === 0) {
+        return { passed: true, revision: current, checks };
+      }
+
+      if (round >= maxRepairs) {
+        if (s.spec.budgets.onExhausted === 'pause') {
+          if (params.unit) {
+            const totalRepairs = priorRepairs + round;
+            if (pauseMode === 'reverify') {
+              updateUnit(s.writer, params.unit.id, { repairAttempts: totalRepairs });
+            } else if (pauseMode === 'post-merge') {
+              await s.git.setRef(`${s.git.runPrefix}/units/${params.unit.id}`, current);
+              updateUnit(s.writer, params.unit.id, {
+                status: 'paused',
+                baseCommit: params.base.commit,
+                branch: current,
+                repairAttempts: totalRepairs,
+              });
+            } else {
+              await s.git.setRef(`${s.git.runPrefix}/units/${params.unit.id}`, current);
+              updateUnit(s.writer, params.unit.id, {
+                status: 'paused',
+                branch: current,
+                repairAttempts: totalRepairs,
+              });
+            }
+          }
+          throw new MigrationPausedError(params.scope, params.unit?.id ?? null, round, diagnostics.slice(0, 500));
+        }
+        return { passed: false, revision: current, checks };
+      }
+
+      if (params.unit) {
+        const nextRepairs = priorRepairs + round + 1;
+        if (pauseMode === 'branch') {
+          await s.git.setRef(`${s.git.runPrefix}/units/${params.unit.id}`, current);
+          updateUnit(s.writer, params.unit.id, { repairAttempts: nextRepairs, branch: current });
+        } else {
+          updateUnit(s.writer, params.unit.id, { repairAttempts: nextRepairs });
+        }
+      }
+
+      const guidance = activeGuidanceFor(s.writer.db, params.unit?.id);
+      const diff = await s.git.diff(params.base, current, params.unit ? [params.unit.root] : undefined);
+      const sourceFiles = params.unit
+        ? [...new Set(params.unit.tasks.flatMap(t => t.sources))]
+        : [];
+      const sourceContext = sourceFiles.length ? await s.source.context(sourceFiles) : undefined;
+      const oracleLogDirs = [...new Set(checks.filter(item => !item.passed && item.logDir).map(item => item.logDir!))];
+      const oracleLogDir = oracleLogDirs.at(-1);
+
+      current = await s.git.checkout(current, async cwd => {
+        const verifyMcp = params.scope === 'workspace' && s.startVerifyMcp
+          ? await s.startVerifyMcp({
+              cwd,
+              sourceRoot: s.source.root,
+              check: s.check,
+              signal,
+              oracleLogDirs,
+              includeOracle: params.includeOracle,
+              serviceSession,
+            })
+          : undefined;
+        const details: Record<string, unknown> = {
+          ...(oracleLogDir ? { oracleLogDir, oracleLogDirs } : {}),
+          ...(verifyMcp ? { verifyMcp: true } : {}),
+        };
+        try {
+          const { attemptId } = await dispatchAttempt(s, {
+            kind: 'repair',
+            unitId: params.unit?.id ?? null,
+            base: current,
+            cwd,
+            priority: params.priority,
+            readableRoots: oracleLogDirs.length ? oracleLogDirs : undefined,
+            oracleLogDir,
+            verifyMcp: verifyMcp?.endpoint,
+            signal,
+            assignment: {
+              role: 'worker',
+              job: 'repair',
+              workId: `${params.name}:repair:${round + 1}`,
+              attempt: round + 1,
+              architecture: params.plan.architecture,
+              unit: params.unit ? toUnitRef(params.unit) : undefined,
+              upstreamContracts: params.unit ? upstreamContractsFor(params.plan, params.unit) : undefined,
+              scope: params.unit ? [params.unit.root] : ['.'],
+              guidance,
+              sourceContext,
+              targetDiff: diff,
+              diagnostics,
+              ...(Object.keys(details).length ? { details } : {}),
+            },
+          });
+          const { revision } = await s.git.commitWorktree(cwd, current, `${params.name}:repair:${round + 1}`, {
+            unitId: params.unit?.id,
+            attemptId,
+            kind: repairKind,
+          });
+          if (revision.commit !== current.commit) setAttemptCommit(s.writer, attemptId, revision.commit);
+          return revision;
+        } finally {
+          await verifyMcp?.close();
+        }
+      });
+    }
+    throw new Error(`Unreachable check loop exit for ${params.name}`);
+  } finally {
+    await serviceSession?.close();
   }
-  throw new Error(`Unreachable check loop exit for ${params.name}`);
 }
 
 export async function runReviewLoop(

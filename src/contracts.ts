@@ -194,6 +194,21 @@ export interface HttpMcpServer {
   readonly headers?: Readonly<Record<string, string>>;
 }
 
+export interface OracleServiceLease {
+  readonly env: Readonly<Record<string, string>>;
+  readonly ports: readonly number[];
+}
+
+export interface OracleServiceSession {
+  acquire(options: {
+    readonly cwd: string;
+    readonly env: Readonly<Record<string, string | undefined>>;
+    readonly oracleFilter?: string;
+    readonly signal: AbortSignal;
+  }): Promise<OracleServiceLease>;
+  close(): Promise<void>;
+}
+
 export interface VerifyMcpOptions {
   readonly cwd: string;
   readonly sourceRoot: string;
@@ -201,6 +216,7 @@ export interface VerifyMcpOptions {
   readonly signal: AbortSignal;
   readonly oracleLogDirs?: readonly string[];
   readonly includeOracle?: boolean;
+  readonly serviceSession?: OracleServiceSession;
 }
 
 export interface VerifyMcpServer {
@@ -301,6 +317,7 @@ export interface CheckRequest extends Environment {
   readonly includeOracle?: boolean;
   readonly oracleFilter?: string;
   readonly oracleMode?: 'default' | 'final';
+  readonly serviceSession?: OracleServiceSession;
 }
 
 export type CheckRunner = (request: CheckRequest) => Promise<CheckResult[]>;

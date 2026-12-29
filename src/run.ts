@@ -46,6 +46,7 @@ import {
 } from './state/store.ts';
 import { createChecker, createFormatter, createReconciler } from './verification/index.ts';
 import { startVerifyMcpServer, type VerifyMcpOptions, type VerifyMcpServer } from './verification/mcp.ts';
+import { createOracleServiceSession } from './verification/services.ts';
 import { lock, openGit, type Git } from './workspace/index.ts';
 
 export type Action =
@@ -247,6 +248,9 @@ async function withExecutionServices<T>(
         format: adapters.format ?? (adapters.check ? undefined : createFormatter(spec)),
         reconcile: adapters.reconcile ?? (adapters.check ? undefined : createReconciler(spec)),
         startVerifyMcp: adapters.startVerifyMcp ?? (adapters.dispatch ? undefined : startVerifyMcpServer),
+        createOracleServiceSession: adapters.check || !spec.target.oracle?.services?.length
+          ? undefined
+          : () => createOracleServiceSession(spec.target.oracle!.services!),
         validatePlan: adapters.validatePlan,
         dispatch: adapters.dispatch ?? createDispatch(spec),
         scheduler: new Scheduler(migrationLanes(spec.agents.concurrency)),

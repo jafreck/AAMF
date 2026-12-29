@@ -3,6 +3,7 @@ import {
   mergeServiceReadiness,
   OracleServiceError,
   parseServiceReadyLine,
+  selectServicesForFilter,
 } from '../../../src/verification/services.ts';
 
 describe('oracle service readiness parsing and merging', () => {
@@ -54,5 +55,20 @@ describe('oracle service readiness parsing and merging', () => {
     }
     expect(caught).toBeInstanceOf(OracleServiceError);
     expect((caught as OracleServiceError).code).toBe('SERVICE_CONFLICTING_ENV');
+  });
+
+  it('selects oracle services lazily based on oracleFilter tokens and declared filter prefixes', () => {
+    const services = [
+      { name: 'hdfs', command: 'hdfs', filters: ['hdfs'] },
+      { name: 's3', command: 's3', filters: ['s3'] },
+      { name: 'always', command: 'always' },
+    ];
+    expect(selectServicesForFilter(services, undefined).map(s => s.name)).toEqual(['hdfs', 's3', 'always']);
+    expect(selectServicesForFilter(services, 'core').map(s => s.name)).toEqual(['always']);
+    expect(selectServicesForFilter(services, 'hdfs').map(s => s.name)).toEqual(['hdfs', 'always']);
+    expect(selectServicesForFilter(services, 's3-garage-reduce-multipart-and-expiry').map(s => s.name)).toEqual(['s3', 'always']);
+    expect(selectServicesForFilter(services, 'reduce-sort,hdfs-reduce-push-commit-read').map(s => s.name)).toEqual(['hdfs', 'always']);
+    expect(selectServicesForFilter(services, 'tag:s3').map(s => s.name)).toEqual(['hdfs', 's3', 'always']);
+    expect(selectServicesForFilter(services, 'tag:garage').map(s => s.name)).toEqual(['hdfs', 's3', 'always']);
   });
 });

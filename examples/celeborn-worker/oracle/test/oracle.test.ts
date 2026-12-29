@@ -1,3 +1,4 @@
+import { createServer } from 'node:http';
 import { spawnSync } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -6,6 +7,7 @@ import { describe, expect, it, onTestFinished } from 'vitest';
 import { parseConfig } from '../../../../src/config.ts';
 import { runInSandbox } from '../../../../src/verification/sandbox.ts';
 import { allocateFreePort, releasePorts } from '../harness/listeners.ts';
+import { startGarageBackend } from '../harness/s3-container.ts';
 import {
   ALL_SCENARIO_IDS,
   CORE_SCENARIO_IDS,
@@ -49,6 +51,7 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     expect(spec.target.oracle?.finalCommand).toContain('--release');
     expect(spec.target.oracle?.finalCommand).toContain('--profile release');
     expect(spec.target.oracle?.services?.map(service => service.name)).toEqual(['hdfs', 's3']);
+    expect(spec.target.oracle?.services?.map(service => service.filters)).toEqual([['hdfs'], ['s3']]);
     expect(spec.budgets.maxRepairAttempts).toBe(15);
   });
 
@@ -188,5 +191,70 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
       expect(result.exitCode, `${result.stdout}\n${result.stderr}`).toBe(0);
       expect(result.stdout).toContain('SANDBOX_LOOPBACK_OK');
     });
+  });
+
+  it('isolates external S3 runs by unique runPrefix and cleans up only its own keys and uploads on close', async () => {
+    const deleted: string[] = [];
+    const seenListPrefixes: string[] = [];
+    const server = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (req.method === 'GET' && url.searchParams.has('uploads')) {
+        const prefix = url.searchParams.get('prefix') ?? '';
+        seenListPrefixes.push(`uploads:${prefix}`);
+        res.writeHead(200, { 'content-type': 'application/xml' });
+        res.end(
+          `<ListMultipartUploadsResult>`
+          + `<Upload><Key>${prefix}shuffle/a</Key><UploadId>u-own</UploadId></Upload>`
+          + `<Upload><Key>other-run/shuffle/b</Key><UploadId>u-other</UploadId></Upload>`
+          + `</ListMultipartUploadsResult>`,
+        );
+        return;
+      }
+      if (req.method === 'GET' && url.searchParams.get('list-type') === '2') {
+        const prefix = url.searchParams.get('prefix') ?? '';
+        seenListPrefixes.push(`keys:${prefix}`);
+        res.writeHead(200, { 'content-type': 'application/xml' });
+        res.end(
+          `<ListBucketResult><Contents><Key>${prefix}shuffle/0-0-0</Key></Contents></ListBucketResult>`,
+        );
+        return;
+      }
+      if (req.method === 'DELETE') {
+        deleted.push(`${url.pathname}${url.search}`);
+        res.writeHead(204).end();
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>(resolveListen => server.listen(0, '127.0.0.1', resolveListen));
+    onTestFinished(() => new Promise<void>(resolveClose => server.close(() => resolveClose())));
+    const addr = server.address();
+    const port = addr && typeof addr !== 'string' ? addr.port : 0;
+
+    const backendA = await startGarageBackend({
+      s3Endpoint: `http://127.0.0.1:${port}`,
+      bucket: 'celeborn-oracle',
+      region: 'us-east-1',
+      accessKey: 'GK1',
+      secretKey: 'SEC1',
+    });
+    const backendB = await startGarageBackend({
+      s3Endpoint: `http://127.0.0.1:${port}`,
+      bucket: 'celeborn-oracle',
+      region: 'us-east-1',
+      accessKey: 'GK1',
+      secretKey: 'SEC1',
+    });
+    expect(backendA.runPrefix).not.toBe(backendB.runPrefix);
+    expect(backendA.s3Dir).toBe(`s3a://celeborn-oracle/${backendA.runPrefix}/shuffle`);
+    expect(await backendA.listMultipartUploads()).toEqual(['u-own']);
+    expect(await backendA.listKeys()).toEqual([`${backendA.runPrefix}/shuffle/0-0-0`]);
+    await backendA.close();
+    expect(deleted).toEqual([
+      `/celeborn-oracle/${backendA.runPrefix}/shuffle/a?uploadId=u-own`,
+      `/celeborn-oracle/${backendA.runPrefix}/shuffle/0-0-0`,
+    ]);
+    expect(seenListPrefixes).toContain(`uploads:${backendA.runPrefix}/`);
+    expect(seenListPrefixes).toContain(`keys:${backendA.runPrefix}/`);
   });
 });

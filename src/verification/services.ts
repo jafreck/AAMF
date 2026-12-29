@@ -2,9 +2,10 @@ import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { trackProcess } from '@cadre-dev/framework/sandbox';
 import { z } from 'zod';
 import type { OracleService } from '../config.ts';
+import type { OracleServiceLease, OracleServiceSession } from '../contracts.ts';
 
 const DEFAULT_READY_TIMEOUT_MS = 120_000;
-const SHUTDOWN_GRACE_MS = 5_000;
+const DEFAULT_SHUTDOWN_GRACE_MS = 15_000;
 const MAX_STDERR_TAIL = 4096;
 
 const serviceReadySchema = z.strictObject({
@@ -88,9 +89,35 @@ export function mergeServiceReadiness(
   return { env, ports: [...ports] };
 }
 
+export function selectServicesForFilter(
+  services: readonly OracleService[],
+  oracleFilter?: string,
+): OracleService[] {
+  const trimmed = oracleFilter?.trim();
+  if (!trimmed) return [...services];
+  const tokens = trimmed
+    .split(',')
+    .map(part => part.trim().toLowerCase())
+    .filter(Boolean);
+  if (tokens.length === 0 || tokens.some(token => token.startsWith('tag:'))) return [...services];
+  return services.filter(service => {
+    if (!service.filters?.length) return true;
+    const prefixes = service.filters.map(item => item.toLowerCase());
+    return tokens.some(token =>
+      prefixes.some(prefix =>
+        token === prefix
+        || token.startsWith(`${prefix}-`)
+        || token.startsWith(`${prefix}:`)
+        || token.startsWith(`${prefix}/`),
+      ),
+    );
+  });
+}
+
 interface StartedService {
   readonly name: string;
   readonly ready: OracleServiceReady;
+  isAlive(): boolean;
   close(): Promise<void>;
 }
 
@@ -112,7 +139,7 @@ function sendSignal(child: ChildProcess, signal: NodeJS.Signals): void {
   }
 }
 
-function stopProcess(child: ChildProcess, exitPromise: Promise<void>): Promise<void> {
+function stopProcess(child: ChildProcess, exitPromise: Promise<void>, graceMs: number): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null) return exitPromise;
   if (process.platform === 'win32' && child.pid !== undefined && child.pid > 0) {
     execFile('taskkill', ['/T', '/F', '/PID', String(child.pid)], error => {
@@ -134,7 +161,7 @@ function stopProcess(child: ChildProcess, exitPromise: Promise<void>): Promise<v
     const graceTimer = setTimeout(() => {
       sendSignal(child, 'SIGKILL');
       finish();
-    }, SHUTDOWN_GRACE_MS);
+    }, graceMs);
     graceTimer.unref();
     void exitPromise.then(finish);
   });
@@ -169,11 +196,12 @@ async function startOneService(
     child.once('error', done);
   });
 
+  const shutdownGraceMs = service.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
   let closed = false;
   const close = async (): Promise<void> => {
     if (closed) return;
     closed = true;
-    await stopProcess(child, exitPromise);
+    await stopProcess(child, exitPromise, shutdownGraceMs);
   };
 
   let stderrTail = '';
@@ -288,7 +316,92 @@ async function startOneService(
     if (exited) onClose(child.exitCode, child.signalCode);
   });
 
-  return { name: service.name, ready, close };
+  return {
+    name: service.name,
+    ready,
+    isAlive: () => !closed && !exited && child.exitCode === null && child.signalCode === null,
+    close,
+  };
+}
+
+export function createOracleServiceSession(
+  services: readonly OracleService[],
+): OracleServiceSession {
+  const running = new Map<string, StartedService>();
+  const sessionAbort = new AbortController();
+  let closed = false;
+  let chain: Promise<void> = Promise.resolve();
+
+  const serialize = async <T>(fn: () => Promise<T>): Promise<T> => {
+    let release!: () => void;
+    const prev = chain;
+    chain = new Promise<void>(resolveLock => {
+      release = resolveLock;
+    });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  };
+
+  return {
+    acquire(options): Promise<OracleServiceLease> {
+      return serialize(async () => {
+        if (closed) throw new Error('Oracle service session is closed');
+        const needed = selectServicesForFilter(services, options.oracleFilter);
+        if (needed.length === 0) return { env: {}, ports: [] };
+
+        const toStart: OracleService[] = [];
+        for (const service of needed) {
+          const existing = running.get(service.name);
+          if (existing && existing.isAlive()) continue;
+          if (existing) {
+            running.delete(service.name);
+            await existing.close();
+          }
+          toStart.push(service);
+        }
+
+        if (toStart.length > 0) {
+          const startSignal = AbortSignal.any([options.signal, sessionAbort.signal]);
+          const settled = await Promise.allSettled(
+            toStart.map(service => startOneService(service, { ...options, signal: startSignal })),
+          );
+          let firstError: unknown;
+          const newlyStarted: StartedService[] = [];
+          for (const result of settled) {
+            if (result.status === 'fulfilled') {
+              newlyStarted.push(result.value);
+            } else if (firstError === undefined) {
+              firstError = result.reason;
+            }
+          }
+          if (closed || firstError !== undefined) {
+            await Promise.allSettled(newlyStarted.map(item => item.close()));
+            if (closed) throw new Error('Oracle service session is closed');
+            throw firstError;
+          }
+          for (const item of newlyStarted) running.set(item.name, item);
+        }
+
+        const active = needed.map(service => running.get(service.name)!);
+        return mergeServiceReadiness(active);
+      });
+    },
+    close(): Promise<void> {
+      if (!closed) {
+        closed = true;
+        sessionAbort.abort(new Error('Oracle service session closed'));
+      }
+      return serialize(async () => {
+        const items = [...running.values()];
+        running.clear();
+        await Promise.allSettled(items.map(item => item.close()));
+      });
+    },
+  };
 }
 
 export async function startOracleServices(

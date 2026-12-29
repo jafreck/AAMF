@@ -236,6 +236,7 @@ export function createVerifyMcpHandler(
         includeLint: verifyOptions.includeLint,
         oracleFilter: verifyOptions.oracleFilter,
         oracleMode: verifyOptions.oracleMode,
+        serviceSession: options.serviceSession,
       });
       for (const check of checks) rememberLogDir(check.logDir);
       return checks;

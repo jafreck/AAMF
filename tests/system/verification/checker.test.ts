@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { parseConfig } from '../../../src/config.ts';
 import { createChecker, createFormatter } from '../../../src/verification/index.ts';
 import { formatInSandbox, reconcileInSandbox } from '../../../src/verification/sandbox.ts';
+import { createOracleServiceSession } from '../../../src/verification/services.ts';
 
 describe('sandboxed invariant checks', () => {
   it('runs build, test, and oracle exit-code invariants without test-output parsing', async () => {
@@ -694,6 +695,125 @@ describe('sandboxed invariant checks', () => {
       });
       expect(second.find(r => r.name === 'build')).toBeUndefined();
       expect(second.find(r => r.name === 'oracle')?.output).toContain('MODE=final');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('reuses warm session-scoped oracle.services across checks and skips non-matching filter services', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-session-services-'));
+    try {
+      const sourceDir = join(root, 'source');
+      const targetDir = join(root, 'target');
+      const assetsDir = join(root, 'assets');
+      const startCountFile = join(root, 'starts.txt');
+      await mkdir(join(targetDir, 'src'), { recursive: true });
+      await mkdir(sourceDir, { recursive: true });
+      await mkdir(assetsDir, { recursive: true });
+      await writeFile(join(targetDir, 'package.json'), '{"name":"demo","type":"module"}\n', 'utf8');
+      await writeFile(join(targetDir, 'src/index.js'), 'export const x = 1;\n', 'utf8');
+      await writeFile(
+        join(assetsDir, 'service.mjs'),
+        [
+          "import fs from 'node:fs';",
+          "import http from 'node:http';",
+          `const countFile = ${JSON.stringify(startCountFile)};`,
+          "if (process.env.RAA_TARGET_PATH || process.env.RAA_ORACLE_LOG_DIR) throw new Error('transient sandbox env leaked');",
+          "const prev = fs.existsSync(countFile) ? Number(fs.readFileSync(countFile, 'utf8')) : 0;",
+          "fs.writeFileSync(countFile, String(prev + 1), 'utf8');",
+          "const server = http.createServer((_req, res) => res.end(`SESSION_${process.pid}`));",
+          "await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });",
+          'const { port } = server.address();',
+          "console.log(JSON.stringify({ ready: true, env: { SESSION_SVC_URL: `http://127.0.0.1:${port}` }, ports: [port] }));",
+          "const shutdown = () => { server.close(() => process.exit(0)); };",
+          "process.on('SIGTERM', shutdown);",
+          "process.on('SIGINT', shutdown);",
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      await writeFile(
+        join(assetsDir, 'oracle.mjs'),
+        [
+          'const endpoint = process.env.SESSION_SVC_URL;',
+          "if (!endpoint) { console.log('NO_SERVICE'); process.exit(0); }",
+          'const res = await fetch(endpoint);',
+          'console.log(await res.text());',
+        ].join('\n') + '\n',
+        'utf8',
+      );
+
+      const spec = parseConfig({
+        name: 'session-services-sys',
+        stateDir: join(root, 'state'),
+        source: { path: sourceDir, languages: ['typescript'] },
+        target: {
+          path: targetDir,
+          language: 'javascript',
+          commands: { build: 'node --check src/index.js', test: false, lint: false, format: false },
+          oracle: {
+            command: process.platform === 'win32'
+              ? 'node "%RAA_ORACLE_ASSETS%\\oracle.mjs"'
+              : 'node "$RAA_ORACLE_ASSETS/oracle.mjs"',
+            assetsPath: assetsDir,
+            network: 'loopback',
+            services: [
+              {
+                name: 's3',
+                command: process.platform === 'win32'
+                  ? 'node "%RAA_ORACLE_ASSETS%\\service.mjs"'
+                  : 'node "$RAA_ORACLE_ASSETS/service.mjs"',
+                readyTimeoutMs: 10_000,
+                filters: ['s3'],
+              },
+            ],
+          },
+        },
+        checks: { lint: 'off', autoFormat: false },
+      }, root);
+
+      const checker = createChecker(spec);
+      const session = createOracleServiceSession(spec.target.oracle!.services!);
+      try {
+        const coreOnly = await checker({
+          cwd: targetDir,
+          sourceRoot: sourceDir,
+          signal: new AbortController().signal,
+          scope: 'workspace',
+          includeOracle: true,
+          oracleFilter: 'core',
+          serviceSession: session,
+        });
+        expect(coreOnly.find(r => r.name === 'oracle')?.output).toContain('NO_SERVICE');
+        await expect(readFile(startCountFile, 'utf8')).rejects.toThrow();
+
+        if (process.platform !== 'win32') {
+          const firstS3 = await checker({
+            cwd: targetDir,
+            sourceRoot: sourceDir,
+            signal: new AbortController().signal,
+            scope: 'workspace',
+            includeOracle: true,
+            oracleFilter: 's3',
+            serviceSession: session,
+          });
+          const secondS3 = await checker({
+            cwd: targetDir,
+            sourceRoot: sourceDir,
+            signal: new AbortController().signal,
+            scope: 'workspace',
+            includeOracle: true,
+            oracleFilter: 's3-garage-reduce-multipart-and-expiry',
+            serviceSession: session,
+          });
+          const out1 = firstS3.find(r => r.name === 'oracle')?.output.trim();
+          const out2 = secondS3.find(r => r.name === 'oracle')?.output.trim();
+          expect(out1).toMatch(/^SESSION_\d+$/);
+          expect(out2).toBe(out1);
+          expect(await readFile(startCountFile, 'utf8')).toBe('1');
+        }
+      } finally {
+        await session.close();
+      }
     } finally {
       await rm(root, { recursive: true, force: true });
     }

@@ -1,6 +1,14 @@
 import { dirname } from 'node:path/posix';
 import type { Spec } from '../config.ts';
-import { packageName, type CheckName, type CheckRequest, type CheckResult, type CheckRunner, type Unit } from '../contracts.ts';
+import {
+  packageName,
+  type CheckName,
+  type CheckRequest,
+  type CheckResult,
+  type CheckRunner,
+  type OracleServiceSession,
+  type Unit,
+} from '../contracts.ts';
 import {
   checkDependencyPolicy,
   language,
@@ -110,10 +118,20 @@ async function runCommandCheck(
   command: string,
   severity: 'hard' | 'advisory',
   vars: Record<string, string>,
-  oracle = false,
+  oracleOptions?: { readonly oracleFilter?: string; readonly serviceSession?: OracleServiceSession },
 ): Promise<CheckResult> {
   const start = performance.now();
-  const result = await job.exec(command, vars, { oracle });
+  const result = await job.exec(
+    command,
+    vars,
+    oracleOptions
+      ? {
+          oracle: true,
+          oracleFilter: oracleOptions.oracleFilter,
+          serviceSession: oracleOptions.serviceSession,
+        }
+      : undefined,
+  );
   const durationMs = Math.round(performance.now() - start);
   const logDir = result.logDir ? { logDir: result.logDir } : {};
   if (result.timedOut) {
@@ -274,7 +292,10 @@ export function createChecker(spec: Spec): CheckRunner {
         const oracleVars: Record<string, string> = request.oracleFilter
           ? { ...vars, RAA_ORACLE_FILTER: request.oracleFilter }
           : vars;
-        results.push(await runCommandCheck(job, 'oracle', oracleCommand, 'hard', oracleVars, true));
+        results.push(await runCommandCheck(job, 'oracle', oracleCommand, 'hard', oracleVars, {
+          oracleFilter: request.oracleFilter,
+          serviceSession: request.serviceSession,
+        }));
       }
     });
     return results;

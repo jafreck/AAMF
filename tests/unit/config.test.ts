@@ -117,11 +117,11 @@ describe('config schema', () => {
     expect(parseOracle({
       network: 'loopback',
       services: [
-        { name: 'hdfs', command: 'node services.ts hdfs', readyTimeoutMs: 60_000 },
+        { name: 'hdfs', command: 'node services.ts hdfs', readyTimeoutMs: 60_000, shutdownTimeoutMs: 20_000, filters: ['hdfs'] },
         { name: 's3', command: 'node services.ts s3' },
       ],
     }).target.oracle?.services).toEqual([
-      { name: 'hdfs', command: 'node services.ts hdfs', readyTimeoutMs: 60_000 },
+      { name: 'hdfs', command: 'node services.ts hdfs', readyTimeoutMs: 60_000, shutdownTimeoutMs: 20_000, filters: ['hdfs'] },
       { name: 's3', command: 'node services.ts s3' },
     ]);
     expect(parseOracle({ confinement: 'none' }).target.oracle?.confinement).toBe('none');
