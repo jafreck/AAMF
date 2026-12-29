@@ -1,24 +1,39 @@
 import type { LiveObservation } from '../state/live.ts';
 import type { RunAvailability, RunFacts } from '../state/read-model.ts';
-import type { DashboardSnapshot, DashboardTask, DashboardUnit } from './model.ts';
+import type {
+  DashboardCapabilities,
+  DashboardSnapshot,
+  DashboardTask,
+  DashboardUnit,
+} from './model.ts';
+import { buildFinalization, buildSetup, emptyFinalization, emptySetup } from './stage-projection.ts';
 
-export function emptySnapshot(availability: RunAvailability): DashboardSnapshot {
+export function emptySnapshot(
+  availability: RunAvailability,
+  capabilities?: DashboardCapabilities,
+): DashboardSnapshot {
   return {
     availability,
     marker: null,
     run: null,
-    live: { active: false, phase: null, detail: null },
+    live: { active: false, phase: null, detail: null, check: null },
+    setup: emptySetup(),
+    finalization: emptyFinalization(capabilities),
     units: [],
     tasks: [],
     guidance: [],
     attempts: [],
     checkpoints: [],
     events: [],
-    totals: { calls: 0, inputTokens: 0, outputTokens: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
+    totals: { calls: 0, inputTokens: 0, outputTokens: 0, cacheRead: 0, cacheWrite: 0, cost: null },
   };
 }
 
-export function projectFacts(facts: RunFacts, live?: LiveObservation): DashboardSnapshot {
+export function projectFacts(
+  facts: RunFacts,
+  live?: LiveObservation,
+  capabilities?: DashboardCapabilities,
+): DashboardSnapshot {
   const tasksByUnit = new Map<string, DashboardTask[]>();
   const tasks: DashboardTask[] = facts.tasks.map(t => {
     const item: DashboardTask = {
@@ -33,24 +48,27 @@ export function projectFacts(facts: RunFacts, live?: LiveObservation): Dashboard
       commitSha: t.commitSha,
       attempts: t.attempts,
     };
-    const list = tasksByUnit.get(t.unitId);
-    if (list) list.push(item);
+    const bucket = tasksByUnit.get(t.unitId);
+    if (bucket) bucket.push(item);
     else tasksByUnit.set(t.unitId, [item]);
     return item;
   });
 
-  const attemptStats = new Map<string, { count: number; cost: number }>();
-  for (const a of facts.attempts) {
-    if (!a.unitId) continue;
-    const current = attemptStats.get(a.unitId) ?? { count: 0, cost: 0 };
-    current.count++;
-    current.cost += a.cost ?? 0;
-    attemptStats.set(a.unitId, current);
+  const attemptsByUnit = new Map<string, { count: number; cost: number; priced: boolean }>();
+  for (const attempt of facts.attempts) {
+    if (!attempt.unitId) continue;
+    const entry = attemptsByUnit.get(attempt.unitId) ?? { count: 0, cost: 0, priced: false };
+    entry.count++;
+    if (attempt.cost !== null) {
+      entry.cost += attempt.cost;
+      entry.priced = true;
+    }
+    attemptsByUnit.set(attempt.unitId, entry);
   }
 
   const units: DashboardUnit[] = facts.units.map(u => {
     const unitTasks = tasksByUnit.get(u.id) ?? [];
-    const stats = attemptStats.get(u.id) ?? { count: 0, cost: 0 };
+    const stats = attemptsByUnit.get(u.id) ?? { count: 0, cost: 0, priced: false };
     return {
       id: u.id,
       root: u.root,
@@ -67,9 +85,12 @@ export function projectFacts(facts: RunFacts, live?: LiveObservation): Dashboard
       taskTotal: unitTasks.length,
       taskDone: unitTasks.filter(t => t.status === 'done').length,
       attemptCount: stats.count,
-      cost: stats.cost,
+      cost: stats.priced ? stats.cost : null,
     };
   });
+
+  const setupAttempts = facts.attempts.filter(a => a.scope === 'setup');
+  const finalizationAttempts = facts.attempts.filter(a => a.scope === 'finalization');
 
   return {
     availability: 'ready',
@@ -80,6 +101,7 @@ export function projectFacts(facts: RunFacts, live?: LiveObservation): Dashboard
       status: facts.run.status,
       headCommit: facts.run.headCommit,
       architecture: facts.run.architecture,
+      skippedSources: facts.run.skippedSources,
       error: facts.run.error,
       createdAt: facts.run.createdAt,
       updatedAt: facts.run.updatedAt,
@@ -88,7 +110,10 @@ export function projectFacts(facts: RunFacts, live?: LiveObservation): Dashboard
       active: live?.active === true,
       phase: live?.status?.phase ?? null,
       detail: live?.status?.detail ?? null,
+      check: live?.status?.check ?? null,
     },
+    setup: buildSetup(facts, live, setupAttempts),
+    finalization: buildFinalization(facts, live, capabilities, finalizationAttempts),
     units,
     tasks,
     guidance: facts.guidance,

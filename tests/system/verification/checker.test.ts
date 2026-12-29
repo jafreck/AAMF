@@ -59,12 +59,16 @@ describe('sandboxed invariant checks', () => {
       }, root);
 
       const checker = createChecker(spec);
+      const events: { readonly phase: string; readonly name: string; readonly count: number }[] = [];
       const results = await checker({
         cwd: targetDir,
         sourceRoot: sourceDir,
         signal: new AbortController().signal,
         scope: 'workspace',
         includeOracle: true,
+        onCheck: event => {
+          events.push({ phase: event.phase, name: event.name, count: event.results.length });
+        },
       });
 
       expect(results.map(r => [r.name, r.passed, r.severity])).toEqual([
@@ -73,6 +77,18 @@ describe('sandboxed invariant checks', () => {
         ['test', true, 'hard'],
         ['lint', false, 'advisory'],
         ['oracle', true, 'hard'],
+      ]);
+      expect(events).toEqual([
+        { phase: 'start', name: 'dependencies', count: 0 },
+        { phase: 'finish', name: 'dependencies', count: 1 },
+        { phase: 'start', name: 'build', count: 1 },
+        { phase: 'finish', name: 'build', count: 2 },
+        { phase: 'start', name: 'test', count: 2 },
+        { phase: 'finish', name: 'test', count: 3 },
+        { phase: 'start', name: 'lint', count: 3 },
+        { phase: 'finish', name: 'lint', count: 4 },
+        { phase: 'start', name: 'oracle', count: 4 },
+        { phase: 'finish', name: 'oracle', count: 5 },
       ]);
 
       await writeFile(join(targetDir, 'src/index.js'), 'export const add = (a, b) => a - b;\n', 'utf8');
@@ -117,12 +133,16 @@ describe('sandboxed invariant checks', () => {
       }, root);
 
       const checker = createChecker(spec);
+      const depEvents: string[] = [];
       const results = await checker({
         cwd: targetDir,
         sourceRoot: sourceDir,
         signal: new AbortController().signal,
         scope: 'unit',
         unit: { id: 'alpha', root: 'pkg' },
+        onCheck: event => {
+          depEvents.push(`${event.phase}:${event.name}`);
+        },
       });
       const depCheck = results.find(r => r.name === 'dependencies');
       expect(depCheck).toBeDefined();
@@ -130,6 +150,7 @@ describe('sandboxed invariant checks', () => {
       expect(depCheck?.severity).toBe('hard');
       expect(depCheck?.output).toContain('package.json');
       expect(results.find(r => r.name === 'build')).toBeUndefined();
+      expect(depEvents).toEqual(['start:dependencies', 'finish:dependencies']);
 
       await writeFile(join(targetDir, 'package.json'), '{"name":"root"}\n', 'utf8');
       await writeFile(join(targetDir, 'pkg/package.json'), '{"name":"bad; rm -rf /"}\n', 'utf8');

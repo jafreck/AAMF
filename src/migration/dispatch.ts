@@ -22,6 +22,7 @@ import {
   setAttemptModel,
   startAttempt,
   totalTokensUsed,
+  type AttemptScope,
 } from '../state/store.ts';
 import { ReplanRequestedError, TokenBudgetExceededError, type UndoServices } from './services.ts';
 
@@ -74,6 +75,7 @@ export async function dispatchAttempt(
   s: UndoServices,
   params: {
     readonly kind: AgentJob;
+    readonly scope?: AttemptScope;
     readonly unitId?: string | null;
     readonly taskId?: string | null;
     readonly base: Revision;
@@ -96,6 +98,7 @@ export async function dispatchAttempt(
   const attemptId = startAttempt(s.writer, {
     unitId: params.unitId ?? null,
     taskId: params.taskId ?? null,
+    scope: params.scope,
     kind: params.kind,
     role: params.assignment.role,
     baseCommit: params.base.commit,
@@ -247,6 +250,7 @@ export async function resolveMergeConflict(
     const resolved = await s.git.checkout(params.conflictRevision, async cwd => {
       const { attemptId, output } = await dispatchAttempt(s, {
         kind: 'conflict',
+        scope: params.unitId ? 'unit' : 'finalization',
         unitId: params.unitId,
         taskId: params.taskId,
         base: params.conflictRevision,

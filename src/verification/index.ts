@@ -225,7 +225,26 @@ export function createChecker(spec: Spec): CheckRunner {
           : {}),
       };
 
+      const emitCheck = (phase: 'start' | 'finish', name: CheckName) => {
+        request.onCheck?.({ phase, name, results: [...results] });
+      };
+
+      const recordCheck = async (
+        name: CheckName,
+        command: string,
+        severity: 'hard' | 'advisory',
+        oracle = false,
+        checkVars: Record<string, string> = vars,
+      ): Promise<CheckResult> => {
+        emitCheck('start', name);
+        const result = await runCommandCheck(job, name, command, severity, checkVars, oracle);
+        results.push(result);
+        emitCheck('finish', name);
+        return result;
+      };
+
       if (hasDepPolicy) {
+        emitCheck('start', 'dependencies');
         const depResult = manifestError
           ? { ok: false, output: manifestError }
           : await checkDependencyPolicy(spec, job.adapter, job.cwd, job.files, parsedManifests);
@@ -238,19 +257,17 @@ export function createChecker(spec: Spec): CheckRunner {
           output: depResult.output,
         };
         results.push(depCheck);
+        emitCheck('finish', 'dependencies');
         if (!depCheck.passed) return;
       }
 
       const buildCmd = scoped ? (commands.build?.unit ?? commands.build?.workspace) : commands.build?.workspace;
       if (buildCmd) {
-        const buildResult = await runCommandCheck(
-          job,
+        const buildResult = await recordCheck(
           'build',
           expandCommand(buildCmd, unitPkg, unitPath),
           'hard',
-          vars,
         );
-        results.push(buildResult);
         if (!buildResult.passed) return;
       }
 
@@ -258,43 +275,37 @@ export function createChecker(spec: Spec): CheckRunner {
 
       const testCmd = scoped ? (commands.test?.unit ?? commands.test?.workspace) : commands.test?.workspace;
       if (request.includeTest !== false && testCmd) {
-        results.push(await runCommandCheck(
-          job,
+        await recordCheck(
           'test',
           expandCommand(testCmd, unitPkg, unitPath),
           'hard',
-          vars,
-        ));
+        );
       }
 
       const lintEnabled = spec.checks.lint !== 'off' && request.includeLint !== false;
       const lintCmd = scoped ? (commands.lint?.unit ?? commands.lint?.workspace) : commands.lint?.workspace;
       if (lintEnabled && lintCmd) {
         const lintSeverity = spec.checks.lint === 'hard' ? 'hard' : 'advisory';
-        results.push(await runCommandCheck(
-          job,
+        await recordCheck(
           'lint',
           expandCommand(lintCmd, unitPkg, unitPath),
           lintSeverity,
-          vars,
-        ));
+        );
       }
 
       if (request.includeFormatCheck && commands.format?.check) {
-        results.push(await runCommandCheck(
-          job,
+        await recordCheck(
           'format',
           expandCommand(commands.format.check, unitPkg, unitPath),
           'advisory',
-          vars,
-        ));
+        );
       }
 
       if (request.scope === 'workspace' && request.includeOracle !== false && spec.target.oracle) {
         const oracleVars = request.oracleFilter
           ? { ...vars, RAA_ORACLE_FILTER: request.oracleFilter }
           : vars;
-        results.push(await runCommandCheck(job, 'oracle', spec.target.oracle.command, 'hard', oracleVars, true));
+        await recordCheck('oracle', spec.target.oracle.command, 'hard', true, oracleVars);
       }
     });
     return results;

@@ -1,16 +1,22 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { AttemptRecord } from '../../state/store.ts';
-import { formatAttemptLabel, formatDuration } from './format.ts';
+import { formatAttemptHighlights, formatAttemptLabel, formatDuration } from './format.ts';
 import {
+  attemptBarColor,
   attemptBarMetrics,
+  attemptBarSegments,
   buildTimelineModel,
   buildTimelineTicks,
   clampZoom,
   computeAnchoredScrollLeft,
+  MAX_ZOOM,
+  MIN_ZOOM,
+  TIMELINE_LEGEND,
 } from './timeline-model.ts';
 
 export interface TimelineViewProps {
   readonly attempts: readonly AttemptRecord[];
+  readonly search?: string;
   readonly selectedAttemptId: number | null;
   readonly onSelectAttempt: (id: number) => void;
 }
@@ -19,28 +25,17 @@ const ROW_HEIGHT = 28;
 const LABEL_WIDTH = 210;
 const CHART_RIGHT_PAD = 24;
 
-const kindColors: Record<string, string> = {
-  plan: 'var(--status-reviewing-border)',
-  replan: 'var(--status-reviewing-text)',
-  scaffold: '#58a6ff',
-  task: 'var(--status-done-border)',
-  check: 'var(--status-verifying-border)',
-  repair: 'var(--status-paused-border)',
-  review: '#8957e5',
-  conflict: 'var(--status-failed-border)',
-  merge: '#3fb950',
-  finalize: 'var(--status-running-border)',
-};
-
-export function TimelineView({ attempts, selectedAttemptId, onSelectAttempt }: TimelineViewProps) {
+export function TimelineView({ attempts, search = '', selectedAttemptId, onSelectAttempt }: TimelineViewProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const pendingScrollRef = useRef<number | null>(null);
   const [zoom, setZoom] = useState(1);
   const [paneWidth, setPaneWidth] = useState(900);
-  const hasAttempts = attempts.length > 0;
+
+  const model = useMemo(() => buildTimelineModel(attempts, search), [attempts, search]);
+  const hasVisibleLanes = model.lanes.length > 0;
 
   useEffect(() => {
-    if (!hasAttempts) return;
+    if (!hasVisibleLanes) return;
     const el = scrollRef.current;
     if (!el) return;
     const update = () => {
@@ -50,9 +45,7 @@ export function TimelineView({ attempts, selectedAttemptId, onSelectAttempt }: T
     const observer = new ResizeObserver(update);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [hasAttempts]);
-
-  const model = useMemo(() => buildTimelineModel(attempts), [attempts]);
+  }, [hasVisibleLanes]);
 
   const baseChartWidth = Math.max(360, paneWidth - LABEL_WIDTH - CHART_RIGHT_PAD);
   const chartWidth = Math.round(baseChartWidth * zoom);
@@ -72,10 +65,10 @@ export function TimelineView({ attempts, selectedAttemptId, onSelectAttempt }: T
       el.scrollLeft = pendingScrollRef.current;
       pendingScrollRef.current = null;
     }
-  }, [trackWidth]);
+  }, [trackWidth, zoom]);
 
   useEffect(() => {
-    if (!hasAttempts) return;
+    if (!hasVisibleLanes) return;
     const el = scrollRef.current;
     if (!el) return;
     const onWheel = (event: WheelEvent) => {
@@ -89,27 +82,74 @@ export function TimelineView({ attempts, selectedAttemptId, onSelectAttempt }: T
       const currentScrollLeft = pendingScrollRef.current ?? el.scrollLeft;
       const currentChartWidth = Math.round(baseWidth * currentZoom);
       const nextChartWidth = Math.round(baseWidth * nextZoom);
-      pendingScrollRef.current = computeAnchoredScrollLeft({
-        currentScrollLeft,
-        anchorOffsetX,
-        currentChartWidth,
-        nextChartWidth,
-      });
+      if (nextChartWidth !== currentChartWidth) {
+        pendingScrollRef.current = computeAnchoredScrollLeft({
+          currentScrollLeft,
+          anchorOffsetX,
+          currentChartWidth,
+          nextChartWidth,
+        });
+      }
       zoomStateRef.current = { zoom: nextZoom, baseChartWidth: baseWidth };
       setZoom(nextZoom);
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
-  }, [hasAttempts]);
+  }, [hasVisibleLanes]);
 
-  if (!hasAttempts) {
+  const stepZoom = (factor: number) => {
+    setZoom(current => clampZoom(factor === 1 ? 1 : current * factor));
+  };
+
+  if (!attempts.length) {
     return <div className="empty-pane">No attempts recorded yet.</div>;
   }
+  if (!hasVisibleLanes) {
+    return <div className="empty-pane">No timeline lanes match the current filter.</div>;
+  }
+
+  const visibleAttempts = [...model.byLane.values()].reduce((sum, list) => sum + list.length, 0);
 
   return (
     <div className="timeline-pane">
       <div className="timeline-toolbar">
-        <span>{attempts.length} attempts across {model.lanes.length} lanes</span>
+        <span className="tabular-nums">{visibleAttempts} attempts across {model.lanes.length} lanes</span>
+        <div className="timeline-toolbar-right">
+          <div className="timeline-legend">
+            {TIMELINE_LEGEND.map(item => (
+              <span key={item.label} className="timeline-legend-item">
+                <span className="timeline-swatch" style={{ backgroundColor: item.color }} />
+                {item.label}
+              </span>
+            ))}
+          </div>
+          <div className="seg timeline-zoom" aria-label="Timeline zoom">
+            <button
+              type="button"
+              disabled={zoom <= MIN_ZOOM}
+              aria-label="Zoom out"
+              onClick={() => stepZoom(0.75)}
+            >
+              −
+            </button>
+            <button
+              type="button"
+              className="tabular-nums"
+              title="Reset zoom (Ctrl/Cmd + scroll to zoom)"
+              onClick={() => stepZoom(1)}
+            >
+              {Math.round(zoom * 100)}%
+            </button>
+            <button
+              type="button"
+              disabled={zoom >= MAX_ZOOM}
+              aria-label="Zoom in"
+              onClick={() => stepZoom(1.35)}
+            >
+              +
+            </button>
+          </div>
+        </div>
       </div>
       <div className="timeline-scroll" ref={scrollRef}>
         <div className="timeline-grid" style={{ width: LABEL_WIDTH + trackWidth }}>
@@ -150,24 +190,40 @@ export function TimelineView({ attempts, selectedAttemptId, onSelectAttempt }: T
                 >
                   {(model.byLane.get(lane) ?? []).map(attempt => {
                     const { left, width, durationMs } = attemptBarMetrics(attempt, model, chartWidth);
-                    const bg = attempt.status === 'failed'
-                      ? 'var(--status-failed-border)'
-                      : (kindColors[attempt.kind] ?? '#58a6ff');
+                    const segments = attemptBarSegments(attempt);
+                    const bg = attemptBarColor(attempt);
                     const label = formatAttemptLabel(attempt);
+                    const highlights = formatAttemptHighlights(attempt).map(tag => tag.label).join(', ');
                     const elapsed = attempt.durationMs ?? durationMs;
+                    const suffix = highlights ? ` · ${highlights}` : '';
                     const tooltip = elapsed !== null
-                      ? `${label} (${formatDuration(elapsed)}, ${attempt.status})`
-                      : `${label} (${attempt.status})`;
+                      ? `${label} (${formatDuration(elapsed)}, ${attempt.status}${suffix})`
+                      : `${label} (${attempt.status}${suffix})`;
                     return (
                       <button
                         key={attempt.id}
                         type="button"
                         className={attempt.id === selectedAttemptId ? 'timeline-bar selected' : 'timeline-bar'}
-                        style={{ left, width, backgroundColor: bg }}
+                        style={{
+                          left,
+                          width,
+                          ...(segments.length ? {} : { backgroundColor: bg }),
+                        }}
                         title={tooltip}
                         aria-label={tooltip}
                         onClick={() => onSelectAttempt(attempt.id)}
-                      />
+                      >
+                        {segments.length ? (
+                          <span className="timeline-bar-segments">
+                            {segments.map((seg, idx) => (
+                              <span
+                                key={`${seg.label}-${idx}`}
+                                style={{ width: `${seg.ratio * 100}%`, backgroundColor: seg.color }}
+                              />
+                            ))}
+                          </span>
+                        ) : null}
+                      </button>
                     );
                   })}
                 </div>

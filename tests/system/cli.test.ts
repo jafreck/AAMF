@@ -57,7 +57,9 @@ describe('CLI guidance, inspect, and report commands', () => {
         const origError = console.error;
         console.error = (msg?: unknown) => errors.push(typeof msg === 'string' ? msg : JSON.stringify(msg ?? ''));
         try {
-          expect(await main(['--json', '-c', cfgPath, 'inspect'])).not.toBe(0);
+          expect(await main(['--json', '-c', cfgPath, 'inspect'])).toBe(0);
+          expect(JSON.parse(logs.at(-1)!).run.name).toBe('cli-test');
+          expect(await main(['--unknown-flag', '-c', cfgPath, 'inspect'])).not.toBe(0);
           expect(await main(['-c', cfgPath, 'run'])).toBe(1);
           expect(errors.at(-1)).toContain('Run exists; use resume');
           expect(await main(['-c', cfgPath, 'export', 'safe:plan', '--ref', 'refs/heads/out'])).toBe(1);

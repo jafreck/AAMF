@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Background,
   BaseEdge,
@@ -11,54 +11,41 @@ import {
   type Edge,
   type EdgeProps,
   type Node,
+  type NodeTypes,
 } from '@xyflow/react';
 import {
   EMPTY_GRAPH_LAYOUT,
+  orthogonalPath,
   type Bounds,
   type GraphLayout,
   type LayoutEdgeInput,
   type Point,
 } from './layout.ts';
 
-export interface StatusPalette {
-  readonly bg: string;
-  readonly border: string;
-  readonly text: string;
-}
+const ACTIVE_NODE_STATUSES = new Set(['running', 'verifying', 'reviewing']);
 
-const statusPalettes: Readonly<Record<string, StatusPalette>> = {
-  done: { bg: 'var(--status-done-bg)', border: 'var(--status-done-border)', text: 'var(--status-done-text)' },
-  running: { bg: 'var(--status-running-bg)', border: 'var(--status-running-border)', text: 'var(--status-running-text)' },
-  verifying: { bg: 'var(--status-verifying-bg)', border: 'var(--status-verifying-border)', text: 'var(--status-verifying-text)' },
-  reviewing: { bg: 'var(--status-reviewing-bg)', border: 'var(--status-reviewing-border)', text: 'var(--status-reviewing-text)' },
-  paused: { bg: 'var(--status-paused-bg)', border: 'var(--status-paused-border)', text: 'var(--status-paused-text)' },
-  failed: { bg: 'var(--status-failed-bg)', border: 'var(--status-failed-border)', text: 'var(--status-failed-text)' },
-  pending: { bg: 'var(--status-pending-bg)', border: 'var(--status-pending-border)', text: 'var(--status-pending-text)' },
-  cancelled: { bg: 'var(--status-cancelled-bg)', border: 'var(--status-cancelled-border)', text: 'var(--status-cancelled-text)' },
-  interrupted: { bg: 'var(--status-interrupted-bg)', border: 'var(--status-interrupted-border)', text: 'var(--status-interrupted-text)' },
+const miniMapColors: Readonly<Record<string, string>> = {
+  done: '#2ea043',
+  running: '#388bfd',
+  verifying: '#d29922',
+  reviewing: '#a371f7',
+  paused: '#db6d28',
+  failed: '#f85149',
+  pending: '#444c56',
+  cancelled: '#484f58',
+  interrupted: '#9e6a03',
 };
 
-export function paletteFor(status: string): StatusPalette {
-  return statusPalettes[status] ?? statusPalettes.pending;
+export function isActiveNodeStatus(status: string): boolean {
+  return ACTIVE_NODE_STATUSES.has(status);
 }
 
-export function cardStyle(
-  width: number,
-  height: number,
-  background: string,
-  borderColor: string,
-  selected: boolean,
-  options?: { readonly borderWidth?: number; readonly borderRadius?: number; readonly padding?: number },
-): CSSProperties {
-  return {
-    width,
-    height,
-    background,
-    border: `${options?.borderWidth ?? 2}px solid ${selected ? '#ffffff' : borderColor}`,
-    borderRadius: options?.borderRadius ?? 8,
-    color: '#e6edf3',
-    padding: options?.padding ?? 8,
-  };
+export function miniMapNodeColor(node: Node): string {
+  const status = node.data.status;
+  if (node.type === 'containerGroup') {
+    return typeof status === 'string' ? `${miniMapColors[status] ?? '#444c56'}55` : '#21262d';
+  }
+  return typeof status === 'string' ? (miniMapColors[status] ?? '#444c56') : '#444c56';
 }
 
 export interface EdgeStyleConfig {
@@ -90,10 +77,6 @@ export function buildOrthogonalEdges(
   }));
 }
 
-function orthogonalPath(points: readonly Point[]): string {
-  return points.map((pt, i) => `${i === 0 ? 'M' : 'L'} ${pt.x} ${pt.y}`).join(' ');
-}
-
 function OrthogonalEdge(props: EdgeProps<Edge<{ readonly points?: readonly Point[] }>>) {
   const points = props.data?.points;
   const path = points && points.length >= 2
@@ -105,7 +88,7 @@ function OrthogonalEdge(props: EdgeProps<Edge<{ readonly points?: readonly Point
         targetY: props.targetY,
         sourcePosition: props.sourcePosition,
         targetPosition: props.targetPosition,
-        borderRadius: 0,
+        borderRadius: 6,
       })[0];
   return <BaseEdge id={props.id} path={path} markerEnd={props.markerEnd} style={props.style} />;
 }
@@ -171,13 +154,24 @@ export function useAsyncLayout<T>(
 export interface GraphCanvasProps {
   readonly nodes: Node[];
   readonly edges: Edge[];
-  readonly layoutKey: string;
+  readonly nodeTypes?: NodeTypes;
+  readonly fitKey: string;
   readonly bounds: Bounds | null;
   readonly layoutError?: string | null;
   readonly onNodeClick: (node: Node) => void;
+  readonly onNodeDoubleClick?: (node: Node) => void;
 }
 
-export function GraphCanvas({ nodes, edges, layoutKey, bounds, layoutError, onNodeClick }: GraphCanvasProps) {
+export function GraphCanvas({
+  nodes,
+  edges,
+  nodeTypes,
+  fitKey,
+  bounds,
+  layoutError,
+  onNodeClick,
+  onNodeDoubleClick,
+}: GraphCanvasProps) {
   return (
     <div className="flow-pane">
       {layoutError ? (
@@ -188,6 +182,7 @@ export function GraphCanvas({ nodes, edges, layoutKey, bounds, layoutError, onNo
       <ReactFlow
         nodes={nodes}
         edges={edges}
+        nodeTypes={nodeTypes}
         edgeTypes={edgeTypes}
         nodesDraggable={false}
         nodesConnectable={false}
@@ -195,12 +190,13 @@ export function GraphCanvas({ nodes, edges, layoutKey, bounds, layoutError, onNo
         elementsSelectable={false}
         minZoom={0.1}
         onNodeClick={(_event, node) => onNodeClick(node)}
+        onNodeDoubleClick={onNodeDoubleClick ? (_event, node) => onNodeDoubleClick(node) : undefined}
         proOptions={{ hideAttribution: true }}
       >
-        <FitViewOnLayout layoutKey={layoutKey} bounds={bounds} />
+        <FitViewOnLayout layoutKey={fitKey} bounds={bounds} />
         <Background color="#30363d" gap={20} />
         <Controls />
-        <MiniMap nodeStrokeWidth={2} maskColor="rgba(13, 17, 23, 0.7)" />
+        <MiniMap nodeColor={miniMapNodeColor} nodeStrokeWidth={2} maskColor="rgba(13, 17, 23, 0.72)" />
       </ReactFlow>
     </div>
   );

@@ -1,14 +1,22 @@
 import { describe, expect, it } from 'vitest';
 import {
   attemptDurationMs,
+  formatAttemptHighlights,
   formatAttemptKind,
   formatAttemptLabel,
   formatAttemptTarget,
+  formatCompactCount,
   formatDuration,
+  formatOracleStatus,
+  formatStepStatus,
+  isBlockingFinding,
+  latestReviewFindings,
   shortCommit,
 } from '../../../src/observability/client/format.ts';
 import {
+  attemptBarColor,
   attemptBarMetrics,
+  attemptBarSegments,
   buildTimelineModel,
   buildTimelineTicks,
   clampZoom,
@@ -24,6 +32,7 @@ function makeAttempt(overrides: Partial<AttemptRecord> & { readonly id: number }
     sessionId: 'sess-1',
     unitId: null,
     taskId: null,
+    scope: overrides.unitId ? 'unit' : 'finalization',
     kind: 'task',
     role: 'worker',
     status: 'passed',
@@ -72,19 +81,43 @@ describe('observability attempt formatting', () => {
     expect(shortCommit('0123456789abcdef', 12)).toBe('0123456789ab');
     expect(shortCommit(null)).toBe('-');
     expect(shortCommit(undefined)).toBe('-');
+
+    expect(formatOracleStatus('done')).toBe('pass');
+    expect(formatOracleStatus('failed')).toBe('fail');
+    expect(formatOracleStatus('running')).toBe('running');
+    expect(formatOracleStatus(null)).toBe('pending');
+    expect(formatStepStatus('failed')).toBe('fail');
+    expect(formatStepStatus('done')).toBe('done');
+    expect(formatCompactCount(840)).toBe('840');
+    expect(formatCompactCount(227_400)).toBe('227.4k');
+    expect(formatCompactCount(1_250_000)).toBe('1.3M');
+
+    expect(isBlockingFinding({ severity: 'major' })).toBe(true);
+    expect(isBlockingFinding({ severity: 'minor' })).toBe(false);
+    expect(isBlockingFinding({ severity: 'info' })).toBe(false);
+
+    const review1 = makeAttempt({
+      id: 10,
+      kind: 'review',
+      findings: [{ id: 'f1', severity: 'major', paths: ['src/a.ts'], message: 'Fix me' }],
+    });
+    const fix1 = makeAttempt({ id: 11, kind: 'repair' });
+    const review2Clean = makeAttempt({ id: 12, kind: 'review', findings: [] });
+    expect(latestReviewFindings([review1, fix1])).toEqual(review1.findings);
+    expect(latestReviewFindings([review1, fix1, review2Clean])).toEqual([]);
   });
 });
 
 describe('observability timeline model', () => {
   it('groups attempts into lanes and preserves exact durations while clamping visual bar width', () => {
     const attempts = [
-      makeAttempt({ id: 1, kind: 'plan', startedAt: 1000, endedAt: 1120, durationMs: null }),
+      makeAttempt({ id: 1, scope: 'setup', kind: 'plan', startedAt: 1000, endedAt: 1120, durationMs: null }),
       makeAttempt({ id: 2, unitId: 'money', taskId: 'money-core', startedAt: 1120, endedAt: 3120, durationMs: 2000 }),
       makeAttempt({ id: 3, unitId: 'money', taskId: 'money-core', startedAt: 3120, endedAt: null, durationMs: null, status: 'running' }),
     ];
 
     const model = buildTimelineModel(attempts);
-    expect(model.lanes).toEqual(['plan', 'money/money-core']);
+    expect(model.lanes).toEqual(['setup', 'money/money-core']);
     expect(model.minT).toBe(1000);
     expect(model.maxT).toBe(3120);
     expect(model.span).toBe(2120);
@@ -119,5 +152,47 @@ describe('observability timeline model', () => {
       nextChartWidth: 1200,
     });
     expect(nextScroll).toBe(400);
+  });
+
+  it('groups setup vs finalization lanes via attempt.scope and splits oracle check bar segments', () => {
+    const attempts = [
+      makeAttempt({ id: 1, scope: 'setup', kind: 'scaffold', startedAt: 1000, endedAt: 2000, durationMs: 1000 }),
+      makeAttempt({ id: 2, scope: 'setup', kind: 'check', startedAt: 2000, endedAt: 3000, durationMs: 1000 }),
+      makeAttempt({
+        id: 3,
+        scope: 'finalization',
+        kind: 'check',
+        status: 'failed',
+        startedAt: 4000,
+        endedAt: 9000,
+        durationMs: 5000,
+        checks: [
+          { name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 1000, output: 'ok' },
+          { name: 'oracle', passed: false, severity: 'hard', exitCode: 1, durationMs: 4000, output: 'fail' },
+        ],
+      }),
+    ];
+
+    expect(formatAttemptTarget(attempts[1]!)).toBe('setup');
+    expect(formatAttemptTarget(attempts[2]!)).toBe('finalization');
+    expect(formatAttemptHighlights(attempts[2]!)).toEqual([
+      { label: '◆ oracle fail', status: 'failed' },
+    ]);
+
+    const model = buildTimelineModel(attempts);
+    expect(model.lanes).toEqual(['setup', 'finalization']);
+
+    const segments = attemptBarSegments(attempts[2]!);
+    expect(segments).toHaveLength(2);
+    expect(segments[0]?.ratio).toBeCloseTo(0.2, 5);
+    expect(segments[1]?.ratio).toBeCloseTo(0.8, 5);
+
+    const oracleFiltered = buildTimelineModel(attempts, 'oracle');
+    expect(oracleFiltered.lanes).toEqual(['finalization']);
+
+    expect(attemptBarColor({ kind: 'task', status: 'paused' })).toBe('var(--status-paused-border)');
+    expect(attemptBarColor({ kind: 'task', status: 'cancelled' })).toBe('var(--status-cancelled-border)');
+    expect(attemptBarColor({ kind: 'task', status: 'interrupted' })).toBe('var(--status-interrupted-border)');
+    expect(attemptBarColor({ kind: 'task', status: 'passed' })).toBe('var(--status-done-border)');
   });
 });

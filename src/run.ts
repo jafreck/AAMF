@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
-import { mkdir, rename, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { Scheduler } from '@cadre-dev/framework/graph';
 import { createDispatch } from './agents/index.ts';
@@ -27,10 +27,11 @@ import {
 import { checkCapabilities } from './languages/index.ts';
 import { migrationLanes } from './migration/graph.ts';
 import { CommitQueue, FileLockManager } from './migration/locks.ts';
-import { replanUnit, rewindTarget, undoTarget, type RewindResult, type UndoResult } from './migration/recovery.ts';
+import { previewUndo, replanUnit, rewindTarget, undoTarget, type RewindResult, type UndoPreview, type UndoResult } from './migration/recovery.ts';
 import { execute } from './migration/runner.ts';
 import { MigrationPausedError, type RecoverySession, type Services, type UndoServices } from './migration/services.ts';
 import { checkPaths } from './preflight.ts';
+import { containsPath, errorCode } from './platform.ts';
 import { ReportGenerator } from './reporting/index.ts';
 import { openLiveSession } from './state/live.ts';
 import { readFacts, runAvailability } from './state/read-model.ts';
@@ -39,12 +40,15 @@ import {
   addGuidance,
   getCheckpoint,
   getRun,
+  getUnit,
   latestCheckpoint,
   listGuidance,
+  listTasks,
   recordEvent,
   resolveSelector,
   setGuidanceActive,
   type CheckpointRecord,
+  type TaskRecord,
 } from './state/store.ts';
 import { createChecker, createFormatter, createReconciler } from './verification/index.ts';
 import { startVerifyMcpServer } from './verification/mcp.ts';
@@ -181,7 +185,11 @@ async function withRunSession<T>(
         spec,
         writer,
         git,
-        onPhase: (phase, detail) => liveSession.report({ phase, detail }),
+        onPhase: (phase, detail, check) => liveSession.report({
+          phase,
+          ...(detail !== undefined ? { detail } : {}),
+          ...(check !== undefined ? { check } : {}),
+        }),
         markMutated: () => { mutated = true; },
       };
       const result = await body(session, db);
@@ -375,6 +383,188 @@ export function listRunGuidance(spec: Spec, activeOnly = false): GuidanceRecord[
   if (!existsSync(file)) throw new Error('No run exists');
   using db = open(file, true);
   return listGuidance(db, activeOnly);
+}
+
+export function previewRetryTarget(spec: Spec, target: string): UndoPreview {
+  const file = database(spec);
+  if (!existsSync(file)) throw new Error('No run exists');
+  using db = open(file, true);
+  return snapshot(db, () => previewUndo(db, target));
+}
+
+const MAX_CODE_PREVIEW_BYTES = 256 * 1024;
+
+export interface ReadCodeFile {
+  readonly path: string;
+  readonly content: string | null;
+  readonly missing: boolean;
+  readonly binary: boolean;
+  readonly truncated: boolean;
+}
+
+export interface ReadTaskTargetEntry {
+  readonly path: string;
+  readonly change: 'added' | 'modified' | 'deleted' | 'planned';
+}
+
+export interface ReadTaskCodeResult {
+  readonly taskId: string;
+  readonly unitId: string;
+  readonly status: TaskRecord['status'];
+  readonly description: string;
+  readonly baseCommit: string | null;
+  readonly commitSha: string | null;
+  readonly sources: readonly string[];
+  readonly targets: readonly ReadTaskTargetEntry[];
+}
+
+export interface ReadTaskCodeFileResult {
+  readonly file: ReadCodeFile;
+  readonly diff: string | null;
+}
+
+function decodePreviewBuffer(filePath: string, raw: Buffer | null): ReadCodeFile {
+  if (raw === null) {
+    return { path: filePath, content: null, missing: true, binary: false, truncated: false };
+  }
+  const sample = raw.subarray(0, Math.min(raw.length, 8192));
+  if (sample.includes(0)) {
+    return { path: filePath, content: null, missing: false, binary: true, truncated: false };
+  }
+  const truncated = raw.length > MAX_CODE_PREVIEW_BYTES;
+  const slice = truncated ? raw.subarray(0, MAX_CODE_PREVIEW_BYTES) : raw;
+  return { path: filePath, content: slice.toString('utf8'), missing: false, binary: false, truncated };
+}
+
+async function readSourcePreviewFile(sourceRoot: string, relPath: string): Promise<ReadCodeFile> {
+  const abs = resolve(sourceRoot, relPath);
+  if (!containsPath(sourceRoot, abs)) {
+    return { path: relPath, content: null, missing: true, binary: false, truncated: false };
+  }
+  try {
+    const raw = await readFile(abs);
+    return decodePreviewBuffer(relPath, raw);
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') {
+      return { path: relPath, content: null, missing: true, binary: false, truncated: false };
+    }
+    throw error;
+  }
+}
+
+function loadTaskCodeRecord(spec: Spec, taskId: string) {
+  const file = database(spec);
+  if (!existsSync(file)) throw new Error('No run exists');
+  using db = open(file, true);
+  return snapshot(db, () => {
+    const run = getRun(db);
+    if (!run) throw new Error('No run exists');
+    const task = listTasks(db).find(item => item.id === taskId);
+    if (!task) throw new Error(`Unknown task: ${taskId}`);
+    const unit = getUnit(db, task.unitId);
+    return { run, task, unit };
+  });
+}
+
+export async function readTaskCode(spec: Spec, taskId: string, adapters: Adapters = {}): Promise<ReadTaskCodeResult> {
+  const data = loadTaskCodeRecord(spec, taskId);
+  const commitSha = data.task.commitSha ?? data.unit?.branchCommit ?? data.unit?.mergedCommit ?? data.run.headCommit;
+  const baseCommit = data.task.baseCommit ?? data.unit?.baseCommit ?? null;
+
+  if (!commitSha) {
+    return {
+      taskId: data.task.id,
+      unitId: data.task.unitId,
+      status: data.task.status,
+      description: data.task.description,
+      baseCommit,
+      commitSha: null,
+      sources: [...data.task.sources],
+      targets: data.task.paths.map(filePath => ({ path: filePath, change: 'planned' })),
+    };
+  }
+
+  await using git = adapters.git ?? await openGit(spec, data.run.id);
+  const headRev = await git.resolveCommit(commitSha);
+  const baseRev = baseCommit ? await git.resolveCommit(baseCommit).catch(() => null) : null;
+  const [changedPaths, headFiles, baseFiles] = await Promise.all([
+    baseRev ? git.changed(baseRev, headRev) : Promise.resolve<string[]>([]),
+    git.listFiles(headRev),
+    baseRev ? git.listFiles(baseRev) : Promise.resolve<string[]>([]),
+  ]);
+  const headSet = new Set(headFiles);
+  const baseSet = new Set(baseFiles);
+  const changedSet = new Set(changedPaths);
+  const targetPathSet = new Set<string>(data.task.paths);
+  if (data.task.commitSha) {
+    for (const item of changedPaths) targetPathSet.add(item);
+  }
+
+  const targets: ReadTaskTargetEntry[] = [...targetPathSet].sort().map(filePath => {
+    const inHead = headSet.has(filePath);
+    const inBase = baseSet.has(filePath);
+    if (changedSet.has(filePath)) {
+      if (inHead && !inBase) return { path: filePath, change: 'added' };
+      if (!inHead && inBase) return { path: filePath, change: 'deleted' };
+      return { path: filePath, change: 'modified' };
+    }
+    return { path: filePath, change: inHead ? 'modified' : 'planned' };
+  });
+
+  return {
+    taskId: data.task.id,
+    unitId: data.task.unitId,
+    status: data.task.status,
+    description: data.task.description,
+    baseCommit: baseRev?.commit ?? null,
+    commitSha: headRev.commit,
+    sources: [...data.task.sources],
+    targets,
+  };
+}
+
+export async function readTaskCodeFile(
+  spec: Spec,
+  taskId: string,
+  side: 'source' | 'target',
+  filePath: string,
+  adapters: Adapters = {},
+): Promise<ReadTaskCodeFileResult> {
+  const data = loadTaskCodeRecord(spec, taskId);
+  if (side === 'source') {
+    if (!data.task.sources.includes(filePath)) {
+      throw new Error(`Unknown source file for task ${taskId}: ${filePath}`);
+    }
+    return { file: await readSourcePreviewFile(spec.source.path, filePath), diff: null };
+  }
+
+  const commitSha = data.task.commitSha ?? data.unit?.branchCommit ?? data.unit?.mergedCommit ?? data.run.headCommit;
+  const baseCommit = data.task.baseCommit ?? data.unit?.baseCommit ?? null;
+  if (!commitSha) {
+    if (!data.task.paths.includes(filePath)) {
+      throw new Error(`Unknown target file for task ${taskId}: ${filePath}`);
+    }
+    return {
+      file: { path: filePath, content: null, missing: true, binary: false, truncated: false },
+      diff: '',
+    };
+  }
+
+  await using git = adapters.git ?? await openGit(spec, data.run.id);
+  const headRev = await git.resolveCommit(commitSha);
+  const baseRev = baseCommit ? await git.resolveCommit(baseCommit).catch(() => null) : null;
+  const allowed = new Set<string>(data.task.paths);
+  if (data.task.commitSha && baseRev) {
+    for (const changed of await git.changed(baseRev, headRev)) allowed.add(changed);
+  }
+  if (!allowed.has(filePath)) {
+    throw new Error(`Unknown target file for task ${taskId}: ${filePath}`);
+  }
+  const [raw, diff] = await Promise.all([
+    git.readFile(headRev, filePath),
+    baseRev ? git.diff(baseRev, headRev, [filePath]) : Promise.resolve(''),
+  ]);
+  return { file: decodePreviewBuffer(filePath, raw), diff };
 }
 
 export async function deliver(

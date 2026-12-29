@@ -1,8 +1,10 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { acquireAdvisoryLock } from '../../../src/advisory-lock.ts';
+import { createBackend, type ControlPlane, type ControlStatus } from '../../../src/backend.ts';
+import { parseConfig } from '../../../src/config.ts';
 import { serve } from '../../../src/observability/server.ts';
 import { openLiveSession } from '../../../src/state/live.ts';
 import { claim, finish, open } from '../../../src/state/schema.ts';
@@ -13,7 +15,10 @@ import {
   savePlan,
   setRunHead,
   startAttempt,
+  updateTask,
+  updateUnit,
 } from '../../../src/state/store.ts';
+import { openGit } from '../../../src/workspace/index.ts';
 import { makeMultiUnitPlan, makeSpec } from '../../shared/fixtures.ts';
 
 async function readNextSseFrame(
@@ -68,7 +73,7 @@ describe('React Flow dashboard HTTP and SSE server', () => {
         const html = await htmlRes.text();
         expect(html).toContain('id="snapshot"');
         expect(html).toContain('<title>RAA · sample</title>');
-        expect(html).toContain('.pill-verifying');
+        expect(html).toContain('[data-status="verifying"]');
 
         const snapRes = await fetch(`${baseUrl}/api/snapshot`);
         expect(snapRes.status).toBe(200);
@@ -194,6 +199,231 @@ describe('React Flow dashboard HTTP and SSE server', () => {
     } finally {
       liveSession?.close();
       releaseLock?.();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('serves authenticated control-plane endpoints, retry preview, task code diff, and SSE control updates', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-obs-ctrl-'));
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    const dbPath = join(stateDir, 'run.db');
+    try {
+      await mkdir(sourceDir, { recursive: true });
+      await mkdir(targetDir, { recursive: true });
+      await mkdir(stateDir, { recursive: true });
+      await writeFile(join(sourceDir, 'a.ts'), 'export const answer = 42;\n', 'utf8');
+
+      const spec = parseConfig({
+        name: 'ctrl-test',
+        stateDir,
+        source: { path: sourceDir, languages: ['typescript'] },
+        target: { path: targetDir, language: 'javascript' },
+      }, root);
+
+      let runId: string;
+      let baseCommit: string;
+      let taskCommit: string;
+      {
+        using db = open(dbPath);
+        const writer = claim(db, spec);
+        runId = writer.runId;
+        savePlan(writer, makeMultiUnitPlan());
+        await using git = await openGit(spec, runId);
+        const initRev = await git.initial();
+        baseCommit = initRev.commit;
+        const committed = await git.checkout(initRev, async cwd => {
+          await mkdir(join(cwd, 'src/alpha'), { recursive: true });
+          await writeFile(join(cwd, 'src/alpha/a.js'), 'export const answer = 42;\n', 'utf8');
+          return git.commitWorktree(cwd, initRev, 'Implement alpha-a', { unitId: 'alpha', taskId: 'alpha-a', kind: 'task' });
+        });
+        taskCommit = committed.revision.commit;
+        setRunHead(writer, committed.revision, 'paused');
+        recordCheckpoint(writer, { name: 'final', stage: 4, revision: committed.revision });
+        updateUnit(writer, 'alpha', { status: 'done', baseCommit, mergedCommit: taskCommit });
+        updateUnit(writer, 'beta', { status: 'done' });
+        updateUnit(writer, 'app', { status: 'done' });
+        updateTask(writer, 'alpha-a', { status: 'done', baseCommit, commitSha: taskCommit });
+        updateTask(writer, 'alpha-b', { status: 'done' });
+        updateTask(writer, 'beta-c', { status: 'done' });
+        updateTask(writer, 'app-main', { status: 'done' });
+        finish(writer, 'paused');
+      }
+
+      const backend = createBackend();
+      const listeners = new Set<() => void>();
+      let status: ControlStatus = { writable: true, managedActive: false, activeAction: null, lastError: null };
+      const control: ControlPlane = {
+        configSummary: () => ({
+          name: spec.name,
+          sourcePath: spec.source.path,
+          sourceLanguages: spec.source.languages,
+          targetPath: spec.target.path,
+          targetLanguage: spec.target.language,
+          stateDir: spec.stateDir,
+          runtime: spec.agents.runtime,
+          concurrency: spec.agents.concurrency,
+          reviewMode: spec.checks.review,
+          lintMode: spec.checks.lint,
+          hasOracle: false,
+          maxRepairAttempts: spec.budgets.maxRepairAttempts,
+          maxReviewRounds: spec.budgets.maxReviewRounds,
+          onExhausted: spec.budgets.onExhausted,
+        }),
+        status: () => status,
+        preflight: async () => ({ ok: true, node: process.version, files: 1, indexers: ['ts'], commands: [] }),
+        start: async () => {
+          status = { writable: true, managedActive: true, activeAction: 'run', lastError: null };
+          for (const listener of listeners) listener();
+          return status;
+        },
+        resume: async () => {
+          status = { writable: true, managedActive: true, activeAction: 'resume', lastError: null };
+          for (const listener of listeners) listener();
+          return status;
+        },
+        cancel: async () => {
+          status = { writable: true, managedActive: false, activeAction: null, lastError: null };
+          for (const listener of listeners) listener();
+          return status;
+        },
+        previewRetry: target => backend.open(spec).previewRetry(target),
+        retry: async target => {
+          status = { writable: true, managedActive: true, activeAction: `retry ${target}`, lastError: null };
+          for (const listener of listeners) listener();
+          return status;
+        },
+        replan: async unitId => {
+          status = { writable: true, managedActive: true, activeAction: `replan ${unitId}`, lastError: null };
+          for (const listener of listeners) listener();
+          return status;
+        },
+        addGuidance: input => backend.open(spec).addGuidance(input),
+        setGuidanceActive: (id, active) => backend.open(spec).setGuidanceActive(id, active),
+        exportRef: (source, options) => backend.open(spec).export(source, options),
+        taskCode: taskId => backend.open(spec).readTaskCode(taskId),
+        taskCodeFile: (taskId, side, filePath) => backend.open(spec).readTaskCodeFile(taskId, side, filePath),
+        subscribe: listener => {
+          listeners.add(listener);
+          return () => { listeners.delete(listener); };
+        },
+      };
+
+      const server = await serve(dbPath, 0, { control });
+      try {
+        const addr = server.address();
+        if (!addr || typeof addr !== 'object') throw new Error('Expected TCP address');
+        const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+        const html = await (await fetch(`${baseUrl}/`)).text();
+        const match = /<script type="application\/json" id="control">([\s\S]*?)<\/script>/.exec(html);
+        expect(match).not.toBeNull();
+        const bootstrap = JSON.parse(match![1]!) as { token: string; config: { name: string }; status: ControlStatus };
+        expect(bootstrap.config.name).toBe('ctrl-test');
+        expect(bootstrap.status.writable).toBe(true);
+        const token = bootstrap.token;
+
+        const unauth = await fetch(`${baseUrl}/api/preflight`, { method: 'POST', body: '{}' });
+        expect(unauth.status).toBe(403);
+
+        const badOrigin = await fetch(`${baseUrl}/api/preflight`, {
+          method: 'POST',
+          headers: { 'x-raa-token': token, origin: 'http://evil.example' },
+          body: '{}',
+        });
+        expect(badOrigin.status).toBe(403);
+
+        const preflightRes = await fetch(`${baseUrl}/api/preflight`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-raa-token': token },
+          body: '{}',
+        });
+        expect(preflightRes.status).toBe(200);
+        expect((await preflightRes.json() as { ok: boolean }).ok).toBe(true);
+
+        const previewRes = await fetch(`${baseUrl}/api/retry/preview`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-raa-token': token },
+          body: JSON.stringify({ target: 'unit:alpha' }),
+        });
+        expect(previewRes.status).toBe(200);
+        const preview = await previewRes.json() as { invalidatedUnits: string[]; preservedUnits: string[] };
+        expect(preview.invalidatedUnits).toEqual(['alpha', 'app']);
+        expect(preview.preservedUnits).toEqual(['beta']);
+
+        const codeRes = await fetch(`${baseUrl}/api/task/alpha-a/code`);
+        expect(codeRes.status).toBe(200);
+        const code = await codeRes.json() as {
+          sources: string[];
+          targets: { path: string; change: string }[];
+        };
+        expect(code.sources).toEqual(['a.ts']);
+        expect(code.targets).toEqual([{ path: 'src/alpha/a.js', change: 'added' }]);
+
+        const srcFileRes = await fetch(`${baseUrl}/api/task/alpha-a/file?side=source&path=a.ts`);
+        expect(srcFileRes.status).toBe(200);
+        const srcFile = await srcFileRes.json() as { file: { content: string }; diff: string | null };
+        expect(srcFile.file.content).toContain('answer = 42');
+        expect(srcFile.diff).toBeNull();
+
+        const tgtFileRes = await fetch(`${baseUrl}/api/task/alpha-a/file?side=target&path=${encodeURIComponent('src/alpha/a.js')}`);
+        expect(tgtFileRes.status).toBe(200);
+        const tgtFile = await tgtFileRes.json() as { file: { content: string }; diff: string };
+        expect(tgtFile.file.content).toContain('answer = 42');
+        expect(tgtFile.diff).toContain('+export const answer = 42;');
+
+        const missingFile = await fetch(`${baseUrl}/api/task/alpha-a/file?side=source&path=other.ts`);
+        expect(missingFile.status).toBe(404);
+
+        const missingCode = await fetch(`${baseUrl}/api/task/does-not-exist/code`);
+        expect(missingCode.status).toBe(404);
+
+        const guidanceRes = await fetch(`${baseUrl}/api/guidance`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-raa-token': token },
+          body: JSON.stringify({ scope: 'unit', targetId: 'alpha', body: 'Use strict types' }),
+        });
+        expect(guidanceRes.status).toBe(201);
+        const created = await guidanceRes.json() as { id: number; active: boolean };
+        expect(created.active).toBe(true);
+
+        const toggleRes = await fetch(`${baseUrl}/api/guidance/${created.id}/toggle`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-raa-token': token },
+          body: JSON.stringify({ active: false }),
+        });
+        expect(toggleRes.status).toBe(200);
+        expect((await toggleRes.json() as { active: boolean }).active).toBe(false);
+
+        const exportRes = await fetch(`${baseUrl}/api/export`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-raa-token': token },
+          body: JSON.stringify({ source: 'final', ref: 'refs/heads/exported-ui' }),
+        });
+        expect(exportRes.status).toBe(200);
+
+        const runRes = await fetch(`${baseUrl}/api/run`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-raa-token': token },
+          body: JSON.stringify({ until: 'plan' }),
+        });
+        expect(runRes.status).toBe(202);
+        expect((await runRes.json() as { status: ControlStatus }).status.managedActive).toBe(true);
+
+        const cancelRes = await fetch(`${baseUrl}/api/cancel`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-raa-token': token },
+          body: '{}',
+        });
+        expect(cancelRes.status).toBe(200);
+        expect((await cancelRes.json() as { status: ControlStatus }).status.managedActive).toBe(false);
+      } finally {
+        if (server.listening) {
+          await new Promise<void>(resolve => server.close(() => resolve()));
+        }
+      }
+    } finally {
       await rm(root, { recursive: true, force: true });
     }
   });

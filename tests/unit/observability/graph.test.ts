@@ -2,13 +2,28 @@ import { describe, expect, it } from 'vitest';
 import {
   AUTO_EXPAND_TASK_LIMIT,
   buildGraphModel,
+  createContainerExpansionState,
+  defaultExpandedContainers,
   defaultExpandedUnits,
+  expandableContainerIds,
   expandableUnitIds,
+  FINALIZATION_NODE_ID,
+  reconcileContainerExpansion,
+  SETUP_NODE_ID,
+  stageStepNodeId,
   taskNodeId,
   unitNodeId,
 } from '../../../src/observability/client/graph-model.ts';
-import { layoutGraph } from '../../../src/observability/client/layout.ts';
-import type { DashboardTask, DashboardUnit } from '../../../src/observability/model.ts';
+import { layoutGraph, orthogonalPath } from '../../../src/observability/client/layout.ts';
+import { buildLoreModel } from '../../../src/observability/client/lore-model.ts';
+import type { SourceOverview } from '../../../src/contracts.ts';
+import type {
+  DashboardFinalization,
+  DashboardSetup,
+  DashboardStageStep,
+  DashboardTask,
+  DashboardUnit,
+} from '../../../src/observability/model.ts';
 
 function makeUnit(overrides: Partial<DashboardUnit> & { readonly id: string }): DashboardUnit {
   return {
@@ -41,6 +56,63 @@ function makeTask(overrides: Partial<DashboardTask> & { readonly id: string; rea
     baseCommit: null,
     commitSha: null,
     attempts: 1,
+    ...overrides,
+  };
+}
+
+function makeStep(overrides: Partial<DashboardStageStep> & { readonly id: string; readonly stage: 'setup' | 'finalization' }): DashboardStageStep {
+  return {
+    kind: 'check',
+    label: overrides.id,
+    meta: '',
+    status: 'done',
+    attemptId: null,
+    trigger: null,
+    checks: [],
+    findings: [],
+    summary: null,
+    diagnostics: null,
+    commit: null,
+    durationMs: null,
+    cost: 0,
+    ...overrides,
+  };
+}
+
+function makeSetup(overrides: Partial<DashboardSetup> = {}): DashboardSetup {
+  return {
+    status: 'done',
+    doneCount: 3,
+    totalCount: 3,
+    repairCount: 0,
+    cost: 0,
+    steps: [
+      makeStep({ id: 'setup:init', stage: 'setup', kind: 'checkpoint', label: 'Init' }),
+      makeStep({ id: 'setup:plan', stage: 'setup', kind: 'plan', label: 'Plan' }),
+      makeStep({ id: 'setup:scaffold', stage: 'setup', kind: 'scaffold', label: 'Scaffold' }),
+    ],
+    attemptIds: [],
+    ...overrides,
+  };
+}
+
+function makeFinalization(overrides: Partial<DashboardFinalization> = {}): DashboardFinalization {
+  return {
+    status: 'verifying',
+    oracleConfigured: true,
+    reviewConfigured: true,
+    oracleStatus: 'failed',
+    latestChecks: [],
+    repairCount: 1,
+    reviewCount: 0,
+    cost: 0,
+    checkpointCommit: null,
+    steps: [
+      makeStep({ id: 'fin:check:1', stage: 'finalization', kind: 'check', label: 'Checks #1', status: 'done' }),
+      makeStep({ id: 'fin:oracle:1', stage: 'finalization', kind: 'oracle', label: 'Oracle #1', status: 'failed' }),
+      makeStep({ id: 'fin:repair:1', stage: 'finalization', kind: 'repair', label: 'Repair #1', status: 'running', trigger: 'oracle' }),
+    ],
+    attemptIds: [1, 2],
     ...overrides,
   };
 }
@@ -133,6 +205,212 @@ describe('observability graph model', () => {
     expect(model.entries[0]?.expanded).toBe(false);
     expect(model.entries[0]?.tasks).toEqual([]);
     expect(model.entries[0]?.toggleable).toBe(false);
+  });
+
+  it('connects Setup to root units and sink units to a growing Finalization container on one unified graph', () => {
+    const units = [
+      makeUnit({ id: 'money', status: 'done', taskTotal: 1 }),
+      makeUnit({ id: 'tax', status: 'done', dependsOn: ['money'], taskTotal: 1 }),
+      makeUnit({ id: 'invoice', status: 'done', dependsOn: ['money'], taskTotal: 1 }),
+    ];
+    const tasks = [
+      makeTask({ id: 'money-a', unitId: 'money' }),
+      makeTask({ id: 'tax-a', unitId: 'tax' }),
+      makeTask({ id: 'invoice-a', unitId: 'invoice' }),
+    ];
+    const setup = makeSetup();
+    const finalization = makeFinalization();
+    const snapshot = { units, tasks, setup, finalization };
+
+    expect(expandableContainerIds(snapshot)).toEqual([
+      SETUP_NODE_ID,
+      'money',
+      'tax',
+      'invoice',
+      FINALIZATION_NODE_ID,
+    ]);
+    const defaults = defaultExpandedContainers(snapshot);
+    expect(defaults.has(SETUP_NODE_ID)).toBe(false);
+    expect(defaults.has(FINALIZATION_NODE_ID)).toBe(true);
+
+    const model = buildGraphModel(snapshot, defaults, new Set(), '');
+    expect(model.setupEntry?.expanded).toBe(false);
+    expect(model.finalizationEntry?.expanded).toBe(true);
+    expect(model.finalizationEntry?.intraStepEdges).toEqual([
+      { id: 'finalization:fin:check:1->fin:oracle:1', source: stageStepNodeId('fin:check:1'), target: stageStepNodeId('fin:oracle:1') },
+      { id: 'finalization:fin:oracle:1->fin:repair:1', source: stageStepNodeId('fin:oracle:1'), target: stageStepNodeId('fin:repair:1') },
+    ]);
+    expect(model.stageEdges).toEqual([
+      { id: 'stage:setup->money', source: SETUP_NODE_ID, target: unitNodeId('money') },
+      { id: 'stage:tax->finalization', source: unitNodeId('tax'), target: FINALIZATION_NODE_ID },
+      { id: 'stage:invoice->finalization', source: unitNodeId('invoice'), target: FINALIZATION_NODE_ID },
+    ]);
+
+    const failedOnly = buildGraphModel(snapshot, new Set(), new Set(['failed']), '');
+    expect(failedOnly.setupEntry).toBeNull();
+    expect(failedOnly.entries).toEqual([]);
+    expect(failedOnly.finalizationEntry?.expanded).toBe(true);
+    expect(failedOnly.finalizationEntry?.toggleable).toBe(false);
+    expect(failedOnly.finalizationEntry?.steps.map(s => s.label)).toEqual(['Oracle #1']);
+
+    const oracleSearch = buildGraphModel(snapshot, new Set(), new Set(), 'oracle');
+    expect(oracleSearch.setupEntry).toBeNull();
+    expect(oracleSearch.finalizationEntry?.expanded).toBe(true);
+    expect(oracleSearch.finalizationEntry?.steps.map(s => s.label)).toEqual(['Oracle #1', 'Repair #1']);
+
+    const multiRoundFin = makeFinalization({
+      steps: [
+        makeStep({ id: 'fin:check:1', stage: 'finalization', kind: 'check', label: 'Checks #1', status: 'done' }),
+        makeStep({ id: 'fin:oracle:1', stage: 'finalization', kind: 'oracle', label: 'Oracle #1', status: 'failed' }),
+        makeStep({ id: 'fin:repair:1', stage: 'finalization', kind: 'repair', label: 'Repair #1', status: 'failed', trigger: 'oracle' }),
+        makeStep({ id: 'fin:check:2', stage: 'finalization', kind: 'check', label: 'Checks #2', status: 'done' }),
+        makeStep({ id: 'fin:review:1', stage: 'finalization', kind: 'review', label: 'Review #1', status: 'failed' }),
+      ],
+    });
+    const nonAdjacentFailed = buildGraphModel(
+      { units, tasks, setup, finalization: multiRoundFin },
+      new Set(),
+      new Set(['failed']),
+      '',
+    );
+    expect(nonAdjacentFailed.finalizationEntry?.steps.map(s => s.id)).toEqual([
+      'fin:oracle:1',
+      'fin:repair:1',
+      'fin:review:1',
+    ]);
+    expect(nonAdjacentFailed.finalizationEntry?.intraStepEdges).toEqual([
+      {
+        id: 'finalization:fin:oracle:1->fin:repair:1',
+        source: stageStepNodeId('fin:oracle:1'),
+        target: stageStepNodeId('fin:repair:1'),
+      },
+    ]);
+
+    const grownFin = makeFinalization({
+      steps: [
+        ...finalization.steps,
+        makeStep({ id: 'fin:check:2', stage: 'finalization', kind: 'check', label: 'Checks #2', status: 'verifying' }),
+      ],
+    });
+    const grownModel = buildGraphModel({ units, tasks, setup, finalization: grownFin }, defaults, new Set(), '');
+    expect(grownModel.topologyKey).not.toBe(model.topologyKey);
+    expect(grownModel.fitKey).toBe(model.fitKey);
+
+    const enDashSearch = buildGraphModel(snapshot, new Set(), new Set(), 'Stages 0–2');
+    expect(enDashSearch.setupEntry?.id).toBe(SETUP_NODE_ID);
+
+    const failedSetup = makeSetup({
+      status: 'failed',
+      steps: [
+        makeStep({ id: 'setup:init', stage: 'setup', kind: 'checkpoint', label: 'Init', status: 'done' }),
+        makeStep({ id: 'setup:check:1', stage: 'setup', kind: 'check', label: 'Build Check', status: 'failed' }),
+      ],
+    });
+    const combinedFilter = buildGraphModel(
+      { units, tasks, setup: failedSetup, finalization },
+      new Set([SETUP_NODE_ID]),
+      new Set(['failed']),
+      'setup',
+    );
+    expect(combinedFilter.setupEntry?.steps.map(s => s.id)).toEqual(['setup:check:1']);
+  });
+
+  it('reconciles container expansion transitions cleanly across plan, setup, finalization, and run switches', () => {
+    const setupRunning = makeSetup({ status: 'running' });
+    const setupDone = makeSetup({ status: 'done' });
+    const finPending = makeFinalization({ status: 'pending', attemptIds: [] });
+    const finVerifying = makeFinalization({ status: 'verifying', attemptIds: [1] });
+    const runA = { id: 'run-a', name: 'a', status: 'running', headCommit: null, architecture: null, skippedSources: [], error: null, createdAt: 0, updatedAt: 0 };
+    const runB = { ...runA, id: 'run-b' };
+
+    const initial = createContainerExpansionState({
+      run: runA,
+      units: [],
+      tasks: [],
+      setup: setupRunning,
+      finalization: finPending,
+    });
+    expect(initial.expanded.has(SETUP_NODE_ID)).toBe(true);
+    expect(initial.expanded.has(FINALIZATION_NODE_ID)).toBe(false);
+
+    const noop = reconcileContainerExpansion(initial, {
+      run: runA,
+      units: [],
+      tasks: [],
+      setup: setupRunning,
+      finalization: finPending,
+    });
+    expect(noop).toBe(initial);
+
+    const planned = reconcileContainerExpansion(initial, {
+      run: runA,
+      units: [makeUnit({ id: 'money', status: 'running', taskTotal: 1 })],
+      tasks: [makeTask({ id: 'money-a', unitId: 'money', status: 'running' })],
+      setup: setupDone,
+      finalization: finPending,
+    });
+    expect(planned.expanded.has(SETUP_NODE_ID)).toBe(false);
+    expect(planned.expanded.has('money')).toBe(true);
+    expect(planned.expanded.has(FINALIZATION_NODE_ID)).toBe(false);
+
+    const finalizing = reconcileContainerExpansion(planned, {
+      run: runA,
+      units: [makeUnit({ id: 'money', status: 'done', taskTotal: 1 })],
+      tasks: [makeTask({ id: 'money-a', unitId: 'money', status: 'done' })],
+      setup: setupDone,
+      finalization: finVerifying,
+    });
+    expect(finalizing.expanded.has(FINALIZATION_NODE_ID)).toBe(true);
+
+    const switched = reconcileContainerExpansion(finalizing, {
+      run: runB,
+      units: [],
+      tasks: [],
+      setup: setupRunning,
+      finalization: finPending,
+    });
+    expect(switched.runId).toBe('run-b');
+    expect(switched.expanded.has(SETUP_NODE_ID)).toBe(true);
+    expect(switched.expanded.has(FINALIZATION_NODE_ID)).toBe(false);
+  });
+
+  it('preserves mapped units when searching source files in Lore mapping mode', () => {
+    const lore: SourceOverview = {
+      files: { 'src/parser/lexer.ts': 20, 'src/common.ts': 15, 'src/unused.ts': 10 },
+      entryPoints: [],
+      declarations: {},
+      modules: [],
+      cycles: [],
+      seams: [],
+      unresolved: [],
+    };
+    const units = [
+      makeUnit({ id: 'lexer', root: 'out/lexer', taskTotal: 1 }),
+      makeUnit({ id: 'parser', root: 'out/parser', taskTotal: 1 }),
+    ];
+    const tasks = [
+      makeTask({ id: 't-shared-lexer', unitId: 'lexer', sources: ['src/common.ts'] }),
+      makeTask({ id: 't-lexer', unitId: 'parser', sources: ['src/parser/lexer.ts', 'src/common.ts'] }),
+    ];
+
+    const searched = buildLoreModel(lore, { units, tasks }, 'mapping', 'lexer.ts');
+    const srcNode = searched.items.find(item => item.id === 'src:src/parser/lexer.ts');
+    const unitNode = searched.items.find(item => item.id === 'unit:parser');
+    expect(srcNode?.detail).toBe('→ parser');
+    expect(unitNode?.id).toBe('unit:parser');
+    expect(searched.links).toEqual([
+      { id: 'src:src/parser/lexer.ts->unit:parser', source: 'src:src/parser/lexer.ts', target: 'unit:parser' },
+    ]);
+
+    const unitSearch = buildLoreModel(lore, { units, tasks }, 'mapping', 'parser');
+    const sharedSrc = unitSearch.items.find(item => item.id === 'src:src/common.ts');
+    expect(sharedSrc?.unitId).toBe('parser');
+  });
+
+  it('rounds orthogonal polyline bends while preserving 2-point and collinear paths', () => {
+    expect(orthogonalPath([{ x: 0, y: 0 }, { x: 100, y: 0 }])).toBe('M 0 0 L 100 0');
+    const bent = orthogonalPath([{ x: 0, y: 0 }, { x: 50, y: 0 }, { x: 50, y: 40 }], 6);
+    expect(bent).toBe('M 0 0 L 44 0 Q 50 0 50 6 L 50 40');
   });
 });
 

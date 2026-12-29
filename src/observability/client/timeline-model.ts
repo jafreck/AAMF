@@ -1,9 +1,43 @@
 import type { AttemptRecord } from '../../state/store.ts';
-import { attemptDurationMs, formatAttemptTarget } from './format.ts';
+import { attemptDurationMs, formatAttemptKind, formatAttemptTarget } from './format.ts';
+import { normalizeSearchQuery } from './graph-model.ts';
 
 export const MIN_ZOOM = 0.5;
 export const MAX_ZOOM = 12;
 export const MIN_BAR_WIDTH = 8;
+
+const kindColors: Readonly<Record<string, string>> = {
+  plan: 'var(--status-reviewing-border)',
+  replan: 'var(--status-reviewing-text)',
+  scaffold: 'var(--status-running-border)',
+  task: 'var(--status-done-border)',
+  check: 'var(--status-verifying-border)',
+  repair: 'var(--status-paused-border)',
+  review: 'var(--status-reviewing-border)',
+  conflict: 'var(--status-failed-border)',
+  merge: 'var(--status-done-text)',
+};
+
+const statusBarOverrides: Readonly<Record<string, string>> = {
+  failed: 'var(--status-failed-border)',
+  paused: 'var(--status-paused-border)',
+  cancelled: 'var(--status-cancelled-border)',
+  interrupted: 'var(--status-interrupted-border)',
+};
+
+export const TIMELINE_LEGEND = [
+  { label: 'setup', color: 'var(--status-running-border)' },
+  { label: 'task', color: 'var(--status-done-border)' },
+  { label: 'check', color: 'var(--status-verifying-border)' },
+  { label: 'oracle pass', color: 'var(--status-done-border)' },
+  { label: 'repair', color: 'var(--status-paused-border)' },
+  { label: 'review', color: 'var(--status-reviewing-border)' },
+  { label: 'failed', color: 'var(--status-failed-border)' },
+] as const;
+
+export function attemptBarColor(attempt: Pick<AttemptRecord, 'kind' | 'status'>): string {
+  return statusBarOverrides[attempt.status] ?? kindColors[attempt.kind] ?? 'var(--status-running-border)';
+}
 
 export function clampZoom(value: number): number {
   return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, value));
@@ -26,6 +60,40 @@ export function computeAnchoredScrollLeft({
   return Math.max(0, ratio * nextChartWidth - anchorOffsetX);
 }
 
+export interface TimelineBarSegment {
+  readonly label: string;
+  readonly ratio: number;
+  readonly color: string;
+}
+
+export function attemptBarSegments(attempt: Pick<AttemptRecord, 'checks'>): readonly TimelineBarSegment[] {
+  const oracle = attempt.checks.find(c => c.name === 'oracle');
+  if (!oracle) return [];
+  const otherChecks = attempt.checks.filter(c => c.name !== 'oracle');
+  const otherMs = otherChecks.reduce((sum, c) => sum + Math.max(0, c.durationMs), 0);
+  const oracleMs = Math.max(0, oracle.durationMs);
+  const total = otherMs + oracleMs;
+  const oracleColor = oracle.passed ? 'var(--status-done-border)' : 'var(--status-failed-border)';
+  if (total <= 0) {
+    return [{ label: oracle.passed ? 'oracle pass' : 'oracle fail', ratio: 1, color: oracleColor }];
+  }
+  const segments: TimelineBarSegment[] = [];
+  if (otherMs > 0) {
+    const otherFailed = otherChecks.some(c => !c.passed && c.severity === 'hard');
+    segments.push({
+      label: 'checks',
+      ratio: otherMs / total,
+      color: otherFailed ? 'var(--status-failed-border)' : 'var(--status-verifying-border)',
+    });
+  }
+  segments.push({
+    label: oracle.passed ? 'oracle pass' : 'oracle fail',
+    ratio: oracleMs / total,
+    color: oracleColor,
+  });
+  return segments;
+}
+
 export interface TimelineModel {
   readonly lanes: readonly string[];
   readonly minT: number;
@@ -34,15 +102,27 @@ export interface TimelineModel {
   readonly byLane: ReadonlyMap<string, readonly AttemptRecord[]>;
 }
 
-export function buildTimelineModel(attempts: readonly AttemptRecord[]): TimelineModel {
-  if (!attempts.length) {
+export function buildTimelineModel(attempts: readonly AttemptRecord[], search = ''): TimelineModel {
+  const query = normalizeSearchQuery(search);
+  const filtered = query
+    ? attempts.filter(attempt => {
+        const lane = formatAttemptTarget(attempt, attempt.kind).toLowerCase();
+        const kind = formatAttemptKind(attempt.kind).toLowerCase();
+        return lane.includes(query)
+          || kind.includes(query)
+          || attempt.kind.toLowerCase().includes(query)
+          || attempt.checks.some(c => c.name.toLowerCase().includes(query));
+      })
+    : attempts;
+
+  if (!filtered.length) {
     return { lanes: [], minT: 0, maxT: 1, span: 1, byLane: new Map() };
   }
   const lanes: string[] = [];
   const byLane = new Map<string, AttemptRecord[]>();
   let minT = Number.POSITIVE_INFINITY;
   let maxT = Number.NEGATIVE_INFINITY;
-  for (const attempt of attempts) {
+  for (const attempt of filtered) {
     const lane = formatAttemptTarget(attempt, attempt.kind);
     const bucket = byLane.get(lane);
     if (bucket) bucket.push(attempt);

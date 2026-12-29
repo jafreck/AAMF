@@ -77,6 +77,7 @@ export interface Git extends AsyncDisposable {
   listCommits(base: string, tip: string): Promise<CommitRecord[]>;
   changed(base: Revision, head: Revision): Promise<string[]>;
   listFiles(rev: Revision): Promise<string[]>;
+  readFile(rev: Revision, filePath: string): Promise<Buffer | null>;
   diff(base: Revision, head: Revision, paths?: readonly string[]): Promise<string>;
   observeRef(ref: string): Promise<string>;
   exportRef(rev: Revision, ref: string, expected?: string): Promise<void>;
@@ -244,6 +245,13 @@ export async function openGit(spec: Spec, runId: string): Promise<Git> {
   async function listFiles(rev: Revision): Promise<string[]> {
     const out = (await run(['ls-tree', '-r', '-z', '--name-only', rev.tree])).stdout.toString('utf8');
     return out.split('\0').filter(Boolean).sort();
+  }
+
+  async function readFile(rev: Revision, filePath: string): Promise<Buffer | null> {
+    const normalized = path.parse(filePath);
+    const result = await run(['show', `${assertOid(rev.tree)}:${normalized}`], { allowExitCodes: [128] });
+    if (result.exitCode !== 0) return null;
+    return result.stdout;
   }
 
   async function diff(base: Revision, head: Revision, paths?: readonly string[]): Promise<string> {
@@ -443,6 +451,7 @@ export async function openGit(spec: Spec, runId: string): Promise<Git> {
     listCommits,
     changed,
     listFiles,
+    readFile,
     diff,
     observeRef,
     exportRef,

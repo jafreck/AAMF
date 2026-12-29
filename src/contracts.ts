@@ -289,6 +289,12 @@ export type Dispatch = (
   accounting: Accounting,
 ) => Promise<AgentResult>;
 
+export interface CheckProgressEvent {
+  readonly phase: 'start' | 'finish';
+  readonly name: CheckName;
+  readonly results: readonly CheckResult[];
+}
+
 export interface CheckRequest extends Environment {
   readonly scope: 'scaffold' | 'unit' | 'workspace';
   readonly unit?: Pick<Unit, 'id' | 'root' | 'packageName'>;
@@ -297,6 +303,7 @@ export interface CheckRequest extends Environment {
   readonly includeFormatCheck?: boolean;
   readonly includeOracle?: boolean;
   readonly oracleFilter?: string;
+  readonly onCheck?: (event: CheckProgressEvent) => void;
 }
 
 export type CheckRunner = (request: CheckRequest) => Promise<CheckResult[]>;

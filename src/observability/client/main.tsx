@@ -1,6 +1,13 @@
 import '@xyflow/react/dist/style.css';
 import { createRoot } from 'react-dom/client';
-import { App, isDashboardSnapshot, isSourceOverview } from './App.tsx';
+import { App } from './App.tsx';
+import { isControlBootstrap, isDashboardSnapshot, isSourceOverview, type ControlBootstrap } from './validation.ts';
+
+const defaultControl: ControlBootstrap = {
+  config: null,
+  status: { writable: false, managedActive: false, activeAction: null, lastError: null },
+  token: '',
+};
 
 function start() {
   const container = document.getElementById('app');
@@ -13,9 +20,12 @@ function start() {
   if (initialLore !== null && !isSourceOverview(initialLore)) {
     throw new Error('Invalid embedded Lore overview');
   }
-  const live = document.body.dataset.live === 'true'
-    && (location.protocol === 'http:' || location.protocol === 'https:');
-  createRoot(container).render(<App initialRun={initialRun} initialLore={initialLore} live={live} />);
+  const embeddedControl = document.getElementById('control');
+  const parsedControl: unknown = embeddedControl?.textContent ? JSON.parse(embeddedControl.textContent) : null;
+  const initialControl = isControlBootstrap(parsedControl) ? parsedControl : defaultControl;
+  createRoot(container).render(
+    <App initialRun={initialRun} initialLore={initialLore} initialControl={initialControl} />,
+  );
 }
 
 start();

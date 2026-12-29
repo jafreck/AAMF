@@ -25,6 +25,8 @@ import * as sql from './sql.generated.ts';
 
 type UnitStatus = 'pending' | 'running' | 'verifying' | 'reviewing' | 'done' | 'paused' | 'failed';
 type TaskStatus = 'pending' | 'running' | 'done' | 'paused' | 'failed';
+export type AttemptScope = 'setup' | 'unit' | 'finalization';
+export type ReviewMode = 'none' | 'unit' | 'task';
 type AttemptKind =
   | 'plan'
   | 'replan'
@@ -34,8 +36,7 @@ type AttemptKind =
   | 'repair'
   | 'review'
   | 'conflict'
-  | 'merge'
-  | 'finalize';
+  | 'merge';
 type AttemptStatus = 'running' | 'passed' | 'failed' | 'paused' | 'cancelled' | 'interrupted';
 type EventKind = 'session' | 'checkpoint' | 'undo' | 'rewind' | 'retry' | 'replan' | 'guidance' | 'export';
 
@@ -97,6 +98,7 @@ export interface AttemptRecord {
   readonly sessionId: string;
   readonly unitId: string | null;
   readonly taskId: string | null;
+  readonly scope: AttemptScope;
   readonly kind: AttemptKind;
   readonly role: Role | null;
   readonly model: string | null;
@@ -205,7 +207,8 @@ const attemptRowSchema = z.object({
   session_id: z.string(),
   unit_id: z.string().nullable(),
   task_id: z.string().nullable(),
-  kind: z.enum(['plan', 'replan', 'scaffold', 'task', 'check', 'repair', 'review', 'conflict', 'merge', 'finalize']),
+  scope: z.enum(['setup', 'unit', 'finalization']),
+  kind: z.enum(['plan', 'replan', 'scaffold', 'task', 'check', 'repair', 'review', 'conflict', 'merge']),
   role: z.enum(['planner', 'worker', 'reviewer']).nullable(),
   model: z.string().nullable(),
   prompt_hash: z.string().nullable(),
@@ -335,6 +338,7 @@ export function mapAttempt(raw: unknown): AttemptRecord {
     sessionId: row.session_id,
     unitId: row.unit_id,
     taskId: row.task_id,
+    scope: row.scope,
     kind: row.kind,
     role: row.role,
     model: row.model,
@@ -717,6 +721,7 @@ export function startAttempt(
   input: {
     readonly unitId?: string | null;
     readonly taskId?: string | null;
+    readonly scope?: AttemptScope;
     readonly kind: AttemptKind;
     readonly role?: Role | null;
     readonly model?: string | null;
@@ -724,11 +729,18 @@ export function startAttempt(
     readonly baseCommit?: string | null;
   },
 ): number {
+  const scope: AttemptScope = input.scope
+    ?? (input.unitId
+      ? 'unit'
+      : input.kind === 'plan' || input.kind === 'scaffold'
+        ? 'setup'
+        : 'finalization');
   return write(writer, db => Number(
     db.prepare(sql.INSERT_ATTEMPT).run(
       writer.session,
       input.unitId ?? null,
       input.taskId ?? null,
+      scope,
       input.kind,
       input.role ?? null,
       input.model ?? null,
@@ -748,6 +760,19 @@ export function setAttemptModel(writer: Writer, attemptId: number, model: string
 export function setAttemptCommit(writer: Writer, attemptId: number, commit: string): void {
   write(writer, db => {
     db.prepare('UPDATE attempts SET result_commit = ? WHERE id = ?').run(commit, attemptId);
+  });
+}
+
+export function updateAttemptChecks(
+  writer: Writer,
+  attemptId: number,
+  checks: readonly CheckResult[],
+): void {
+  write(writer, db => {
+    db.prepare('UPDATE attempts SET checks_json = ? WHERE id = ?').run(
+      checks.length ? JSON.stringify(checks) : null,
+      attemptId,
+    );
   });
 }
 

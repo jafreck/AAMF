@@ -1,7 +1,7 @@
 import { ReportGenerator, type ReportJson } from '../reporting/index.ts';
 import { queryRun, readFacts, readHeadMarker, readLiveObservation, runAvailability, type RunFacts } from '../state/read-model.ts';
 import type { AttemptRecord } from '../state/store.ts';
-import type { DashboardSnapshot, RunInvalidation } from './model.ts';
+import type { DashboardCapabilities, DashboardSnapshot, RunInvalidation } from './model.ts';
 import { emptySnapshot, projectFacts } from './projection.ts';
 
 export const inspectViews = [
@@ -18,12 +18,26 @@ export const inspectViews = [
 
 export type InspectView = (typeof inspectViews)[number];
 
+function inactiveInvalidation(availability: RunInvalidation['availability']): RunInvalidation {
+  return {
+    revision: 0,
+    runId: null,
+    availability,
+    liveActive: false,
+    livePhase: null,
+    liveDetail: null,
+    liveCheck: null,
+  };
+}
+
 export class RunObservations {
   readonly dbPath: string;
+  private readonly capabilities?: DashboardCapabilities;
   private readonly reporter = new ReportGenerator();
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, capabilities?: DashboardCapabilities) {
     this.dbPath = dbPath;
+    this.capabilities = capabilities;
   }
 
   private read(): RunFacts {
@@ -36,22 +50,18 @@ export class RunObservations {
 
   snapshot(): DashboardSnapshot {
     const availability = runAvailability(this.dbPath);
-    if (availability !== 'ready') return emptySnapshot(availability);
+    if (availability !== 'ready') return emptySnapshot(availability, this.capabilities);
     const facts = queryRun(this.dbPath, readFacts);
-    if (!facts) return emptySnapshot('uninitialized');
+    if (!facts) return emptySnapshot('uninitialized', this.capabilities);
     const live = readLiveObservation(this.dbPath, { runId: facts.run.id, owner: facts.run.owner });
-    return projectFacts(facts, live);
+    return projectFacts(facts, live, this.capabilities);
   }
 
   invalidation(): RunInvalidation {
     const availability = runAvailability(this.dbPath);
-    if (availability !== 'ready') {
-      return { revision: 0, runId: null, availability, liveActive: false, livePhase: null, liveDetail: null };
-    }
+    if (availability !== 'ready') return inactiveInvalidation(availability);
     const marker = queryRun(this.dbPath, readHeadMarker);
-    if (!marker) {
-      return { revision: 0, runId: null, availability: 'uninitialized', liveActive: false, livePhase: null, liveDetail: null };
-    }
+    if (!marker) return inactiveInvalidation('uninitialized');
     const live = readLiveObservation(this.dbPath, { runId: marker.runId, owner: marker.owner });
     return {
       revision: marker.revision,
@@ -60,6 +70,7 @@ export class RunObservations {
       liveActive: live.active === true,
       livePhase: live.status?.phase ?? null,
       liveDetail: live.status?.detail ?? null,
+      liveCheck: live.status?.check ?? null,
     };
   }
 
@@ -101,6 +112,6 @@ export class RunObservations {
   }
 }
 
-export function createObservations(dbPath: string): RunObservations {
-  return new RunObservations(dbPath);
+export function createObservations(dbPath: string, capabilities?: DashboardCapabilities): RunObservations {
+  return new RunObservations(dbPath, capabilities);
 }

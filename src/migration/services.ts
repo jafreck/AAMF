@@ -1,6 +1,14 @@
 import type { Scheduler } from '@cadre-dev/framework/graph';
 import type { Spec } from '../config.ts';
-import type { CheckRunner, Dispatch, Revision, Source, VerifyMcpOptions, VerifyMcpServer } from '../contracts.ts';
+import type {
+  CheckName,
+  CheckRunner,
+  Dispatch,
+  Revision,
+  Source,
+  VerifyMcpOptions,
+  VerifyMcpServer,
+} from '../contracts.ts';
 import type { validatePlan } from '../knowledge/index.ts';
 import type { LivePhase } from '../state/live.ts';
 import type { Writer } from '../state/schema.ts';
@@ -11,7 +19,7 @@ export interface RecoverySession {
   readonly spec: Spec;
   readonly writer: Writer;
   readonly git: Git;
-  readonly onPhase?: (phase: LivePhase, detail?: string) => void;
+  readonly onPhase?: (phase: LivePhase, detail?: string, check?: CheckName) => void;
   readonly markMutated?: () => void;
 }
 
