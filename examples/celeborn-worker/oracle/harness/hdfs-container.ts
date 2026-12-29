@@ -5,12 +5,9 @@ import { fileURLToPath } from 'node:url';
 import { SetupError } from '../client/session.ts';
 import {
   type ContainerRuntimeSpec,
-  type RunRuntimeOptions,
   type SpawnRunner,
   detectContainerRuntime,
   removeContainer,
-  runRuntime,
-  runRuntimeBuffer,
   startDetachedContainer,
   waitForContainerCondition,
 } from './container-runtime.ts';
@@ -59,8 +56,8 @@ export interface HdfsBackend {
   containerName?: string;
   image?: string;
   hdfsUri: string;
-  webHdfsUri?: string;
-  ports?: readonly number[];
+  webHdfsUri: string;
+  ports: readonly number[];
   baseDir: string;
   basePath: string;
   readFile(pathOrUri: string): Promise<Buffer>;
@@ -174,11 +171,21 @@ export function normalizeHdfsPath(pathOrUri: string | null | undefined): string 
   return text.startsWith('/') ? text : `/${text}`;
 }
 
-async function createWebHdfsBackend({ hdfsUri, webHdfsUri }: { hdfsUri: string; webHdfsUri: string }): Promise<HdfsBackend> {
-  const normalizedBase = hdfsUri.replace(/\/+$/, '');
-  const basePath = `/celeborn-oracle-${Date.now()}-${randomBytes(3).toString('hex')}`;
+async function createWebHdfsBackend(params: {
+  mode: 'external' | 'container';
+  runtime?: string;
+  containerName?: string;
+  image?: string;
+  hdfsUri: string;
+  webHdfsUri: string;
+  ports: readonly number[];
+  basePath?: string;
+  close?: () => Promise<void>;
+}): Promise<HdfsBackend> {
+  const normalizedBase = params.hdfsUri.replace(/\/+$/, '');
+  const basePath = params.basePath ?? `/celeborn-oracle-${Date.now()}-${randomBytes(3).toString('hex')}`;
   const baseDir = `${normalizedBase}${basePath}`;
-  const webBase = webHdfsUri.replace(/\/+$/, '');
+  const webBase = params.webHdfsUri.replace(/\/+$/, '');
 
   const mkRes = await fetch(
     `${webBase}/webhdfs/v1${basePath}?op=MKDIRS&user.name=celeborn&permission=777`,
@@ -188,9 +195,44 @@ async function createWebHdfsBackend({ hdfsUri, webHdfsUri }: { hdfsUri: string; 
     throw new SetupError(`Failed to create base directory via WebHDFS (${mkRes.status}): ${await mkRes.text()}`);
   }
 
+  async function listRecursive(p: string): Promise<string[]> {
+    const res = await fetch(`${webBase}/webhdfs/v1${p}?op=LISTSTATUS&user.name=celeborn`);
+    if (!res.ok) return [];
+    const data: unknown = await res.json();
+    if (
+      typeof data !== 'object' ||
+      data === null ||
+      !('FileStatuses' in data) ||
+      typeof data.FileStatuses !== 'object' ||
+      data.FileStatuses === null ||
+      !('FileStatus' in data.FileStatuses) ||
+      !Array.isArray(data.FileStatuses.FileStatus)
+    ) {
+      return [];
+    }
+    const base = p.replace(/\/+$/, '');
+    const paths: string[] = [];
+    for (const item of data.FileStatuses.FileStatus) {
+      if (typeof item !== 'object' || item === null || !('pathSuffix' in item) || typeof item.pathSuffix !== 'string') {
+        continue;
+      }
+      const childPath = `${base}/${item.pathSuffix}`;
+      paths.push(childPath);
+      if ('type' in item && item.type === 'DIRECTORY') {
+        paths.push(...(await listRecursive(childPath)));
+      }
+    }
+    return paths;
+  }
+
   return {
-    mode: 'external',
+    mode: params.mode,
+    runtime: params.runtime,
+    containerName: params.containerName,
+    image: params.image,
     hdfsUri: normalizedBase,
+    webHdfsUri: webBase,
+    ports: params.ports,
     baseDir,
     basePath,
     async readFile(pathOrUri: string): Promise<Buffer> {
@@ -204,37 +246,17 @@ async function createWebHdfsBackend({ hdfsUri, webHdfsUri }: { hdfsUri: string; 
       return res.ok;
     },
     async listPaths(pathOrUri: string): Promise<string[]> {
-      const p = normalizeHdfsPath(pathOrUri);
-      const res = await fetch(`${webBase}/webhdfs/v1${p}?op=LISTSTATUS&user.name=celeborn`);
-      if (!res.ok) return [];
-      const data: unknown = await res.json();
-      if (
-        typeof data !== 'object' ||
-        data === null ||
-        !('FileStatuses' in data) ||
-        typeof data.FileStatuses !== 'object' ||
-        data.FileStatuses === null ||
-        !('FileStatus' in data.FileStatuses) ||
-        !Array.isArray(data.FileStatuses.FileStatus)
-      ) {
-        return [];
-      }
-      const base = p.replace(/\/+$/, '');
-      const paths: string[] = [];
-      for (const item of data.FileStatuses.FileStatus) {
-        if (typeof item === 'object' && item !== null && 'pathSuffix' in item && typeof item.pathSuffix === 'string') {
-          paths.push(`${base}/${item.pathSuffix}`);
+      return listRecursive(normalizeHdfsPath(pathOrUri));
+    },
+    close:
+      params.close ??
+      (async () => {
+        try {
+          await fetch(`${webBase}/webhdfs/v1${basePath}?op=DELETE&recursive=true&user.name=celeborn`, { method: 'DELETE' });
+        } catch {
+          void 0;
         }
-      }
-      return paths;
-    },
-    async close(): Promise<void> {
-      try {
-        await fetch(`${webBase}/webhdfs/v1${basePath}?op=DELETE&recursive=true&user.name=celeborn`, { method: 'DELETE' });
-      } catch {
-        void 0;
-      }
-    },
+      }),
   };
 }
 
@@ -275,8 +297,10 @@ export async function startHdfsBackend({
   signal?.throwIfAborted();
   if (hdfsUri) {
     return createWebHdfsBackend({
+      mode: 'external',
       hdfsUri,
       webHdfsUri: webHdfsUri ?? `http://${new URL(hdfsUri).hostname}:9870`,
+      ports: [],
     });
   }
 
@@ -296,9 +320,6 @@ export async function startHdfsBackend({
   });
 
   startDetachedContainer(runtime, spec, 'HDFS', 300000);
-
-  const execInContainer = (cmdArgs: readonly string[], options: RunRuntimeOptions = {}) =>
-    runRuntime(runtime, ['exec', containerName, ...cmdArgs], options);
 
   const cleanup = async (): Promise<void> => {
     removeContainer(runtime, containerName);
@@ -345,13 +366,7 @@ export async function startHdfsBackend({
     });
 
     signal?.throwIfAborted();
-    const basePath = '/celeborn';
-    const mk = execInContainer(['hdfs', '--config', '/tmp/hdfs-conf', 'dfs', '-mkdir', '-p', basePath], { timeout: 15000 });
-    if (mk.status !== 0) throw new SetupError(`Failed to create ${basePath} in HDFS: ${mk.stderr || mk.stdout}`);
-    const chmod = execInContainer(['hdfs', '--config', '/tmp/hdfs-conf', 'dfs', '-chmod', '777', basePath], { timeout: 15000 });
-    if (chmod.status !== 0) throw new SetupError(`Failed to chmod ${basePath} in HDFS: ${chmod.stderr || chmod.stdout}`);
-
-    return {
+    return await createWebHdfsBackend({
       mode: 'container',
       runtime: runtime.id,
       containerName,
@@ -359,35 +374,9 @@ export async function startHdfsBackend({
       hdfsUri: spec.hdfsUri,
       webHdfsUri: spec.webHdfsUri,
       ports: [nnPort, nnHttpPort, dnPort, dnIpcPort, dnHttpPort],
-      basePath,
-      baseDir: `${spec.hdfsUri}${basePath}`,
-      async readFile(pathOrUri: string): Promise<Buffer> {
-        const p = normalizeHdfsPath(pathOrUri);
-        const res = runRuntimeBuffer(
-          runtime,
-          ['exec', containerName, 'hdfs', '--config', '/tmp/hdfs-conf', 'dfs', '-cat', p],
-          { timeout: 30000 },
-        );
-        if (res.status !== 0) throw new Error(`hdfs dfs -cat ${p} failed: ${res.stderr?.toString('utf8') ?? ''}`);
-        return Buffer.from(res.stdout);
-      },
-      async pathExists(pathOrUri: string): Promise<boolean> {
-        const res = execInContainer(['hdfs', '--config', '/tmp/hdfs-conf', 'dfs', '-test', '-e', normalizeHdfsPath(pathOrUri)], { timeout: 15000 });
-        return res.status === 0;
-      },
-      async listPaths(pathOrUri: string): Promise<string[]> {
-        const p = normalizeHdfsPath(pathOrUri);
-        const res = execInContainer(['hdfs', '--config', '/tmp/hdfs-conf', 'dfs', '-ls', '-R', p], { timeout: 15000 });
-        if (res.status !== 0) return [];
-        return res.stdout
-          .split(/\r?\n/)
-          .map(line => line.trim())
-          .filter(line => line && !line.startsWith('Found '))
-          .map(line => line.split(/\s+/).at(-1))
-          .filter((entry): entry is string => Boolean(entry));
-      },
+      basePath: '/celeborn',
       close: cleanup,
-    };
+    });
   } catch (error) {
     await cleanup();
     throw error;

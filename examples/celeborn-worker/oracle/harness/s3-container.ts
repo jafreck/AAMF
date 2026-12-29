@@ -55,7 +55,7 @@ export interface S3Backend {
   containerName?: string;
   image?: string;
   endpoint: string;
-  ports?: readonly number[];
+  ports: readonly number[];
   bucket: string;
   region: string;
   accessKey: string;
@@ -173,7 +173,7 @@ function createS3ClientBackend(params: {
   containerName?: string;
   image?: string;
   endpoint: string;
-  ports?: readonly number[];
+  ports: readonly number[];
   bucket: string;
   region: string;
   accessKey: string;
@@ -259,6 +259,7 @@ export async function startGarageBackend({
     return createS3ClientBackend({
       mode: 'external',
       endpoint: s3Endpoint,
+      ports: [],
       bucket,
       region,
       accessKey,

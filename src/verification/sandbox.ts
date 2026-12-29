@@ -481,7 +481,6 @@ export async function runInSandbox<T>(
                   RAA_ORACLE_LOG_DIR: oracleLogDir,
                 },
                 signal: env.signal,
-                directCommand,
               });
             }
           }

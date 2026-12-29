@@ -67,12 +67,13 @@ async function runService(
       signal: abortController.signal,
     });
     close = () => hdfs.close();
-    const env: Record<string, string> = { RAA_HDFS_URI: hdfs.hdfsUri };
-    if (hdfs.webHdfsUri) env.RAA_WEBHDFS_URI = hdfs.webHdfsUri;
     readyPayload = {
       ready: true,
-      env,
-      ports: hdfs.ports ?? [Number(new URL(hdfs.hdfsUri).port)].filter(port => Number.isInteger(port) && port > 0),
+      env: {
+        RAA_HDFS_URI: hdfs.hdfsUri,
+        RAA_WEBHDFS_URI: hdfs.webHdfsUri,
+      },
+      ports: hdfs.ports,
     };
   } else {
     const s3 = await startGarageBackend({
@@ -91,7 +92,7 @@ async function runService(
         RAA_S3_ACCESS_KEY: s3.accessKey,
         RAA_S3_SECRET_KEY: s3.secretKey,
       },
-      ports: s3.ports ?? [Number(new URL(s3.endpoint).port)].filter(port => Number.isInteger(port) && port > 0),
+      ports: s3.ports,
     };
   }
 
