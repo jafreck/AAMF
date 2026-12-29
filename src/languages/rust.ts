@@ -163,11 +163,13 @@ function scanRust(text: string, request: SourceCheckRequest) {
   for (const match of text.matchAll(/panic\s*!\s*\(\s*"(?:[^"\\]|\\.)*(?:not implemented|unimplemented|todo|stub|placeholder)/gi)) {
     if (masked[match.index] === text[match.index]) push('stub', match.index, 'Placeholder implementation');
   }
-  for (const match of masked.matchAll(/\bunsafe\b|\bextern\s+fn\b|\b(?:global_)?asm\s*!|\bmmap\b|\bsendfile\b|\bio_uring\b|#\s*!?\s*\[\s*link\b/g)) {
-    push('ffi', match.index, 'Forbidden Rust unsafe or native linkage');
-  }
-  for (const match of text.matchAll(/\bextern\s+"(?!Rust\b)[^"]*"/g)) {
-    if (masked[match.index] === text[match.index]) push('ffi', match.index, 'Forbidden Rust unsafe or native linkage');
+  if (request.ffi === 'forbid') {
+    for (const match of masked.matchAll(/\bunsafe\b|\bextern\s+fn\b|\b(?:global_)?asm\s*!|\bmmap\b|\bsendfile\b|\bio_uring\b|#\s*!?\s*\[\s*link\b/g)) {
+      push('ffi', match.index, 'Forbidden Rust unsafe or native linkage');
+    }
+    for (const match of text.matchAll(/\bextern\s+"(?!Rust\b)[^"]*"/g)) {
+      if (masked[match.index] === text[match.index]) push('ffi', match.index, 'Forbidden Rust unsafe or native linkage');
+    }
   }
   for (const match of masked.matchAll(/#\s*!?\s*\[\s*(?:cfg_attr\s*\([^\]]*?)?(?:allow|expect)\s*\(/g)) {
     push('lint-suppression', match.index, 'Lint or dead-code suppression');
@@ -192,7 +194,7 @@ export const rustSourceChecks: SourceChecks = {
       for (const rule of request.rules) {
         for (const finding of scan[rule]) findings[rule].push({ ...finding, path });
       }
-      if (request.rules.includes('ffi') && isCrateRoot(path)) {
+      if (request.rules.includes('ffi') && request.ffi === 'forbid' && isCrateRoot(path)) {
         if (!hasCrateUnsafeForbid(stripCommentsAndStrings(text))) {
           findings.ffi.push({ path, line: 1, message: 'Crate root must contain #![forbid(unsafe_code)]' });
         }

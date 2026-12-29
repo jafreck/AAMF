@@ -22,6 +22,15 @@ it('explains dependency exceptions without treating an open policy as an allowli
   expect(constraints().dependencyGuidance).toContain('No external dependencies are permitted');
 });
 
+it('explains ffi policy guidance for forbid, allow-internal, and allow', () => {
+  const constraints = (ffi: 'forbid' | 'allow-internal' | 'allow') =>
+    JSON.parse(materialize({ ...spec, policy: { ...spec.policy, ffi } }, work).prompt.split('\n')[0].slice('Project constraints: '.length));
+  expect(constraints('forbid').ffiGuidance).toContain('forbidden across all first-party');
+  expect(constraints('allow-internal').ffiGuidance).toContain('narrowly isolated inside dedicated internal platform');
+  expect(constraints('allow-internal').ffiGuidance).toContain('Prohibited dependencies remain forbidden');
+  expect(constraints('allow').ffiGuidance).toContain('permitted subject to prohibitedDependencies');
+});
+
 it('freezes input and tool grants when oversized source context becomes range-only', () => {
   const ranges = [{ path: 'a.c', start: 2, end: 9 }, { path: 'a.c', start: 12, end: 14 }];
   const context = JSON.stringify([{ file: 'a.c', ranges, text: '例'.repeat(50000), symbols: ['optional'] }]);
