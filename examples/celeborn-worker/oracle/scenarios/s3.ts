@@ -6,7 +6,6 @@ import {
   openStream,
   pushData,
   pushMergedData,
-  readAllChunks,
   reserveSlots,
   sendBufferStreamEnd,
 } from '../client/worker-client.ts';
@@ -180,11 +179,8 @@ export const S3_SCENARIOS: readonly Scenario[] = [
           await openStream(fc, { shuffleKey, fileName: '0-0-0', startIndex: 0, endIndex: 0x7fffffff }, ctx.timeoutMs),
           'OpenStream(Garage S3 0-0-0) failed',
         );
-        if (opened.numChunks > 0) {
-          assertBytesEqual(expectedBytes, await readAllChunks(fc, opened, ctx.timeoutMs), 'Garage S3 fetched bytes');
-        } else {
-          sendBufferStreamEnd(fc, { streamType: StreamType.ChunkStream, streamId: opened.streamId });
-        }
+        assert(opened.numChunks === 0, `Expected OpenStream(Garage S3 reduce) numChunks=0, got ${opened.numChunks}`);
+        sendBufferStreamEnd(fc, { streamType: StreamType.ChunkStream, streamId: opened.streamId });
       }
 
       assertStatus(

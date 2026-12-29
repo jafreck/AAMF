@@ -293,10 +293,11 @@ export const SECURITY_SCENARIOS: readonly Scenario[] = [
       }
       assert(unauthPushRpcRejected, 'Unauthenticated push-port RPC was NOT rejected when celeborn.auth.enabled=true');
 
+      const unauthMarker = Buffer.from('unauth-must-not-persist');
       let unauthPushRejected = false;
       try {
         using unauthPush = await openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs });
-        const res = await pushData(unauthPush, { shuffleKey, partitionUniqueId: '0-0', body: buildBatch(0, 0, 99, Buffer.from('unauth')) }, 1500);
+        const res = await pushData(unauthPush, { shuffleKey, partitionUniqueId: '0-0', body: buildBatch(0, 0, 99, unauthMarker) }, 1500);
         if (res.status !== STATUS_CODE.SUCCESS) unauthPushRejected = true;
       } catch (error) {
         if (/Timed out/i.test(errorMessage(error))) {
@@ -322,7 +323,9 @@ export const SECURITY_SCENARIOS: readonly Scenario[] = [
       {
         using fc = await openSession(worker.ports.fetch, { sasl, timeoutMs: ctx.timeoutMs });
         const opened = requireOpenStream(await openStream(fc, { shuffleKey, fileName: '0-0-0' }, ctx.timeoutMs), 'OpenStream(SASL) failed');
-        assertBytesEqual(batch, await readAllChunks(fc, opened, ctx.timeoutMs), 'SASL fetched bytes');
+        const fetched = await readAllChunks(fc, opened, ctx.timeoutMs);
+        assertBytesEqual(batch, fetched, 'SASL fetched bytes');
+        assert(!fetched.includes(unauthMarker), 'Unauthenticated PushData payload leaked into committed partition');
       }
 
       const saslPush = { appId: appPush, secret: secretPush };

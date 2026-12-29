@@ -1,9 +1,14 @@
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { applicationLost, requestSlots, unregisterShuffle } from '../client/master-client.ts';
-import { MismatchError, type TlsConnectionOptions, openSession } from '../client/session.ts';
+import { MismatchError, type TlsConnectionOptions, httpRequest, openSession } from '../client/session.ts';
 import {
+  assertNoDataWhileBlocked,
   commitFiles,
+  drainCreditStream,
+  mapPartitionHandshake,
+  mapPartitionRegionFinish,
+  mapPartitionRegionStart,
   openStream,
   pushData,
   pushMergedData,
@@ -27,9 +32,10 @@ import {
   matchWorkerEntry,
 } from '../harness/cluster.ts';
 import { getSharedTlsFixtures, sslPropsFor } from '../harness/tls.ts';
-import { buildBatch, decodeRoaringBitmap, deterministicPayload, parseBatches } from '../wire/batch.ts';
-import { STATUS_CODE, STORAGE_MASK } from '../wire/frame.ts';
+import { buildBatch, buildMapRecord, decodeRoaringBitmap, deterministicPayload, parseBatches, parsePrometheusMetrics } from '../wire/batch.ts';
+import { PARTITION_TYPE, STATUS_CODE, STORAGE_MASK } from '../wire/frame.ts';
 import type { DecodedRequestSlotsResponse, PbPartitionLocation } from '../wire/transport.ts';
+import { PROMETHEUS_METRICS_PROPS } from './storage-helpers.ts';
 import type { Scenario } from './types.ts';
 
 const SHUFFLE_CLIENT_DRIVER_PATH = fileURLToPath(new URL('../harness/ShuffleClientDriver.java', import.meta.url));
@@ -48,13 +54,14 @@ function findMasterAllocatedLocations(resp: DecodedRequestSlotsResponse, worker:
   return { primaries, replicas };
 }
 
-function runJvmShuffleClientDriver(
+export function runJvmShuffleClientDriver(
   classpath: string,
   masterEndpoint: string,
   codec: 'LZ4' | 'ZSTD',
   timeoutMs: number,
-  options: { replicate?: boolean; splitThreshold?: string } = {},
+  options: { replicate?: boolean; splitThreshold?: string; extraConf?: Record<string, string>; extraEnv?: NodeJS.ProcessEnv } = {},
 ): Promise<string> {
+  const confArgs = Object.entries(options.extraConf ?? {}).map(([k, v]) => `${k}=${v}`);
   const args = [
     ...JVM_FLAGS,
     '-cp',
@@ -64,9 +71,11 @@ function runJvmShuffleClientDriver(
     codec,
     String(Boolean(options.replicate)),
     options.splitThreshold ?? '',
+    ...confArgs,
   ];
   return new Promise((resolveOut, rejectOut) => {
     const child = spawn('java', args, {
+      env: { ...process.env, CELEBORN_LOCAL_HOSTNAME: '127.0.0.1', HADOOP_USER_NAME: 'celeborn', ...options.extraEnv },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let output = '';
@@ -309,29 +318,115 @@ export const INTEROP_SCENARIOS: readonly Scenario[] = [
       const splitWorkerProps = {
         'celeborn.worker.shuffle.partitionSplit.min': '4k',
         'celeborn.worker.flusher.buffer.size': '4k',
+        ...PROMETHEUS_METRICS_PROPS,
       };
-      await cluster.startWorker({
+      const subjectWorker = await cluster.startWorker({
         kind: ctx.subjectKind,
         id: `${ctx.subjectKind}-client-interop-1`,
         master,
         extraProps: splitWorkerProps,
       });
+
+      const readMetric = async (name: string): Promise<number> => {
+        const res = await httpRequest(subjectWorker.ports.http, { path: '/metrics/prometheus' }, 5000);
+        assert(res.status === 200, `GET /metrics/prometheus failed: ${res.status}`);
+        return parsePrometheusMetrics(res.body)
+          .filter(s => s.name === name && typeof s.value === 'number')
+          .reduce((acc, s) => acc + (s.value as number), 0);
+      };
+
+      const masterEndpoint = `127.0.0.1:${master.ports.rpc}`;
+      const driverTimeout = Math.max(ctx.timeoutMs, 60000);
+      await runJvmShuffleClientDriver(ctx.classpath, masterEndpoint, 'LZ4', driverTimeout, { replicate: false });
+      await runJvmShuffleClientDriver(ctx.classpath, masterEndpoint, 'ZSTD', driverTimeout, { replicate: false });
+
+      const writesAfterSingle = await readMetric('metrics_WriteDataSuccessCount_Count');
+      const opensAfterSingle = await readMetric('metrics_OpenStreamSuccessCount_Count');
+      assert(writesAfterSingle >= 1, `Expected subject worker WriteDataSuccessCount >= 1 after single-worker ShuffleClient runs, got ${writesAfterSingle}`);
+      assert(opensAfterSingle >= 1, `Expected subject worker OpenStreamSuccessCount >= 1 after single-worker ShuffleClient runs, got ${opensAfterSingle}`);
+
       await cluster.startWorker({
         kind: 'jvm',
         id: ctx.subjectKind === 'jvm' ? 'jvm-client-interop-2' : 'jvm-client-interop-peer',
         master,
         extraProps: splitWorkerProps,
       });
-
-      const masterEndpoint = `127.0.0.1:${master.ports.rpc}`;
-      const driverTimeout = Math.max(ctx.timeoutMs, 60000);
-      await runJvmShuffleClientDriver(ctx.classpath, masterEndpoint, 'LZ4', driverTimeout, { replicate: false });
-      await runJvmShuffleClientDriver(ctx.classpath, masterEndpoint, 'ZSTD', driverTimeout, { replicate: false });
       await runJvmShuffleClientDriver(ctx.classpath, masterEndpoint, 'LZ4', driverTimeout, {
         replicate: true,
         splitThreshold: '16k',
       });
-      return 'Real Celeborn 0.7.0 JVM LifecycleManager + ShuffleClient verified for LZ4, ZSTD, and replicated 2-worker split/revive';
+      const writesAfterReplicate = await readMetric('metrics_WriteDataSuccessCount_Count');
+      assert(
+        writesAfterReplicate > writesAfterSingle,
+        `Expected subject worker WriteDataSuccessCount to advance during replicated split run (${writesAfterReplicate} <= ${writesAfterSingle})`,
+      );
+      return 'Real Celeborn 0.7.0 JVM LifecycleManager + ShuffleClient verified with guaranteed subject-worker traffic for LZ4, ZSTD, and replicated 2-worker split/revive';
+    },
+  },
+  {
+    id: 'map-partition-master-interop',
+    suite: 'core',
+    tags: ['interop', 'map', 'master'],
+    async run(ctx) {
+      await using cluster = createClusterHarness(ctx);
+      const master = await cluster.startMaster();
+      const worker = await cluster.startWorker({ kind: ctx.subjectKind, id: `${ctx.subjectKind}-map-live`, master });
+
+      const appId = 'live-map-app';
+      const shuffleId = 30;
+      const shuffleKey = `${appId}-${shuffleId}`;
+      const slotResp = await requestSlots(
+        master.ports.rpc,
+        { applicationId: appId, shuffleId, partitionIdList: [0], shouldReplicate: false, availableStorageTypes: STORAGE_MASK.LOCAL_DISK },
+        { timeoutMs: ctx.timeoutMs },
+      );
+      assertStatus(slotResp.status, STATUS_CODE.SUCCESS, 'Master RequestSlots(live map)');
+      const { primaries } = findMasterAllocatedLocations(slotResp, worker);
+      assert(primaries.length === 1, `Expected 1 allocated slot for live map, got ${primaries.length}`);
+      const pId = partitionUniqueId(primaries[0]);
+
+      assertStatus(
+        (
+          await reserveSlots(worker.ports.rpc, {
+            applicationId: appId,
+            shuffleId,
+            primaryLocations: primaries,
+            partitionType: PARTITION_TYPE.MAP,
+          })
+        ).status,
+        STATUS_CODE.SUCCESS,
+        'ReserveSlots(live map)',
+      );
+
+      const sub0 = deterministicPayload('live-map-sub0', 2048);
+      const sub1 = deterministicPayload('live-map-sub1', 2048);
+      {
+        using pc = await openSession(worker.ports.push, { timeoutMs: ctx.timeoutMs });
+        await mapPartitionHandshake(pc, { shuffleKey, partitionUniqueId: pId, attemptId: 0, numPartitions: 2, bufferSize: 8192 }, ctx.timeoutMs);
+        await mapPartitionRegionStart(pc, { shuffleKey, partitionUniqueId: pId, attemptId: 0, currentRegionIndex: 0, isBroadcast: false }, ctx.timeoutMs);
+        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: pId, body: buildMapRecord(0, 0, 0, sub0) }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'Map PushData(sub0)');
+        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: pId, body: buildMapRecord(1, 0, 1, sub1) }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'Map PushData(sub1)');
+        await mapPartitionRegionFinish(pc, { shuffleKey, partitionUniqueId: pId, attemptId: 0 }, ctx.timeoutMs);
+      }
+
+      assertStatus(
+        (await commitFiles(worker.ports.rpc, { applicationId: appId, shuffleId, primaryIds: [pId], mapAttempts: [0], epoch: 1 })).status,
+        STATUS_CODE.SUCCESS,
+        'CommitFiles(live map)',
+      );
+      {
+        using fc = await openSession(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
+        const opened = requireOpenStream(
+          await openStream(fc, { shuffleKey, fileName: `${pId}-0`, startIndex: 1, endIndex: 1, initialCredit: 0 }, ctx.timeoutMs),
+          'Live Map OpenStream failed',
+        );
+        const { backlogSeen } = await assertNoDataWhileBlocked(fc, 250, 'Live map stream sent data before credit was granted');
+        const { data } = await drainCreditStream(fc, opened.streamId, ctx.timeoutMs, Math.max(4, backlogSeen));
+        assert(data.includes(sub1), 'Live map stream missing subpartition 1 payload');
+        assert(!data.includes(sub0), 'Live map stream leaked subpartition 0 payload');
+      }
+      assertStatus((await unregisterShuffle(master.ports.rpc, { appId, shuffleId }, { timeoutMs: ctx.timeoutMs })).status, STATUS_CODE.SUCCESS, 'UnregisterShuffle(live map)');
+      return 'Live JVM Master + MapPartition (RequestSlots, ReserveSlots, credit-flow OpenStream, UnregisterShuffle) verified';
     },
   },
   {

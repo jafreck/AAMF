@@ -40,7 +40,7 @@ public class ShuffleClientDriver {
   public static void main(String[] args) throws Exception {
     if (args.length < 2) {
       throw new IllegalArgumentException(
-          "Usage: ShuffleClientDriver <masterEndpoint> <codec> [replicate] [splitThreshold]");
+          "Usage: ShuffleClientDriver <masterEndpoint> <codec> [replicate] [splitThreshold] [key=value ...]");
     }
     String masterEndpoint = args[0];
     String codec = args[1];
@@ -57,6 +57,12 @@ public class ShuffleClientDriver {
     if (splitThreshold != null) {
       conf.set("celeborn.client.shuffle.partitionSplit.threshold", splitThreshold);
       conf.set("celeborn.client.shuffle.partitionSplit.mode", "HARD");
+    }
+    for (int i = 4; i < args.length; i++) {
+      int eq = args[i].indexOf('=');
+      if (eq > 0) {
+        conf.set(args[i].substring(0, eq), args[i].substring(eq + 1));
+      }
     }
 
     LifecycleManager lm = new LifecycleManager(appId, conf);

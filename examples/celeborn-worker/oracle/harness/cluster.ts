@@ -126,6 +126,7 @@ export interface LiveMasterNode extends ManagedProcess {
 export interface StartMasterOptions {
   nodeId?: string;
   extraProps?: Record<string, string>;
+  extraEnv?: NodeJS.ProcessEnv;
   internalPort?: boolean;
   ports?: MasterPorts;
   waitForReady?: boolean;
@@ -139,6 +140,7 @@ export interface StartWorkerOptions {
   masters?: readonly LiveMasterNode[];
   includeInternal?: boolean;
   extraProps?: Record<string, string>;
+  extraEnv?: NodeJS.ProcessEnv;
   storageDir?: string;
   recoveryDir?: string;
   ports?: WorkerPorts;
@@ -444,7 +446,7 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
   }
 
   async function startMaster(
-    { nodeId, extraProps = {}, internalPort = false, ports: fixedPorts, waitForReady = true }: StartMasterOptions = {},
+    { nodeId, extraProps = {}, extraEnv = {}, internalPort = false, ports: fixedPorts, waitForReady = true }: StartMasterOptions = {},
   ): Promise<LiveMasterNode> {
     if (!ctx.source || !ctx.classpath) {
       throw new SetupError('Live JVM Master requires --source and compiled classpath');
@@ -493,7 +495,7 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
           '--properties-file',
           confPath,
         ],
-        env: { ...process.env, CELEBORN_LOCAL_HOSTNAME: '127.0.0.1' },
+        env: { ...process.env, CELEBORN_LOCAL_HOSTNAME: '127.0.0.1', ...extraEnv },
         stdio: ['ignore', 'pipe', 'pipe'],
       },
       ctx.source,
@@ -652,6 +654,7 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
     masters,
     includeInternal = false,
     extraProps = {},
+    extraEnv = {},
     storageDir,
     recoveryDir,
     ports: fixedPorts,
@@ -717,15 +720,16 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
     const workerArgs = cliArgs ? cliArgs({ confPath, ports }) : ['--host', '127.0.0.1', '--properties-file', confPath];
     let spawnSpec: WorkerLaunchSpec;
     let cwd: string;
+    const workerEnv: NodeJS.ProcessEnv = { ...process.env, ...extraEnv };
     if (kind === ctx.subjectKind && ctx.workerLauncher) {
-      spawnSpec = ctx.workerLauncher(workerArgs, process.env);
+      spawnSpec = ctx.workerLauncher(workerArgs, workerEnv);
       cwd = ctx.target;
     } else if (kind === 'jvm') {
       if (!ctx.source || !ctx.classpath) throw new SetupError(`${id} requires JVM source and classpath`);
-      spawnSpec = createJvmWorkerLauncher(ctx.classpath)(workerArgs, process.env);
+      spawnSpec = createJvmWorkerLauncher(ctx.classpath)(workerArgs, workerEnv);
       cwd = ctx.source;
     } else {
-      spawnSpec = createDirectBinaryLauncher(ctx.binary)(workerArgs, process.env);
+      spawnSpec = createDirectBinaryLauncher(ctx.binary)(workerArgs, workerEnv);
       cwd = ctx.target;
     }
 

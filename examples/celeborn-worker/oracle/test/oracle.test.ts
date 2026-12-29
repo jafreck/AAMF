@@ -7,6 +7,7 @@ import { parseConfig } from '../../../../src/config.ts';
 import { runInSandbox } from '../../../../src/verification/sandbox.ts';
 import { createClusterHarness } from '../harness/cluster.ts';
 import { allocateFreePort, releasePorts } from '../harness/listeners.ts';
+import { countOpenFds } from '../scenarios/resource.ts';
 import {
   ALL_SCENARIO_IDS,
   CORE_SCENARIO_IDS,
@@ -55,7 +56,9 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     expect(all.status, `${all.stdout}\n${all.stderr}`).toBe(0);
     expect(all.stdout.trim().split('\n')).toEqual(ALL_SCENARIO_IDS);
     expect(CORE_SCENARIO_IDS.length).toBeGreaterThan(25);
-    expect(HDFS_SCENARIO_IDS.length).toBeGreaterThan(0);
+    expect(CORE_SCENARIO_IDS).toContain('resource-bounds-backpressure-and-cleanup');
+    expect(CORE_SCENARIO_IDS).toContain('map-partition-master-interop');
+    expect(HDFS_SCENARIO_IDS).toContain('hdfs-live-shuffle-client');
     expect(S3_SCENARIO_IDS.length).toBeGreaterThan(0);
 
     const coreList = runOracle(['list', '--suite', 'core']);
@@ -225,5 +228,14 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     expect(persisted.length).toBeGreaterThan(45_000);
     expect(persisted).toContain('HEAD_MARK_');
     expect(persisted).toContain('_TAIL_MARK');
+  });
+
+  it('measures open file descriptors for the current process on supported POSIX hosts', async () => {
+    const fds = await countOpenFds(process.pid);
+    if (process.platform === 'linux' || process.platform === 'darwin') {
+      expect(fds).not.toBeNull();
+      expect(fds!).toBeGreaterThan(0);
+    }
+    expect(await countOpenFds(undefined)).toBeNull();
   });
 });

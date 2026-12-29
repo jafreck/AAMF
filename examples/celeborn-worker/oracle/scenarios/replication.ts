@@ -22,6 +22,16 @@ import { buildBatch, deterministicPayload, parsePrometheusMetrics } from '../wir
 import { SPLIT_MODE, STATUS_CODE, STORAGE_MASK } from '../wire/frame.ts';
 import type { Scenario } from './types.ts';
 
+const REPLICA_FAILURE_STATUSES: ReadonlySet<number> = new Set([
+  STATUS_CODE.PUSH_DATA_CREATE_CONNECTION_FAIL_REPLICA,
+  STATUS_CODE.PUSH_DATA_CONNECTION_EXCEPTION_REPLICA,
+  STATUS_CODE.PUSH_DATA_WRITE_FAIL_REPLICA,
+  STATUS_CODE.PUSH_DATA_TIMEOUT_REPLICA,
+  STATUS_CODE.PUSH_DATA_FAIL_NON_CRITICAL_CAUSE_REPLICA,
+  STATUS_CODE.REPLICA_PARTITION_NOT_FOUND,
+  STATUS_CODE.PUSH_DATA_FAIL_PARTITION_NOT_FOUND,
+]);
+
 export const REPLICATION_SCENARIOS: readonly Scenario[] = [
   {
     id: 'replication-two-workers',
@@ -83,7 +93,10 @@ export const REPLICATION_SCENARIOS: readonly Scenario[] = [
           { shuffleKey, partitionUniqueId: '1-0', body: buildBatch(0, 0, 9, deterministicPayload('rep-fail', 512)) },
           ctx.timeoutMs,
         );
-        assert(res.status !== STATUS_CODE.SUCCESS, 'Expected replica failure status when peer worker2 is down, got SUCCESS');
+        assert(
+          REPLICA_FAILURE_STATUSES.has(res.status),
+          `Expected Celeborn replica failure status when peer worker2 is down, got status=${res.status}`,
+        );
       }
 
       const unavailable = parseApiJson(
@@ -354,8 +367,8 @@ export const REPLICATION_SCENARIOS: readonly Scenario[] = [
           ctx.timeoutMs,
         );
         assert(
-          missingRepRes.status !== STATUS_CODE.SUCCESS,
-          'PushData to destroyed replica slot on live peer must return replica error status',
+          REPLICA_FAILURE_STATUSES.has(missingRepRes.status),
+          `PushData to destroyed replica slot on live peer must return Celeborn replica error status, got ${missingRepRes.status}`,
         );
       }
 

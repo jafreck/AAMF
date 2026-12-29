@@ -25,6 +25,7 @@ import { buildBatch, buildMapRecord, decodeRoaringBitmap, deterministicPayload }
 import { PARTITION_TYPE, STATUS_CODE, STORAGE_MASK, STORAGE_TYPE } from '../wire/frame.ts';
 import { type PartitionLocationInit, StreamType } from '../wire/transport.ts';
 import { PROMETHEUS_METRICS_PROPS, memoryEvictionProps, runMemoryEvictionFlow } from './storage-helpers.ts';
+import { runJvmShuffleClientDriver } from './live.ts';
 import type { Scenario } from './types.ts';
 
 function hdfsBaseProps(ctx: OracleContext, extra: Record<string, string> = {}): Record<string, string> {
@@ -374,6 +375,42 @@ export const HDFS_SCENARIOS: readonly Scenario[] = [
       }
       assertBytesEqual(bRepOnly, await ctx.hdfs.readFile(rInfo1.filePath), 'HDFS replicated replica 1-0-1');
       return 'HDFS rangeReadFilter mapIdBitmap and 2-worker primary->replica replication verified';
+    },
+  },
+  {
+    id: 'hdfs-live-shuffle-client',
+    suite: 'hdfs',
+    tags: ['hdfs', 'client', 'live'],
+    async run(ctx) {
+      assert(ctx.hdfs, 'HDFS backend required');
+      assert(ctx.classpath, 'Celeborn JVM classpath is required for hdfs-live-shuffle-client');
+      await using cluster = createClusterHarness(ctx);
+      const hdfsConf = hdfsBaseProps(ctx);
+      const hdfsEnv = { HADOOP_USER_NAME: 'celeborn' };
+      const master = await cluster.startMaster({ extraProps: hdfsConf, extraEnv: hdfsEnv });
+      await cluster.startWorker({
+        kind: ctx.subjectKind,
+        id: `${ctx.subjectKind}-hdfs-client`,
+        master,
+        extraProps: hdfsConf,
+        extraEnv: hdfsEnv,
+      });
+      await runJvmShuffleClientDriver(
+        ctx.classpath,
+        `127.0.0.1:${master.ports.rpc}`,
+        'LZ4',
+        Math.max(ctx.timeoutMs, 60000),
+        {
+          replicate: false,
+          extraConf: {
+            'celeborn.storage.availableTypes': 'HDFS',
+            'celeborn.storage.hdfs.dir': ctx.hdfs.baseDir,
+            'celeborn.hadoop.fs.defaultFS': ctx.hdfs.hdfsUri,
+            'celeborn.hadoop.dfs.client.use.datanode.hostname': 'true',
+          },
+        },
+      );
+      return 'Real Celeborn 0.7.0 JVM LifecycleManager + ShuffleClient end-to-end HDFS write and direct read verified';
     },
   },
 ];
