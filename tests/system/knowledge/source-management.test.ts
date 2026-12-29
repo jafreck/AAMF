@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { indexCodebase } from '@jafreck/lore';
@@ -16,6 +16,7 @@ import {
   sourceRetrieval,
 } from '../../../src/knowledge/index.ts';
 import { projectInputs } from '../../../src/knowledge/project.ts';
+import { makeWritableRecursive, preservesPosixMode } from '../../../src/platform.ts';
 
 const sha256 = (value: Buffer | string) => createHash('sha256').update(value).digest('hex');
 
@@ -273,6 +274,202 @@ describe('knowledge source management', () => {
         { root: join(root, 'mirror-bad'), snapshot: snapshotDir },
       )).rejects.toThrow(/Incomplete SCIP compilation database/);
     } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('captures multi-directory snapshots in parallel with isolated permissions, fast-fails on drift, and projects read-only snapshots', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-parallel-snap-'));
+    try {
+      const sourceDir = join(root, 'source');
+      const stateDir = join(root, 'state');
+      const mirrorDir = join(root, 'mirror');
+      await mkdir(sourceDir, { recursive: true });
+      await mkdir(stateDir, { recursive: true });
+      await mkdir(mirrorDir, { recursive: true });
+
+      const files: string[] = [];
+      const inputs: Record<string, string> = {};
+      const lines: Record<string, number> = {};
+      const executable: string[] = [];
+
+      for (let i = 0; i < 40; i++) {
+        const rel = `pkg-${i % 5}/sub-${i % 3}/mod-${i}.ts`;
+        const body = `export const n${i} = ${i};\nexport function f${i}() { return n${i}; }\n`;
+        const full = join(sourceDir, rel);
+        await mkdir(join(sourceDir, `pkg-${i % 5}/sub-${i % 3}`), { recursive: true });
+        const mode = i % 10 === 0 ? 0o755 : 0o644;
+        await writeFile(full, body, { mode });
+        if (preservesPosixMode()) await chmod(full, mode);
+        files.push(rel);
+        inputs[rel] = sha256(body);
+        lines[rel] = 2;
+        if (preservesPosixMode() && (mode & 0o111) !== 0) executable.push(rel);
+      }
+      files.sort();
+      executable.sort();
+
+      await writeFile(join(sourceDir, 'package.json'), '{"name":"multi"}\n', { mode: 0o644 });
+      await writeFile(join(sourceDir, 'README.md'), 'context file\n', { mode: 0o644 });
+      const assetBody = 'fixture-data\n';
+      await writeFile(join(sourceDir, 'fixture.txt'), assetBody, { mode: 0o644 });
+      inputs['fixture.txt'] = sha256(assetBody);
+
+      const spec = parseConfig({
+        name: 'parallel-snap',
+        stateDir,
+        source: {
+          path: sourceDir,
+          languages: ['typescript'],
+          entryPoints: [files[0]!],
+          assets: [{ path: 'fixture.txt', role: 'reference' }],
+        },
+        target: { path: join(root, 'target'), language: 'javascript' },
+      }, root);
+
+      const dbPath = join(stateDir, 'lore.db');
+      const canonicalSource = await realpath(sourceDir);
+      await indexCodebase({
+        rootDir: canonicalSource,
+        dbPath,
+        exclude: ['fixture.txt'],
+        respectGitignore: false,
+        runIndexers: false,
+      });
+
+      const hash = createHash('sha256');
+      for (const file of files) {
+        hash.update(JSON.stringify([file, inputs[file], 2, false]));
+      }
+      hash.update(JSON.stringify([0, 0, 0]));
+      const manifest = canonical({
+        files,
+        inputs,
+        lines,
+        executable,
+        structure: hash.digest('hex'),
+      });
+      const binding = { manifest, fingerprint: sha256(manifest) };
+      const signal = new AbortController().signal;
+
+      const source = await reuseSource(spec, binding, signal);
+      expect(source).not.toBeNull();
+      expect(source!.files).toEqual(files);
+      expect(source!.lines.get(files[0]!)).toBe(2);
+
+      const sampleCode = join(sourceDir, files[0]!);
+      const sampleSnap = join(source!.root, files[0]!);
+      if (preservesPosixMode()) {
+        expect((await stat(sampleCode)).mode & 0o777).toBe(0o755);
+        expect((await stat(sampleSnap)).mode & 0o777).toBe(0o500);
+        const nonExec = files.find(f => !executable.includes(f))!;
+        expect((await stat(join(sourceDir, nonExec))).mode & 0o777).toBe(0o644);
+        expect((await stat(join(source!.root, nonExec))).mode & 0o777).toBe(0o400);
+      }
+
+      await projectInputs(
+        spec,
+        canonicalSource,
+        files,
+        ['typescript'],
+        signal,
+        { root: mirrorDir, snapshot: source!.root },
+        ['fixture.txt'],
+      );
+      expect(await readFile(join(mirrorDir, files[0]!), 'utf8')).toContain('export const');
+      expect(await readFile(join(mirrorDir, 'package.json'), 'utf8')).toBe('{"name":"multi"}\n');
+      expect(await readFile(join(mirrorDir, 'README.md'), 'utf8')).toBe('context file\n');
+
+      await writeFile(join(sourceDir, files[0]!), 'export const mutated = true;\n', 'utf8');
+      const bound = await readBoundFile(source!, files[0]!, signal);
+      expect(bound.bytes.toString('utf8')).not.toContain('mutated');
+
+      await releaseSource(source!);
+
+      expect(await reuseSource(spec, binding, signal)).toBeNull();
+      const stateEntries = await readdir(stateDir);
+      expect(stateEntries.filter(name => name.startsWith('source-'))).toEqual([]);
+
+      if (preservesPosixMode()) {
+        const originalFirst = await readFile(join(mirrorDir, files[0]!), 'utf8');
+        await writeFile(join(sourceDir, files[0]!), originalFirst, 'utf8');
+        await chmod(join(sourceDir, files[0]!), 0o644);
+        expect(await reuseSource(spec, binding, signal)).toBeNull();
+        const afterModeDrift = await readdir(stateDir);
+        expect(afterModeDrift.filter(name => name.startsWith('source-'))).toEqual([]);
+      }
+    } finally {
+      await makeWritableRecursive(root);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('streams >1 MiB UTF-8 code and binary assets accurately and cleans up orphans on abort', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-stream-snap-'));
+    try {
+      const sourceDir = join(root, 'source');
+      const stateDir = join(root, 'state');
+      await mkdir(sourceDir, { recursive: true });
+      await mkdir(stateDir, { recursive: true });
+
+      const emojiLine = `export const msg = "${'🚀'.repeat(40)}";\n`;
+      const repeatCount = Math.ceil(1_150_000 / Buffer.byteLength(emojiLine, 'utf8'));
+      const largeCode = Buffer.from(emojiLine.repeat(repeatCount), 'utf8');
+      const largeAsset = Buffer.alloc(1_100_000, 0xfe);
+      await writeFile(join(sourceDir, 'large.ts'), largeCode);
+      await writeFile(join(sourceDir, 'blob.bin'), largeAsset);
+
+      const spec = parseConfig({
+        name: 'stream-snap',
+        stateDir,
+        source: {
+          path: sourceDir,
+          languages: ['typescript'],
+          entryPoints: ['large.ts'],
+          assets: [{ path: 'blob.bin', role: 'reference' }],
+        },
+        target: { path: join(root, 'target'), language: 'javascript' },
+      }, root);
+
+      const dbPath = join(stateDir, 'lore.db');
+      const canonicalSource = await realpath(sourceDir);
+      await indexCodebase({
+        rootDir: canonicalSource,
+        dbPath,
+        exclude: ['blob.bin'],
+        respectGitignore: false,
+        runIndexers: false,
+      });
+
+      const structure = sha256(
+        `${JSON.stringify(['large.ts', sha256(largeCode), repeatCount, false])}${JSON.stringify([0, 0, 0])}`,
+      );
+      const manifest = canonical({
+        files: ['large.ts'],
+        inputs: {
+          'blob.bin': sha256(largeAsset),
+          'large.ts': sha256(largeCode),
+        },
+        lines: { 'large.ts': repeatCount },
+        executable: [],
+        structure,
+      });
+      const binding = { manifest, fingerprint: sha256(manifest) };
+      const signal = new AbortController().signal;
+
+      const source = await reuseSource(spec, binding, signal);
+      expect(source).not.toBeNull();
+      expect(source!.lines.get('large.ts')).toBe(repeatCount);
+      const boundAsset = await readBoundFile(source!, 'blob.bin', signal);
+      expect(boundAsset.bytes.length).toBe(largeAsset.length);
+      await releaseSource(source!);
+
+      const aborted = new AbortController();
+      aborted.abort(new Error('user-cancel'));
+      await expect(reuseSource(spec, binding, aborted.signal)).rejects.toThrow('user-cancel');
+      expect((await readdir(stateDir)).filter(name => name.startsWith('source-'))).toEqual([]);
+    } finally {
+      await makeWritableRecursive(root);
       await rm(root, { recursive: true, force: true });
     }
   });

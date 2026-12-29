@@ -124,7 +124,7 @@ export async function preview(
   if (action !== 'run' && !existsSync(file)) throw new Error('No run to resume');
   checkCapabilities(spec);
   await checkPaths(spec);
-  const probed = await probeSource(spec, true);
+  const probed = await probeSource(spec, true, options.signal);
   const base: DryRunPreview = {
     mode: 'Dry-run',
     until,

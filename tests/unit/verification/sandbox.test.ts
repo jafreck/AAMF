@@ -1,12 +1,19 @@
-import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { chmod, lstat, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { parseConfig } from '../../../src/config.ts';
 import {
   containsPath,
+  createFileStager,
+  ensureDirectories,
   makeWritableRecursive,
+  preservesPosixMode,
+  removeTree,
   resolveExecutable,
+  runBounded,
+  runBoundedQueue,
 } from '../../../src/platform.ts';
 import { targetTools } from '../../../src/preflight.ts';
 import { trimOutput } from '../../../src/verification/index.ts';
@@ -228,6 +235,137 @@ describe('sandbox directCommand parser', () => {
       expect(await readFile(join(destExcludedLink, 'keep.txt'), 'utf8')).toBe('keep');
       await expect(lstat(join(destExcludedLink, 'excluded-secret-link'))).rejects.toThrow();
     } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('bounds concurrency, cancels sibling lanes on error or abort, and handles reflink fallback and chmod errors cleanly', async () => {
+    let active = 0;
+    let peak = 0;
+    const completed: number[] = [];
+    const gates: Array<() => void> = [];
+    const runPromise = runBounded([0, 1, 2, 3, 4, 5], 2, async item => {
+      active += 1;
+      peak = Math.max(peak, active);
+      await new Promise<void>(resolve => {
+        gates.push(resolve);
+      });
+      completed.push(item);
+      active -= 1;
+    });
+
+    while (completed.length < 6) {
+      await Promise.resolve();
+      const release = gates.shift();
+      if (release) release();
+    }
+    await runPromise;
+    expect(peak).toBe(2);
+    expect([...completed].sort((a, b) => a - b)).toEqual([0, 1, 2, 3, 4, 5]);
+
+    const preAborted = new AbortController();
+    preAborted.abort(new Error('already-aborted'));
+    await expect(runBounded([], 2, async () => {}, preAborted.signal)).rejects.toThrow('already-aborted');
+
+    let siblingAborted = false;
+    let releaseSibling: (() => void) | undefined;
+    await expect(runBounded([1, 2, 3, 4], 2, async (item, laneSignal) => {
+      if (item === 1) {
+        await new Promise<void>(resolve => {
+          releaseSibling = resolve;
+          laneSignal.addEventListener('abort', () => {
+            siblingAborted = true;
+            resolve();
+          }, { once: true });
+        });
+        return;
+      }
+      if (item === 2) throw new Error('stop-here');
+    })).rejects.toThrow('stop-here');
+    releaseSibling?.();
+    expect(siblingAborted).toBe(true);
+
+    const visitedNodes: string[] = [];
+    await runBoundedQueue(['root'], 2, async (node, enqueue) => {
+      visitedNodes.push(node);
+      if (node === 'root') {
+        enqueue('a');
+        enqueue('b');
+      } else if (node === 'a') {
+        enqueue('a/leaf');
+      }
+    });
+    expect([...visitedNodes].sort()).toEqual(['a', 'a/leaf', 'b', 'root']);
+
+    const copyCalls: number[] = [];
+    const fallbackStager = createFileStager({
+      copyFile: async (_src, _dest, flags) => {
+        copyCalls.push(flags ?? 0);
+        if ((flags ?? 0) & constants.COPYFILE_FICLONE_FORCE) {
+          const err = Object.assign(new Error('unsupported'), { code: 'ENOTSUP' });
+          throw err;
+        }
+      },
+      chmod: async () => {},
+    });
+    expect(await fallbackStager.stage('/a', '/b', 0o400)).toBe('copy');
+    expect(await fallbackStager.stage('/c', '/d', 0o400)).toBe('copy');
+    expect(copyCalls).toEqual([
+      constants.COPYFILE_FICLONE_FORCE | constants.COPYFILE_EXCL,
+      constants.COPYFILE_EXCL,
+      constants.COPYFILE_EXCL,
+    ]);
+
+    if (preservesPosixMode()) {
+      let chmodCalls = 0;
+      let copyCount = 0;
+      const chmodFailStager = createFileStager({
+        copyFile: async () => {
+          copyCount += 1;
+        },
+        chmod: async () => {
+          chmodCalls += 1;
+          throw Object.assign(new Error('chmod denied'), { code: 'EPERM' });
+        },
+      });
+      await expect(chmodFailStager.stage('/a', '/b', 0o400)).rejects.toThrow('chmod denied');
+      expect(copyCount).toBe(1);
+      expect(chmodCalls).toBe(1);
+    }
+
+    const root = await mkdtemp(join(tmpdir(), 'raa-stager-unit-'));
+    try {
+      const srcDir = join(root, 'src');
+      const destParent = join(root, 'dest/nested');
+      const destDir = join(destParent, 'deep');
+      await ensureDirectories([srcDir, join(root, 'dest'), destParent, destDir], 0o700);
+      const srcFile = join(srcDir, 'mod.ts');
+      const destFile = join(destDir, 'mod.ts');
+      await writeFile(srcFile, 'export const v = 1;\n', { mode: 0o644 });
+
+      const stager = createFileStager();
+      const modeUsed = await stager.stage(srcFile, destFile, 0o400);
+      expect(['reflink', 'copy']).toContain(modeUsed);
+      expect(await readFile(destFile, 'utf8')).toBe('export const v = 1;\n');
+      if (preservesPosixMode()) {
+        expect((await stat(srcFile)).mode & 0o777).toBe(0o644);
+        expect((await stat(destFile)).mode & 0o777).toBe(0o400);
+      }
+
+      await writeFile(srcFile, 'export const v = 2;\n', 'utf8');
+      expect(await readFile(destFile, 'utf8')).toBe('export const v = 1;\n');
+
+      await expect(stager.stage(srcFile, destFile, 0o400)).rejects.toThrow(/EEXIST/);
+
+      if (preservesPosixMode()) {
+        await chmod(destDir, 0o500);
+        await chmod(destParent, 0o500);
+        await chmod(join(root, 'dest'), 0o500);
+      }
+      await removeTree(join(root, 'dest'));
+      await expect(lstat(join(root, 'dest'))).rejects.toThrow();
+    } finally {
+      await makeWritableRecursive(root);
       await rm(root, { recursive: true, force: true });
     }
   });
