@@ -1,0 +1,210 @@
+{
+  "name": "geos-rs",
+  "stateDir": "./state",
+  "source": {
+    "path": "./source",
+    "languages": [
+      "cpp"
+    ],
+    "include": [
+      "capi/**",
+      "include/geos/constants.h",
+      "include/geos/profiler.h",
+      "include/geos/util.h",
+      "include/geos/algorithm/**",
+      "include/geos/coverage/**",
+      "include/geos/dissolve/**",
+      "include/geos/edgegraph/**",
+      "include/geos/geom/**",
+      "include/geos/geomgraph/**",
+      "include/geos/index/**",
+      "include/geos/io/**",
+      "include/geos/linearref/**",
+      "include/geos/math/**",
+      "include/geos/noding/**",
+      "include/geos/operation/**",
+      "include/geos/planargraph/**",
+      "include/geos/precision/**",
+      "include/geos/shape/**",
+      "include/geos/simplify/**",
+      "include/geos/triangulate/**",
+      "include/geos/util/**",
+      "src/algorithm/**",
+      "src/coverage/**",
+      "src/dissolve/**",
+      "src/edgegraph/**",
+      "src/geom/**",
+      "src/geomgraph/**",
+      "src/index/**",
+      "src/io/**",
+      "src/linearref/**",
+      "src/math/**",
+      "src/noding/**",
+      "src/operation/**",
+      "src/planargraph/**",
+      "src/precision/**",
+      "src/shape/**",
+      "src/simplify/**",
+      "src/triangulate/**",
+      "src/util/**"
+    ],
+    "exclude": [
+      ".git",
+      "build",
+      "include/geos/algorithm/CentralEndpointIntersector.h",
+      "include/geos/algorithm/PointInRing.h",
+      "include/geos/operation/valid/ConsistentAreaTester.h"
+    ],
+    "entryPoints": [
+      "capi/geos_c.cpp",
+      "capi/geos_ts_c.cpp",
+      "include/geos/geom/Geometry.h",
+      "include/geos/operation/overlayng/OverlayNG.h",
+      "include/geos/operation/relateng/RelateNG.h",
+      "include/geos/operation/buffer/BufferOp.h",
+      "include/geos/io/WKTReader.h"
+    ],
+    "indexers": {
+      "cpp": {
+        "command": "/bin/sh",
+        "args": [
+          "-c",
+          "set -eu\nscip=\"${SCIP_CLANG:-}\"\nif [ -z \"$scip\" ]; then\n  if command -v scip-clang >/dev/null 2>&1; then scip=\"$(command -v scip-clang)\"; else scip=\"$HOME/.lore/bin/scip-clang\"; fi\nfi\nif [ ! -x \"$scip\" ]; then echo \"Missing scip-clang executable: $scip\" >&2; exit 1; fi\nout=\"$1\"\ntmp=\"${TMPDIR:-/tmp}/raa-geos-scip-$$\"\nmkdir -p \"$tmp/build\"\ntrap 'rm -rf \"$tmp\"' EXIT\nif command -v ninja >/dev/null 2>&1; then\n  cmake -S \"$PWD\" -B \"$tmp/build\" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-ffp-contract=off -DCMAKE_CXX_FLAGS=-ffp-contract=off -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTING=OFF -DBUILD_GEOSOP=OFF >/dev/null\nelse\n  cmake -S \"$PWD\" -B \"$tmp/build\" -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-ffp-contract=off -DCMAKE_CXX_FLAGS=-ffp-contract=off -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTING=OFF -DBUILD_GEOSOP=OFF >/dev/null\nfi\n\"$scip\" --compdb-path=\"$tmp/build/compile_commands.json\" --index-output-path=\"$out\"",
+          "sh",
+          "{output}"
+        ],
+        "timeoutMs": 1800000
+      }
+    },
+    "assets": [
+      {
+        "path": "capi/geos_c.h.in",
+        "role": "reference"
+      },
+      {
+        "path": "Version.txt",
+        "role": "reference"
+      },
+      {
+        "path": "tests/xmltester/XMLTester.cpp",
+        "role": "reference"
+      },
+      {
+        "path": "tests/xmltester/BufferResultMatcher.cpp",
+        "role": "reference"
+      },
+      {
+        "path": "tests/xmltester/SingleSidedBufferResultMatcher.cpp",
+        "role": "reference"
+      },
+      {
+        "path": "util/geosop/GeometryOp.cpp",
+        "role": "reference"
+      }
+    ]
+  },
+  "target": {
+    "path": "./target",
+    "language": "rust",
+    "commands": {
+      "build": {
+        "workspace": "cargo build --workspace --all-targets --all-features --locked",
+        "unit": "cargo build -p {unit} --all-targets --all-features --locked"
+      },
+      "test": {
+        "workspace": "cargo test --workspace --all-features --locked",
+        "unit": "cargo test -p {unit} --all-features --locked"
+      },
+      "lint": {
+        "workspace": "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings -F unsafe_code",
+        "unit": "cargo clippy -p {unit} --all-targets --all-features --locked -- -D warnings -F unsafe_code"
+      },
+      "format": {
+        "fix": "cargo fmt --all",
+        "check": "cargo fmt --all --check"
+      }
+    },
+    "oracle": {
+      "command": "cargo build --bin geos-oracle-runner --release --locked && node \"$RAA_ORACLE_ASSETS/oracle.mjs\" verify --target \"$RAA_TARGET_PATH\" --profile release --bundle \"$RAA_ORACLE_ASSETS/baseline.tar\"",
+      "timeoutMs": 1800000,
+      "assetsPath": "oracle",
+      "network": "none"
+    }
+  },
+  "guidance": [
+    "Migrate complete GEOS 3.15.1 (C API 1.21.2, JTS 1.20.0) at commit 355bdf141fbe22ba87d80c8324fc23213bfe7bcd into a zero-dependency, 100% safe Rust Cargo workspace (#![forbid(unsafe_code)] in every crate root, Rust std only, no FFI/C bindings, Cargo.lock committed). Port capi/ into an idiomatic safe-Rust crate (geos-api) with full functional parity and Result errors; do not emit extern \"C\" exports or raw pointer handles. Keep all core library crates free of std::fs, std::process, std::net, and std::env for wasm32 compatibility.",
+    "Cover every subsystem with exact GEOS 3.15.1 semantics (no stubs/downgrades): all 13 geometry types (Point, LineString, LinearRing, Polygon, MultiPoint, MultiLineString, MultiPolygon, GeometryCollection, CircularString, CompoundCurve, CurvePolygon, MultiCurve, MultiSurface) across 2D/Z/M/ZM and EMPTY; WKT (ISO/Old3D, roundingPrecision, trim, fixStructure), WKB/HEXWKB (NDR/XDR, ISO/EXTENDED, SRID, fixStructure, quiet NaN 0x7ff8000000000000 for Point Empty), and GeoJSON (Feature/FeatureCollection, indent); 106-bit DoubleDouble math; RelateNG (4 BoundaryNodeRules) and PreparedGeometry; OverlayNG (floating/single/fixed precision, snap-rounding); BufferOp, OffsetCurve, CurveToLine, LineToCurve; Distance, IndexedDistance, NearestPoints, Hausdorff, Frechet, LinearRef; IsValid/IsSimple detail, MakeValid (linework/structure, keepCollapsed), Simplify (DP, TP, PolygonHull, CoverageVW), Hulls, MRR, MBC, MinWidth, MIC, LEC, MinClearance, Hilbert/Morton, MST; Delaunay/CDT/Voronoi; Coverage (IsValid, Union, SimplifyVW, Edges, Clean); Clustering (DBSCAN, Geom/Env Intersects & Distance); and STRtree.",
+    "Replace C++ raw-pointer webs (PlanarGraph, EdgeGraph, GeometryGraph, QuadEdgeSubdivision, STRtree, PreparedGeometry) with safe arena/index handles. Match GEOS algorithmic complexity (STRtree, monotone chains, cascaded union, sweep-line noding, indexed facet distance, prepared spatial indexing) rather than O(n^2) brute force so all 19 suites—171 XMLTester files (11,527 valid tests) plus scaling-and-stress (5,000-item STRtree, 2,000-vertex 5-hole prepared_batch of 1,000 queries, 400-cell grids, 1,500-point triangulations/DBSCAN)—pass within the 30s scaling timeout under --release.",
+    "Match C++ GEOS 3.15.1 with -ffp-contract=off (non-FMA IEEE-754). Return clean ok=false error JSON on malformed WKT/WKB/GeoJSON, OOM-bomb counts, nesting >100 in WKT/WKB or >500 in GeoJSON, or invalid ops—never panic or allocate unbounded memory. Keep zero shared mutable global state so --threads 4 is deterministic across runs and byte-identical to --threads 1.",
+    "Expose binary geos-oracle-runner built directly on production crates. CLI: --version prints geos-oracle-v1 and exits 0; --threads N (default 1) executes NDJSON requests from stdin across N OS threads, writing one NDJSON response per line to stdout in input order and exiting 0 even on per-request errors.",
+    "geos-oracle-v1 wire contract: Request fields: id, op, optional a, b, geoms (WKT[]), formatA/formatB (auto|wkt|hexwkb|geojson; auto treats leading 0 as hexwkb else wkt), precision ({type: FLOATING|FLOATING_SINGLE|FIXED, scale?, offsetX?, offsetY?}), prepared, checkValidOutput, params. Success: {id, ok:true, kind, wkt|value, outputValid?} where kind is geometry|bool|int|number|string|number_array|json; outputValid reports IsValidOp when checkValidOutput=true on geometry/overlayareatest/areatest (true for curved geometries). Error: {id, ok:false, error}. Encode NaN/Inf/-Inf as \"NaN\"/\"Inf\"/\"-Inf\" and -0.0 as 0.0. Format geometry wkt with roundingPrecision=16, trim=true, outputDim=4, normalized except normalize, reverse, orient_polygons, transform_xy, transform_xyz, line_substring, curve_to_line, line_to_curve, maximum_inscribed_circle, largest_empty_circle, shared_paths, coverage_clean, coverage_simplify_vw, and voronoi_diagram(preserveOrder=true).",
+    "XMLTester ops (52): relate({pattern}), isvalid, issimple, intersects, contains, overlaps, within, touches, crosses, disjoint, covers, coveredby, equalstopo, equalsexact({tolerance?}), equalsnorm, iswithindistance({distance}), intersection/ng/sin, union/ng (unary if no b), difference/ng, symdifference/ng, intersectionsr/unionsr/differencesr/symdifferencesr({scale?=1}), densify({tolerance}), getboundary, getcentroid, getinteriorpoint, convexhull, buffer/buffermitredjoin({distance,quadrantSegments?}), buffersinglesided({distance,quadrantSegments?,leftSide?=true}; BufferBuilder::bufferLineSingleSided), polygonize, linemerge, line_dissolve, buildarea, makevalid, simplifydp/tp({tolerance}), split, distance, minclearance(\"Inf\" if undefined), minclearanceline, unionlength, unionarea, overlayareatest({valid,score,areaU,areaI,areaDab,areaDba,areaSD}), areatest({toleratedDiff}->{score,areaU,areaI,areaDab,areaDba,areaSD}).",
+    "C-API ops (90): wkt_roundtrip({fixStructure?,outputDim?,old3d?,roundingPrecision?,trim?})->string; wkb_roundtrip({fixStructure?,srid?,byteOrder?:0|1,flavor?:1|2,includeSrid?,outputDim?})->{hexwkb,srid,hasZ,hasM,coordDim,wkt}; geojson_roundtrip({outputDim?,indent?=-1})->{geojson,wkt,raw?(indent>=0)}; geom_info({sridA?})->{typeId,typeName,dim,coordDim,hasZ,hasM,isEmpty,numCoords,numGeometries,srid,area,length,extent,isClosed?,isRing?,isCcw?,numInteriorRings?}; envelope; normalize; reverse; orient_polygons({exteriorCw?=false}); extract_unique_points; remove_repeated_points({tolerance?=0}); transform_xy({ax?,bx?,cy?,dy?}); transform_xyz({ax?,bx?,cy?,dy?,ez?,fz?}); equals_exact({tolerance?=0})->bool; equals_identical->bool; distance_within({distance})->bool; create_rectangle({xmin,ymin,xmax,ymax}); geom_get_precision({gridSize})->number; relate_matrix->string; relate_boundary_node_rule({rule?})->string; relate_pattern_match({mat,pat})->bool; prepared_suite({distance?=1,pattern?,x?,y?})->{contains,containsProperly,coveredBy,covers,crosses,disjoint,intersects,overlaps,touches,within,relate,relatePattern,distance,distanceWithin,nearestPoints,containsXY?,intersectsXY?}; prepared_batch({queries?,xyQueries?})->{intersects,contains,covers,disjoint,containsXY?,intersectsXY?}; intersection_prec/union_prec/unary_union_prec/difference_prec/symdifference_prec({gridSize}); union_cascaded; disjoint_subset_union; set_precision({gridSize,flags?}); snap({tolerance}); node; clip_by_rect({xmin,ymin,xmax,ymax}); subdivide_by_grid({xmin,ymin,xmax,ymax,nx,ny,includeExterior?=false}); grid_intersection_fractions({xmin,ymin,xmax,ymax,nx,ny})->number_array; shared_paths; line_merge_directed; polygonize_capi; polygonizer_get_cut_edges; polygonize_valid; polygonize_full->{polygons,cuts,dangles,invalidRings}; buffer_params({distance,capStyle?,joinStyle?,mitreLimit?,quadrantSegments?,singleSided?=false}); offset_curve({width,quadrantSegments?=8,joinStyle?,mitreLimit?=5}); curve_to_line({maxStepDegrees?,maxDeviation?}); line_to_curve({radiusTolerance?,maxStepDegrees?,maxAngleDifference?}); distance_indexed->number; nearest_points->[x0,y0,x1,y1]|null; hausdorff_distance/frechet_distance->number; hausdorff_distance_densify/frechet_distance_densify({densifyFrac})->number; hausdorff_distance_with_points/hausdorff_distance_densify_with_points({densifyFrac?})->{distance,p1,p2}; project/project_normalized->number; interpolate({distance}); interpolate_normalized({fraction}); line_substring({startFraction,endFraction}); is_valid_reason->string; is_valid_detail({allowSelfTouchingRingFormingHole?=false})->{valid,reason,location}; is_simple_detail({findAllLocations?=true})->{simple,location}; make_valid_params({method?,keepCollapsed?=false}); concave_hull({ratio,allowHoles?}); concave_hull_by_length({length,allowHoles?}); concave_hull_of_polygons({lengthRatio,isTight?,isHolesAllowed?}); polygon_hull_simplify({isOuter?=true,mode?,param}); minimum_rotated_rectangle; minimum_bounding_circle->{radius,center,circle}; minimum_width; maximum_inscribed_circle({tolerance}); largest_empty_circle({tolerance}); hilbert_code({level?=16})->int; morton_code({x,y})->{code,x,y}; minimum_spanning_tree(geoms)->{selectedCount,selected,componentGroups,totalLength}; delaunay_triangulation({tolerance?=0,onlyEdges?=false}); constrained_delaunay_triangulation; voronoi_diagram({tolerance?=0,onlyEdges?=false,preserveOrder?=false}); coverage_is_valid({gapWidth?=0})->{valid,invalidEdges}; coverage_union; coverage_simplify_vw({tolerance,preserveBoundary?=false}); coverage_edges({edgeType?:0|1|2}); coverage_clean({snappingDistance?,gapMaximumWidth?,overlapMergeStrategy?}); cluster_dbscan({eps,minPoints})/cluster_geometry_intersects/cluster_geometry_distance({tolerance})/cluster_envelope_intersects/cluster_envelope_distance({tolerance})->{numClusters,assignments,clusters}; strtree_scenario(geoms,{nodeCapacity?=10,useSimpleNearest?=false,removes?,queries?,nearestQueries?})->{removed,queries,nearest,remaining}; orientation_index({ax,ay,bx,by,px,py})->int; segment_intersection({ax0,ay0,ax1,ay1,bx0,by0,bx1,by1})->{intersects,x?,y?}."
+  ],
+  "policy": {
+    "allowExternalDependencies": false,
+    "prohibitedDependencies": [
+      "geos-sys",
+      "libgeos",
+      "geo-types",
+      "geo-booleanop",
+      "i_overlay",
+      "i_shape",
+      "spade",
+      "delaunator",
+      "earcutr",
+      "rstar",
+      "proj-sys",
+      "cxx",
+      "cc",
+      "cmake",
+      "bindgen",
+      "libc",
+      "jni",
+      "memmap2"
+    ]
+  },
+  "checks": {
+    "lint": "hard",
+    "autoFormat": true,
+    "review": "unit",
+    "offline": false,
+    "timeoutMs": 1800000
+  },
+  "budgets": {
+    "maxRepairAttempts": 40,
+    "maxReviewRounds": 6,
+    "maxReplans": 10
+  },
+  "agents": {
+    "runtime": "antigravity",
+    "concurrency": 12,
+    "timeoutMs": 3600000,
+    "inactivityTimeoutMs": 600000,
+    "transportRetries": 2,
+    "schemaRetries": 4,
+    "models": {
+      "default": {
+        "model": "gemini-4-neon-high",
+        "effort": "high"
+      },
+      "planner": {
+        "model": "gemini-4-neon-high",
+        "effort": "high"
+      },
+      "worker": {
+        "model": "gemini-4-neon-high",
+        "effort": "high"
+      },
+      "reviewer": {
+        "model": "gemini-4-neon-high",
+        "effort": "high"
+      },
+      "escalate": {
+        "model": "gemini-4-neon-high",
+        "effort": "high",
+        "onAttempt": 3
+      }
+    }
+  }
+}
