@@ -1,10 +1,125 @@
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { access, lstat, readFile, readdir, readlink, realpath, stat } from 'node:fs/promises';
+import { access, chmod, lstat, readFile, readdir, readlink, realpath, stat } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { maskRust } from './mutate.mjs';
 
 const REPAIR_IGNORED_DIRECTORIES = new Set(['.git', '.aamf', '.cargo', 'node_modules', 'target']);
+
+export const TRANSITIVE_PROHIBITED_CRATES = Object.freeze([
+  'libarchive',
+  'libarchive2',
+  'libarchive-sys',
+  'libarchive3-sys',
+  'compress-tools',
+  'tar',
+  'tokio-tar',
+  'astral-tokio-tar',
+  'zip',
+  'zip-extract',
+  'rc-zip',
+  'async-zip',
+  'sevenz-rust',
+  'sevenz-rust2',
+  'cpio',
+  'ar',
+  'xar',
+  'mtree',
+  'cab',
+  'delharc',
+  'rpm',
+  'rpm-rs',
+  'iso9660',
+  'warc',
+  'warc-nom-parser',
+  'unrar',
+  'unrar-sys',
+  'rar',
+  'libz-sys',
+  'libz-ng-sys',
+  'libdeflate-sys',
+  'libdeflater',
+  'bzip2',
+  'bzip2-sys',
+  'zstd',
+  'zstd-safe',
+  'zstd-sys',
+  'lzma-sys',
+  'liblzma-sys',
+  'xz2',
+  'lz4',
+  'lzzzz',
+  'lz4-sys',
+  'lzo',
+  'rust-lzo',
+  'minilzo',
+  'lzo-sys',
+  'liblzo2-sys',
+  'libb2-sys',
+  'brotli-sys',
+  'openssl',
+  'openssl-sys',
+  'native-tls',
+  'ring',
+  'aws-lc-sys',
+  'iconv-sys',
+  'libxml2-sys',
+  'expat-sys',
+  'libacl-sys',
+  'nix',
+  'memmap2',
+  'memmap',
+  'io-uring',
+  'bindgen',
+  'cxx',
+]);
+
+const FORBIDDEN_SHELLOUT_TOOLS = new Set([
+  'tar',
+  'bsdtar',
+  'gtar',
+  'gnutar',
+  'cpio',
+  'bsdcpio',
+  'unzip',
+  'bsdunzip',
+  'zip',
+  'gzip',
+  'gunzip',
+  'zcat',
+  'bzip2',
+  'bunzip2',
+  'bzcat',
+  'xz',
+  'unxz',
+  'xzcat',
+  'lzma',
+  'unlzma',
+  'zstd',
+  'unzstd',
+  'zstdcat',
+  'lz4',
+  'unlz4',
+  'lzip',
+  'lzop',
+  'unrar',
+  'rar',
+  '7z',
+  '7za',
+  '7zr',
+  'ar',
+  'compress',
+  'uncompress',
+  'uuencode',
+  'uudecode',
+  'lrzip',
+  'grzip',
+  'sh',
+  'bash',
+  'zsh',
+  'cmd',
+]);
 
 export class Mismatch extends Error {
   exitCode = 1;
@@ -435,14 +550,260 @@ export async function formatMismatchEnvelope(target, error) {
   return `RAA_ORACLE_FINDINGS_V1 ${JSON.stringify({ findings: [finding] })}`;
 }
 
-export async function resolveCandidateBinary(target, name, env = process.env) {
+export async function makeWritableRecursive(root) {
+  let info;
+  try { info = await lstat(root); } catch { return; }
+  if (info.isSymbolicLink()) return;
+  if (info.isDirectory()) {
+    try { await chmod(root, (info.mode & 0o777) | 0o700); } catch {}
+    let entries;
+    try { entries = await readdir(root, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      await makeWritableRecursive(join(root, entry.name));
+    }
+  } else if (info.isFile()) {
+    try { await chmod(root, (info.mode & 0o777) | 0o600); } catch {}
+  }
+}
+
+function normalizeCrateName(name) {
+  return name.toLowerCase().replaceAll('_', '-');
+}
+
+function stripRustCommentsOnly(source) {
+  const chars = source.split('');
+  const blank = (start, end) => {
+    for (let i = start; i < end; i += 1) {
+      if (chars[i] !== '\n') chars[i] = ' ';
+    }
+  };
+  let i = 0;
+  while (i < source.length) {
+    const ch = source[i];
+    if (ch === '/' && source[i + 1] === '/') {
+      let end = source.indexOf('\n', i);
+      if (end === -1) end = source.length;
+      blank(i, end);
+      i = end;
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '*') {
+      let depth = 1;
+      let end = i + 2;
+      while (end < source.length && depth > 0) {
+        if (source[end] === '/' && source[end + 1] === '*') { depth += 1; end += 2; }
+        else if (source[end] === '*' && source[end + 1] === '/') { depth -= 1; end += 2; }
+        else end += 1;
+      }
+      blank(i, end);
+      i = end;
+      continue;
+    }
+    const prev = i === 0 ? '' : source[i - 1];
+    if (!/[a-zA-Z0-9_]/.test(prev)) {
+      const raw = /^(?:b|c)?r(#*)"/.exec(source.slice(i, i + 24));
+      if (raw) {
+        const term = `"${'#'.repeat(raw[1].length)}`;
+        const closing = source.indexOf(term, i + raw[0].length);
+        i = closing === -1 ? source.length : closing + term.length;
+        continue;
+      }
+    }
+    if (ch === '"') {
+      i += 1;
+      while (i < source.length) {
+        if (source[i] === '\\') i += 2;
+        else if (source[i] === '"') { i += 1; break; }
+        else i += 1;
+      }
+      continue;
+    }
+    i += 1;
+  }
+  return chars.join('');
+}
+
+function declaredCrateRootPaths(manifest) {
+  const paths = [];
+  let section = '';
+  for (const raw of manifest.split(/\r?\n/)) {
+    const line = stripTomlComment(raw);
+    const header = /^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*$/.exec(line);
+    if (header) {
+      section = header[1].trim();
+      continue;
+    }
+    if (section !== 'lib' && section !== 'bin') continue;
+    const entry = /^\s*path\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')/.exec(line);
+    if (entry) paths.push((entry[1] ?? entry[2]).replace(/\\(["\\])/g, '$1'));
+  }
+  return paths;
+}
+
+function isCrateRootRelative(rel) {
+  return /(?:^|\/)src\/lib\.rs$/.test(rel)
+    || /(?:^|\/)src\/main\.rs$/.test(rel)
+    || /(?:^|\/)src\/bin\/[^/]+\.rs$/.test(rel)
+    || /(?:^|\/)src\/bin\/[^/]+\/main\.rs$/.test(rel);
+}
+
+function isProductionSourceRelative(rel) {
+  return rel.endsWith('.rs') && !/(?:^|\/)tests\//.test(rel) && !/(?:^|\/)benches\//.test(rel) && !/(?:^|\/)examples\//.test(rel);
+}
+
+function parseCargoLockPackages(content) {
+  const names = [];
+  let inPackage = false;
+  for (const raw of content.split(/\r?\n/)) {
+    const line = stripTomlComment(raw).trim();
+    if (line === '[[package]]') {
+      inPackage = true;
+      continue;
+    }
+    if (line.startsWith('[')) {
+      inPackage = false;
+      continue;
+    }
+    if (!inPackage) continue;
+    const match = /^name\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')$/.exec(line);
+    if (match) names.push(match[1] ?? match[2]);
+  }
+  return names;
+}
+
+function extractProductionPrefix(commentFree) {
+  const testMod = /#\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*(?:pub\s+)?mod\s+tests?\b/.exec(commentFree);
+  return testMod ? commentFree.slice(0, testMod.index) : commentFree;
+}
+
+export async function auditCandidateWorkspace(target) {
+  const resolvedTarget = resolve(target);
+  let targetStat;
+  try { targetStat = await stat(resolvedTarget); } catch {
+    throw new SetupError(`Cannot read target workspace for safety audit: ${resolvedTarget}`);
+  }
+  if (!targetStat.isDirectory()) {
+    throw new SetupError(`Target workspace is not a directory: ${resolvedTarget}`);
+  }
+
+  const allFiles = [];
+  const queue = [''];
+  while (queue.length > 0) {
+    const rel = queue.pop();
+    const entries = await readdir(rel ? join(resolvedTarget, rel) : resolvedTarget, { withFileTypes: true });
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      const child = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        if (REPAIR_IGNORED_DIRECTORIES.has(entry.name) || entry.name.startsWith('.')) continue;
+        queue.push(child);
+      } else if (entry.isFile()) {
+        allFiles.push(child);
+      }
+    }
+  }
+  allFiles.sort();
+
+  const fileSet = new Set(allFiles);
+  const crateRoots = new Set();
+  for (const rel of allFiles) {
+    if (isCrateRootRelative(rel)) crateRoots.add(rel);
+    if (rel === 'Cargo.toml' || rel.endsWith('/Cargo.toml')) {
+      const manifest = await readFile(join(resolvedTarget, rel), 'utf8');
+      const base = rel === 'Cargo.toml' ? '' : rel.slice(0, -'/Cargo.toml'.length);
+      for (const declared of declaredCrateRootPaths(manifest)) {
+        const normalized = normalizeRepoPath(base ? `${base}/${declared}` : declared);
+        if (normalized && fileSet.has(normalized)) crateRoots.add(normalized);
+      }
+    }
+  }
+
+  const rsFiles = allFiles.filter(file => file.endsWith('.rs'));
+  if (rsFiles.length === 0) {
+    throw new Mismatch('Target workspace contains no Rust source files', {
+      caseId: 'workspace-safety-and-policy',
+      phaseId: 'missing-sources',
+    });
+  }
+
+  for (const rel of rsFiles) {
+    const source = await readFile(join(resolvedTarget, rel), 'utf8');
+    const masked = maskRust(source);
+    if (crateRoots.has(rel) && !/#!\[\s*forbid\s*\([^)]*\bunsafe_code\b[^)]*\)\s*\]/.test(masked)) {
+      throw new Mismatch(`Crate root ${rel} is missing #![forbid(unsafe_code)]`, {
+        caseId: 'workspace-safety-and-policy',
+        phaseId: 'forbid-unsafe',
+      });
+    }
+    if (/#\s*!?\s*\[\s*(?:allow|warn|expect)\s*\([^)]*\bunsafe_code\b[^)]*\)\s*\]/.test(masked)) {
+      throw new Mismatch(`First-party source ${rel} relaxes unsafe_code lint`, {
+        caseId: 'workspace-safety-and-policy',
+        phaseId: 'no-unsafe-allow',
+      });
+    }
+    if (/\bunsafe\b/.test(masked)) {
+      throw new Mismatch(`First-party source ${rel} contains forbidden unsafe code`, {
+        caseId: 'workspace-safety-and-policy',
+        phaseId: 'no-unsafe',
+      });
+    }
+    if (/\bextern\s+(?:fn\b|\{)/.test(masked)) {
+      throw new Mismatch(`First-party source ${rel} contains forbidden extern FFI declaration`, {
+        caseId: 'workspace-safety-and-policy',
+        phaseId: 'no-ffi',
+      });
+    }
+    if (isProductionSourceRelative(rel)) {
+      const prodSource = extractProductionPrefix(stripRustCommentsOnly(source));
+      const commandPattern = /\bCommand\s*::\s*new\s*\(\s*"([^"]+)"\s*\)/g;
+      let cmdMatch;
+      while ((cmdMatch = commandPattern.exec(prodSource)) !== null) {
+        const invoked = cmdMatch[1].split(/[\\/]/).pop()?.toLowerCase() ?? '';
+        if (FORBIDDEN_SHELLOUT_TOOLS.has(invoked)) {
+          throw new Mismatch(`First-party source ${rel} shells out to forbidden external binary ${cmdMatch[1]}`, {
+            caseId: 'workspace-safety-and-policy',
+            phaseId: 'no-shellout',
+          });
+        }
+      }
+    }
+  }
+
+  const prohibitedSet = new Set(TRANSITIVE_PROHIBITED_CRATES.map(normalizeCrateName));
+  const lockPath = join(resolvedTarget, 'Cargo.lock');
+  if (!await fileExists(lockPath)) {
+    throw new Mismatch('Target workspace is missing committed Cargo.lock', {
+      caseId: 'workspace-safety-and-policy',
+      phaseId: 'missing-lockfile',
+    });
+  }
+  const lockContent = await readFile(lockPath, 'utf8');
+  const lockPackages = parseCargoLockPackages(lockContent);
+  for (const pkgName of lockPackages) {
+    if (prohibitedSet.has(normalizeCrateName(pkgName))) {
+      throw new Mismatch(`Cargo.lock contains prohibited crate ${pkgName}`, {
+        caseId: 'workspace-safety-and-policy',
+        phaseId: 'prohibited-lockfile-crate',
+      });
+    }
+  }
+
+  return {
+    rustFiles: rsFiles.length,
+    crateRoots: crateRoots.size,
+    lockPackages: lockPackages.length,
+  };
+}
+
+export async function resolveCandidateBinary(target, name, env = process.env, preferredProfile = null) {
   const roots = [];
   for (const variable of ['CARGO_TARGET_DIR', 'CARGO_BUILD_TARGET_DIR']) {
     if (isNonEmptyString(env[variable])) roots.push(resolve(target, env[variable]));
   }
   roots.push(join(target, 'target'));
+  const profiles = preferredProfile ? [preferredProfile] : ['debug', 'release'];
   for (const root of roots) {
-    for (const profile of ['debug', 'release']) {
+    for (const profile of profiles) {
       const candidate = join(root, profile, name);
       if (await executableExists(candidate)) return candidate;
     }

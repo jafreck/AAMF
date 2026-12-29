@@ -671,6 +671,10 @@ export function buildSyntheticFixtures() {
     { name: 'zero-bomb.bin', data: Buffer.alloc(2 * 1024 * 1024, 0), method: 8 },
   ]);
 
+  const highRatioGzipBomb = deterministicGzip(buildTarStream([
+    { name: 'zero-tar-bomb.bin', data: Buffer.alloc(4 * 1024 * 1024, 0), mode: 0o644 },
+  ]));
+
   const streamChunkA = Buffer.alloc(1024 * 1024, 0x41);
   const streamChunkB = Buffer.alloc(1024 * 1024, 0x42);
   const streamChunkC = Buffer.alloc(1024 * 1024, 0x43);
@@ -687,7 +691,13 @@ export function buildSyntheticFixtures() {
   const extractNormalRichTar = buildTarStream([
     { name: 'ro-dir/', typeflag: '5', mode: 0o555, mtime: 1700000400 },
     { name: 'ro-dir/nested.txt', data: Buffer.from('inside-readonly-dir\n', 'utf8'), mode: 0o640, mtime: 1700000500 },
-    { name: 'exec.sh', data: Buffer.from('#!/bin/sh\necho ok\n', 'utf8'), mode: 0o755, mtime: 1700000100 },
+    {
+      name: 'exec.sh',
+      data: Buffer.from('#!/bin/sh\necho ok\n', 'utf8'),
+      mode: 0o755,
+      mtime: 1700000100,
+      pax: [['mtime', '1700000100.123456000']],
+    },
     { name: 'exec-hard.sh', typeflag: '1', linkname: 'exec.sh', mode: 0o755, mtime: 1700000100 },
     { name: 'exec-sym.sh', typeflag: '2', linkname: 'exec.sh', mode: 0o777, mtime: 1700000200 },
     { name: 'empty.bin', data: Buffer.alloc(0), mode: 0o600, mtime: 1700000300 },
@@ -721,6 +731,7 @@ export function buildSyntheticFixtures() {
     'streaming-large-multi-mb.tar.gz': largeStreamingTarGz,
     'extract-normal-rich.tar': extractNormalRichTar,
     'malformed-zip-bomb-high-ratio.zip': highRatioZipBomb,
+    'malformed-gzip-bomb-high-ratio.tar.gz': highRatioGzipBomb,
     'tar-pax-global.tar': buildTarStream(
       [
         { name: 'inherited-a.txt', data: Buffer.from('global-a\n', 'utf8') },
@@ -803,9 +814,17 @@ export function buildSyntheticFixtures() {
     'traversal-zip-backslash.zip': buildMinimalZip([
       { name: '..\\win-zip-slip.txt', data: 'win-escape\n' },
     ]),
+    'traversal-zip-absolute.zip': buildMinimalZip([
+      { name: '/tmp/aamf-libarchive-zip-abs-escape.txt', data: 'zip-abs-escape\n' },
+      { name: 'safe-zip-abs.txt', data: 'ok\n' },
+    ]),
     'traversal-cpio-dotdot.cpio': buildMinimalCpioNewc([
       { name: '../cpio-slip.txt', data: 'cpio-escape\n' },
       { name: 'safe-cpio.txt', data: 'ok\n' },
+    ]),
+    'traversal-cpio-symlink.cpio': buildMinimalCpioNewc([
+      { name: 'cpio_sym', mode: 0o120777, data: '..' },
+      { name: 'cpio_sym/cpio-sym-escape.txt', data: 'cpio-sym-escape\n' },
     ]),
     'malformed-cve-2026-15028-sun.tar': malformedCveSunHoles,
     'malformed-cve-2026-15028-gnu.tar': malformedCveGnuSparse,
@@ -1213,8 +1232,8 @@ export const SCENARIO_CATALOG = Object.freeze([
     wrongPassphrase: 'wrong-passphrase',
     optionVariants: [
       { name: 'zipcrypt', options: ['zip:encryption=zipcrypt'], validatorOptions: {} },
-      { name: 'aes128', options: ['zip:encryption=aes128'], validatorOptions: { requireAes: true } },
-      { name: 'aes256', options: ['zip:encryption=aes256'], validatorOptions: { requireAes: true } },
+      { name: 'aes128', options: ['zip:encryption=aes128'], validatorOptions: { requireAes: true, expectedAesStrength: 1 } },
+      { name: 'aes256', options: ['zip:encryption=aes256'], validatorOptions: { requireAes: true, expectedAesStrength: 3 } },
     ],
     spec: {
       format: 'zip',
@@ -1420,6 +1439,7 @@ export const SCENARIO_CATALOG = Object.freeze([
     kind: 'probe-streaming-bounded',
     streamFixture: 'streaming-large-multi-mb.tar.gz',
     bombFixture: 'malformed-zip-bomb-high-ratio.zip',
+    bombFixtures: ['malformed-zip-bomb-high-ratio.zip', 'malformed-gzip-bomb-high-ratio.tar.gz'],
     maxExpandBytes: 262144,
     chunkSizes: [13, 513, 16384],
   },

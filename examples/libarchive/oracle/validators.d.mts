@@ -7,7 +7,13 @@ export function validateTar(
 export function validateCpio(buffer: Buffer, variant?: string): { format: string; entries: number };
 export function validateZip(
   buffer: Buffer,
-  options?: { requireZip64?: boolean; requireAes?: boolean; requireDataDescriptor?: boolean; expectedMethod?: number },
+  options?: {
+    requireZip64?: boolean;
+    requireAes?: boolean;
+    expectedAesStrength?: number;
+    requireDataDescriptor?: boolean;
+    expectedMethod?: number;
+  },
 ): { format: string; entries: number; zip64: boolean; sawAes: boolean; sawDataDescriptor: boolean; items: unknown[] };
 export function validateXar(buffer: Buffer): { format: string; tocLength: number };
 export function validateIso9660(

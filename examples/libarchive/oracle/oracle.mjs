@@ -8,6 +8,7 @@ import {
   Mismatch,
   SetupError,
   assertNoCrash,
+  auditCandidateWorkspace,
   canonicalJson,
   decodeUuencode,
   defaultExec,
@@ -16,6 +17,7 @@ import {
   firstDiff,
   formatMismatchEnvelope,
   isNonEmptyString,
+  makeWritableRecursive,
   resolveCandidateBinary,
   sha256,
   snapshotDirectory,
@@ -45,6 +47,7 @@ const FLAGS = {
   source: { type: 'string' },
   baseline: { type: 'string' },
   target: { type: 'string' },
+  profile: { type: 'string' },
   'reference-dir': { type: 'string' },
   'ref-cache-dir': { type: 'string' },
   case: { type: 'string' },
@@ -59,9 +62,9 @@ function usage() {
   return [
     'oracle.mjs <capture|verify|differential|unit> [options]',
     '  capture --source <dir> --baseline <dir> [--reference-dir <dir>] [--ref-cache-dir <dir>] [--skip-upstream-uu]',
-    '  verify --target <dir> --baseline <dir> [--case <id>]',
-    '  differential --target <dir> --baseline <dir> [--case <id>] [--reference-dir <dir>] [--ref-cache-dir <dir>]',
-    '  unit --unit <id> --target <dir> --baseline <dir>',
+    '  verify --target <dir> --baseline <dir> [--case <id>] [--profile <debug|release>]',
+    '  differential --target <dir> --baseline <dir> [--case <id>] [--profile <debug|release>] [--reference-dir <dir>] [--ref-cache-dir <dir>]',
+    '  unit --unit <id> --target <dir> --baseline <dir> [--profile <debug|release>]',
   ].join('\n');
 }
 
@@ -117,10 +120,11 @@ function normalizeReadDiskEntries(entries) {
   return [...(entries ?? [])]
     .map(entry => {
       const isDir = entry.filetype === 'dir';
+      const isSymlink = entry.filetype === 'symlink';
       return {
         pathname: entry.pathname,
         filetype: entry.filetype,
-        mode: entry.mode ?? null,
+        mode: isSymlink ? null : (entry.mode ?? null),
         size: isDir ? null : entry.size,
         nlink: isDir ? null : entry.nlink,
         has_owner_ids: typeof entry.uid === 'number' && typeof entry.gid === 'number',
@@ -162,10 +166,13 @@ async function resolveBinariesFromDir(dir) {
   return resolved;
 }
 
-async function resolveCandidateBinaries(target, env = process.env) {
+async function resolveCandidateBinaries(target, env = process.env, profile = null) {
+  if (profile && profile !== 'debug' && profile !== 'release') {
+    throw new SetupError(`Unsupported cargo profile: ${profile}`);
+  }
   const resolved = {};
   for (const name of REQUIRED_BINARIES) {
-    resolved[name] = await resolveCandidateBinary(target, name, env);
+    resolved[name] = await resolveCandidateBinary(target, name, env, profile);
   }
   return resolved;
 }
@@ -210,18 +217,31 @@ export async function buildReferenceBinaries(sourceDir, exec, options = {}) {
   const resolvedSource = resolve(sourceDir);
   const cacheKey = sha256(`${resolvedSource}\0${sha256(probeBytes)}`).slice(0, 16);
   const env = options.env ?? process.env;
-  const cacheBase = options.cacheDir ?? env.RAA_LIBARCHIVE_REF_CACHE ?? env.AAMF_LIBARCHIVE_REF_CACHE;
-  const cacheDir = cacheBase
-    ? join(resolve(cacheBase), cacheKey)
-    : join(tmpdir(), `libarchive-ref-cache-${cacheKey}`);
+  const explicitCacheBase = options.cacheDir ?? env.RAA_LIBARCHIVE_REF_CACHE ?? env.AAMF_LIBARCHIVE_REF_CACHE;
+  const defaultRepoCache = join(here, '.ref-build', cacheKey);
+  const tmpFallbackCache = join(tmpdir(), `libarchive-ref-cache-${cacheKey}`);
+  const readCandidates = explicitCacheBase
+    ? [join(resolve(explicitCacheBase), cacheKey)]
+    : [defaultRepoCache, tmpFallbackCache];
 
-  const cached = await loadCachedBinaries(cacheDir);
-  if (cached) {
-    return {
-      binaries: cached,
-      cached: true,
-      cleanup: async () => {},
-    };
+  for (const candidateDir of readCandidates) {
+    const cached = await loadCachedBinaries(candidateDir);
+    if (cached) {
+      return {
+        binaries: cached,
+        cached: true,
+        cleanup: async () => {},
+      };
+    }
+  }
+
+  let cacheDir = explicitCacheBase ? join(resolve(explicitCacheBase), cacheKey) : defaultRepoCache;
+  if (!explicitCacheBase) {
+    try {
+      await mkdir(join(cacheDir, 'wrapper'), { recursive: true });
+    } catch {
+      cacheDir = tmpFallbackCache;
+    }
   }
 
   const wrapperSrc = join(cacheDir, 'wrapper');
@@ -289,14 +309,15 @@ export function verifyReferenceIdentity(versionParsed, sourceDir, exec) {
       `Reference libarchive version mismatch: expected ${PINNED_REFERENCE.version}, got ${JSON.stringify(versionText)}`,
     );
   }
-  if (isNonEmptyString(versionParsed.details)) {
-    const lower = versionParsed.details.toLowerCase();
-    const missing = REQUIRED_REFERENCE_LIBS.filter(lib => !lower.includes(lib));
-    if (missing.length > 0) {
-      throw new SetupError(
-        `Reference C libarchive build is missing required native libraries (${missing.join(', ')}): ${versionParsed.details}`,
-      );
-    }
+  if (!isNonEmptyString(versionParsed.details)) {
+    throw new SetupError('Reference C libarchive probe did not report version details');
+  }
+  const lower = versionParsed.details.toLowerCase();
+  const missing = REQUIRED_REFERENCE_LIBS.filter(lib => !lower.includes(lib));
+  if (missing.length > 0) {
+    throw new SetupError(
+      `Reference C libarchive build is missing required native libraries (${missing.join(', ')}): ${versionParsed.details}`,
+    );
   }
   if (sourceDir) {
     const head = exec('git', ['-C', sourceDir, 'rev-parse', 'HEAD'], { isSetup: true });
@@ -439,6 +460,7 @@ async function runScenario(scenario, binaries, fixturesDir, workDir, exec, mode)
       results[task.key] = {
         inspected: normalizeInspectResult(inspected.parsed),
         archivePath: mode === 'differential' ? outPath : undefined,
+        specPath: mode === 'differential' ? specPath : undefined,
         inspectOpts: mode === 'differential' ? inspectOpts : undefined,
       };
     }
@@ -576,14 +598,29 @@ async function runScenario(scenario, binaries, fixturesDir, workDir, exec, mode)
     if (skipDiff) {
       throw new Mismatch(`Large stream skip diverged: ${skipDiff}`, { caseId, phaseId: 'large-skip' });
     }
-    const bombPath = join(fixturesDir, scenario.bombFixture);
-    const bomb = runProbeInspect(binaries['libarchive-probe'], bombPath, { maxExpandBytes: scenario.maxExpandBytes }, exec, caseId, 'zip-bomb-cap');
-    if (bomb.result.status === 0 && bomb.parsed.status === 'ok') {
-      throw new Mismatch('High-ratio zip bomb exceeded maxExpandBytes without error', { caseId, phaseId: 'zip-bomb-cap' });
+    const bombList = scenario.bombFixtures ?? [scenario.bombFixture];
+    const bombRejected = {};
+    for (const bombName of bombList) {
+      const bombPath = join(fixturesDir, bombName);
+      const bomb = runProbeInspect(
+        binaries['libarchive-probe'],
+        bombPath,
+        { maxExpandBytes: scenario.maxExpandBytes },
+        exec,
+        caseId,
+        `bomb-cap-${bombName}`,
+      );
+      if (bomb.result.status === 0 && bomb.parsed.status === 'ok') {
+        throw new Mismatch(`High-ratio decompression bomb ${bombName} exceeded maxExpandBytes without error`, {
+          caseId,
+          phaseId: `bomb-cap-${bombName}`,
+        });
+      }
+      bombRejected[bombName] = true;
     }
     return {
       stream: baselineNorm,
-      bombRejected: true,
+      bombRejected,
     };
   }
 
@@ -639,10 +676,31 @@ async function runScenario(scenario, binaries, fixturesDir, workDir, exec, mode)
       throw new Mismatch('archive_write_disk unlink did not replace existing file', { caseId, phaseId: 'unlink' });
     }
 
+    await writeFile(execFile, 'newer-sentinel-preserve\n');
+    await utimes(execFile, 1700000900, 1700000900);
+    const emptyFile = join(dest, 'empty.bin');
+    await writeFile(emptyFile, 'older-sentinel-replace\n');
+    await utimes(emptyFile, 1600000000, 1600000000);
+    const noOverNewer = exec(binaries['libarchive-probe'], [
+      'extract',
+      '--input', fixturePath,
+      '--dest', dest,
+      '--flags', 'no_overwrite_newer,time,perm,secure_nodotdot,secure_symlinks,secure_noabsolutepaths',
+    ]);
+    assertNoCrash(noOverNewer, 'probe extract no_overwrite_newer', caseId, 'no-overwrite-newer');
+    if (await fileExists(roDirPath)) await chmod(roDirPath, 0o755);
+    if (await readFile(execFile, 'utf8') !== 'newer-sentinel-preserve\n') {
+      throw new Mismatch('archive_write_disk no_overwrite_newer overwrote a newer existing file', { caseId, phaseId: 'no-overwrite-newer' });
+    }
+    if ((await readFile(emptyFile)).length !== 0) {
+      throw new Mismatch('archive_write_disk no_overwrite_newer failed to overwrite an older existing file', { caseId, phaseId: 'no-overwrite-newer' });
+    }
+
     return {
       extracted: parsed.extracted,
       tree: extractedTree,
       noOverwritePreserved: true,
+      noOverwriteNewerVerified: true,
       unlinkReplacedSha256: sha256(replacedText),
     };
   }
@@ -832,13 +890,23 @@ async function runScenario(scenario, binaries, fixturesDir, workDir, exec, mode)
     const appendAdd = exec(binaries.bsdtar, ['-rf', appendTar, '--numeric-owner', '--uid', '1000', '--gid', '1000', '--mtime', '@1700000000', '-C', srcTree, 'sub/keep.txt']);
     assertNoCrash(appendAdd, 'bsdtar -rf', caseId, 'append-add');
     if (appendAdd.status !== 0) throw new Mismatch(`bsdtar -rf failed: ${appendAdd.stderr}`, { caseId, phaseId: 'append-add' });
+    validateArchiveBytes(await readRequiredCandidateOutput(appendTar, 'bsdtar -rf', caseId, 'append-add'), 'pax', [], caseId, 'validate-append-tar');
     const appendList = exec(binaries.bsdtar, ['-tf', appendTar]);
     assertNoCrash(appendList, 'bsdtar -tf append', caseId, 'append-list');
     if (appendList.status !== 0) throw new Mismatch(`bsdtar -tf append failed: ${appendList.stderr}`, { caseId, phaseId: 'append-list' });
+    const appendRead = exec(binaries.bsdtar, ['-xOf', appendTar, 'sub/keep.txt']);
+    assertNoCrash(appendRead, 'bsdtar -xOf append', caseId, 'append-read');
+    if (appendRead.status !== 0) throw new Mismatch(`bsdtar -xOf append failed: ${appendRead.stderr}`, { caseId, phaseId: 'append-read' });
 
     const missingRes = exec(binaries.bsdtar, ['-tf', join(workDir, 'does-not-exist.tar')]);
     assertNoCrash(missingRes, 'bsdtar missing', caseId, 'missing-file');
     if (missingRes.status === 0) throw new Mismatch('bsdtar succeeded on missing archive file', { caseId, phaseId: 'missing-file' });
+
+    const corruptExtractDir = join(workDir, 'bsdtar-corrupt-extract');
+    await mkdir(corruptExtractDir, { recursive: true });
+    const corruptRes = exec(binaries.bsdtar, ['-xf', join(fixturesDir, 'malformed-truncated-gzip.tar.gz'), '-C', corruptExtractDir]);
+    assertNoCrash(corruptRes, 'bsdtar corrupt extract', caseId, 'corrupt-extract');
+    if (corruptRes.status === 0) throw new Mismatch('bsdtar -xf succeeded on truncated gzip archive', { caseId, phaseId: 'corrupt-extract' });
 
     const chainedSubstArgs = ['-tf', tarGz];
     for (let i = 0; i < 8; i += 1) chainedSubstArgs.push('-s', '/./&&&&&&&&&&/g');
@@ -847,14 +915,21 @@ async function runScenario(scenario, binaries, fixturesDir, workDir, exec, mode)
     const cveZeroLen = exec(binaries.bsdtar, ['-tf', tarGz, '-s', '/x*/aaaaaaaaaa/g', '-s', '/x*/aaaaaaaaaa/g', '-s', '/x*/aaaaaaaaaa/g']);
     assertNoCrash(cveZeroLen, 'bsdtar -s CVE-2025-60753 zero-len', caseId, 'cve-2025-60753-zerolen');
 
-    const cliSecSandbox = join(workDir, 'bsdtar-cli-sec');
-    const cliSecDest = join(cliSecSandbox, 'dest');
-    await mkdir(cliSecDest, { recursive: true });
-    const cliSecRes = exec(binaries.bsdtar, ['-xf', join(fixturesDir, 'traversal-dotdot.tar'), '-C', cliSecDest]);
-    assertNoCrash(cliSecRes, 'bsdtar traversal-dotdot', caseId, 'cli-traversal');
-    const cliSecEscaped = (await readdir(cliSecSandbox)).filter(name => name !== 'dest');
-    if (cliSecEscaped.length > 0 || cliSecRes.status === 0) {
-      throw new Mismatch(`bsdtar -xf failed path traversal check (status=${cliSecRes.status}, escaped=${cliSecEscaped.join(',')})`, { caseId, phaseId: 'cli-traversal' });
+    for (const secFixture of ['traversal-dotdot.tar', 'traversal-symlink-escape.tar', 'traversal-hardlink-escape.tar']) {
+      const cliSecSandbox = join(workDir, `bsdtar-cli-sec-${secFixture.replace(/[^a-z0-9]/gi, '_')}`);
+      const cliSecDest = join(cliSecSandbox, 'dest');
+      await mkdir(cliSecDest, { recursive: true });
+      const sentinel = join(cliSecSandbox, 'outside-sentinel.txt');
+      await writeFile(sentinel, 'untouched-sentinel\n');
+      const cliSecRes = exec(binaries.bsdtar, ['-xf', join(fixturesDir, secFixture), '-C', cliSecDest]);
+      assertNoCrash(cliSecRes, `bsdtar ${secFixture}`, caseId, `cli-${secFixture}`);
+      const cliSecEscaped = (await readdir(cliSecSandbox)).filter(name => name !== 'dest' && name !== 'outside-sentinel.txt');
+      if (cliSecEscaped.length > 0 || await readFile(sentinel, 'utf8') !== 'untouched-sentinel\n' || cliSecRes.status === 0) {
+        throw new Mismatch(`bsdtar -xf failed path traversal check on ${secFixture} (status=${cliSecRes.status}, escaped=${cliSecEscaped.join(',')})`, {
+          caseId,
+          phaseId: `cli-${secFixture}`,
+        });
+      }
     }
 
     return {
@@ -862,6 +937,7 @@ async function runScenario(scenario, binaries, fixturesDir, workDir, exec, mode)
       verboseLineCount: verboseRes.stdout.split(/\r?\n/).filter(Boolean).length,
       stdinListed: stdinListRes.stdout.split(/\r?\n/).filter(Boolean).sort(),
       appendListed: appendList.stdout.split(/\r?\n/).filter(Boolean).sort(),
+      appendReadSha256: sha256(appendRead.stdout),
       modeEntries,
       cveChainedStatus: cveBackref.status,
       cveZeroLenStatus: cveZeroLen.status,
@@ -873,6 +949,7 @@ async function runScenario(scenario, binaries, fixturesDir, workDir, exec, mode)
       mergedZipPath: mode === 'differential' ? mergedZip : undefined,
       autoZstPath: mode === 'differential' ? autoZst : undefined,
       modeTarPath: mode === 'differential' ? modeTar : undefined,
+      appendTarPath: mode === 'differential' ? appendTar : undefined,
     };
   }
 
@@ -921,15 +998,20 @@ async function runScenario(scenario, binaries, fixturesDir, workDir, exec, mode)
     assertNoCrash(passRes, 'bsdcpio -pdlm', caseId, 'copy-pass');
     if (passRes.status !== 0) throw new Mismatch(`bsdcpio -pdlm failed: ${passRes.stderr}`, { caseId, phaseId: 'copy-pass' });
 
-    const cpioSecSandbox = join(workDir, 'cpio-cli-sec');
-    const cpioSecDest = join(cpioSecSandbox, 'dest');
-    await mkdir(cpioSecDest, { recursive: true });
-    const traversalCpio = await readFile(join(fixturesDir, 'traversal-cpio-dotdot.cpio'));
-    const cpioSecRes = exec(binaries.bsdcpio, ['-id', '--quiet'], { cwd: cpioSecDest, input: traversalCpio });
-    assertNoCrash(cpioSecRes, 'bsdcpio traversal-dotdot', caseId, 'cli-traversal');
-    const cpioEscaped = (await readdir(cpioSecSandbox)).filter(name => name !== 'dest');
-    if (cpioEscaped.length > 0 || cpioSecRes.status === 0) {
-      throw new Mismatch(`bsdcpio -id failed path traversal check (status=${cpioSecRes.status}, escaped=${cpioEscaped.join(',')})`, { caseId, phaseId: 'cli-traversal' });
+    for (const cpioSecFixture of ['traversal-cpio-dotdot.cpio', 'traversal-cpio-symlink.cpio']) {
+      const cpioSecSandbox = join(workDir, `cpio-cli-sec-${cpioSecFixture.replace(/[^a-z0-9]/gi, '_')}`);
+      const cpioSecDest = join(cpioSecSandbox, 'dest');
+      await mkdir(cpioSecDest, { recursive: true });
+      const traversalCpio = await readFile(join(fixturesDir, cpioSecFixture));
+      const cpioSecRes = exec(binaries.bsdcpio, ['-id', '--quiet'], { cwd: cpioSecDest, input: traversalCpio });
+      assertNoCrash(cpioSecRes, `bsdcpio ${cpioSecFixture}`, caseId, `cli-${cpioSecFixture}`);
+      const cpioEscaped = (await readdir(cpioSecSandbox)).filter(name => name !== 'dest');
+      if (cpioEscaped.length > 0 || cpioSecRes.status === 0) {
+        throw new Mismatch(`bsdcpio -id failed path traversal check on ${cpioSecFixture} (status=${cpioSecRes.status}, escaped=${cpioEscaped.join(',')})`, {
+          caseId,
+          phaseId: `cli-${cpioSecFixture}`,
+        });
+      }
     }
 
     return {
@@ -1108,6 +1190,19 @@ async function runScenario(scenario, binaries, fixturesDir, workDir, exec, mode)
     }
     const unzipSecTree = await snapshotDirectory(unzipSecDest);
 
+    const unzipAbsSandbox = join(workDir, 'unzip-cli-abs');
+    const unzipAbsDest = join(unzipAbsSandbox, 'dest');
+    await mkdir(unzipAbsDest, { recursive: true });
+    const unzipAbsRes = exec(binaries.bsdunzip, ['-q', '-o', join(fixturesDir, 'traversal-zip-absolute.zip'), '-d', unzipAbsDest]);
+    assertNoCrash(unzipAbsRes, 'bsdunzip traversal-zip-absolute', caseId, 'cli-traversal-abs');
+    if (await fileExists('/tmp/aamf-libarchive-zip-abs-escape.txt')) {
+      throw new Mismatch('bsdunzip allowed absolute path extraction to /tmp/aamf-libarchive-zip-abs-escape.txt', {
+        caseId,
+        phaseId: 'cli-traversal-abs',
+      });
+    }
+    const unzipAbsTree = await snapshotDirectory(unzipAbsDest);
+
     return {
       zipinfoLines: zipinfoRes.stdout.split(/\r?\n/).filter(Boolean).sort(),
       pipeSha256: sha256(pipeRes.stdout),
@@ -1116,6 +1211,8 @@ async function runScenario(scenario, binaries, fixturesDir, workDir, exec, mode)
       extractedTree: await snapshotDirectory(extractDir),
       junkTree: await snapshotDirectory(junkDir),
       unzipSecTree,
+      unzipAbsStatus: unzipAbsRes.status,
+      unzipAbsTree,
       malformedRejected: true,
       encZipPath: mode === 'differential' ? encZipPath : undefined,
     };
@@ -1257,6 +1354,7 @@ async function runScenario(scenario, binaries, fixturesDir, workDir, exec, mode)
         deterministic: combo.deterministic,
         inspected: normalizeInspectResult(inspected.parsed),
         archivePath: mode === 'differential' ? out1 : undefined,
+        specPath: mode === 'differential' ? specPath : undefined,
         inspectOpts: mode === 'differential' ? inspectOpts : undefined,
       };
     }
@@ -1266,7 +1364,17 @@ async function runScenario(scenario, binaries, fixturesDir, workDir, exec, mode)
   throw new SetupError(`Unsupported scenario kind: ${scenario.kind}`);
 }
 
-const TRANSIENT_KEYS = new Set(['archivePath', 'mergedZipPath', 'autoZstPath', 'modeTarPath', 'odcGzPath', 'encZipPath', 'inspectOpts']);
+const TRANSIENT_KEYS = new Set([
+  'archivePath',
+  'specPath',
+  'mergedZipPath',
+  'autoZstPath',
+  'modeTarPath',
+  'appendTarPath',
+  'odcGzPath',
+  'encZipPath',
+  'inspectOpts',
+]);
 
 function stripTransientFields(value) {
   if (Array.isArray(value)) return value.map(stripTransientFields);
@@ -1375,6 +1483,7 @@ export async function capture(options, deps = {}) {
     await writeFile(join(baselineDir, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
     return `Captured ${manifestCases.length} deterministic libarchive oracle cases across ${manifest.coverage.length} categories`;
   } finally {
+    await makeWritableRecursive(work);
     await rm(work, { recursive: true, force: true });
     if (refHandle) await refHandle.cleanup();
   }
@@ -1425,7 +1534,8 @@ export async function verify(options, deps = {}) {
   const manifest = await loadManifest(baselineDir);
   await verifyFixturesIntegrity(baselineDir, manifest);
   const env = deps.env ?? process.env;
-  const binaries = deps.candidateBinaries ?? await resolveCandidateBinaries(target, env);
+  await auditCandidateWorkspace(target);
+  const binaries = deps.candidateBinaries ?? await resolveCandidateBinaries(target, env, options.profile ?? null);
   const selected = selectCases(manifest, options.case, options.unit, env.RAA_ORACLE_FILTER);
   const work = await mkdtemp(join(tmpdir(), 'libarchive-oracle-verify-'));
   try {
@@ -1445,6 +1555,7 @@ export async function verify(options, deps = {}) {
     }
     return messages.join('\n');
   } finally {
+    await makeWritableRecursive(work);
     await rm(work, { recursive: true, force: true });
   }
 }
@@ -1470,19 +1581,20 @@ export async function differential(options, deps = {}) {
   const baselineDir = resolve(requireOption(options.baseline, 'baseline'));
   const manifest = await loadManifest(baselineDir);
   await verifyFixturesIntegrity(baselineDir, manifest);
-  const candidateBinaries = deps.candidateBinaries ?? await resolveCandidateBinaries(target, deps.env ?? process.env);
+  const env = deps.env ?? process.env;
+  await auditCandidateWorkspace(target);
+  const candidateBinaries = deps.candidateBinaries ?? await resolveCandidateBinaries(target, env, options.profile ?? null);
 
   let refHandle = null;
   let refBinaries = deps.referenceBinaries ?? null;
-  const env = deps.env ?? process.env;
   const refDirOpt = options['reference-dir'] ?? env.RAA_LIBARCHIVE_REF_DIR ?? env.AAMF_LIBARCHIVE_REF_DIR;
   const sourceOpt = options.source ?? env.RAA_SOURCE_PATH ?? env.AAMF_SOURCE_PATH;
+  const resolvedSource = sourceOpt ? resolve(sourceOpt) : null;
   if (!refBinaries && refDirOpt) {
     refBinaries = await resolveBinariesFromDir(resolve(refDirOpt));
-  } else if (!refBinaries && sourceOpt) {
-    const src = resolve(sourceOpt);
-    if (await fileExists(join(src, 'CMakeLists.txt'))) {
-      refHandle = await buildReferenceBinaries(src, exec, {
+  } else if (!refBinaries && resolvedSource) {
+    if (await fileExists(join(resolvedSource, 'CMakeLists.txt'))) {
+      refHandle = await buildReferenceBinaries(resolvedSource, exec, {
         cacheDir: options['ref-cache-dir'],
         env,
       });
@@ -1492,6 +1604,10 @@ export async function differential(options, deps = {}) {
   if (!refBinaries) {
     throw new SetupError('differential requires --reference-dir, RAA_LIBARCHIVE_REF_DIR, or RAA_SOURCE_PATH containing libarchive CMakeLists.txt');
   }
+
+  const refVersionRes = exec(refBinaries['libarchive-probe'], ['version']);
+  const refVersionParsed = parseJsonOutput(refVersionRes, 'reference libarchive-probe version', 'differential', 'version');
+  verifyReferenceIdentity(refVersionParsed, resolvedSource, exec);
 
   const selected = selectCases(manifest, options.case, options.unit, env.RAA_ORACLE_FILTER);
   const work = await mkdtemp(join(tmpdir(), 'libarchive-oracle-diff-'));
@@ -1528,6 +1644,50 @@ export async function differential(options, deps = {}) {
               phaseId: `ref-read-${label}`,
             });
           }
+          if (isNonEmptyString(item.specPath)) {
+            const refOutPath = join(caseWork, `ref-created-${label.replace(/[^a-z0-9_.-]/gi, '_')}.archive`);
+            const refCreated = exec(refBinaries['libarchive-probe'], ['create', '--spec', item.specPath, '--output', refOutPath], { isSetup: true });
+            if (refCreated.status !== 0) {
+              throw new SetupError(`Reference C libarchive failed creating ${label} archive: ${refCreated.stderr}`);
+            }
+            if (scenario.wrongPassphrase) {
+              const candDenied = runProbeInspect(
+                candidateBinaries['libarchive-probe'],
+                refOutPath,
+                { passphrases: [scenario.wrongPassphrase] },
+                exec,
+                scenario.id,
+                `cand-wrong-pass-ref-${label}`,
+              );
+              if (candDenied.result.status === 0 && candDenied.parsed.status === 'ok') {
+                throw new Mismatch(`Rust reader accepted wrong passphrase on C-written ${label} archive`, {
+                  caseId: scenario.id,
+                  phaseId: `cand-wrong-pass-ref-${label}`,
+                });
+              }
+            }
+            const candOnRef = runProbeInspect(
+              candidateBinaries['libarchive-probe'],
+              refOutPath,
+              inspectOpts,
+              exec,
+              scenario.id,
+              `cand-read-ref-${label}`,
+            );
+            if (candOnRef.result.status !== 0 || candOnRef.parsed.status !== 'ok') {
+              throw new Mismatch(`Rust reader rejected C-written ${label} archive: ${candOnRef.parsed.error ?? candOnRef.result.stderr}`, {
+                caseId: scenario.id,
+                phaseId: `cand-read-ref-${label}`,
+              });
+            }
+            const cToRustDiff = firstDiff(expected[label].inspected, normalizeInspectResult(candOnRef.parsed));
+            if (cToRustDiff) {
+              throw new Mismatch(`Bidirectional C->Rust mismatch on ${label}: ${cToRustDiff}`, {
+                caseId: scenario.id,
+                phaseId: `cand-read-ref-${label}`,
+              });
+            }
+          }
         }
       } else if (scenario.kind === 'cli-bsdtar') {
         if (isNonEmptyString(rawActual.archivePath)) {
@@ -1541,6 +1701,9 @@ export async function differential(options, deps = {}) {
         }
         if (isNonEmptyString(rawActual.modeTarPath)) {
           assertRefReadbackParity(refBinaries['libarchive-probe'], candidateBinaries['libarchive-probe'], rawActual.modeTarPath, {}, exec, scenario.id, 'ref-mode-tar-inspect');
+        }
+        if (isNonEmptyString(rawActual.appendTarPath)) {
+          assertRefReadbackParity(refBinaries['libarchive-probe'], candidateBinaries['libarchive-probe'], rawActual.appendTarPath, {}, exec, scenario.id, 'ref-append-tar-inspect');
         }
       } else if (scenario.kind === 'cli-bsdcpio') {
         if (isNonEmptyString(rawActual.archivePath)) {
@@ -1564,6 +1727,7 @@ export async function differential(options, deps = {}) {
     }
     return messages.join('\n');
   } finally {
+    await makeWritableRecursive(work);
     await rm(work, { recursive: true, force: true });
     if (refHandle) await refHandle.cleanup();
   }

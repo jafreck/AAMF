@@ -106,11 +106,12 @@ export function validateTar(buffer, variant = 'pax', options = {}) {
     verifyTarChecksum(header);
     const magicBytes = header.subarray(257, 263);
     const magic = magicBytes.toString('ascii');
+    const version = header.subarray(263, 265).toString('ascii');
     if (variant === 'v7tar' && !isAllZero(magicBytes)) {
       throw new Error(`Expected all-zero magic for v7tar, got ${JSON.stringify(magic)}`);
     }
-    if ((variant === 'ustar' || variant === 'pax' || variant === 'paxr') && magic !== 'ustar\0') {
-      throw new Error(`Expected ustar magic for ${variant}, got ${JSON.stringify(magic)}`);
+    if ((variant === 'ustar' || variant === 'pax' || variant === 'paxr') && (magic !== 'ustar\0' || version !== '00')) {
+      throw new Error(`Expected ustar\\0 + 00 magic for ${variant}, got ${JSON.stringify(magic)}/${JSON.stringify(version)}`);
     }
     if (variant === 'gnutar' && magic !== 'ustar ' && magic !== 'ustar\0') {
       throw new Error(`Expected GNU tar magic, got ${JSON.stringify(magic)}`);
@@ -132,7 +133,11 @@ export function validateTar(buffer, variant = 'pax', options = {}) {
       const records = validatePaxRecords(payload);
       if (typeflag === 'x') {
         const sizeRecord = records.find(([key]) => key === 'size');
-        if (sizeRecord) pendingPaxSize = Number.parseInt(sizeRecord[1].toString('ascii'), 10);
+        if (sizeRecord) {
+          const sizeText = sizeRecord[1].toString('ascii');
+          if (!/^[0-9]+$/.test(sizeText)) throw new Error(`Invalid PAX size record: ${JSON.stringify(sizeText)}`);
+          pendingPaxSize = Number.parseInt(sizeText, 10);
+        }
       }
     } else if (typeflag === 'L' || typeflag === 'K' || typeflag === 'S') {
       sawGnu = true;
@@ -252,18 +257,19 @@ export function validateZip(buffer, options = {}) {
   let cdOffset = buffer.readUInt32LE(eocdOffset + 16);
   let zip64 = false;
   let sawAes = false;
+  const aesStrengths = new Set();
   let sawDataDescriptor = false;
   if (eocdOffset >= 20 && buffer.readUInt32LE(eocdOffset - 20) === 0x07064b50) {
     zip64 = true;
     const z64EocdOffset = Number(buffer.readBigUInt64LE(eocdOffset - 12));
-    if (z64EocdOffset + 56 > buffer.length || buffer.readUInt32LE(z64EocdOffset) !== 0x06064b50) {
+    if (z64EocdOffset < 0 || z64EocdOffset + 56 > buffer.length || buffer.readUInt32LE(z64EocdOffset) !== 0x06064b50) {
       throw new Error('ZIP64 EOCD locator points to invalid ZIP64 EOCD record');
     }
     totalEntries = Number(buffer.readBigUInt64LE(z64EocdOffset + 32));
     cdSize = Number(buffer.readBigUInt64LE(z64EocdOffset + 40));
     cdOffset = Number(buffer.readBigUInt64LE(z64EocdOffset + 48));
   }
-  if (cdOffset + cdSize > eocdOffset) {
+  if (cdOffset < 0 || cdSize < 0 || cdOffset + cdSize > eocdOffset) {
     throw new Error(`ZIP central directory (${cdOffset}+${cdSize}) extends past EOCD (${eocdOffset})`);
   }
   let cursor = cdOffset;
@@ -304,7 +310,19 @@ export function validateZip(buffer, options = {}) {
           localOffset = Number(extra.readBigUInt64LE(fieldPos));
         }
       } else if (tag === 0x9901) {
+        if (size < 7 || exPos + 4 + size > extra.length) {
+          throw new Error(`Invalid WinZip AES extra field length ${size} for ${name}`);
+        }
+        const vendor = extra.subarray(exPos + 6, exPos + 8).toString('ascii');
+        const strength = extra[exPos + 8];
+        if (vendor !== 'AE' || (strength !== 1 && strength !== 2 && strength !== 3)) {
+          throw new Error(`Invalid WinZip AES extra field metadata for ${name}`);
+        }
+        if (method !== 99) {
+          throw new Error(`WinZip AES entry ${name} must use compression method 99, got ${method}`);
+        }
         sawAes = true;
+        aesStrengths.add(strength);
       }
       exPos += 4 + size;
     }
@@ -333,8 +351,14 @@ export function validateZip(buffer, options = {}) {
     }
     parsed.push({ name, method, encrypted, uncompSize, sha256: payloadSha256 });
   }
+  if (cursor !== cdOffset + cdSize) {
+    throw new Error(`ZIP central directory length mismatch: parsed ${cursor - cdOffset}, declared ${cdSize}`);
+  }
   if (options.requireZip64 && !zip64) throw new Error('Expected ZIP64 records in ZIP archive');
   if (options.requireAes && !sawAes) throw new Error('Expected WinZip AES (0x9901) extra field in encrypted ZIP');
+  if (options.expectedAesStrength !== undefined && !aesStrengths.has(options.expectedAesStrength)) {
+    throw new Error(`Expected WinZip AES strength ${options.expectedAesStrength}, saw [${[...aesStrengths].join(',')}]`);
+  }
   if (options.requireDataDescriptor && !sawDataDescriptor) throw new Error('Expected ZIP data descriptor flag (bit 3)');
   if (options.expectedMethod !== undefined && !parsed.some(item => item.method === options.expectedMethod)) {
     throw new Error(`Expected ZIP compression method ${options.expectedMethod}, saw [${parsed.map(i => i.method).join(',')}]`);
@@ -377,7 +401,10 @@ export function validateIso9660(buffer, options = {}) {
     const id = buffer.subarray(base + 1, base + 6).toString('ascii');
     if (id !== 'CD001') break;
     if (type === 1) sawPrimary = true;
-    if (type === 2) sawJoliet = true;
+    if (type === 2) {
+      const esc = buffer.subarray(base + 88, base + 91).toString('ascii');
+      if (esc === '%/@' || esc === '%/C' || esc === '%/E') sawJoliet = true;
+    }
     if (type === 255) { sawTerminator = true; break; }
   }
   if (!sawPrimary || !sawTerminator) {
@@ -450,9 +477,11 @@ export function validateShar(buffer) {
 
 export function validateWarc(buffer) {
   const text = buffer.toString('utf8');
-  if (!/^WARC\/1\.[01]\r\n/.test(text) || !text.includes('WARC-Type:') || !text.includes('Content-Length:')) {
+  if (!/^WARC\/1\.[01]\r\n/.test(text) || !text.includes('WARC-Type:')) {
     throw new Error('WARC output missing valid WARC/1.x record headers');
   }
+  const lenMatch = /\r\nContent-Length:\s*([0-9]+)\r\n/i.exec(text);
+  if (!lenMatch) throw new Error('WARC output missing numeric Content-Length header');
   return { format: 'warc', bytes: buffer.length };
 }
 
