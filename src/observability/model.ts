@@ -206,6 +206,11 @@ export interface ConfigSummary {
   readonly onExhausted: 'pause' | 'continue';
 }
 
+export interface ConfigDocument {
+  readonly path: string | null;
+  readonly config: Readonly<Record<string, unknown>>;
+}
+
 export interface PreflightSummary {
   readonly ok: boolean;
   readonly node?: string;
@@ -238,6 +243,7 @@ export interface ControlBootstrap extends ControlStateResponse {
 
 export interface ControlPlane {
   configSummary(): ConfigSummary;
+  configDocument(): ConfigDocument;
   status(): ControlStatus;
   preflight(skipIndex?: boolean): Promise<PreflightSummary>;
   start(options: { readonly until?: Stop }): Promise<ControlStatus>;

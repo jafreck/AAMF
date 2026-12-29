@@ -2,8 +2,9 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { createBackend } from '../../src/backend.ts';
 import { load } from '../../src/config.ts';
-import { main } from '../../src/index.ts';
+import { createProcessControlPlane, main, sanitizeSpecForDisplay } from '../../src/index.ts';
 import { database } from '../../src/run.ts';
 import { claim, finish, open } from '../../src/state/schema.ts';
 import { savePlan } from '../../src/state/store.ts';
@@ -90,6 +91,48 @@ describe('CLI guidance, inspect, and report commands', () => {
       } finally {
         console.log = origLog;
       }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('redacts environment values in viewable config documents', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-ui-config-'));
+    try {
+      await mkdir(join(root, 'source'), { recursive: true });
+      await mkdir(join(root, 'target'), { recursive: true });
+      const cfgPath = join(root, 'migration.config.json');
+      await writeFile(cfgPath, JSON.stringify({
+        name: 'ui-config-view',
+        stateDir: './state',
+        source: {
+          path: './source',
+          languages: ['typescript'],
+          indexers: {
+            typescript: {
+              env: { INDEX_SECRET: 'top-secret' },
+            },
+          },
+        },
+        target: { path: './target', language: 'javascript' },
+        agents: {
+          env: { API_TOKEN: 'secret-token' },
+        },
+      }), 'utf8');
+
+      const spec = load(cfgPath);
+      const sanitized = sanitizeSpecForDisplay(spec) as {
+        agents: { env: Record<string, string> };
+        source: { indexers: { typescript: { env: Record<string, string> } } };
+      };
+      expect(sanitized.agents.env.API_TOKEN).toBe('[redacted]');
+      expect(sanitized.source.indexers.typescript.env.INDEX_SECRET).toBe('[redacted]');
+
+      const backend = createBackend();
+      const processControl = createProcessControlPlane(cfgPath, spec, backend);
+      expect(processControl.configDocument().path).toBe(cfgPath);
+      const docAgents = processControl.configDocument().config.agents as { env: Record<string, string> };
+      expect(docAgents.env.API_TOKEN).toBe('[redacted]');
     } finally {
       await rm(root, { recursive: true, force: true });
     }

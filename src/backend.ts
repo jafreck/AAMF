@@ -34,6 +34,7 @@ export { runAvailability, type CostTotals, type RunAvailability, type RunFacts, 
 export type { RewindResult, UndoPreview, UndoResult } from './migration/recovery.ts';
 export type {
   CodeFileContent,
+  ConfigDocument,
   ConfigSummary,
   ControlPlane,
   ControlStateResponse,

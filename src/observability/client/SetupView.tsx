@@ -7,6 +7,7 @@ export interface SetupViewProps {
   readonly controlStatus: ControlStatus;
   readonly onPreflight: () => Promise<PreflightSummary>;
   readonly onStart: (until: Stop) => Promise<void>;
+  readonly onViewConfig?: () => void;
 }
 
 const launchStops: readonly { readonly value: Stop; readonly label: string }[] = [
@@ -16,7 +17,7 @@ const launchStops: readonly { readonly value: Stop; readonly label: string }[] =
   { value: 'init', label: 'Index source only (stage 0)' },
 ];
 
-export function SetupView({ config, controlStatus, onPreflight, onStart }: SetupViewProps) {
+export function SetupView({ config, controlStatus, onPreflight, onStart, onViewConfig }: SetupViewProps) {
   const [until, setUntil] = useState<Stop>('final');
   const [preflight, setPreflight] = useState<PreflightSummary | null>(null);
   const [checking, setChecking] = useState(false);
@@ -68,7 +69,11 @@ export function SetupView({ config, controlStatus, onPreflight, onStart }: Setup
             </p>
           </div>
           <span className="pill" data-status={controlStatus.managedActive ? 'running' : 'pending'}>
-            {controlStatus.managedActive ? (controlStatus.activeAction ?? 'starting') : 'ready to start'}
+            {controlStatus.managedActive
+              ? (controlStatus.activeAction ?? 'starting')
+              : controlStatus.writable
+                ? 'ready to start'
+                : 'read-only'}
           </span>
         </div>
 
@@ -96,7 +101,7 @@ export function SetupView({ config, controlStatus, onPreflight, onStart }: Setup
             <select
               className="control-select"
               value={until}
-              disabled={checking || busy}
+              disabled={checking || busy || !controlStatus.writable}
               onChange={e => {
                 const matched = launchStops.find(opt => opt.value === e.target.value);
                 if (matched) setUntil(matched.value);
@@ -107,6 +112,12 @@ export function SetupView({ config, controlStatus, onPreflight, onStart }: Setup
               ))}
             </select>
           </label>
+
+          {onViewConfig ? (
+            <button type="button" className="btn-secondary" onClick={onViewConfig}>
+              View Full Config
+            </button>
+          ) : null}
 
           <button
             type="button"

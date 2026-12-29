@@ -9,6 +9,7 @@ import {
   setControlBannerError,
   setLoreBannerError,
 } from './banner.ts';
+import { ConfigModal } from './ConfigModal.tsx';
 import { ExportModal } from './ExportModal.tsx';
 import { FlowGraph } from './FlowGraph.tsx';
 import { formatCompactCount, formatCost, formatOracleStatus } from './format.ts';
@@ -135,6 +136,7 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [taskCodeState, setTaskCodeState] = useState<{ readonly taskId: string; readonly initialFile: string | null } | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
+  const [configOpen, setConfigOpen] = useState(false);
   const [retryState, setRetryState] = useState<{
     readonly target: string | null;
     readonly preview: RetryPreview | null;
@@ -450,6 +452,8 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
   const handleCloseTaskCode = useCallback(() => setTaskCodeState(null), []);
   const handleOpenExport = useCallback(() => setExportOpen(true), []);
   const handleCloseExport = useCallback(() => setExportOpen(false), []);
+  const handleOpenConfig = useCallback(() => setConfigOpen(true), []);
+  const handleCloseConfig = useCallback(() => setConfigOpen(false), []);
   const handleRetryTaskFromModal = useCallback((taskId: string) => {
     setSelection({ kind: 'task', id: taskId });
     handleOpenRetry(`task:${taskId}`);
@@ -460,6 +464,7 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
     (taskId: string, side: 'source' | 'target', filePath: string) => client.taskCodeFile(taskId, side, filePath),
     [client],
   );
+  const loadConfig = useCallback(() => client.config(), [client]);
 
   const inspectorActions: InspectorActions = useMemo(() => ({
     canMutate,
@@ -477,9 +482,11 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
     onAddGuidance: handleAddGuidance,
     onOpenTaskCode: handleOpenTaskCode,
     onOpenExport: handleOpenExport,
+    onOpenConfig: control.config ? handleOpenConfig : undefined,
   }), [
     canMutate,
     canExport,
+    control.config,
     control.status.writable,
     retryState,
     handleOpenRetry,
@@ -489,6 +496,7 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
     handleAddGuidance,
     handleOpenTaskCode,
     handleOpenExport,
+    handleOpenConfig,
   ]);
 
   const bannerError = resolveBannerError(bannerErrors);
@@ -506,7 +514,7 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
                 ? (snapshot.live.phase ?? 'running')
                 : control.status.managedActive
                   ? (control.status.activeAction ?? 'running')
-                  : (snapshot.run?.status ?? (control.config ? 'ready' : snapshot.availability))}
+                  : (snapshot.run?.status ?? (control.config && control.status.writable ? 'ready' : snapshot.availability))}
             </span>
             {snapshot.live.active && snapshot.live.detail ? (
               <span className="live-detail" title={snapshot.live.detail}>{snapshot.live.detail}</span>
@@ -591,6 +599,16 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
                     Resume
                   </button>
                 </div>
+              ) : null}
+
+              {control.config ? (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => setConfigOpen(true)}
+                >
+                  Config
+                </button>
               ) : null}
 
               {canExport ? (
@@ -718,6 +736,7 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
               controlStatus={control.status}
               onPreflight={() => client.preflight()}
               onStart={handleStart}
+              onViewConfig={() => setConfigOpen(true)}
             />
           </main>
         ) : (
@@ -784,6 +803,7 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
             <Inspector
               snapshot={snapshot}
               selection={selection}
+              config={control.config}
               nowMs={isRunning ? nowMs : undefined}
               actions={inspectorActions}
               onSelect={setSelection}
@@ -810,6 +830,14 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
           defaultBranchName={snapshot.run?.name ?? control.config?.name ?? 'raa'}
           onExport={(source, ref, expected) => client.exportRef(source, ref, expected)}
           onClose={handleCloseExport}
+        />
+      ) : null}
+
+      {configOpen ? (
+        <ConfigModal
+          summary={control.config}
+          loadConfig={loadConfig}
+          onClose={handleCloseConfig}
         />
       ) : null}
     </div>

@@ -89,6 +89,9 @@ describe('React Flow dashboard HTTP and SSE server', () => {
         expect(loreRes.headers.get('cache-control')).toBe('no-store');
         expect(await loreRes.json()).toBeNull();
 
+        const readOnlyConfigRes = await fetch(`${baseUrl}/api/config`);
+        expect(readOnlyConfigRes.status).toBe(404);
+
         const attRes = await fetch(`${baseUrl}/api/attempt/1`);
         expect(attRes.status).toBe(200);
         expect(attRes.headers.get('cache-control')).toBe('no-store');
@@ -123,6 +126,50 @@ describe('React Flow dashboard HTTP and SSE server', () => {
         if (server.listening) {
           await new Promise<void>(resolve => server.close(() => resolve()));
         }
+      }
+
+      const readOnlyWithConfigServer = await serve(dbPath, 0, {
+        configSummary: {
+          name: spec.name,
+          sourcePath: spec.source.path,
+          sourceLanguages: spec.source.languages,
+          targetPath: spec.target.path,
+          targetLanguage: spec.target.language,
+          stateDir: spec.stateDir,
+          runtime: spec.agents.runtime,
+          concurrency: spec.agents.concurrency,
+          reviewMode: spec.checks.review,
+          lintMode: spec.checks.lint,
+          hasOracle: false,
+          maxRepairAttempts: spec.budgets.maxRepairAttempts,
+          maxReviewRounds: spec.budgets.maxReviewRounds,
+          onExhausted: spec.budgets.onExhausted,
+        },
+        configDocument: {
+          path: join(root, 'migration.config.json'),
+          config: { name: spec.name, source: { path: spec.source.path } },
+        },
+      });
+      try {
+        const addr = readOnlyWithConfigServer.address();
+        if (!addr || typeof addr !== 'object') throw new Error('Expected TCP address');
+        const roBaseUrl = `http://127.0.0.1:${addr.port}`;
+        const roControlRes = await fetch(`${roBaseUrl}/api/control`);
+        expect(roControlRes.status).toBe(200);
+        const roControl = await roControlRes.json() as {
+          config: { name: string } | null;
+          status: { writable: boolean };
+        };
+        expect(roControl.status.writable).toBe(false);
+        expect(roControl.config?.name).toBe('sample');
+
+        const roConfigRes = await fetch(`${roBaseUrl}/api/config`);
+        expect(roConfigRes.status).toBe(200);
+        const roConfig = await roConfigRes.json() as { path: string; config: { name: string } };
+        expect(roConfig.path).toBe(join(root, 'migration.config.json'));
+        expect(roConfig.config.name).toBe('sample');
+      } finally {
+        await new Promise<void>(resolve => readOnlyWithConfigServer.close(() => resolve()));
       }
 
       const emptyServer = await serve(join(root, 'missing.db'), 0);
@@ -278,6 +325,10 @@ describe('React Flow dashboard HTTP and SSE server', () => {
           maxReviewRounds: spec.budgets.maxReviewRounds,
           onExhausted: spec.budgets.onExhausted,
         }),
+        configDocument: () => ({
+          path: join(root, 'migration.config.json'),
+          config: { name: spec.name, source: { path: spec.source.path }, target: { path: spec.target.path } },
+        }),
         status: () => status,
         preflight: async () => ({ ok: true, node: process.version, files: 1, indexers: ['ts'], commands: [] }),
         start: async () => {
@@ -330,6 +381,12 @@ describe('React Flow dashboard HTTP and SSE server', () => {
         expect(bootstrap.config.name).toBe('ctrl-test');
         expect(bootstrap.status.writable).toBe(true);
         const token = bootstrap.token;
+
+        const configRes = await fetch(`${baseUrl}/api/config`);
+        expect(configRes.status).toBe(200);
+        const configDoc = await configRes.json() as { path: string; config: { name: string } };
+        expect(configDoc.path).toBe(join(root, 'migration.config.json'));
+        expect(configDoc.config.name).toBe('ctrl-test');
 
         const unauth = await fetch(`${baseUrl}/api/preflight`, { method: 'POST', body: '{}' });
         expect(unauth.status).toBe(403);

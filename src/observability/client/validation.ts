@@ -2,6 +2,7 @@ import type { GuidanceRecord, SourceOverview } from '../../contracts.ts';
 import type { CheckpointRecord } from '../../state/store.ts';
 import type {
   CodeFileContent,
+  ConfigDocument,
   ControlBootstrap,
   ControlStateResponse,
   DashboardSnapshot,
@@ -60,6 +61,13 @@ export function isControlBootstrap(value: unknown): value is ControlBootstrap {
   return isControlStateResponse(value)
     && 'token' in value
     && typeof value.token === 'string';
+}
+
+export function isConfigDocument(value: unknown): value is ConfigDocument {
+  return isRecord(value)
+    && (value.path === null || typeof value.path === 'string')
+    && isRecord(value.config)
+    && !Array.isArray(value.config);
 }
 
 export function isPreflightSummary(value: unknown): value is PreflightSummary {

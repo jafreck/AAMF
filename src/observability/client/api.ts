@@ -1,6 +1,7 @@
 import type { GuidanceRecord, GuidanceScope, Stop } from '../../contracts.ts';
 import type { CheckpointRecord } from '../../state/store.ts';
 import type {
+  ConfigDocument,
   ControlStateResponse,
   PreflightSummary,
   RetryPreview,
@@ -9,6 +10,7 @@ import type {
 } from '../model.ts';
 import {
   isCheckpointRecord,
+  isConfigDocument,
   isControlStateResponse,
   isGuidanceRecord,
   isPreflightSummary,
@@ -36,6 +38,7 @@ async function parseJson<T>(res: Response, guard: (value: unknown) => value is T
 }
 
 export interface ControlClient {
+  config(): Promise<ConfigDocument>;
   preflight(skipIndex?: boolean): Promise<PreflightSummary>;
   start(until?: Stop): Promise<ControlStateResponse>;
   resume(until?: Stop): Promise<ControlStateResponse>;
@@ -85,6 +88,7 @@ export function createControlClient(token: string): ControlClient {
   };
 
   return {
+    config: () => get('/api/config', isConfigDocument),
     preflight: skipIndex => post('/api/preflight', skipIndex !== undefined ? { skipIndex } : {}, isPreflightSummary),
     start: until => post('/api/run', until ? { until } : {}, isControlStateResponse),
     resume: until => post('/api/resume', until ? { until } : {}, isControlStateResponse),
