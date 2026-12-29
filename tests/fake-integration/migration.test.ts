@@ -2149,4 +2149,92 @@ describe('end-to-end vNext migration engine', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it('starts and closes host verifyMcp around workspace repair attempts with unified log-access contract', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-verify-mcp-'));
+    try {
+      const spec = makeSpec(root, {
+        checks: { review: 'none' },
+        budgets: { maxRepairAttempts: 2 },
+        agents: { concurrency: 1 },
+      });
+      const source = makeSource(root, {
+        'a.ts': 'export const a = 1;\n',
+        'b.ts': 'export const b = 2;\n',
+        'c.ts': 'export const c = 3;\n',
+        'main.ts': 'export const main = 4;\n',
+      });
+      const plan = makeMultiUnitPlan();
+      const git = new FakeGit('verify-mcp-run');
+      const expectedLogDir = join(root, 'state', 'oracle-logs', 'run-mcp');
+      let oracleCalls = 0;
+      let mcpStarted = 0;
+      let mcpClosed = 0;
+      let observedUrl: string | undefined;
+      let observedOracleLogDir: string | undefined;
+      let observedDetails: Record<string, unknown> | undefined;
+
+      const dispatch: Dispatch = async (assignment, env) => {
+        if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+        if (assignment.job === 'scaffold') {
+          await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
+          return { status: 'pass', summary: 'Scaffolded', findings: [] };
+        }
+        if (assignment.job === 'task') {
+          for (const file of assignment.scope) {
+            await writeTargetFile(env.cwd, file, 'export const v = 1;\n');
+          }
+          return { status: 'pass', summary: 'Implemented', findings: [] };
+        }
+        if (assignment.job === 'repair') {
+          observedUrl = env.verifyMcp?.url;
+          observedOracleLogDir = env.oracleLogDir;
+          observedDetails = assignment.details;
+          await writeTargetFile(env.cwd, 'src/main.js', 'export const v = 2;\n');
+          return { status: 'pass', summary: 'Repaired with verify MCP', findings: [] };
+        }
+        return { status: 'pass', summary: 'OK', findings: [] };
+      };
+
+      const check = async (req: { scope: string; includeOracle?: boolean }): Promise<CheckResult[]> => {
+        if (req.scope === 'workspace' && req.includeOracle) {
+          oracleCalls += 1;
+          return oracleCalls === 1
+            ? [{ name: 'oracle', passed: false, severity: 'hard', exitCode: 1, durationMs: 10, output: 'FAIL', logDir: expectedLogDir }]
+            : [{ name: 'oracle', passed: true, severity: 'hard', exitCode: 0, durationMs: 10, output: 'PASS' }];
+        }
+        return [{ name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' }];
+      };
+
+      const head = await migrate(spec, 'run', 'final', new AbortController().signal, {
+        index: async () => source,
+        dispatch,
+        check,
+        git,
+        startVerifyMcp: async opts => {
+          mcpStarted += 1;
+          expect(opts.oracleLogDirs).toEqual([expectedLogDir]);
+          return {
+            url: 'http://127.0.0.1:43210/mcp',
+            headers: { Authorization: 'Bearer fake-token' },
+            close: async () => {
+              mcpClosed += 1;
+            },
+          };
+        },
+      });
+
+      expect(head.name).toBe('final');
+      expect(mcpStarted).toBe(1);
+      expect(mcpClosed).toBe(1);
+      expect(observedUrl).toBe('http://127.0.0.1:43210/mcp');
+      expect(observedOracleLogDir).toBeUndefined();
+      expect(observedDetails).toEqual({
+        verifyMcp: true,
+        oracleLogDirs: [expectedLogDir],
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

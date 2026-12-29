@@ -12,6 +12,7 @@ import {
   type AgentAdapter,
   type AgentResponse,
   type LoggerLike,
+  type McpServerSpec,
   type PhysicalExecMiddleware,
   type RateLimitGate,
   type ToolPolicy,
@@ -60,7 +61,7 @@ interface RuntimeDescriptor {
   readonly createAdapter: (agents: Spec['agents'], grants: RoleGrants) => AgentAdapter;
   readonly buildOptions: (
     grants: RoleGrants,
-    hasRetrieval: boolean,
+    mcpNames: readonly string[],
     contextTier?: string | null,
   ) => { readonly tools: ToolPolicy; readonly providerOptions?: Readonly<Record<string, unknown>> };
 }
@@ -83,7 +84,7 @@ const RUNTIMES: Record<CliRuntime, RuntimeDescriptor> = {
     defaultCli: 'claude',
     perWriteModeAdapter: false,
     createAdapter: agents => claude({ ...commonAdapterOptions(agents), strictMcpConfig: true }),
-    buildOptions: (grants, hasRetrieval) => {
+    buildOptions: (grants, mcpNames) => {
       const builtInTools = [
         'Read',
         'Grep',
@@ -92,7 +93,7 @@ const RUNTIMES: Record<CliRuntime, RuntimeDescriptor> = {
         ...(grants.shell ? ['Bash'] : []),
       ];
       return {
-        tools: { ...baseToolPolicy(grants), allow: [...builtInTools, ...(hasRetrieval ? ['mcp__lore__*'] : [])] },
+        tools: { ...baseToolPolicy(grants), allow: [...builtInTools, ...mcpNames.map(name => `mcp__${name}__*`)] },
         providerOptions: { builtInTools },
       };
     },
@@ -106,14 +107,14 @@ const RUNTIMES: Record<CliRuntime, RuntimeDescriptor> = {
       disableBuiltinMcps: true,
       promptTransport: 'stdin',
     }),
-    buildOptions: (grants, hasRetrieval, contextTier) => ({
+    buildOptions: (grants, mcpNames, contextTier) => ({
       tools: {
         ...baseToolPolicy(grants),
         allow: [
           'read',
           ...(grants.write ? ['write'] : []),
           ...(grants.shell ? ['shell'] : []),
-          ...(hasRetrieval ? ['lore'] : []),
+          ...mcpNames,
         ],
       },
       providerOptions: contextTier ? { contextTier } : undefined,
@@ -202,9 +203,17 @@ export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, 
     inputRoot?: string,
     invocationId?: string,
   ): Promise<AgentResponse> => {
-    const { cwd, sourceRoot, signal, retrieval, oracleLogDir } = env;
+    const { cwd, sourceRoot, signal, retrieval, verifyMcp, oracleLogDir } = env;
     const grants = ROLES[assignment.role].grants;
     const adapter = adapterFor(grants);
+    const mcpServers: Record<string, McpServerSpec> = {};
+    if (retrieval) {
+      mcpServers.lore = { transport: 'stdio', command: retrieval.command, args: [...retrieval.args] };
+    }
+    if (verifyMcp) {
+      mcpServers['raa-verify'] = { transport: 'http', url: verifyMcp.url, headers: verifyMcp.headers };
+    }
+    const mcpNames = Object.keys(mcpServers);
     const writableRoots = grants.write ? [cwd] : [];
     const cacheRoot = grants.shell && hasCache ? join(stateDir, 'sandbox', `agent-cache-${randomUUID()}`) : undefined;
     if (cacheRoot) {
@@ -238,10 +247,8 @@ export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, 
         cwd,
         model: route.model,
         effort: route.effort,
-        ...descriptor.buildOptions(grants, Boolean(retrieval), route.context),
-        mcpServers: retrieval
-          ? { lore: { transport: 'stdio', command: retrieval.command, args: [...retrieval.args] } }
-          : undefined,
+        ...descriptor.buildOptions(grants, mcpNames, route.context),
+        mcpServers: mcpNames.length ? mcpServers : undefined,
         filesystem: {
           writableRoots,
           addDirs: [sourceRoot, ...(inputRoot ? [inputRoot] : []), ...(oracleLogDir ? [oracleLogDir] : [])],
