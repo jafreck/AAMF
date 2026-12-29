@@ -1,17 +1,19 @@
-import { gunzipSync, inflateRawSync, inflateSync } from 'node:zlib';
 import * as zlibModule from 'node:zlib';
-import { Mismatch, decodeUuencode, sha256 } from './lib.mjs';
+import { gunzipSync, inflateRawSync, inflateSync } from 'node:zlib';
+import { MismatchError } from './errors.ts';
+import type { ValidatorOptions } from './types.ts';
+import { decodeUuencode, sha256 } from './util.ts';
 
 const CRC32_TABLE = new Uint32Array(256);
 for (let index = 0; index < 256; index += 1) {
   let value = index;
   for (let bit = 0; bit < 8; bit += 1) {
-    value = (value & 1) !== 0 ? (0xedb88320 ^ (value >>> 1)) : (value >>> 1);
+    value = (value & 1) !== 0 ? 0xedb88320 ^ (value >>> 1) : value >>> 1;
   }
   CRC32_TABLE[index] = value >>> 0;
 }
 
-export function crc32(buffer) {
+export function crc32(buffer: Uint8Array): number {
   let crc = 0xffffffff;
   for (let index = 0; index < buffer.length; index += 1) {
     crc = CRC32_TABLE[(crc ^ buffer[index]) & 0xff] ^ (crc >>> 8);
@@ -19,18 +21,18 @@ export function crc32(buffer) {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-function isAllZero(buffer) {
+function isAllZero(buffer: Uint8Array): boolean {
   for (let index = 0; index < buffer.length; index += 1) {
     if (buffer[index] !== 0) return false;
   }
   return true;
 }
 
-function parseTarNumber(field) {
+function parseTarNumber(field: Buffer): number {
   if ((field[0] & 0x80) !== 0) {
     const negative = (field[0] & 0x40) !== 0;
     let value = negative ? -1n : 0n;
-    const first = negative ? (field[0] | 0x80) : (field[0] & 0x7f);
+    const first = negative ? field[0] | 0x80 : field[0] & 0x7f;
     value = (value << 8n) | BigInt(first);
     for (let index = 1; index < field.length; index += 1) {
       value = (value << 8n) | BigInt(field[index]);
@@ -43,7 +45,7 @@ function parseTarNumber(field) {
   return Number.parseInt(text, 8);
 }
 
-function verifyTarChecksum(header) {
+function verifyTarChecksum(header: Buffer): void {
   const stored = parseTarNumber(header.subarray(148, 156));
   let unsignedSum = 0;
   let signedSum = 0;
@@ -57,9 +59,9 @@ function verifyTarChecksum(header) {
   }
 }
 
-function validatePaxRecords(payload) {
+function validatePaxRecords(payload: Buffer): Array<[string, Buffer]> {
   let offset = 0;
-  const records = [];
+  const records: Array<[string, Buffer]> = [];
   while (offset < payload.length) {
     const space = payload.indexOf(0x20, offset);
     if (space < 0) throw new Error('PAX extended header missing space delimiter');
@@ -83,7 +85,15 @@ function validatePaxRecords(payload) {
   return records;
 }
 
-export function validateTar(buffer, variant = 'pax', options = {}) {
+export interface TarValidationResult {
+  format: string;
+  entries: number;
+  sawPax: boolean;
+  sawGlobalPax: boolean;
+  sawGnu: boolean;
+}
+
+export function validateTar(buffer: Buffer, variant = 'pax', options: ValidatorOptions = {}): TarValidationResult {
   if (buffer.length < 1024 || buffer.length % 512 !== 0) {
     throw new Error(`Tar stream size ${buffer.length} is not a valid 512-byte multiple >= 1024`);
   }
@@ -93,7 +103,7 @@ export function validateTar(buffer, variant = 'pax', options = {}) {
   let sawGlobalPax = false;
   let sawGnu = false;
   let zeroBlocks = 0;
-  let pendingPaxSize = null;
+  let pendingPaxSize: number | null = null;
   while (offset + 512 <= buffer.length) {
     const header = buffer.subarray(offset, offset + 512);
     offset += 512;
@@ -110,8 +120,13 @@ export function validateTar(buffer, variant = 'pax', options = {}) {
     if (variant === 'v7tar' && !isAllZero(magicBytes)) {
       throw new Error(`Expected all-zero magic for v7tar, got ${JSON.stringify(magic)}`);
     }
-    if ((variant === 'ustar' || variant === 'pax' || variant === 'paxr') && (magic !== 'ustar\0' || version !== '00')) {
-      throw new Error(`Expected ustar\\0 + 00 magic for ${variant}, got ${JSON.stringify(magic)}/${JSON.stringify(version)}`);
+    if (
+      (variant === 'ustar' || variant === 'pax' || variant === 'paxr') &&
+      (magic !== 'ustar\0' || version !== '00')
+    ) {
+      throw new Error(
+        `Expected ustar\\0 + 00 magic for ${variant}, got ${JSON.stringify(magic)}/${JSON.stringify(version)}`,
+      );
     }
     if (variant === 'gnutar' && magic !== 'ustar ' && magic !== 'ustar\0') {
       throw new Error(`Expected GNU tar magic, got ${JSON.stringify(magic)}`);
@@ -152,19 +167,24 @@ export function validateTar(buffer, variant = 'pax', options = {}) {
   return { format: variant, entries, sawPax, sawGlobalPax, sawGnu };
 }
 
-function parseStrictHex(buffer, start, end, label) {
+function parseStrictHex(buffer: Buffer, start: number, end: number, label: string): number {
   const text = buffer.subarray(start, end).toString('ascii');
   if (!/^[0-9a-fA-F]+$/.test(text)) throw new Error(`Invalid cpio hex ${label}: ${JSON.stringify(text)}`);
   return Number.parseInt(text, 16);
 }
 
-function parseStrictOctal(buffer, start, end, label) {
+function parseStrictOctal(buffer: Buffer, start: number, end: number, label: string): number {
   const text = buffer.subarray(start, end).toString('ascii');
   if (!/^[0-7]+$/.test(text)) throw new Error(`Invalid cpio octal ${label}: ${JSON.stringify(text)}`);
   return Number.parseInt(text, 8);
 }
 
-export function validateCpio(buffer, variant = 'newc') {
+export interface CpioValidationResult {
+  format: string;
+  entries: number;
+}
+
+export function validateCpio(buffer: Buffer, variant = 'newc'): CpioValidationResult {
   let offset = 0;
   let entries = 0;
   let sawTrailer = false;
@@ -172,7 +192,9 @@ export function validateCpio(buffer, variant = 'newc') {
     const expectedMagic = variant === 'crc' ? '070702' : '070701';
     while (offset + 110 <= buffer.length) {
       const magic = buffer.subarray(offset, offset + 6).toString('ascii');
-      if (magic !== expectedMagic) throw new Error(`Expected cpio ${expectedMagic} magic at ${offset}, got ${JSON.stringify(magic)}`);
+      if (magic !== expectedMagic) {
+        throw new Error(`Expected cpio ${expectedMagic} magic at ${offset}, got ${JSON.stringify(magic)}`);
+      }
       const filesize = parseStrictHex(buffer, offset + 54, offset + 62, 'filesize');
       const namesize = parseStrictHex(buffer, offset + 94, offset + 102, 'namesize');
       const storedCheck = parseStrictHex(buffer, offset + 102, offset + 110, 'check');
@@ -188,10 +210,15 @@ export function validateCpio(buffer, variant = 'newc') {
       if (variant === 'crc' && filesize > 0) {
         let sum = 0;
         for (let cursor = dataStart; cursor < dataEnd; cursor += 1) sum = (sum + buffer[cursor]) >>> 0;
-        if (sum !== storedCheck) throw new Error(`CPIO CRC mismatch for ${name}: stored=${storedCheck}, computed=${sum}`);
+        if (sum !== storedCheck) {
+          throw new Error(`CPIO CRC mismatch for ${name}: stored=${storedCheck}, computed=${sum}`);
+        }
       }
       offset = (dataEnd + 3) & ~3;
-      if (name === 'TRAILER!!!') { sawTrailer = true; break; }
+      if (name === 'TRAILER!!!') {
+        sawTrailer = true;
+        break;
+      }
       entries += 1;
     }
   } else if (variant === 'odc') {
@@ -208,14 +235,17 @@ export function validateCpio(buffer, variant = 'newc') {
       if (buffer[nameEnd - 1] !== 0) throw new Error('ODC cpio filename missing trailing NUL');
       const name = buffer.subarray(nameStart, nameEnd - 1).toString('utf8');
       offset = dataEnd;
-      if (name === 'TRAILER!!!') { sawTrailer = true; break; }
+      if (name === 'TRAILER!!!') {
+        sawTrailer = true;
+        break;
+      }
       entries += 1;
     }
   } else if (variant === 'bin' || variant === 'pwb') {
     const le = buffer.length >= 2 && buffer.readUInt16LE(0) === 0o070707;
     const be = buffer.length >= 2 && buffer.readUInt16BE(0) === 0o070707;
     if (!le && !be) throw new Error(`Expected binary cpio 070707 magic for ${variant}`);
-    const read16 = pos => (le ? buffer.readUInt16LE(pos) : buffer.readUInt16BE(pos));
+    const read16 = (pos: number): number => (le ? buffer.readUInt16LE(pos) : buffer.readUInt16BE(pos));
     while (offset + 26 <= buffer.length) {
       if (read16(offset) !== 0o070707) throw new Error(`Invalid binary cpio header magic at ${offset}`);
       const namesize = read16(offset + 20);
@@ -229,7 +259,10 @@ export function validateCpio(buffer, variant = 'newc') {
       if (buffer[nameEnd - 1] !== 0) throw new Error('Binary cpio filename missing trailing NUL');
       const name = buffer.subarray(nameStart, nameEnd - 1).toString('utf8');
       offset = dataEnd + (filesize % 2);
-      if (name === 'TRAILER!!!') { sawTrailer = true; break; }
+      if (name === 'TRAILER!!!') {
+        sawTrailer = true;
+        break;
+      }
       entries += 1;
     }
   } else {
@@ -239,7 +272,24 @@ export function validateCpio(buffer, variant = 'newc') {
   return { format: variant, entries };
 }
 
-export function validateZip(buffer, options = {}) {
+export interface ZipValidationItem {
+  name: string;
+  method: number;
+  encrypted: boolean;
+  uncompSize: number;
+  sha256: string | null;
+}
+
+export interface ZipValidationResult {
+  format: 'zip';
+  entries: number;
+  zip64: boolean;
+  sawAes: boolean;
+  sawDataDescriptor: boolean;
+  items: ZipValidationItem[];
+}
+
+export function validateZip(buffer: Buffer, options: ValidatorOptions = {}): ZipValidationResult {
   let eocdOffset = -1;
   const searchStart = Math.max(0, buffer.length - 65557);
   for (let cursor = buffer.length - 22; cursor >= searchStart; cursor -= 1) {
@@ -257,12 +307,16 @@ export function validateZip(buffer, options = {}) {
   let cdOffset = buffer.readUInt32LE(eocdOffset + 16);
   let zip64 = false;
   let sawAes = false;
-  const aesStrengths = new Set();
+  const aesStrengths = new Set<number>();
   let sawDataDescriptor = false;
   if (eocdOffset >= 20 && buffer.readUInt32LE(eocdOffset - 20) === 0x07064b50) {
     zip64 = true;
     const z64EocdOffset = Number(buffer.readBigUInt64LE(eocdOffset - 12));
-    if (z64EocdOffset < 0 || z64EocdOffset + 56 > buffer.length || buffer.readUInt32LE(z64EocdOffset) !== 0x06064b50) {
+    if (
+      z64EocdOffset < 0 ||
+      z64EocdOffset + 56 > buffer.length ||
+      buffer.readUInt32LE(z64EocdOffset) !== 0x06064b50
+    ) {
       throw new Error('ZIP64 EOCD locator points to invalid ZIP64 EOCD record');
     }
     totalEntries = Number(buffer.readBigUInt64LE(z64EocdOffset + 32));
@@ -273,7 +327,7 @@ export function validateZip(buffer, options = {}) {
     throw new Error(`ZIP central directory (${cdOffset}+${cdSize}) extends past EOCD (${eocdOffset})`);
   }
   let cursor = cdOffset;
-  const parsed = [];
+  const parsed: ZipValidationItem[] = [];
   for (let index = 0; index < totalEntries; index += 1) {
     if (cursor + 46 > buffer.length || buffer.readUInt32LE(cursor) !== 0x02014b50) {
       throw new Error(`Invalid ZIP central directory header at index ${index}`);
@@ -337,7 +391,7 @@ export function validateZip(buffer, options = {}) {
     }
     const rawData = buffer.subarray(dataStart, dataStart + compSize);
     const encrypted = (flags & 0x0001) !== 0;
-    let payloadSha256 = null;
+    let payloadSha256: string | null = null;
     if (!encrypted && (method === 0 || method === 8)) {
       const decoded = method === 0 ? rawData : inflateRawSync(rawData);
       if (decoded.length !== uncompSize) {
@@ -359,14 +413,18 @@ export function validateZip(buffer, options = {}) {
   if (options.expectedAesStrength !== undefined && !aesStrengths.has(options.expectedAesStrength)) {
     throw new Error(`Expected WinZip AES strength ${options.expectedAesStrength}, saw [${[...aesStrengths].join(',')}]`);
   }
-  if (options.requireDataDescriptor && !sawDataDescriptor) throw new Error('Expected ZIP data descriptor flag (bit 3)');
+  if (options.requireDataDescriptor && !sawDataDescriptor) {
+    throw new Error('Expected ZIP data descriptor flag (bit 3)');
+  }
   if (options.expectedMethod !== undefined && !parsed.some(item => item.method === options.expectedMethod)) {
-    throw new Error(`Expected ZIP compression method ${options.expectedMethod}, saw [${parsed.map(i => i.method).join(',')}]`);
+    throw new Error(
+      `Expected ZIP compression method ${options.expectedMethod}, saw [${parsed.map(i => i.method).join(',')}]`,
+    );
   }
   return { format: 'zip', entries: parsed.length, zip64, sawAes, sawDataDescriptor, items: parsed };
 }
 
-export function validateAr(buffer, variant = 'arbsd') {
+export function validateAr(buffer: Buffer, variant = 'arbsd'): { format: string; entries: number } {
   if (buffer.length < 8 || buffer.subarray(0, 8).toString('ascii') !== '!<arch>\n') {
     throw new Error('AR archive missing !<arch>\\n header');
   }
@@ -388,7 +446,10 @@ export function validateAr(buffer, variant = 'arbsd') {
   return { format: variant, entries };
 }
 
-export function validateIso9660(buffer, options = {}) {
+export function validateIso9660(
+  buffer: Buffer,
+  options: ValidatorOptions = {},
+): { format: 'iso9660'; sectors: number; sawJoliet: boolean } {
   if (buffer.length < 18 * 2048 || buffer.length % 2048 !== 0) {
     throw new Error(`ISO-9660 image length ${buffer.length} is not a valid 2048-byte sector multiple`);
   }
@@ -405,7 +466,10 @@ export function validateIso9660(buffer, options = {}) {
       const esc = buffer.subarray(base + 88, base + 91).toString('ascii');
       if (esc === '%/@' || esc === '%/C' || esc === '%/E') sawJoliet = true;
     }
-    if (type === 255) { sawTerminator = true; break; }
+    if (type === 255) {
+      sawTerminator = true;
+      break;
+    }
   }
   if (!sawPrimary || !sawTerminator) {
     throw new Error(`ISO-9660 missing volume descriptors (primary=${sawPrimary}, terminator=${sawTerminator})`);
@@ -416,7 +480,7 @@ export function validateIso9660(buffer, options = {}) {
   return { format: 'iso9660', sectors: buffer.length / 2048, sawJoliet };
 }
 
-export function validate7zip(buffer) {
+export function validate7zip(buffer: Buffer): { format: '7zip'; major: number; minor: number } {
   const sig = Buffer.from([0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]);
   if (buffer.length < 32 || !buffer.subarray(0, 6).equals(sig)) {
     throw new Error('7-Zip archive missing 37 7a bc af 27 1c signature');
@@ -441,7 +505,7 @@ export function validate7zip(buffer) {
   return { format: '7zip', major: buffer[6], minor: buffer[7] };
 }
 
-export function validateXar(buffer) {
+export function validateXar(buffer: Buffer): { format: 'xar'; tocLength: number } {
   if (buffer.length < 28 || buffer.subarray(0, 4).toString('ascii') !== 'xar!') {
     throw new Error('XAR archive missing xar! magic');
   }
@@ -459,7 +523,7 @@ export function validateXar(buffer) {
   return { format: 'xar', tocLength: tocBytes.length };
 }
 
-export function validateMtree(buffer) {
+export function validateMtree(buffer: Buffer): { format: 'mtree'; lines: number } {
   const text = buffer.toString('utf8');
   const lines = text.split(/\r?\n/).filter(line => line.trim().length > 0);
   if (!lines[0]?.startsWith('#mtree')) throw new Error('MTREE output missing #mtree header');
@@ -467,7 +531,7 @@ export function validateMtree(buffer) {
   return { format: 'mtree', lines: lines.length };
 }
 
-export function validateShar(buffer) {
+export function validateShar(buffer: Buffer): { format: 'shar'; bytes: number } {
   const text = buffer.toString('utf8');
   if (!text.startsWith('#!/bin/sh') || !text.includes('exit')) {
     throw new Error('SHAR output missing #!/bin/sh header or exit footer');
@@ -475,7 +539,7 @@ export function validateShar(buffer) {
   return { format: 'shar', bytes: buffer.length };
 }
 
-export function validateWarc(buffer) {
+export function validateWarc(buffer: Buffer): { format: 'warc'; bytes: number } {
   const text = buffer.toString('utf8');
   if (!/^WARC\/1\.[01]\r\n/.test(text) || !text.includes('WARC-Type:')) {
     throw new Error('WARC output missing valid WARC/1.x record headers');
@@ -485,7 +549,7 @@ export function validateWarc(buffer) {
   return { format: 'warc', bytes: buffer.length };
 }
 
-export function unwrapFilter(buffer, filter) {
+export function unwrapFilter(buffer: Buffer, filter: string): { validated: true; inner: Buffer | null } {
   if (filter === 'none') return { validated: true, inner: buffer };
   if (filter === 'gzip') {
     if (buffer.length < 18 || buffer[0] !== 0x1f || buffer[1] !== 0x8b || buffer[2] !== 0x08) {
@@ -494,7 +558,12 @@ export function unwrapFilter(buffer, filter) {
     return { validated: true, inner: gunzipSync(buffer) };
   }
   if (filter === 'bzip2') {
-    if (buffer.length < 14 || buffer.subarray(0, 3).toString('ascii') !== 'BZh' || buffer[3] < 0x31 || buffer[3] > 0x39) {
+    if (
+      buffer.length < 14 ||
+      buffer.subarray(0, 3).toString('ascii') !== 'BZh' ||
+      buffer[3] < 0x31 ||
+      buffer[3] > 0x39
+    ) {
       throw new Error('Invalid bzip2 header magic');
     }
     const blockMagic = buffer.subarray(4, 10);
@@ -505,7 +574,12 @@ export function unwrapFilter(buffer, filter) {
   }
   if (filter === 'xz') {
     const magic = Buffer.from([0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]);
-    if (buffer.length < 32 || !buffer.subarray(0, 6).equals(magic) || buffer[buffer.length - 2] !== 0x59 || buffer[buffer.length - 1] !== 0x5a) {
+    if (
+      buffer.length < 32 ||
+      !buffer.subarray(0, 6).equals(magic) ||
+      buffer[buffer.length - 2] !== 0x59 ||
+      buffer[buffer.length - 1] !== 0x5a
+    ) {
       throw new Error('Invalid XZ stream header or footer magic');
     }
     const headerCrc = buffer.readUInt32LE(8);
@@ -582,14 +656,21 @@ export function unwrapFilter(buffer, filter) {
   throw new Error(`Unsupported filter validator: ${filter}`);
 }
 
-export function validateArchiveBytes(buffer, format, filters = [], caseId, phaseId, options = {}) {
+export function validateArchiveBytes(
+  buffer: Buffer,
+  format: string,
+  filters: readonly string[] = [],
+  caseId?: string,
+  phaseId?: string,
+  options: ValidatorOptions = {},
+): Record<string, unknown> {
   try {
     let current = buffer;
     for (let index = filters.length - 1; index >= 0; index -= 1) {
       const filter = filters[index];
       if (!filter || filter === 'none') continue;
       const result = unwrapFilter(current, filter);
-      if (result.inner === null) return { format, filters, outerFilterValidated: filter };
+      if (result.inner === null) return { format, filters: [...filters], outerFilterValidated: filter };
       current = result.inner;
     }
     if (format === 'raw') {
@@ -597,21 +678,25 @@ export function validateArchiveBytes(buffer, format, filters = [], caseId, phase
       return { format: 'raw', bytes: current.length };
     }
     if (format === 'pax' || format === 'paxr' || format === 'ustar' || format === 'gnutar' || format === 'v7tar') {
-      return validateTar(current, format, options);
+      return { ...validateTar(current, format, options) };
     }
     if (format === 'odc' || format === 'newc' || format === 'crc' || format === 'bin' || format === 'pwb') {
-      return validateCpio(current, format);
+      return { ...validateCpio(current, format) };
     }
-    if (format === 'zip') return validateZip(current, options);
-    if (format === 'arbsd' || format === 'argnu') return validateAr(current, format);
-    if (format === 'iso9660') return validateIso9660(current, options);
-    if (format === '7zip') return validate7zip(current);
-    if (format === 'xar') return validateXar(current);
-    if (format === 'mtree') return validateMtree(current);
-    if (format === 'shar' || format === 'shardump') return validateShar(current);
-    if (format === 'warc') return validateWarc(current);
+    if (format === 'zip') return { ...validateZip(current, options) };
+    if (format === 'arbsd' || format === 'argnu') return { ...validateAr(current, format) };
+    if (format === 'iso9660') return { ...validateIso9660(current, options) };
+    if (format === '7zip') return { ...validate7zip(current) };
+    if (format === 'xar') return { ...validateXar(current) };
+    if (format === 'mtree') return { ...validateMtree(current) };
+    if (format === 'shar' || format === 'shardump') return { ...validateShar(current) };
+    if (format === 'warc') return { ...validateWarc(current) };
     throw new Error(`No binary validator defined for format: ${format}`);
   } catch (error) {
-    throw new Mismatch(`Binary validation failed for ${format} [${filters.join(',')}]: ${error.message}`, { caseId, phaseId });
+    const message = error instanceof Error ? error.message : String(error);
+    throw new MismatchError(`Binary validation failed for ${format} [${filters.join(',')}]: ${message}`, {
+      caseId,
+      phaseId,
+    });
   }
 }

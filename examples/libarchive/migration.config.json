@@ -102,7 +102,7 @@
       }
     },
     "oracle": {
-      "command": "node \"$RAA_ORACLE_ASSETS/oracle.mjs\" differential --target \"$RAA_TARGET_PATH\" --source \"$RAA_SOURCE_PATH\" --baseline \"$RAA_ORACLE_ASSETS/baseline\"",
+      "command": "node \"$RAA_ORACLE_ASSETS/oracle.ts\" differential --target \"$RAA_TARGET_PATH\" --source \"$RAA_SOURCE_PATH\"",
       "timeoutMs": 3600000,
       "assetsPath": "oracle",
       "network": "none"

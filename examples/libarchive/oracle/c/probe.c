@@ -365,7 +365,9 @@ static int cmd_inspect(int argc, char **argv) {
     fprint_json_string(mem, entry_utf8_pathname(entry));
     fputs(",\"filetype\":", mem);
     fprint_json_string(mem, filetype_name(archive_entry_filetype(entry)));
-    fprintf(mem, ",\"mode\":%u", (unsigned int)(archive_entry_perm(entry) & 07777u));
+    fprintf(mem, ",\"mode\":%u,\"nlink\":%u",
+      (unsigned int)(archive_entry_perm(entry) & 07777u),
+      archive_entry_nlink(entry));
     if (archive_entry_size_is_set(entry)) {
       fprintf(mem, ",\"size\":%lld", (long long)archive_entry_size(entry));
     } else {
@@ -386,7 +388,9 @@ static int cmd_inspect(int argc, char **argv) {
     fputs(",\"hardlink\":", mem);
     fprint_json_string(mem, entry_utf8_hardlink(entry));
     fprintf(mem, ",\"rdevmajor\":%u,\"rdevminor\":%u", archive_entry_rdevmajor(entry), archive_entry_rdevminor(entry));
-    fprintf(mem, ",\"is_encrypted\":%s", archive_entry_is_data_encrypted(entry) > 0 ? "true" : "false");
+    fprintf(mem, ",\"is_encrypted\":%s,\"is_metadata_encrypted\":%s",
+      archive_entry_is_data_encrypted(entry) > 0 ? "true" : "false",
+      archive_entry_is_metadata_encrypted(entry) > 0 ? "true" : "false");
     fputs(",\"fflags\":", mem);
     fprint_json_string(mem, archive_entry_fflags_text(entry));
     char *acl_text = archive_entry_acl_to_text(entry, NULL, ARCHIVE_ENTRY_ACL_TYPE_ACCESS);

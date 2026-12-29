@@ -38,7 +38,7 @@
     "pretypecheck": "npm run sql && npm run client && npm run build:celeborn-proto",
     "typecheck": "tsc -p tsconfig.test.json && tsc -p tsconfig.client.json",
     "lint:changes": "node scripts/lint-changes.ts",
-    "lint": "npm run typecheck && oxlint --type-aware --deny-warnings src scripts tests examples/celeborn-worker/oracle vitest.config.ts vitest.live.config.ts vitest.celeborn.config.ts && npm run lint:changes",
+    "lint": "npm run typecheck && oxlint --type-aware --deny-warnings src scripts tests examples/celeborn-worker/oracle examples/libarchive/oracle vitest.config.ts vitest.live.config.ts vitest.celeborn.config.ts && npm run lint:changes",
     "test": "vitest run --project unit --project fake-integration",
     "test:unit": "vitest run --project unit",
     "test:fake-integration": "vitest run --project fake-integration",
