@@ -10,6 +10,7 @@ import {
   skippedSourceSchema,
   skippedSymbolSchema,
   sourceRange,
+  sourceSymbolSelectionSchema,
   type CheckResult,
   type DependencyBreak,
   type GuidanceOrigin,
@@ -23,6 +24,7 @@ import {
   type SkippedSource,
   type SkippedSymbol,
   type SourceRange,
+  type SourceSymbolSelection,
   type Task,
   type Unit,
   type Usage,
@@ -75,7 +77,7 @@ export interface UnitRecord {
   readonly packageName: string | null;
   readonly contract: string;
   readonly sources: readonly string[];
-  readonly sourceRanges?: readonly SourceRange[];
+  readonly sourceSymbols?: readonly SourceSymbolSelection[];
   readonly sourceLines: number;
   readonly planState: PlanState;
   readonly atomicReason: string | null;
@@ -182,7 +184,7 @@ const unitRowSchema = z.object({
   package_name: z.string().nullable(),
   contract: z.string(),
   sources_json: z.string(),
-  source_ranges_json: z.string().nullable(),
+  source_symbols_json: z.string().nullable(),
   source_lines: z.number(),
   plan_state: planStateSchema,
   atomic_reason: z.string().nullable(),
@@ -321,7 +323,9 @@ export function mapUnit(raw: unknown, depsByUnit: ReadonlyMap<string, readonly s
     packageName: row.package_name,
     contract: row.contract,
     sources: z.array(z.string()).parse(JSON.parse(row.sources_json)),
-    sourceRanges: row.source_ranges_json ? z.array(sourceRange).parse(JSON.parse(row.source_ranges_json)) : undefined,
+    sourceSymbols: row.source_symbols_json
+      ? z.array(sourceSymbolSelectionSchema).parse(JSON.parse(row.source_symbols_json))
+      : undefined,
     sourceLines: row.source_lines,
     planState: row.plan_state,
     atomicReason: row.atomic_reason,
@@ -552,7 +556,7 @@ export function loadPlan(db: Statements): Plan | undefined {
       dependsOn: [...unit.dependsOn],
       ...(unit.packageName ? { packageName: unit.packageName } : {}),
       sources: [...unit.sources],
-      ...(unit.sourceRanges ? { sourceRanges: [...unit.sourceRanges] } : {}),
+      ...(unit.sourceSymbols ? { sourceSymbols: unit.sourceSymbols.map(s => ({ path: s.path, symbols: [...s.symbols] })) } : {}),
       sourceLines: unit.sourceLines,
       planState: unit.planState,
       ...(unit.atomicReason ? { atomicReason: unit.atomicReason } : {}),
@@ -574,7 +578,7 @@ function insertUnitRow(
     unit.packageName ?? null,
     unit.contract,
     JSON.stringify(unit.sources),
-    unit.sourceRanges?.length ? JSON.stringify(unit.sourceRanges) : null,
+    unit.sourceSymbols?.length ? JSON.stringify(unit.sourceSymbols) : null,
     unit.sourceLines,
     unit.planState,
     unit.atomicReason ?? null,

@@ -14,6 +14,7 @@ import {
   type Source,
   type SourceDeclaration,
   type SourceRange,
+  type SourceSymbolSelection,
   type Task,
   type Unit,
 } from '../contracts.ts';
@@ -25,7 +26,30 @@ const CONTAINER_SYMBOL_KINDS = new Set(['class', 'interface', 'struct', 'enum', 
 const UNCOVERED_LIST_LIMIT = 25;
 const UNCOVERED_DIR_LIMIT = 20;
 
-export function leafDeclarations(declarations: readonly SourceDeclaration[]): SourceDeclaration[] {
+export type SymbolResolutionResult =
+  | { readonly ok: true; readonly matched: SourceDeclaration; readonly leaves: readonly SourceDeclaration[] }
+  | { readonly ok: false; readonly reason: 'not-found' }
+  | { readonly ok: false; readonly reason: 'ambiguous'; readonly candidates: readonly SourceDeclaration[] };
+
+export interface ResolvedSkippedFileSymbols {
+  readonly leafIds: ReadonlySet<string>;
+  readonly ranges: readonly { readonly start: number; readonly end: number }[];
+  readonly names: ReadonlySet<string>;
+}
+
+export interface SlicedFileOwner {
+  readonly unitId: string;
+  readonly leafIds: ReadonlySet<string>;
+  readonly ranges: readonly SourceRange[];
+}
+
+interface FileDeclarationIndex {
+  readonly leaves: readonly SourceDeclaration[];
+  readonly selectable: readonly SourceDeclaration[];
+  readonly leavesByDeclId: ReadonlyMap<string, readonly SourceDeclaration[]>;
+}
+
+function indexFileDeclarations(declarations: readonly SourceDeclaration[]): FileDeclarationIndex {
   const byId = new Map(declarations.map(decl => [decl.id, decl]));
   const childrenByParent = new Map<string, SourceDeclaration[]>();
   for (const decl of declarations) {
@@ -35,7 +59,10 @@ export function leafDeclarations(declarations: readonly SourceDeclaration[]): So
     else childrenByParent.set(decl.parentId, [decl]);
   }
   const leaves: SourceDeclaration[] = [];
+  const selectable: SourceDeclaration[] = [];
+  const leavesByDeclId = new Map<string, SourceDeclaration[]>();
   const visited = new Set<string>();
+
   function markDescendants(parentId: string): void {
     for (const child of childrenByParent.get(parentId) ?? []) {
       if (visited.has(child.id)) continue;
@@ -43,24 +70,182 @@ export function leafDeclarations(declarations: readonly SourceDeclaration[]): So
       markDescendants(child.id);
     }
   }
-  function collect(decl: SourceDeclaration): void {
-    if (visited.has(decl.id)) return;
+
+  function collect(decl: SourceDeclaration): SourceDeclaration[] {
+    if (visited.has(decl.id)) return leavesByDeclId.get(decl.id) ?? [];
     visited.add(decl.id);
     const children = childrenByParent.get(decl.id);
     if (CONTAINER_SYMBOL_KINDS.has(decl.kind) && children && children.length > 0) {
-      for (const child of children) collect(child);
-      return;
+      const subLeaves: SourceDeclaration[] = [];
+      for (const child of children) {
+        for (const leaf of collect(child)) subLeaves.push(leaf);
+      }
+      selectable.push(decl);
+      leavesByDeclId.set(decl.id, subLeaves);
+      return subLeaves;
     }
     markDescendants(decl.id);
     leaves.push(decl);
+    selectable.push(decl);
+    const single = [decl];
+    leavesByDeclId.set(decl.id, single);
+    return single;
   }
+
   for (const decl of declarations) {
     if (!decl.parentId || !byId.has(decl.parentId)) collect(decl);
   }
   for (const decl of declarations) {
     if (!visited.has(decl.id)) collect(decl);
   }
-  return leaves;
+  return { leaves, selectable, leavesByDeclId };
+}
+
+export function leafDeclarations(declarations: readonly SourceDeclaration[]): SourceDeclaration[] {
+  return [...indexFileDeclarations(declarations).leaves];
+}
+
+export function resolveSymbolSelector(
+  fileDecls: readonly SourceDeclaration[],
+  selector: string,
+): SymbolResolutionResult {
+  const { selectable, leavesByDeclId } = indexFileDeclarations(fileDecls);
+  const byId = selectable.filter(decl => decl.id === selector);
+  if (byId.length === 1) {
+    return { ok: true, matched: byId[0]!, leaves: leavesByDeclId.get(byId[0]!.id) ?? [] };
+  }
+  if (byId.length > 1) return { ok: false, reason: 'ambiguous', candidates: byId };
+
+  const byQualified = selectable.filter(decl => decl.qualifiedName !== undefined && decl.qualifiedName === selector);
+  if (byQualified.length === 1) {
+    return { ok: true, matched: byQualified[0]!, leaves: leavesByDeclId.get(byQualified[0]!.id) ?? [] };
+  }
+  if (byQualified.length > 1) return { ok: false, reason: 'ambiguous', candidates: byQualified };
+
+  const byName = selectable.filter(decl => decl.name === selector);
+  if (byName.length === 1) {
+    return { ok: true, matched: byName[0]!, leaves: leavesByDeclId.get(byName[0]!.id) ?? [] };
+  }
+  if (byName.length > 1) return { ok: false, reason: 'ambiguous', candidates: byName };
+
+  return { ok: false, reason: 'not-found' };
+}
+
+export function formatSymbolResolutionError(
+  file: string,
+  selector: string,
+  result: Extract<SymbolResolutionResult, { readonly ok: false }>,
+): string {
+  if (result.reason === 'not-found') {
+    return `Unknown symbol "${selector}" in ${file}`;
+  }
+  const hints = result.candidates
+    .map(candidate => (candidate.qualifiedName ? `${candidate.qualifiedName} (${candidate.id})` : candidate.id))
+    .join(', ');
+  return `Ambiguous symbol "${selector}" in ${file}; disambiguate with qualifiedName or id: ${hints}`;
+}
+
+export function resolveUnitSymbolRanges(
+  fileDeclsByFile: ReadonlyMap<string, readonly SourceDeclaration[]>,
+  sourceSymbols: readonly SourceSymbolSelection[] | undefined,
+): SourceRange[] {
+  if (!sourceSymbols?.length) return [];
+  const spansByFile = new Map<string, Array<{ start: number; end: number }>>();
+  for (const selection of sourceSymbols) {
+    const fileDecls = fileDeclsByFile.get(selection.path) ?? [];
+    for (const selector of selection.symbols) {
+      const resolved = resolveSymbolSelector(fileDecls, selector);
+      if (!resolved.ok) continue;
+      let list = spansByFile.get(selection.path);
+      if (!list) {
+        list = [];
+        spansByFile.set(selection.path, list);
+      }
+      for (const leaf of resolved.leaves) {
+        list.push({ start: leaf.startLine, end: leaf.endLine });
+      }
+    }
+  }
+  const ranges: SourceRange[] = [];
+  for (const file of [...spansByFile.keys()].sort(compareText)) {
+    for (const span of mergeLineSpans(spansByFile.get(file)!)) {
+      ranges.push({ path: file, start: span.start, end: span.end });
+    }
+  }
+  return ranges;
+}
+
+export async function resolveUnitSymbolRangesForSource(
+  source: Source,
+  sourceSymbols: readonly SourceSymbolSelection[] | undefined,
+): Promise<SourceRange[] | undefined> {
+  if (!sourceSymbols?.length) return undefined;
+  const files = [...new Set(sourceSymbols.map(selection => selection.path))].sort(compareText);
+  const declsByFile = await source.declarationsFor(files);
+  const ranges = resolveUnitSymbolRanges(declsByFile, sourceSymbols);
+  return ranges.length ? ranges : undefined;
+}
+
+export async function resolveTaskSourceRanges(
+  source: Source,
+  unit: Pick<Unit, 'sourceSymbols'> | undefined,
+  task: Pick<Task, 'sources' | 'ranges'>,
+): Promise<SourceRange[] | undefined> {
+  const relevantUnitSymbols = unit?.sourceSymbols?.filter(selection => task.sources.includes(selection.path));
+  const hasTaskRanges = Boolean(task.ranges?.length);
+  if (!hasTaskRanges && !relevantUnitSymbols?.length) return undefined;
+  const unitRanges = relevantUnitSymbols?.length
+    ? await resolveUnitSymbolRangesForSource(source, relevantUnitSymbols)
+    : undefined;
+  const taskRangesByFile = new Map<string, SourceRange[]>();
+  for (const range of task.ranges ?? []) {
+    const list = taskRangesByFile.get(range.path);
+    if (list) list.push(range);
+    else taskRangesByFile.set(range.path, [range]);
+  }
+  const unitRangesByFile = new Map<string, SourceRange[]>();
+  for (const range of unitRanges ?? []) {
+    const list = unitRangesByFile.get(range.path);
+    if (list) list.push(range);
+    else unitRangesByFile.set(range.path, [range]);
+  }
+  const resolved: SourceRange[] = [];
+  for (const file of task.sources) {
+    const explicit = taskRangesByFile.get(file);
+    if (explicit?.length) {
+      for (const range of explicit) resolved.push(range);
+      continue;
+    }
+    const owned = unitRangesByFile.get(file);
+    if (owned?.length) {
+      for (const range of owned) resolved.push(range);
+      continue;
+    }
+    const count = source.lines.get(file) ?? 0;
+    if (count > 0) resolved.push({ path: file, start: 1, end: count });
+  }
+  return resolved.length ? resolved : undefined;
+}
+
+export function resolveUnitOwnedLeafIds(
+  fileDeclsByFile: ReadonlyMap<string, readonly SourceDeclaration[]>,
+  sourceSymbols: readonly SourceSymbolSelection[] | undefined,
+): Map<string, Set<string>> {
+  const byFile = new Map<string, Set<string>>();
+  for (const selection of sourceSymbols ?? []) {
+    const fileDecls = fileDeclsByFile.get(selection.path) ?? [];
+    let set = byFile.get(selection.path);
+    if (!set) {
+      set = new Set<string>();
+      byFile.set(selection.path, set);
+    }
+    for (const selector of selection.symbols) {
+      const resolved = resolveSymbolSelector(fileDecls, selector);
+      if (!resolved.ok) continue;
+      for (const leaf of resolved.leaves) set.add(leaf.id);
+    }
+  }
+  return byFile;
 }
 
 export function isOversizedUnit(
@@ -170,46 +355,74 @@ export function groupSkippedSymbolsByFile(symbols: readonly SkippedSymbol[]): Ma
   return byFile;
 }
 
-export function skippedSymbolMatchesDecl(
-  skipped: SkippedSymbol,
-  decl: Pick<SourceDeclaration, 'name' | 'startLine' | 'endLine'>,
-): boolean {
-  return skipped.name === decl.name
-    && skipped.startLine <= decl.startLine
-    && decl.endLine <= skipped.endLine;
+export function resolveSkippedSymbolsByFile(
+  declsByFile: ReadonlyMap<string, readonly SourceDeclaration[]>,
+  skippedSymbols: readonly SkippedSymbol[],
+): Map<string, ResolvedSkippedFileSymbols> {
+  const grouped = groupSkippedSymbolsByFile(skippedSymbols);
+  const result = new Map<string, ResolvedSkippedFileSymbols>();
+  for (const [file, items] of grouped) {
+    const fileDecls = declsByFile.get(file) ?? [];
+    const leafIds = new Set<string>();
+    const rawSpans: Array<{ start: number; end: number }> = [];
+    const names = new Set<string>();
+    for (const item of items) {
+      names.add(item.symbol);
+      const resolved = resolveSymbolSelector(fileDecls, item.symbol);
+      if (!resolved.ok) continue;
+      for (const leaf of resolved.leaves) {
+        leafIds.add(leaf.id);
+        rawSpans.push({ start: leaf.startLine, end: leaf.endLine });
+        names.add(leaf.name);
+        if (leaf.qualifiedName) names.add(leaf.qualifiedName);
+      }
+    }
+    result.set(file, {
+      leafIds,
+      ranges: mergeLineSpans(rawSpans),
+      names,
+    });
+  }
+  return result;
 }
 
 export function edgeOriginatesInSkipped(
   edge: CrossFileEdge,
   skippedFiles: ReadonlySet<string>,
-  skippedSymbolsByFile: ReadonlyMap<string, readonly SkippedSymbol[]>,
+  resolvedSkippedByFile: ReadonlyMap<string, ResolvedSkippedFileSymbols>,
 ): boolean {
   if (skippedFiles.has(edge.from)) return true;
-  const syms = skippedSymbolsByFile.get(edge.from);
-  return Boolean(syms?.some(sym => sym.startLine <= edge.line && edge.line <= sym.endLine));
+  const skipped = resolvedSkippedByFile.get(edge.from);
+  return Boolean(skipped?.ranges.some(range => range.start <= edge.line && edge.line <= range.end));
 }
 
-function edgeMatchesSkippedSymbol(
+function edgeMatchesResolvedSkip(
   edge: CrossFileEdge,
-  sym: SkippedSymbol,
-  matchedDecl: SourceDeclaration | undefined,
+  resolved: ResolvedSkippedFileSymbols,
+  targetDecls: readonly SourceDeclaration[],
 ): boolean {
-  if (matchedDecl) return skippedSymbolMatchesDecl(sym, matchedDecl);
-  return edge.name === sym.name;
+  if (edge.targetId) {
+    if (resolved.leafIds.has(edge.targetId)) return true;
+    const { leavesByDeclId } = indexFileDeclarations(targetDecls);
+    const targetLeaves = leavesByDeclId.get(edge.targetId);
+    if (targetLeaves?.length) {
+      return targetLeaves.every(leaf => resolved.leafIds.has(leaf.id));
+    }
+    if (targetDecls.some(decl => decl.id === edge.targetId)) return false;
+  }
+  return resolved.names.has(edge.name);
 }
 
 export function edgeTargetsSkipped(
   edge: CrossFileEdge,
   skippedFiles: ReadonlySet<string>,
-  skippedSymbolsByFile: ReadonlyMap<string, readonly SkippedSymbol[]>,
+  resolvedSkippedByFile: ReadonlyMap<string, ResolvedSkippedFileSymbols>,
   declsByFile: ReadonlyMap<string, readonly SourceDeclaration[]>,
 ): boolean {
   if (skippedFiles.has(edge.to)) return true;
-  const syms = skippedSymbolsByFile.get(edge.to);
-  if (!syms?.length) return false;
-  const decls = declsByFile.get(edge.to) ?? [];
-  const matchedDecl = edge.targetId ? decls.find(decl => decl.id === edge.targetId) : undefined;
-  return syms.some(sym => edgeMatchesSkippedSymbol(edge, sym, matchedDecl));
+  const resolved = resolvedSkippedByFile.get(edge.to);
+  if (!resolved) return false;
+  return edgeMatchesResolvedSkip(edge, resolved, declsByFile.get(edge.to) ?? []);
 }
 
 export function buildAncestorsMap(units: readonly Pick<Unit, 'id' | 'dependsOn'>[]): Map<string, Set<string>> {
@@ -236,8 +449,27 @@ export function buildAncestorsMap(units: readonly Pick<Unit, 'id' | 'dependsOn'>
   return memo;
 }
 
-export function buildOwnershipIndex(units: readonly Pick<Unit, 'id' | 'sources' | 'sourceRanges'>[]) {
-  const ownersByFile = new Map<string, Pick<Unit, 'id' | 'sources' | 'sourceRanges'>[]>();
+export function collectSlicedFiles(units: readonly Pick<Unit, 'id' | 'sources' | 'sourceSymbols'>[]): string[] {
+  const counts = new Map<string, number>();
+  const sliced = new Set<string>();
+  for (const unit of units) {
+    for (const file of unit.sources) {
+      const next = (counts.get(file) ?? 0) + 1;
+      counts.set(file, next);
+      if (next >= 2) sliced.add(file);
+    }
+    for (const selection of unit.sourceSymbols ?? []) {
+      sliced.add(selection.path);
+    }
+  }
+  return [...sliced].sort(compareText);
+}
+
+export function buildOwnershipIndex(
+  units: readonly Pick<Unit, 'id' | 'sources' | 'sourceSymbols'>[],
+  declsByFile: ReadonlyMap<string, readonly SourceDeclaration[]>,
+) {
+  const ownersByFile = new Map<string, Pick<Unit, 'id' | 'sources' | 'sourceSymbols'>[]>();
   for (const unit of units) {
     for (const file of unit.sources) {
       const list = ownersByFile.get(file);
@@ -246,18 +478,36 @@ export function buildOwnershipIndex(units: readonly Pick<Unit, 'id' | 'sources' 
     }
   }
   const wholeOwners = new Map<string, string>();
-  const slicedOwners = new Map<string, Array<{ readonly unitId: string; readonly ranges: readonly SourceRange[] }>>();
+  const slicedOwners = new Map<string, SlicedFileOwner[]>();
   for (const [file, owners] of ownersByFile) {
-    const hasExplicitRange = owners.some(owner => owner.sourceRanges?.some(r => r.path === file));
-    if (owners.length === 1 && !hasExplicitRange) {
+    const hasExplicitSelection = owners.some(owner => owner.sourceSymbols?.some(sel => sel.path === file));
+    if (owners.length === 1 && !hasExplicitSelection) {
       wholeOwners.set(file, owners[0]!.id);
     } else {
+      const fileDecls = declsByFile.get(file) ?? [];
       slicedOwners.set(
         file,
-        owners.map(owner => ({
-          unitId: owner.id,
-          ranges: (owner.sourceRanges ?? []).filter(r => r.path === file),
-        })),
+        owners.map(owner => {
+          const selections = (owner.sourceSymbols ?? []).filter(sel => sel.path === file);
+          const leafIds = new Set<string>();
+          const spans: Array<{ start: number; end: number }> = [];
+          for (const sel of selections) {
+            for (const selector of sel.symbols) {
+              const resolved = resolveSymbolSelector(fileDecls, selector);
+              if (!resolved.ok) continue;
+              for (const leaf of resolved.leaves) {
+                leafIds.add(leaf.id);
+                spans.push({ start: leaf.startLine, end: leaf.endLine });
+              }
+            }
+          }
+          const ranges: SourceRange[] = mergeLineSpans(spans).map(span => ({
+            path: file,
+            start: span.start,
+            end: span.end,
+          }));
+          return { unitId: owner.id, leafIds, ranges };
+        }),
       );
     }
   }
@@ -267,7 +517,7 @@ export function buildOwnershipIndex(units: readonly Pick<Unit, 'id' | 'sources' 
 export function resolveEdgeTargetUnits(
   edge: CrossFileEdge,
   wholeOwners: ReadonlyMap<string, string>,
-  slicedOwners: ReadonlyMap<string, readonly { readonly unitId: string; readonly ranges: readonly SourceRange[] }[]>,
+  slicedOwners: ReadonlyMap<string, readonly SlicedFileOwner[]>,
   declarationsByFile: ReadonlyMap<string, readonly SourceDeclaration[]>,
 ): string[] {
   const whole = wholeOwners.get(edge.to);
@@ -275,7 +525,18 @@ export function resolveEdgeTargetUnits(
   const owners = slicedOwners.get(edge.to);
   if (!owners?.length) return [];
   const decls = declarationsByFile.get(edge.to) ?? [];
+  const { leavesByDeclId } = indexFileDeclarations(decls);
+
   if (edge.targetId) {
+    const direct = owners.filter(owner => owner.leafIds.has(edge.targetId!)).map(owner => owner.unitId);
+    if (direct.length) return direct;
+    const expanded = leavesByDeclId.get(edge.targetId);
+    if (expanded?.length) {
+      const viaLeaves = owners
+        .filter(owner => expanded.some(leaf => owner.leafIds.has(leaf.id)))
+        .map(owner => owner.unitId);
+      if (viaLeaves.length) return viaLeaves;
+    }
     const matched = decls.find(decl => decl.id === edge.targetId);
     if (matched) {
       return owners
@@ -283,12 +544,17 @@ export function resolveEdgeTargetUnits(
         .map(owner => owner.unitId);
     }
   }
-  const named = decls.filter(decl => decl.name === edge.name);
+
+  const named = decls.filter(decl => decl.name === edge.name || decl.qualifiedName === edge.name);
   if (named.length > 0) {
     const matchedUnits = new Set<string>();
     for (const decl of named) {
+      const expanded = leavesByDeclId.get(decl.id) ?? [decl];
       for (const owner of owners) {
-        if (owner.ranges.some(r => r.start <= decl.endLine && decl.startLine <= r.end)) {
+        if (
+          expanded.some(leaf => owner.leafIds.has(leaf.id))
+          || owner.ranges.some(r => r.start <= decl.endLine && decl.startLine <= r.end)
+        ) {
           matchedUnits.add(owner.unitId);
         }
       }
@@ -301,7 +567,7 @@ export function resolveEdgeTargetUnits(
 export function resolveEdgeSourceUnits(
   edge: CrossFileEdge,
   wholeOwners: ReadonlyMap<string, string>,
-  slicedOwners: ReadonlyMap<string, readonly { readonly unitId: string; readonly ranges: readonly SourceRange[] }[]>,
+  slicedOwners: ReadonlyMap<string, readonly SlicedFileOwner[]>,
 ): string[] {
   const whole = wholeOwners.get(edge.from);
   if (whole) return [whole];
@@ -318,200 +584,241 @@ export function validateSkippedSymbolsInScope(params: {
   readonly unknownFileMessage: (path: string) => string;
   readonly skippedFiles?: ReadonlySet<string>;
   readonly entryPoints: ReadonlySet<string>;
-  readonly fileLines: ReadonlyMap<string, number>;
-  readonly restrictedOwnedRanges?: ReadonlyMap<string, readonly SourceRange[]>;
-  readonly rangeExceedsMessage: (sym: SkippedSymbol) => string;
+  readonly declsByFile: ReadonlyMap<string, readonly SourceDeclaration[]>;
+  readonly restrictedOwnedLeafIds?: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly exceedsMessage: (sym: SkippedSymbol) => string;
   readonly problems: string[];
-}): Map<string, SkippedSymbol[]> {
+}): {
+  readonly skippedByFile: Map<string, SkippedSymbol[]>;
+  readonly skippedLeafIdsByFile: Map<string, Set<string>>;
+} {
   const {
     skippedSymbols,
     allowedFiles,
     unknownFileMessage,
     skippedFiles,
     entryPoints,
-    fileLines,
-    restrictedOwnedRanges,
-    rangeExceedsMessage,
+    declsByFile,
+    restrictedOwnedLeafIds,
+    exceedsMessage,
     problems,
   } = params;
   const seenSkippedSym = new Set<string>();
   const skippedByFile = new Map<string, SkippedSymbol[]>();
+  const skippedLeafIdsByFile = new Map<string, Set<string>>();
   for (const sym of skippedSymbols) {
     if (!allowedFiles.has(sym.path)) {
       problems.push(unknownFileMessage(sym.path));
       continue;
     }
     if (skippedFiles?.has(sym.path)) {
-      problems.push(`Skipped symbol ${sym.name} in ${sym.path} references a file already skipped as a whole`);
+      problems.push(`Skipped symbol ${sym.symbol} in ${sym.path} references a file already skipped as a whole`);
       continue;
     }
     if (entryPoints.has(sym.path)) {
-      problems.push(`Entry point symbol cannot be skipped: ${sym.path}:${sym.name}`);
-    }
-    const maxLine = fileLines.get(sym.path);
-    if (maxLine !== undefined && sym.endLine > maxLine) {
-      problems.push(`Skipped symbol ${sym.name} exceeds line count (${maxLine}) of ${sym.path}`);
-    }
-    const parentRanges = restrictedOwnedRanges?.get(sym.path);
-    if (parentRanges?.length && !rangesContainSpan(parentRanges, sym.startLine, sym.endLine)) {
-      problems.push(rangeExceedsMessage(sym));
+      problems.push(`Entry point symbol cannot be skipped: ${sym.path}:${sym.symbol}`);
     }
     const key = skippedSymbolKey(sym);
     if (seenSkippedSym.has(key)) {
-      problems.push(`Duplicate skipped symbol: ${sym.path}:${sym.name}:${sym.startLine}-${sym.endLine}`);
+      problems.push(`Duplicate skipped symbol: ${sym.path}:${sym.symbol}`);
       continue;
     }
     seenSkippedSym.add(key);
+
+    const fileDecls = declsByFile.get(sym.path) ?? [];
+    const resolved = resolveSymbolSelector(fileDecls, sym.symbol);
+    if (!resolved.ok) {
+      problems.push(formatSymbolResolutionError(sym.path, sym.symbol, resolved));
+      continue;
+    }
+    const allowedLeaves = restrictedOwnedLeafIds?.get(sym.path);
+    if (allowedLeaves && resolved.leaves.some(leaf => !allowedLeaves.has(leaf.id))) {
+      problems.push(exceedsMessage(sym));
+      continue;
+    }
     const list = skippedByFile.get(sym.path);
     if (list) list.push(sym);
     else skippedByFile.set(sym.path, [sym]);
-  }
-  return skippedByFile;
-}
 
-export function validateLeafCoverageInRanges(params: {
-  readonly declarations: readonly SourceDeclaration[];
-  readonly ownerRangeSets: readonly (readonly Pick<SourceRange, 'start' | 'end'>[])[];
-  readonly skippedSymbols: readonly SkippedSymbol[];
-  readonly restrictedRanges?: readonly SourceRange[];
-  readonly bothMessage: (leaf: SourceDeclaration) => string;
-  readonly uncoveredMessage: (leaf: SourceDeclaration) => string;
-  readonly problems: string[];
-}): void {
-  const { declarations, ownerRangeSets, skippedSymbols, restrictedRanges, bothMessage, uncoveredMessage, problems } = params;
-  const leaves = leafDeclarations(declarations);
-  const ownedLeaves = restrictedRanges?.length
-    ? leaves.filter(leaf => rangesContainSpan(restrictedRanges, leaf.startLine, leaf.endLine))
-    : leaves;
-  for (const leaf of ownedLeaves) {
-    const covered = ownerRangeSets.some(ranges => rangesContainSpan(ranges, leaf.startLine, leaf.endLine));
-    const skipped = skippedSymbols.some(sym => skippedSymbolMatchesDecl(sym, leaf));
-    if (covered && skipped) {
-      problems.push(bothMessage(leaf));
-    } else if (!covered && !skipped) {
-      problems.push(uncoveredMessage(leaf));
+    let leafSet = skippedLeafIdsByFile.get(sym.path);
+    if (!leafSet) {
+      leafSet = new Set<string>();
+      skippedLeafIdsByFile.set(sym.path, leafSet);
     }
+    for (const leaf of resolved.leaves) leafSet.add(leaf.id);
   }
+  return { skippedByFile, skippedLeafIdsByFile };
 }
 
 export async function validateSharedFileSymbolCoverage(params: {
-  readonly units: readonly Pick<Unit, 'id' | 'sources' | 'sourceRanges'>[];
+  readonly units: readonly Pick<Unit, 'id' | 'sources' | 'sourceSymbols'>[];
   readonly skippedSymbols: readonly SkippedSymbol[];
   readonly source: Source;
   readonly entryPoints: ReadonlySet<string>;
   readonly allowedFiles?: ReadonlySet<string>;
   readonly skippedFiles?: ReadonlySet<string>;
-  readonly restrictedOwnedRanges?: ReadonlyMap<string, readonly SourceRange[]>;
+  readonly restrictedOwnedLeafIds?: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly effectiveTaskRangesByUnit?: ReadonlyMap<string, ReadonlyMap<string, readonly SourceRange[]>>;
   readonly problems: string[];
 }): Promise<ReadonlyMap<string, readonly SourceDeclaration[]>> {
-  const { units, skippedSymbols, source, entryPoints, allowedFiles, skippedFiles, restrictedOwnedRanges, problems } = params;
+  const {
+    units,
+    skippedSymbols,
+    source,
+    entryPoints,
+    allowedFiles,
+    skippedFiles,
+    restrictedOwnedLeafIds,
+    effectiveTaskRangesByUnit,
+    problems,
+  } = params;
   const knownFiles = allowedFiles ?? new Set(source.files);
-  const { ownersByFile } = buildOwnershipIndex(units);
 
-  const skippedByFile = validateSkippedSymbolsInScope({
+  const ownersByFile = new Map<string, Pick<Unit, 'id' | 'sources' | 'sourceSymbols'>[]>();
+  for (const unit of units) {
+    for (const file of unit.sources) {
+      const list = ownersByFile.get(file);
+      if (list) list.push(unit);
+      else ownersByFile.set(file, [unit]);
+    }
+  }
+
+  const filesNeedingCheck = new Set<string>();
+  for (const sym of skippedSymbols) {
+    if (knownFiles.has(sym.path)) filesNeedingCheck.add(sym.path);
+  }
+  for (const unit of units) {
+    const unitSourceSet = new Set(unit.sources);
+    for (const selection of unit.sourceSymbols ?? []) {
+      if (!unitSourceSet.has(selection.path)) {
+        problems.push(`Unit ${unit.id} sourceSymbols references unassigned file ${selection.path}`);
+        continue;
+      }
+      filesNeedingCheck.add(selection.path);
+    }
+  }
+  for (const [file, owners] of ownersByFile) {
+    if (owners.length >= 2) {
+      filesNeedingCheck.add(file);
+      for (const owner of owners) {
+        const hasSelection = owner.sourceSymbols?.some(sel => sel.path === file) ?? false;
+        if (!hasSelection) {
+          problems.push(`Shared file ${file} matched by multiple units requires explicit sourceSymbols on unit ${owner.id}`);
+        }
+      }
+    }
+  }
+  if (restrictedOwnedLeafIds) {
+    for (const file of restrictedOwnedLeafIds.keys()) filesNeedingCheck.add(file);
+  }
+  if (effectiveTaskRangesByUnit) {
+    for (const fileMap of effectiveTaskRangesByUnit.values()) {
+      for (const file of fileMap.keys()) filesNeedingCheck.add(file);
+    }
+  }
+
+  const sortedFiles = [...filesNeedingCheck].sort(compareText);
+  const declsByFile = sortedFiles.length
+    ? await source.declarationsFor(sortedFiles)
+    : new Map<string, readonly SourceDeclaration[]>();
+
+  const { skippedLeafIdsByFile } = validateSkippedSymbolsInScope({
     skippedSymbols,
     allowedFiles: knownFiles,
     unknownFileMessage: filePath => `Unknown file in skippedSymbols: ${filePath}`,
     skippedFiles,
     entryPoints,
-    fileLines: source.lines,
-    restrictedOwnedRanges,
-    rangeExceedsMessage: sym => `Skipped symbol ${sym.name} in ${sym.path} exceeds parent owned sourceRanges`,
+    declsByFile,
+    restrictedOwnedLeafIds,
+    exceedsMessage: sym => `Skipped symbol ${sym.symbol} in ${sym.path} exceeds parent owned sourceSymbols`,
     problems,
   });
 
-  const filesNeedingCheck = new Set<string>(skippedByFile.keys());
-  for (const unit of units) {
-    const unitSourceSet = new Set(unit.sources);
-    for (const range of unit.sourceRanges ?? []) {
-      if (!unitSourceSet.has(range.path)) {
-        problems.push(`Unit ${unit.id} sourceRange references unassigned file ${range.path}`);
-        continue;
-      }
-      const maxLine = source.lines.get(range.path);
-      if (maxLine !== undefined && range.end > maxLine) {
-        problems.push(`Unit ${unit.id} sourceRange exceeds line count (${maxLine}) of ${range.path}`);
-      }
-      filesNeedingCheck.add(range.path);
-    }
-  }
+  if (!sortedFiles.length) return declsByFile;
 
-  for (const [file, owners] of ownersByFile) {
-    if (owners.length >= 2) {
-      filesNeedingCheck.add(file);
-      for (const owner of owners) {
-        const hasRange = owner.sourceRanges?.some(r => r.path === file) ?? false;
-        if (!hasRange) {
-          problems.push(`Shared file ${file} matched by multiple units requires explicit sourceRanges on unit ${owner.id}`);
-        }
-      }
-    }
-  }
-
-  if (restrictedOwnedRanges) {
-    for (const file of restrictedOwnedRanges.keys()) filesNeedingCheck.add(file);
-  }
-
-  if (!filesNeedingCheck.size) return new Map();
-
-  const sortedFiles = [...filesNeedingCheck].sort(compareText);
-  const declsByFile = await source.declarationsFor(sortedFiles);
   for (const file of sortedFiles) {
     if (skippedFiles?.has(file)) continue;
+    const fileDecls = declsByFile.get(file) ?? [];
+    const allLeaves = leafDeclarations(fileDecls);
+    const leafById = new Map(allLeaves.map(leaf => [leaf.id, leaf]));
     const owners = ownersByFile.get(file) ?? [];
-    const ownerRangeSets: Array<{ readonly unitId: string; readonly ranges: readonly { start: number; end: number }[] }> = [];
-    for (const owner of owners) {
-      const explicit = (owner.sourceRanges ?? []).filter(r => r.path === file);
-      if (explicit.length) {
-        ownerRangeSets.push({ unitId: owner.id, ranges: mergeLineSpans(explicit) });
-      } else if (owners.length === 1) {
-        const lineCount = source.lines.get(file) ?? 0;
-        if (lineCount > 0) {
-          ownerRangeSets.push({ unitId: owner.id, ranges: [{ start: 1, end: lineCount }] });
-        }
-      }
-    }
+    const restricted = restrictedOwnedLeafIds?.get(file);
+    const claimedBy = new Map<string, string>();
 
-    for (let i = 0; i < ownerRangeSets.length; i++) {
-      const left = ownerRangeSets[i]!;
-      for (let j = i + 1; j < ownerRangeSets.length; j++) {
-        const right = ownerRangeSets[j]!;
-        let reported = false;
-        for (const a of left.ranges) {
-          for (const b of right.ranges) {
-            if (a.start <= b.end && b.start <= a.end) {
-              problems.push(
-                `Overlapping sourceRanges on shared file ${file} between units ${left.unitId} (${a.start}-${a.end}) and ${right.unitId} (${b.start}-${b.end})`,
-              );
-              reported = true;
-              break;
+    for (const owner of owners) {
+      const explicitSelections = (owner.sourceSymbols ?? []).filter(sel => sel.path === file);
+      const taskRanges = effectiveTaskRangesByUnit?.get(owner.id)?.get(file);
+      const ownerLeafIds = new Set<string>();
+
+      if (explicitSelections.length) {
+        for (const selection of explicitSelections) {
+          for (const selector of selection.symbols) {
+            const resolved = resolveSymbolSelector(fileDecls, selector);
+            if (!resolved.ok) {
+              problems.push(`Unit ${owner.id}: ${formatSymbolResolutionError(file, selector, resolved)}`);
+              continue;
+            }
+            for (const leaf of resolved.leaves) {
+              if (!taskRanges?.length || rangesContainSpan(taskRanges, leaf.startLine, leaf.endLine)) {
+                ownerLeafIds.add(leaf.id);
+              }
             }
           }
-          if (reported) break;
+        }
+      } else if (taskRanges?.length) {
+        for (const leaf of allLeaves) {
+          if (rangesContainSpan(taskRanges, leaf.startLine, leaf.endLine)) {
+            ownerLeafIds.add(leaf.id);
+          }
+        }
+      } else if (owners.length === 1) {
+        for (const leaf of allLeaves) {
+          if (!restricted || restricted.has(leaf.id)) {
+            ownerLeafIds.add(leaf.id);
+          }
+        }
+      }
+
+      for (const leafId of ownerLeafIds) {
+        const previousOwner = claimedBy.get(leafId);
+        if (previousOwner) {
+          const leaf = leafById.get(leafId);
+          const label = leaf ? (leaf.qualifiedName ?? leaf.name) : leafId;
+          problems.push(
+            `Duplicate symbol ownership for ${label} in ${file}: claimed by units ${previousOwner} and ${owner.id}`,
+          );
+        } else {
+          claimedBy.set(leafId, owner.id);
         }
       }
     }
 
-    validateLeafCoverageInRanges({
-      declarations: declsByFile.get(file) ?? [],
-      ownerRangeSets: ownerRangeSets.map(owner => owner.ranges),
-      skippedSymbols: skippedByFile.get(file) ?? [],
-      restrictedRanges: restrictedOwnedRanges?.get(file),
-      bothMessage: leaf =>
-        `Symbol ${leaf.name} in ${file}:${leaf.startLine}-${leaf.endLine} is both mapped to a unit and listed in skippedSymbols`,
-      uncoveredMessage: leaf =>
-        `Uncovered symbol ${leaf.name} (${leaf.kind}) in ${file}:${leaf.startLine}-${leaf.endLine}`,
-      problems,
-    });
+    const targetLeaves = restricted
+      ? allLeaves.filter(leaf => restricted.has(leaf.id))
+      : allLeaves;
+    const skippedLeafIds = skippedLeafIdsByFile.get(file) ?? new Set<string>();
+
+    for (const leaf of targetLeaves) {
+      const isClaimed = claimedBy.has(leaf.id);
+      const isSkipped = skippedLeafIds.has(leaf.id);
+      const label = leaf.qualifiedName ?? leaf.name;
+      if (isClaimed && isSkipped) {
+        problems.push(
+          `Symbol ${label} in ${file}:${leaf.startLine}-${leaf.endLine} is both mapped to a unit and listed in skippedSymbols`,
+        );
+      } else if (!isClaimed && !isSkipped) {
+        problems.push(`Uncovered symbol ${label} (${leaf.kind}) in ${file}:${leaf.startLine}-${leaf.endLine}`);
+      }
+    }
   }
   return declsByFile;
 }
 
 export async function validateInboundRefsForSkips(params: {
   readonly subjectLabel: string;
-  readonly otherUnits: readonly Pick<Unit, 'id' | 'sources' | 'sourceRanges'>[];
+  readonly otherUnits: readonly Pick<Unit, 'id' | 'sources' | 'sourceSymbols'>[];
   readonly skippedFiles: ReadonlySet<string>;
-  readonly skippedSymsByFile: ReadonlyMap<string, readonly SkippedSymbol[]>;
+  readonly skippedSymbols: readonly SkippedSymbol[];
   readonly existingSkippedFiles: ReadonlySet<string>;
   readonly existingSkippedSymbols: readonly SkippedSymbol[];
   readonly source: Source;
@@ -521,28 +828,47 @@ export async function validateInboundRefsForSkips(params: {
     subjectLabel,
     otherUnits,
     skippedFiles,
-    skippedSymsByFile,
+    skippedSymbols,
     existingSkippedFiles,
     existingSkippedSymbols,
     source,
     problems,
   } = params;
-  if (!skippedFiles.size && !skippedSymsByFile.size) return;
+  if (!skippedFiles.size && !skippedSymbols.length) return;
 
-  const { wholeOwners, slicedOwners } = buildOwnershipIndex(otherUnits);
+  const skippedSymsByFile = groupSkippedSymbolsByFile(skippedSymbols);
+  const declFiles = new Set<string>([
+    ...collectSlicedFiles(otherUnits),
+    ...skippedSymsByFile.keys(),
+    ...existingSkippedSymbols.map(item => item.path),
+  ]);
+  const declsByFile = declFiles.size
+    ? await source.declarationsFor([...declFiles].sort(compareText))
+    : new Map<string, readonly SourceDeclaration[]>();
+
+  const { wholeOwners, slicedOwners } = buildOwnershipIndex(otherUnits, declsByFile);
   const targetFiles = [...new Set([...skippedFiles, ...skippedSymsByFile.keys()])];
   const sameFileTargets = [...skippedSymsByFile.keys()].filter(file => wholeOwners.has(file) || slicedOwners.has(file));
   const crossEdges = await source.incidentEdgesFor(targetFiles);
   const sameFileEdges = sameFileTargets.length ? await source.sameFileEdgesFor(sameFileTargets) : [];
   const edges = sameFileEdges.length ? [...crossEdges, ...sameFileEdges] : crossEdges;
 
-  const existingSkippedSymsByFile = groupSkippedSymbolsByFile(existingSkippedSymbols);
-  const declsForSkipped = skippedSymsByFile.size
-    ? await source.declarationsFor([...skippedSymsByFile.keys()].sort(compareText))
-    : new Map<string, readonly SourceDeclaration[]>();
+  const existingResolvedSkipped = resolveSkippedSymbolsByFile(declsByFile, existingSkippedSymbols);
+  const resolvedCandidateByFile = new Map<string, Array<{ readonly sym: SkippedSymbol; readonly resolved: ResolvedSkippedFileSymbols }>>();
+  for (const [file, syms] of skippedSymsByFile) {
+    const fileDecls = declsByFile.get(file) ?? [];
+    resolvedCandidateByFile.set(
+      file,
+      syms.map(sym => {
+        const single = resolveSkippedSymbolsByFile(new Map([[file, fileDecls]]), [sym]).get(file)
+          ?? { leafIds: new Set<string>(), ranges: [], names: new Set<string>([sym.symbol]) };
+        return { sym, resolved: single };
+      }),
+    );
+  }
 
   for (const edge of edges) {
-    if (edgeOriginatesInSkipped(edge, existingSkippedFiles, existingSkippedSymsByFile)) continue;
+    if (edgeOriginatesInSkipped(edge, existingSkippedFiles, existingResolvedSkipped)) continue;
     const fromOtherUnits = resolveEdgeSourceUnits(edge, wholeOwners, slicedOwners);
     if (!fromOtherUnits.length) continue;
     if (skippedFiles.has(edge.to)) {
@@ -550,16 +876,13 @@ export async function validateInboundRefsForSkips(params: {
         `${subjectLabel} cannot skip ${edge.to}: referenced by unit ${fromOtherUnits[0]!} (${edge.name})`,
       );
     }
-    const skippedSyms = skippedSymsByFile.get(edge.to);
-    if (skippedSyms?.length) {
-      const targetDecls = declsForSkipped.get(edge.to) ?? [];
-      const matchedDecl = edge.targetId
-        ? targetDecls.find(decl => decl.id === edge.targetId)
-        : undefined;
-      for (const sym of skippedSyms) {
-        if (edgeMatchesSkippedSymbol(edge, sym, matchedDecl)) {
+    const candidates = resolvedCandidateByFile.get(edge.to);
+    if (candidates?.length) {
+      const targetDecls = declsByFile.get(edge.to) ?? [];
+      for (const { sym, resolved } of candidates) {
+        if (edgeMatchesResolvedSkip(edge, resolved, targetDecls)) {
           problems.push(
-            `${subjectLabel} cannot skip symbol ${sym.name} in ${sym.path}: referenced by unit ${fromOtherUnits[0]!}`,
+            `${subjectLabel} cannot skip symbol ${sym.symbol} in ${sym.path}: referenced by unit ${fromOtherUnits[0]!}`,
           );
         }
       }
@@ -568,7 +891,7 @@ export async function validateInboundRefsForSkips(params: {
 }
 
 export async function validateCrossUnitEdges(params: {
-  readonly units: readonly Pick<Unit, 'id' | 'dependsOn' | 'sources' | 'sourceRanges'>[];
+  readonly units: readonly Pick<Unit, 'id' | 'dependsOn' | 'sources' | 'sourceSymbols'>[];
   readonly dependencyBreaks: readonly DependencyBreak[];
   readonly skippedFiles?: ReadonlySet<string>;
   readonly skippedSymbols?: readonly SkippedSymbol[];
@@ -596,33 +919,35 @@ export async function validateCrossUnitEdges(params: {
     breakSet.add(key);
   }
 
-  const { wholeOwners, slicedOwners } = buildOwnershipIndex(units);
-  const slicedFiles = [...slicedOwners.keys()];
+  const slicedFiles = collectSlicedFiles(units);
   const crossEdges = await source.crossFileEdges();
   const sameFileEdges = slicedFiles.length ? await source.sameFileEdgesFor(slicedFiles) : [];
   if (!crossEdges.length && !sameFileEdges.length) return;
   const edges = sameFileEdges.length ? [...crossEdges, ...sameFileEdges] : crossEdges;
 
   const activeSkippedFiles = skippedFiles ?? new Set<string>();
-  const activeSkippedSymsByFile = groupSkippedSymbolsByFile(skippedSymbols ?? []);
+  const activeSkippedSymbols = skippedSymbols ?? [];
 
   const missingDeclFiles: string[] = [];
   for (const file of slicedFiles) {
     if (!preloadedDecls.has(file)) missingDeclFiles.push(file);
   }
-  for (const file of activeSkippedSymsByFile.keys()) {
-    if (!preloadedDecls.has(file) && !missingDeclFiles.includes(file)) missingDeclFiles.push(file);
+  for (const sym of activeSkippedSymbols) {
+    if (!preloadedDecls.has(sym.path) && !missingDeclFiles.includes(sym.path)) missingDeclFiles.push(sym.path);
   }
   const extraDecls = missingDeclFiles.length
     ? await source.declarationsFor(missingDeclFiles)
     : new Map<string, readonly SourceDeclaration[]>();
   const declsByFile = new Map<string, readonly SourceDeclaration[]>([...preloadedDecls, ...extraDecls]);
 
+  const { wholeOwners, slicedOwners } = buildOwnershipIndex(units, declsByFile);
+  const resolvedSkippedByFile = resolveSkippedSymbolsByFile(declsByFile, activeSkippedSymbols);
+
   const ancestors = buildAncestorsMap(units);
   const violations = new Map<string, { count: number; symbols: Set<string> }>();
   for (const edge of edges) {
-    if (edgeOriginatesInSkipped(edge, activeSkippedFiles, activeSkippedSymsByFile)) continue;
-    if (edgeTargetsSkipped(edge, activeSkippedFiles, activeSkippedSymsByFile, declsByFile)) continue;
+    if (edgeOriginatesInSkipped(edge, activeSkippedFiles, resolvedSkippedByFile)) continue;
+    if (edgeTargetsSkipped(edge, activeSkippedFiles, resolvedSkippedByFile, declsByFile)) continue;
     const fromUnits = resolveEdgeSourceUnits(edge, wholeOwners, slicedOwners);
     if (!fromUnits.length) continue;
     const toUnits = resolveEdgeTargetUnits(edge, wholeOwners, slicedOwners, declsByFile);

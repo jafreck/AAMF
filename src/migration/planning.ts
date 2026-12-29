@@ -6,7 +6,7 @@ import {
   type Unit,
 } from '../contracts.ts';
 import { DEFAULT_MAX_CLUSTERS } from '../knowledge/graph.ts';
-import { buildAncestorsMap, isOversizedUnit } from '../knowledge/plan-audit.ts';
+import { buildAncestorsMap, isOversizedUnit, resolveUnitSymbolRangesForSource } from '../knowledge/plan-audit.ts';
 import { validateAndSpliceSplit } from '../knowledge/plan-split.ts';
 import { validateUnitPartition, validateUnitTasks } from '../knowledge/plan.ts';
 import {
@@ -85,7 +85,7 @@ async function splitCoarseUnit(
           depth,
           parentFileCount: parent.sources.length,
           parentLines: parent.sourceLines,
-          ...(parent.sourceRanges ? { parentSourceRanges: parent.sourceRanges } : {}),
+          ...(parent.sourceSymbols ? { parentSourceSymbols: parent.sourceSymbols } : {}),
           maxUnitFiles: s.spec.budgets.maxUnitFiles,
           maxUnitLines: s.spec.budgets.maxUnitLines,
           downstreamContracts,
@@ -133,6 +133,42 @@ async function splitCoarseUnit(
     }, signal);
     return { ok: true, value: undefined };
   });
+}
+
+export async function splitOversizedUnits(s: Services, base: Revision, signal: AbortSignal): Promise<void> {
+  for (let depth = 1; depth <= s.spec.budgets.maxSplitDepth; depth++) {
+    signal.throwIfAborted();
+    const plan = loadPlan(s.writer.db);
+    if (!plan) throw new Error('Missing plan during recursive unit splitting');
+    const oversized: Unit[] = [];
+    for (const unit of plan.units) {
+      if (unit.planState !== 'coarse') continue;
+      if (!isOversizedUnit(s.spec.budgets, unit)) {
+        promoteUnitToLeaf(s.writer, unit.id);
+      } else {
+        oversized.push(unit);
+      }
+    }
+    if (!oversized.length) break;
+
+    s.onPhase?.('planning', `Splitting ${oversized.length} oversized unit(s) (depth ${depth})`);
+    const oversizedIds = new Set(oversized.map(u => u.id));
+    const ancestors = buildAncestorsMap(plan.units);
+    const nodes: GraphNode<Services>[] = oversized.map(unit => task<Services>({
+      id: unit.id,
+      lane: 'unit',
+      dependsOn: [...(ancestors.get(unit.id) ?? [])].filter(dep => oversizedIds.has(dep)).sort(),
+      weight: Math.max(1, unit.sourceLines),
+      run: ctx => splitCoarseUnit(s, unit.id, base, depth, ctx.signal),
+    }));
+    await runGraph(`split-depth-${depth}`, nodes, s, signal);
+  }
+
+  const finalPlan = loadPlan(s.writer.db);
+  if (!finalPlan) throw new Error('Planning produced no plan');
+  for (const unit of finalPlan.units) {
+    if (unit.planState === 'coarse') promoteUnitToLeaf(s.writer, unit.id);
+  }
 }
 
 export async function planMigration(s: Services, signal: AbortSignal): Promise<void> {
@@ -194,39 +230,7 @@ export async function planMigration(s: Services, signal: AbortSignal): Promise<v
     });
   }
 
-  for (let depth = 1; depth <= s.spec.budgets.maxSplitDepth; depth++) {
-    signal.throwIfAborted();
-    const plan = loadPlan(s.writer.db);
-    if (!plan) throw new Error('Missing plan during recursive unit splitting');
-    const oversized: Unit[] = [];
-    for (const unit of plan.units) {
-      if (unit.planState !== 'coarse') continue;
-      if (!isOversizedUnit(s.spec.budgets, unit)) {
-        promoteUnitToLeaf(s.writer, unit.id);
-      } else {
-        oversized.push(unit);
-      }
-    }
-    if (!oversized.length) break;
-
-    s.onPhase?.('planning', `Splitting ${oversized.length} oversized unit(s) (depth ${depth})`);
-    const oversizedIds = new Set(oversized.map(u => u.id));
-    const ancestors = buildAncestorsMap(plan.units);
-    const nodes: GraphNode<Services>[] = oversized.map(unit => task<Services>({
-      id: unit.id,
-      lane: 'unit',
-      dependsOn: [...(ancestors.get(unit.id) ?? [])].filter(dep => oversizedIds.has(dep)).sort(),
-      weight: Math.max(1, unit.sourceLines),
-      run: ctx => splitCoarseUnit(s, unit.id, base, depth, ctx.signal),
-    }));
-    await runGraph(`split-depth-${depth}`, nodes, s, signal);
-  }
-
-  const finalPlan = loadPlan(s.writer.db);
-  if (!finalPlan) throw new Error('Planning produced no plan');
-  for (const unit of finalPlan.units) {
-    if (unit.planState === 'coarse') promoteUnitToLeaf(s.writer, unit.id);
-  }
+  await splitOversizedUnits(s, base, signal);
   setRunStatus(s.writer, 'planned');
   await s.git.setRef(`${s.git.runPrefix}/checkpoints/plan`, base);
   recordCheckpoint(s.writer, { name: 'plan', stage: 1, revision: base });
@@ -248,7 +252,8 @@ export async function planUnitTasks(
   }
 
   s.onPhase?.('planning', `Planning tasks for unit ${unit.id}`);
-  const unitGraph = await s.source.unitGraph(unit.sources, unit.sourceRanges);
+  const unitRanges = await resolveUnitSymbolRangesForSource(s.source, unit.sourceSymbols);
+  const unitGraph = await s.source.unitGraph(unit.sources, unitRanges);
   const upstreamContracts = upstreamContractsFor(plan, unit);
   const downstreamContracts = downstreamContractsFor(plan, unit.id);
   const relevantBreaks = dependencyBreaksFor(plan, unit.id);
@@ -276,7 +281,7 @@ export async function planUnitTasks(
         sourceContext: JSON.stringify(unitGraph),
         details: {
           unitSources: unit.sources,
-          ...(unit.sourceRanges ? { sourceRanges: unit.sourceRanges } : {}),
+          ...(unit.sourceSymbols ? { sourceSymbols: unit.sourceSymbols } : {}),
           downstreamContracts,
           ...(relevantBreaks.length ? { dependencyBreaks: relevantBreaks } : {}),
           entryPoints: s.spec.source.entryPoints.filter(file => unit.sources.includes(file)),

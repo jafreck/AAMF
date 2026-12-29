@@ -20,6 +20,8 @@ const MAX_EDGE_SAMPLE_LINES = 10;
 const MAX_CLUSTER_TOP_SYMBOLS = 10;
 const MAX_EDGE_TOP_SYMBOLS = 5;
 const MAX_CYCLE_HINTS_PER_CYCLE = 2;
+const MAX_LP_ITERATIONS = 15;
+const MAX_COMMUNITY_SAMPLE_FILES = 20;
 
 export interface ClusterGraphSymbolSummary {
   readonly totalSymbols: number;
@@ -46,6 +48,8 @@ interface TrieNode {
   key: string;
   isFile: boolean;
   isOverflow: boolean;
+  isCommunity: boolean;
+  communityPrefix?: string;
   files: string[];
   fileCount: number;
   totalLines: number;
@@ -109,11 +113,19 @@ export function findStronglyConnectedCycles(adjacency: readonly (readonly number
   return cycles;
 }
 
-function makeTrieNode(key: string, isFile: boolean, isOverflow = false): TrieNode {
+function makeTrieNode(
+  key: string,
+  isFile: boolean,
+  isOverflow = false,
+  isCommunity = false,
+  communityPrefix?: string,
+): TrieNode {
   return {
     key,
     isFile,
     isOverflow,
+    isCommunity,
+    ...(communityPrefix !== undefined ? { communityPrefix } : {}),
     files: [],
     fileCount: 0,
     totalLines: 0,
@@ -138,7 +150,7 @@ function compressTrie(node: TrieNode): TrieNode {
 }
 
 function collectSubtreeFiles(node: TrieNode, out: string[]): void {
-  if (node.isOverflow) {
+  if (node.isOverflow || node.isCommunity) {
     for (const file of node.files) out.push(file);
     return;
   }
@@ -149,6 +161,237 @@ function collectSubtreeFiles(node: TrieNode, out: string[]): void {
   for (const child of node.children.values()) {
     collectSubtreeFiles(child, out);
   }
+}
+
+function isFlatLeafDirectory(node: TrieNode): boolean {
+  if (node.isFile || node.isOverflow || node.isCommunity || node.children.size === 0) return false;
+  for (const child of node.children.values()) {
+    if (!child.isFile) return false;
+  }
+  return true;
+}
+
+function fileStem(file: string): string {
+  const base = file.slice(file.lastIndexOf('/') + 1);
+  const dot = base.lastIndexOf('.');
+  const stem = dot > 0 ? base.slice(0, dot) : base;
+  return stem || base;
+}
+
+function buildInducedGraph(
+  files: readonly string[],
+  edges: readonly CrossFileEdge[],
+): {
+  readonly adj: Map<string, Map<string, number>>;
+  readonly degree: Map<string, number>;
+  readonly edgeCount: number;
+} {
+  const fileSet = new Set(files);
+  const adj = new Map<string, Map<string, number>>();
+  const degree = new Map<string, number>();
+  let edgeCount = 0;
+  for (const edge of edges) {
+    if (edge.from === edge.to || !fileSet.has(edge.from) || !fileSet.has(edge.to)) continue;
+    edgeCount += 1;
+    let fromMap = adj.get(edge.from);
+    if (!fromMap) {
+      fromMap = new Map();
+      adj.set(edge.from, fromMap);
+    }
+    fromMap.set(edge.to, (fromMap.get(edge.to) ?? 0) + 1);
+    let toMap = adj.get(edge.to);
+    if (!toMap) {
+      toMap = new Map();
+      adj.set(edge.to, toMap);
+    }
+    toMap.set(edge.from, (toMap.get(edge.from) ?? 0) + 1);
+    degree.set(edge.from, (degree.get(edge.from) ?? 0) + 1);
+    degree.set(edge.to, (degree.get(edge.to) ?? 0) + 1);
+  }
+  return { adj, degree, edgeCount };
+}
+
+function hasInducedEdges(node: TrieNode, edges: readonly CrossFileEdge[]): boolean {
+  const fileSet = new Set(node.children.keys());
+  for (const edge of edges) {
+    if (edge.from !== edge.to && fileSet.has(edge.from) && fileSet.has(edge.to)) return true;
+  }
+  return false;
+}
+
+function makeCommunityBucketNode(
+  key: string,
+  dirPrefix: string,
+  isOverflow: boolean,
+  bucketFiles: readonly string[],
+  children: ReadonlyMap<string, TrieNode>,
+): TrieNode {
+  const sortedFiles = [...bucketFiles].sort();
+  const node = makeTrieNode(key, false, isOverflow, !isOverflow, dirPrefix);
+  node.files = sortedFiles;
+  node.fileCount = sortedFiles.length;
+  let totalLines = 0;
+  let symbolCount = 0;
+  let hasEntryPoint = false;
+  for (const file of sortedFiles) {
+    const child = children.get(file);
+    if (!child) continue;
+    totalLines += child.totalLines;
+    symbolCount += child.symbolCount;
+    if (child.hasEntryPoint) hasEntryPoint = true;
+  }
+  node.totalLines = totalLines;
+  node.symbolCount = symbolCount;
+  node.hasEntryPoint = hasEntryPoint;
+  return node;
+}
+
+function clusterFlatDirectory(
+  dirNode: TrieNode,
+  edges: readonly CrossFileEdge[],
+  budget: number,
+): TrieNode[] | null {
+  if (budget < 1) return null;
+  const files = [...dirNode.children.keys()].sort();
+  const { adj, degree, edgeCount } = buildInducedGraph(files, edges);
+  if (edgeCount === 0) return null;
+
+  const connectedFiles = files.filter(file => (degree.get(file) ?? 0) > 0);
+  const isolatedFiles = files.filter(file => (degree.get(file) ?? 0) === 0);
+  const iterationOrder = [...connectedFiles].sort((a, b) =>
+    (degree.get(a) ?? 0) - (degree.get(b) ?? 0) || (a < b ? -1 : a > b ? 1 : 0),
+  );
+
+  const label = new Map<string, string>(connectedFiles.map(file => [file, file]));
+  for (let iter = 0; iter < MAX_LP_ITERATIONS; iter++) {
+    let changed = false;
+    for (const file of iterationOrder) {
+      const neighbors = adj.get(file);
+      if (!neighbors?.size) continue;
+      const scores = new Map<string, number>();
+      for (const [neighbor, weight] of neighbors) {
+        const neighborLabel = label.get(neighbor)!;
+        scores.set(neighborLabel, (scores.get(neighborLabel) ?? 0) + weight);
+      }
+      let bestLabel = label.get(file)!;
+      let bestScore = -1;
+      let bestLabelDegree = -1;
+      for (const [candidate, score] of scores) {
+        const candidateDegree = degree.get(candidate) ?? 0;
+        if (
+          score > bestScore
+          || (score === bestScore && candidateDegree > bestLabelDegree)
+          || (score === bestScore && candidateDegree === bestLabelDegree && candidate < bestLabel)
+        ) {
+          bestScore = score;
+          bestLabelDegree = candidateDegree;
+          bestLabel = candidate;
+        }
+      }
+      if (bestLabel !== label.get(file)) {
+        label.set(file, bestLabel);
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+
+  const byLabel = new Map<string, string[]>();
+  for (const file of connectedFiles) {
+    const groupLabel = label.get(file)!;
+    const list = byLabel.get(groupLabel);
+    if (list) list.push(file);
+    else byLabel.set(groupLabel, [file]);
+  }
+
+  interface CommunityDraft {
+    readonly files: string[];
+    readonly totalLines: number;
+    readonly hubFile: string;
+    readonly hubLabel: string;
+  }
+
+  const communities: CommunityDraft[] = [];
+  for (const groupFiles of byLabel.values()) {
+    groupFiles.sort();
+    let totalLines = 0;
+    let hubFile = groupFiles[0]!;
+    let hubDegree = -1;
+    let hubLines = -1;
+    for (const file of groupFiles) {
+      const child = dirNode.children.get(file);
+      const childLines = child?.totalLines ?? 0;
+      const childDegree = degree.get(file) ?? 0;
+      totalLines += childLines;
+      if (
+        childDegree > hubDegree
+        || (childDegree === hubDegree && childLines > hubLines)
+        || (childDegree === hubDegree && childLines === hubLines && file < hubFile)
+      ) {
+        hubDegree = childDegree;
+        hubLines = childLines;
+        hubFile = file;
+      }
+    }
+    communities.push({
+      files: groupFiles,
+      totalLines,
+      hubFile,
+      hubLabel: fileStem(hubFile),
+    });
+  }
+
+  communities.sort((a, b) =>
+    b.totalLines - a.totalLines
+    || b.files.length - a.files.length
+    || (a.hubFile < b.hubFile ? -1 : a.hubFile > b.hubFile ? 1 : 0),
+  );
+
+  const dirPrefix = dirNode.key || '.';
+  const hasIsolated = isolatedFiles.length > 0;
+  const totalNeeded = communities.length + (hasIsolated ? 1 : 0);
+
+  let keptCommunities: CommunityDraft[];
+  let overflowFiles: string[] = [];
+  let overflowKind: 'none' | 'isolated' | 'other' = 'none';
+
+  if (totalNeeded <= budget) {
+    keptCommunities = communities;
+    if (hasIsolated) {
+      overflowFiles = isolatedFiles;
+      overflowKind = 'isolated';
+    }
+  } else {
+    if (budget === 1) return null;
+    keptCommunities = communities.slice(0, budget - 1);
+    overflowFiles = [...isolatedFiles];
+    for (const extra of communities.slice(budget - 1)) {
+      for (const file of extra.files) overflowFiles.push(file);
+    }
+    overflowKind = 'other';
+  }
+
+  const usedIds = new Set<string>();
+  const result: TrieNode[] = [];
+  for (const community of keptCommunities) {
+    const baseId = `${dirPrefix}#${community.hubLabel}`;
+    let candidateId = baseId;
+    let suffix = 2;
+    while (usedIds.has(candidateId)) {
+      candidateId = `${baseId}-${suffix}`;
+      suffix += 1;
+    }
+    usedIds.add(candidateId);
+    result.push(makeCommunityBucketNode(candidateId, dirPrefix, false, community.files, dirNode.children));
+  }
+
+  if (overflowKind !== 'none' && overflowFiles.length > 0) {
+    const suffix = overflowKind === 'isolated' ? '(isolated)' : '(other)';
+    const bucketKey = dirNode.key ? `${dirNode.key}/${suffix}` : suffix;
+    result.push(makeCommunityBucketNode(bucketKey, dirPrefix, true, overflowFiles, dirNode.children));
+  }
+
+  return result;
 }
 
 function fileDir(file: string): string {
@@ -296,19 +539,39 @@ export function buildClusterGraph(
     options.symbolSummary?.directoryStats,
   );
 
+  const flatClusterThreshold = Math.max(4, Math.floor(maxClusters / 2));
   let active: TrieNode[] = [compressedRoot];
   while (active.length < maxClusters) {
     const splittable = active
-      .filter(node => !node.isFile && !node.isOverflow && node.children.size > 0)
+      .filter(node => !node.isFile && !node.isOverflow && !node.isCommunity && node.children.size > 0)
       .sort(compareSplitPriority);
     if (!splittable.length) break;
 
-    const fitting = splittable.find(node => active.length - 1 + node.children.size <= maxClusters);
+    const fitting = splittable.find(node =>
+      active.length - 1 + node.children.size <= maxClusters
+      && !(isFlatLeafDirectory(node) && node.children.size > flatClusterThreshold && hasInducedEdges(node, edges)),
+    );
     if (fitting) {
       active = active.filter(node => node !== fitting);
       for (const child of fitting.children.values()) active.push(child);
       continue;
     }
+
+    let clusteredAny = false;
+    for (const candidate of splittable) {
+      if (!isFlatLeafDirectory(candidate)) continue;
+      const exceedsBudget = active.length - 1 + candidate.children.size > maxClusters;
+      if (candidate.children.size <= flatClusterThreshold && !exceedsBudget) continue;
+      const budget = maxClusters - (active.length - 1);
+      const communities = clusterFlatDirectory(candidate, edges, budget);
+      if (communities?.length) {
+        active = active.filter(node => node !== candidate);
+        for (const community of communities) active.push(community);
+        clusteredAny = true;
+        break;
+      }
+    }
+    if (clusteredAny) continue;
 
     if (active.length === 1 && splittable[0]!.children.size > maxClusters) {
       const only = splittable[0]!;
@@ -333,7 +596,7 @@ export function buildClusterGraph(
   active.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
 
   for (const node of active) {
-    if (!node.isOverflow) {
+    if (!node.isOverflow && !node.isCommunity) {
       const collected: string[] = [];
       collectSubtreeFiles(node, collected);
       collected.sort();
@@ -351,8 +614,9 @@ export function buildClusterGraph(
   const fileToCluster = new Map<string, string>();
   const clusters: ClusterNode[] = active.map(node => {
     const clusterId = node.key || '.';
-    const clusterPrefix = node.isOverflow ? (prefix || '.') : clusterId;
+    const clusterPrefix = node.communityPrefix ?? (node.isOverflow ? (prefix || '.') : clusterId);
     for (const file of node.files) fileToCluster.set(file, clusterId);
+    const hasSamples = node.isCommunity || (node.isOverflow && node.communityPrefix !== undefined);
     return {
       id: clusterId,
       prefix: clusterPrefix,
@@ -361,7 +625,8 @@ export function buildClusterGraph(
       symbolCount: Math.round(node.symbolCount),
       hasEntryPoint: node.hasEntryPoint,
       topSymbols: topSymbolsForCluster(node, declarations, hubsByFile),
-      canDrillDown: !node.isFile && !node.isOverflow && node.fileCount > 1,
+      canDrillDown: !node.isFile && !node.isOverflow && !node.isCommunity && node.fileCount > 1,
+      ...(hasSamples ? { sampleFiles: node.files.slice(0, MAX_COMMUNITY_SAMPLE_FILES) } : {}),
     };
   });
 

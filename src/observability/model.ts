@@ -120,10 +120,27 @@ export function matchClusterToUnits(
   unplannedUnits: readonly DashboardUnit[],
   exactFileToUnits: ReadonlyMap<string, ReadonlySet<string>>,
   prefixToPlannedUnits: ReadonlyMap<string, ReadonlySet<string>>,
+  sampleFiles?: readonly string[],
 ): string[] {
-  const isOverflow = clusterId === '(other)' || clusterId.endsWith('/(other)');
-  if (isOverflow && totalClusters > 1) return [];
+  const isOverflow = clusterId === '(other)'
+    || clusterId.endsWith('/(other)')
+    || clusterId === '(isolated)'
+    || clusterId.endsWith('/(isolated)');
+  if (isOverflow && totalClusters > 1 && !sampleFiles?.length) return [];
   const matched = new Set<string>();
+  if (sampleFiles?.length) {
+    for (const file of sampleFiles) {
+      for (const owner of exactFileToUnits.get(file) ?? []) matched.add(owner);
+    }
+    if (!isOverflow) {
+      for (const unit of unplannedUnits) {
+        if (sampleFiles.some(file => unit.sourcePrefixes.some(prefix => prefixOverlaps(prefix, file)))) {
+          matched.add(unit.id);
+        }
+      }
+    }
+    return [...matched].sort();
+  }
   if (fileCount === 1) {
     for (const owner of exactFileToUnits.get(clusterPrefix) ?? []) matched.add(owner);
   } else if (clusterPrefix === '.' || clusterPrefix === '') {

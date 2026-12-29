@@ -250,7 +250,7 @@ const SCRIPT_SOURCE = [
   '        contract: u.contract,',
   '        dependsOn: u.dependsOn ?? [],',
   '        sourceScopes: [{ include: sources, exclude: [] }],',
-  '        ...(u.sourceRanges ? { sourceRanges: u.sourceRanges } : {}),',
+  '        ...(u.sourceSymbols ? { sourceSymbols: u.sourceSymbols } : {}),',
   '        ...(u.atomicReason ? { atomicReason: u.atomicReason } : {}),',
   '        ...(u.tasks?.length ? { tasks: u.tasks } : {}),',
   '      };',

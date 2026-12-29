@@ -2300,10 +2300,10 @@ describe('end-to-end vNext migration engine', () => {
     }
   });
 
-  it('supports shared-file nested-method splitting via sourceRanges and forwards explicit dependencyBreaks to plan-unit and workers', async () => {
+  it('supports shared-file nested-method splitting via sourceSymbols, auto-slices worker/review context without task.ranges, and forwards dependencyBreaks', async () => {
     const root = await mkdtemp(join(tmpdir(), 'raa-fi-shared-breaks-'));
     try {
-      const spec = makeSpec(root, { checks: { review: 'none' }, agents: { concurrency: 1 } });
+      const spec = makeSpec(root, { checks: { review: 'unit' }, agents: { concurrency: 1 } });
       const serviceLines = Array.from({ length: 40 }, (_, i) => `export const line${i + 1} = ${i + 1};`).join('\n') + '\n';
       const source = makeSource(
         root,
@@ -2311,9 +2311,9 @@ describe('end-to-end vNext migration engine', () => {
         {
           declarations: {
             'service.ts': [
-              { id: 'cls', name: 'Engine', kind: 'class', signature: null, startLine: 1, endLine: 40, parentId: null },
-              { id: 'm1', name: 'read', kind: 'method', signature: null, startLine: 2, endLine: 18, parentId: 'cls' },
-              { id: 'm2', name: 'write', kind: 'method', signature: null, startLine: 21, endLine: 38, parentId: 'cls' },
+              { id: 'cls', name: 'Engine', qualifiedName: 'Engine', kind: 'class', signature: null, startLine: 1, endLine: 40, parentId: null },
+              { id: 'm1', name: 'read', qualifiedName: 'Engine.read', kind: 'method', signature: null, startLine: 2, endLine: 18, parentId: 'cls' },
+              { id: 'm2', name: 'write', qualifiedName: 'Engine.write', kind: 'method', signature: null, startLine: 21, endLine: 38, parentId: 'cls' },
             ],
           },
           edges: [
@@ -2324,6 +2324,8 @@ describe('end-to-end vNext migration engine', () => {
       const git = new FakeGit('shared-breaks-run');
       const seenPlanUnitBreaks: unknown[] = [];
       const seenTaskBreaks: unknown[] = [];
+      const taskContexts = new Map<string, string>();
+      const reviewContexts = new Map<string, string>();
 
       const dispatch: Dispatch = async (assignment, env) => {
         if (assignment.job === 'plan-architecture') {
@@ -2340,7 +2342,7 @@ describe('end-to-end vNext migration engine', () => {
                   contract: 'Reader slice',
                   dependsOn: [],
                   sourceScopes: [{ include: ['service.ts'], exclude: [] }],
-                  sourceRanges: [{ path: 'service.ts', start: 2, end: 18 }],
+                  sourceSymbols: [{ path: 'service.ts', symbols: ['Engine.read'] }],
                 },
                 {
                   id: 'writer',
@@ -2348,7 +2350,7 @@ describe('end-to-end vNext migration engine', () => {
                   contract: 'Writer slice',
                   dependsOn: ['reader'],
                   sourceScopes: [{ include: ['service.ts'], exclude: [] }],
-                  sourceRanges: [{ path: 'service.ts', start: 21, end: 38 }],
+                  sourceSymbols: [{ path: 'service.ts', symbols: ['Engine.write'] }],
                 },
               ],
               skippedScopes: [],
@@ -2364,9 +2366,6 @@ describe('end-to-end vNext migration engine', () => {
         if (assignment.job === 'plan-unit') {
           seenPlanUnitBreaks.push(assignment.details?.dependencyBreaks);
           const unitId = assignment.unit!.id;
-          const range = unitId === 'reader'
-            ? { path: 'service.ts', start: 2, end: 18 }
-            : { path: 'service.ts', start: 21, end: 38 };
           return {
             status: 'pass',
             summary: `Tasks for ${unitId}`,
@@ -2378,7 +2377,6 @@ describe('end-to-end vNext migration engine', () => {
                 sources: ['service.ts'],
                 paths: [`src/${unitId}/index.js`],
                 dependsOn: [],
-                ranges: [range],
               }],
               skippedSources: [],
               skippedSymbols: [],
@@ -2387,10 +2385,15 @@ describe('end-to-end vNext migration engine', () => {
         }
         if (assignment.job === 'task') {
           seenTaskBreaks.push(assignment.details?.dependencyBreaks);
+          taskContexts.set(assignment.unit!.id, assignment.sourceContext ?? '');
           for (const file of assignment.scope) {
             await writeTargetFile(env.cwd, file, `export const slice = ${JSON.stringify(assignment.unit!.id)};\n`);
           }
           return { status: 'pass', summary: 'Done', findings: [] };
+        }
+        if (assignment.job === 'review' && assignment.unit) {
+          reviewContexts.set(assignment.unit.id, assignment.sourceContext ?? '');
+          return { status: 'pass', summary: 'Reviewed', findings: [] };
         }
         return { status: 'pass', summary: 'OK', findings: [] };
       };
@@ -2412,6 +2415,170 @@ describe('end-to-end vNext migration engine', () => {
       for (const list of [...seenPlanUnitBreaks, ...seenTaskBreaks]) {
         expect(list).toEqual([{ fromUnit: 'reader', toUnit: 'writer', reason: 'Use event callback instead of direct write call' }]);
       }
+      expect(taskContexts.get('reader')).toContain('line2');
+      expect(taskContexts.get('reader')).toContain('line18');
+      expect(taskContexts.get('reader')).not.toContain('line21');
+      expect(taskContexts.get('writer')).toContain('line21');
+      expect(taskContexts.get('writer')).not.toContain('line10');
+      expect(reviewContexts.get('reader')).toContain('line2');
+      expect(reviewContexts.get('reader')).not.toContain('line21');
+      expect(reviewContexts.get('writer')).toContain('line21');
+      expect(reviewContexts.get('writer')).not.toContain('line10');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('expands sourceScopes in replanUnit planPatch and automatically splits oversized replanned units', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-replan-scopes-split-'));
+    try {
+      const spec = makeSpec(root, {
+        checks: { review: 'none' },
+        budgets: { maxUnitFiles: 1, maxUnitLines: 50, maxReplans: 2, maxSplitDepth: 3 },
+        agents: { concurrency: 1 },
+      });
+      const source = makeSource(root, {
+        'a.ts': 'export const a = 1;\n',
+        'b.ts': 'export const b = 2;\n',
+        'c.ts': 'export const c = 3;\n',
+      });
+      const git = new FakeGit('replan-scopes-split');
+      let replanRequested = false;
+      const splitParentIds: string[] = [];
+
+      const dispatch: Dispatch = async (assignment, env) => {
+        if (assignment.job === 'plan-architecture') {
+          return {
+            status: 'pass',
+            summary: 'Initial 3 leaf units',
+            findings: [],
+            architecturePlan: {
+              architecture: 'Three single-file units',
+              units: [
+                {
+                  id: 'u-a',
+                  root: 'src/a',
+                  contract: 'A',
+                  dependsOn: [],
+                  sourceScopes: [{ include: ['a.ts'], exclude: [] }],
+                  tasks: [{ id: 't-a', description: 'Port a', sources: ['a.ts'], paths: ['src/a/a.js'], dependsOn: [] }],
+                },
+                {
+                  id: 'u-b',
+                  root: 'src/b',
+                  contract: 'B',
+                  dependsOn: ['u-a'],
+                  sourceScopes: [{ include: ['b.ts'], exclude: [] }],
+                  tasks: [{ id: 't-b', description: 'Port b', sources: ['b.ts'], paths: ['src/b/b.js'], dependsOn: [] }],
+                },
+                {
+                  id: 'u-c',
+                  root: 'src/c',
+                  contract: 'C',
+                  dependsOn: ['u-b'],
+                  sourceScopes: [{ include: ['c.ts'], exclude: [] }],
+                  tasks: [{ id: 't-c', description: 'Port c', sources: ['c.ts'], paths: ['src/c/c.js'], dependsOn: [] }],
+                },
+              ],
+              skippedScopes: [],
+              skippedSymbols: [],
+              dependencyBreaks: [],
+            },
+          };
+        }
+        if (assignment.job === 'scaffold') {
+          await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
+          return { status: 'pass', summary: 'Scaffolded', findings: [] };
+        }
+        if (assignment.job === 'task' && assignment.unit?.id === 'u-b' && !replanRequested) {
+          replanRequested = true;
+          return {
+            status: 'failed',
+            summary: 'Need to reorganize b and c together before splitting',
+            findings: [],
+            replanReason: 'Reorganize b and c under unified module',
+          };
+        }
+        if (assignment.job === 'replan') {
+          return {
+            status: 'pass',
+            summary: 'Merge u-b and u-c via sourceScopes into coarse combined unit',
+            findings: [],
+            planPatch: {
+              units: [{
+                id: 'u-bc',
+                root: 'src/bc',
+                contract: 'Combined BC module',
+                dependsOn: ['u-a'],
+                sourceScopes: [{ include: ['b.ts', 'c.ts'], exclude: [] }],
+                tasks: [],
+              }],
+              removeUnits: ['u-b', 'u-c'],
+              skippedSources: [],
+              removeSkippedSources: [],
+              skippedSymbols: [],
+              removeSkippedSymbols: [],
+              dependencyBreaks: [],
+              removeDependencyBreaks: [],
+            },
+          };
+        }
+        if (assignment.job === 'split-unit') {
+          splitParentIds.push(assignment.unit!.id);
+          return {
+            status: 'pass',
+            summary: 'Split u-bc into u-b2 and u-c2',
+            findings: [],
+            unitSplit: {
+              units: [
+                {
+                  id: 'u-b2',
+                  root: 'src/bc/b',
+                  contract: 'B v2',
+                  dependsOn: ['u-a'],
+                  sourceScopes: [{ include: ['b.ts'], exclude: [] }],
+                  tasks: [{ id: 't-b2', description: 'Port b', sources: ['b.ts'], paths: ['src/bc/b/b.js'], dependsOn: [] }],
+                },
+                {
+                  id: 'u-c2',
+                  root: 'src/bc/c',
+                  contract: 'C v2',
+                  dependsOn: ['u-b2'],
+                  sourceScopes: [{ include: ['c.ts'], exclude: [] }],
+                  tasks: [{ id: 't-c2', description: 'Port c', sources: ['c.ts'], paths: ['src/bc/c/c.js'], dependsOn: [] }],
+                },
+              ],
+              skippedScopes: [],
+              skippedSymbols: [],
+              dependencyBreaks: [],
+            },
+          };
+        }
+        if (assignment.job === 'task') {
+          for (const file of assignment.scope) {
+            await writeTargetFile(env.cwd, file, `export const unit = ${JSON.stringify(assignment.unit!.id)};\n`);
+          }
+          return { status: 'pass', summary: 'Done', findings: [] };
+        }
+        return { status: 'pass', summary: 'OK', findings: [] };
+      };
+
+      const check = async (): Promise<CheckResult[]> => [
+        { name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' },
+      ];
+
+      const head = await migrate(spec, 'run', 'final', new AbortController().signal, {
+        index: async () => source,
+        dispatch,
+        check,
+        git,
+      });
+
+      expect(head.name).toBe('final');
+      expect(splitParentIds).toEqual(['u-bc']);
+      const facts = queryRun(database(spec), readFacts)!;
+      expect(facts.units.map(u => u.id)).toEqual(['u-a', 'u-b2', 'u-c2']);
+      expect(facts.units.every(u => u.status === 'done')).toBe(true);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

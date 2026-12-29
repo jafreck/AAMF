@@ -128,7 +128,9 @@ export function planToArchitecturePlan(plan: Plan): ArchitecturePlan {
         contract: unit.contract,
         dependsOn: [...unit.dependsOn],
         sourceScopes: [{ include: sources, exclude: [] }],
-        ...(unit.sourceRanges ? { sourceRanges: [...unit.sourceRanges] } : {}),
+        ...(unit.sourceSymbols
+          ? { sourceSymbols: unit.sourceSymbols.map(s => ({ path: s.path, symbols: [...s.symbols] })) }
+          : {}),
         ...(unit.atomicReason ? { atomicReason: unit.atomicReason } : {}),
         ...(unit.tasks.length ? { tasks: structuredClone(unit.tasks) } : {}),
       };

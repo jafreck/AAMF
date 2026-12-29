@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { canonical, inScope, SemanticCorrection, type Plan, type PlanPatch, type Revision } from '../contracts.ts';
 import { validatePlan } from '../knowledge/index.ts';
+import { resolveUnitSymbolRangesForSource } from '../knowledge/plan-audit.ts';
 import { mergePlanPatch } from '../knowledge/plan.ts';
 import { write } from '../state/schema.ts';
 import {
@@ -26,6 +27,7 @@ import {
 } from '../state/store.ts';
 import type { CommitRecord, Git, ReplayConflictContext, ReplayOutcome } from '../workspace/index.ts';
 import { dependencyBreaksFor, dispatchAttempt, resolveMergeConflict, retrySemanticPlan, toUnitRef } from './dispatch.ts';
+import { splitOversizedUnits } from './planning.ts';
 import { ReplanBudgetExhaustedError, type RecoverySession, type Services, type UndoServices } from './services.ts';
 
 function archiveName(runPrefix: string, label: string): string {
@@ -633,7 +635,8 @@ export async function replanUnit(
     sourceCount: u.sources.length,
     sourceLines: u.sourceLines,
   }));
-  const unitGraph = await s.source.unitGraph(triggerUnit.sources, triggerUnit.sourceRanges);
+  const triggerRanges = await resolveUnitSymbolRangesForSource(s.source, triggerUnit.sourceSymbols);
+  const unitGraph = await s.source.unitGraph(triggerUnit.sources, triggerRanges);
   const relevantBreaks = dependencyBreaksFor(currentPlan, unitId);
   const guidance = activeGuidanceFor(db, unitId);
   const recentAttempts = listAttempts(db, { unitId }).slice(-5).map(a => ({
@@ -644,7 +647,11 @@ export async function replanUnit(
   }));
   const validator = s.validatePlan ?? validatePlan;
   const applyAndValidate = async (patch: PlanPatch): Promise<Plan> => {
-    const merged = mergePlanPatch(currentPlan, patch);
+    const merged = mergePlanPatch(currentPlan, patch, {
+      allFiles: s.source.files,
+      fileLines: s.source.lines,
+      budgets: s.spec.budgets,
+    });
     const validated = await validator(s.spec, s.source, merged);
     assertDoneUnitsPreserved(currentPlan, validated, doneUnits);
     return validated;
@@ -729,6 +736,9 @@ export async function replanUnit(
         removedUnits: output.planPatch.removeUnits,
       },
     });
-    return { ok: true, value: nextPlan };
+    if (nextPlan.units.some(u => u.planState === 'coarse')) {
+      await splitOversizedUnits(s, headRev, signal);
+    }
+    return { ok: true, value: loadPlan(db) ?? nextPlan };
   });
 }

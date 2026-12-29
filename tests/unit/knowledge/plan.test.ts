@@ -19,8 +19,9 @@ function decl(
   startLine: number,
   endLine: number,
   parentId: string | null = null,
+  qualifiedName?: string,
 ): SourceDeclaration {
-  return { id, name, kind, signature: null, startLine, endLine, parentId };
+  return { id, name, ...(qualifiedName ? { qualifiedName } : {}), kind, signature: null, startLine, endLine, parentId };
 }
 
 describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
@@ -130,7 +131,7 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
     ]);
   });
 
-  it('enforces leaf-declaration coverage (including nested class methods) when splitting shared files via sourceRanges', async () => {
+  it('enforces leaf-declaration coverage (including nested class methods) when splitting shared files via sourceSymbols', async () => {
     const bigLines = Array.from({ length: 100 }, (_, i) => `const l${i + 1} = ${i + 1};`).join('\n') + '\n';
     const sharedSource = makeSource(
       '/tmp/shared-split',
@@ -139,14 +140,14 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
         entryPoints: ['entry.ts'],
         declarations: {
           'service.ts': [
-            decl('cls', 'MegaService', 'class', 1, 90, null),
-            decl('m1', 'read', 'method', 5, 30, 'cls'),
-            decl('v1', 'tmp', 'variable', 10, 10, 'm1'),
-            decl('m2', 'write', 'method', 35, 60, 'cls'),
-            decl('m3', 'legacyCleanup', 'method', 65, 85, 'cls'),
-            decl('fn', 'standalone', 'function', 92, 98, null),
+            decl('cls', 'MegaService', 'class', 1, 90, null, 'MegaService'),
+            decl('m1', 'read', 'method', 5, 30, 'cls', 'MegaService.read'),
+            decl('v1', 'tmp', 'variable', 10, 10, 'm1', 'MegaService.read.tmp'),
+            decl('m2', 'write', 'method', 35, 60, 'cls', 'MegaService.write'),
+            decl('m3', 'legacyCleanup', 'method', 65, 85, 'cls', 'MegaService.legacyCleanup'),
+            decl('fn', 'standalone', 'function', 92, 98, null, 'standalone'),
           ],
-          'entry.ts': [decl('main', 'main', 'function', 1, 1, null)],
+          'entry.ts': [decl('main', 'main', 'function', 1, 1, null, 'main')],
         },
       },
     );
@@ -157,7 +158,7 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
     expect(leafDeclarations(await sharedSource.declarationsFor(['service.ts']).then(m => m.get('service.ts')!)).map(d => d.name))
       .toEqual(['read', 'write', 'legacyCleanup', 'standalone']);
 
-    const missingRange: ArchitecturePlan = {
+    const missingSymbols: ArchitecturePlan = {
       architecture: 'Split MegaService across reader and writer units',
       units: [
         {
@@ -166,7 +167,7 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
           contract: 'Reads',
           dependsOn: [],
           sourceScopes: [{ include: ['service.ts'], exclude: [] }],
-          sourceRanges: [{ path: 'service.ts', start: 5, end: 30 }],
+          sourceSymbols: [{ path: 'service.ts', symbols: ['MegaService.read'] }],
         },
         {
           id: 'writer',
@@ -180,29 +181,27 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
       skippedSymbols: [],
       dependencyBreaks: [],
     };
-    await expect(validateUnitPartition(sharedSpec, sharedSource, missingRange))
-      .rejects.toThrow(/requires explicit sourceRanges on unit writer/);
+    await expect(validateUnitPartition(sharedSpec, sharedSource, missingSymbols))
+      .rejects.toThrow(/requires explicit sourceSymbols on unit writer/);
 
     const uncoveredMethod: ArchitecturePlan = {
-      ...missingRange,
+      ...missingSymbols,
       units: [
-        missingRange.units[0]!,
+        missingSymbols.units[0]!,
         {
-          ...missingRange.units[1]!,
-          sourceRanges: [{ path: 'service.ts', start: 35, end: 60 }, { path: 'service.ts', start: 92, end: 98 }],
+          ...missingSymbols.units[1]!,
+          sourceSymbols: [{ path: 'service.ts', symbols: ['write', 'fn'] }],
         },
       ],
     };
     await expect(validateUnitPartition(sharedSpec, sharedSource, uncoveredMethod))
-      .rejects.toThrow(/Uncovered symbol legacyCleanup/);
+      .rejects.toThrow(/Uncovered symbol MegaService\.legacyCleanup/);
 
     const validSplit: ArchitecturePlan = {
       ...uncoveredMethod,
       skippedSymbols: [{
         path: 'service.ts',
-        name: 'legacyCleanup',
-        startLine: 65,
-        endLine: 85,
+        symbol: 'MegaService.legacyCleanup',
         reason: 'Deprecated migration hook dropped in target',
       }],
     };
@@ -210,13 +209,39 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
     expect(plan.units).toHaveLength(2);
     expect(plan.units[0]!.sourceLines).toBe(26);
 
+    const containerExpanded: ArchitecturePlan = {
+      architecture: 'Select whole class container plus standalone function',
+      units: [
+        {
+          id: 'service-unit',
+          root: 'src/service',
+          contract: 'Whole MegaService class',
+          dependsOn: [],
+          sourceScopes: [{ include: ['service.ts'], exclude: [] }],
+          sourceSymbols: [{ path: 'service.ts', symbols: ['MegaService'] }],
+        },
+        {
+          id: 'util-unit',
+          root: 'src/util',
+          contract: 'Standalone util + entry',
+          dependsOn: [],
+          sourceScopes: [{ include: ['service.ts', 'entry.ts'], exclude: [] }],
+          sourceSymbols: [{ path: 'service.ts', symbols: ['standalone'] }],
+        },
+      ],
+      skippedScopes: [],
+      skippedSymbols: [],
+      dependencyBreaks: [],
+    };
+    const containerPlan = await validateUnitPartition(sharedSpec, sharedSource, containerExpanded);
+    expect(containerPlan.units[0]!.sourceLines).toBe(73);
+    expect(containerPlan.units[1]!.sourceLines).toBe(8);
+
     const bothMappedAndSkipped: ArchitecturePlan = {
       ...validSplit,
       skippedSymbols: [{
         path: 'service.ts',
-        name: 'read',
-        startLine: 5,
-        endLine: 30,
+        symbol: 'read',
         reason: 'Conflicting skip',
       }],
     };
@@ -227,7 +252,7 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
       ...validSplit,
       skippedSymbols: [
         ...validSplit.skippedSymbols,
-        { path: 'entry.ts', name: 'main', startLine: 1, endLine: 1, reason: 'Bad' },
+        { path: 'entry.ts', symbol: 'main', reason: 'Bad' },
       ],
     };
     await expect(validateUnitPartition(sharedSpec, sharedSource, skipEntrySymbol))
@@ -407,7 +432,7 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
         ranges: [{ path: 'lib.ts', start: 2, end: 2 }],
       }],
       skippedSources: [],
-      skippedSymbols: [{ path: 'lib.ts', name: 'used', startLine: 1, endLine: 1, reason: 'Try skipping' }],
+      skippedSymbols: [{ path: 'lib.ts', symbol: 'used', reason: 'Try skipping' }],
     })).rejects.toThrow(/cannot skip symbol used in lib\.ts: referenced by unit app/);
 
     const ok = await validateUnitTasks(spec, refSource, plan, libUnit, {
@@ -420,7 +445,7 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
         ranges: [{ path: 'lib.ts', start: 1, end: 1 }],
       }],
       skippedSources: [],
-      skippedSymbols: [{ path: 'lib.ts', name: 'unused', startLine: 2, endLine: 2, reason: 'Dead code' }],
+      skippedSymbols: [{ path: 'lib.ts', symbol: 'unused', reason: 'Dead code' }],
     });
     expect(ok.skippedSymbols).toHaveLength(1);
   });
@@ -506,7 +531,7 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
           contract: 'U1',
           dependsOn: [],
           sourceScopes: [{ include: ['mega.ts', 'p1.ts', 'p2.ts'], exclude: [] }],
-          sourceRanges: [{ path: 'mega.ts', start: 2, end: 40 }],
+          sourceSymbols: [{ path: 'mega.ts', symbols: ['alpha', 'beta'] }],
         },
         {
           id: 'u2',
@@ -514,11 +539,11 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
           contract: 'U2',
           dependsOn: [],
           sourceScopes: [{ include: ['mega.ts', 'other1.ts', 'other2.ts'], exclude: [] }],
-          sourceRanges: [{ path: 'mega.ts', start: 60, end: 90 }],
+          sourceSymbols: [{ path: 'mega.ts', symbols: ['gamma'] }],
         },
       ],
       skippedScopes: [],
-      skippedSymbols: [{ path: 'mega.ts', name: 'dropMe', startLine: 45, endLine: 55, reason: 'Legacy' }],
+      skippedSymbols: [{ path: 'mega.ts', symbol: 'dropMe', reason: 'Legacy' }],
       dependencyBreaks: [{ fromUnit: 'u1', toUnit: 'u2', reason: 'Callback boundary' }],
     });
 
@@ -530,7 +555,7 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
           contract: 'U1A',
           dependsOn: [],
           sourceScopes: [{ include: ['mega.ts', 'p1.ts'], exclude: [] }],
-          sourceRanges: [{ path: 'mega.ts', start: 2, end: 70 }],
+          sourceSymbols: [{ path: 'mega.ts', symbols: ['alpha', 'gamma'] }],
         },
         {
           id: 'u1-b',
@@ -543,7 +568,7 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
       skippedScopes: [],
       skippedSymbols: [],
       dependencyBreaks: [],
-    })).rejects.toThrow(/exceeds parent u1 sourceRanges/);
+    })).rejects.toThrow(/exceeds parent u1 sourceSymbols/);
 
     await expect(validateAndSpliceSplit(tightSpec, splitSource, singleOwnerPartial, 'u1', {
       units: [
@@ -575,7 +600,7 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
           contract: 'U1A',
           dependsOn: [],
           sourceScopes: [{ include: ['mega.ts', 'p1.ts'], exclude: [] }],
-          sourceRanges: [{ path: 'mega.ts', start: 2, end: 20 }],
+          sourceSymbols: [{ path: 'mega.ts', symbols: ['alpha'] }],
         },
         {
           id: 'u1-b',
@@ -583,11 +608,11 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
           contract: 'U1B',
           dependsOn: [],
           sourceScopes: [{ include: ['mega.ts', 'p2.ts'], exclude: [] }],
-          sourceRanges: [{ path: 'mega.ts', start: 21, end: 40 }],
+          sourceSymbols: [{ path: 'mega.ts', symbols: ['beta'] }],
         },
       ],
       skippedScopes: [],
-      skippedSymbols: [{ path: 'other1.ts', name: 'o1', startLine: 1, endLine: 1, reason: 'Out of parent' }],
+      skippedSymbols: [{ path: 'other1.ts', symbol: 'o1', reason: 'Out of parent' }],
       dependencyBreaks: [],
     })).rejects.toThrow(/Unknown file in skippedSymbols: other1\.ts/);
 
@@ -599,7 +624,7 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
           contract: 'U1A',
           dependsOn: [],
           sourceScopes: [{ include: ['mega.ts', 'p1.ts'], exclude: [] }],
-          sourceRanges: [{ path: 'mega.ts', start: 2, end: 20 }],
+          sourceSymbols: [{ path: 'mega.ts', symbols: ['alpha'] }],
         },
         {
           id: 'u1-b',
@@ -607,7 +632,7 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
           contract: 'U1B',
           dependsOn: [],
           sourceScopes: [{ include: ['mega.ts', 'p2.ts'], exclude: [] }],
-          sourceRanges: [{ path: 'mega.ts', start: 21, end: 40 }],
+          sourceSymbols: [{ path: 'mega.ts', symbols: ['beta'] }],
         },
       ],
       skippedScopes: [],
@@ -626,7 +651,7 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
           contract: 'U2A',
           dependsOn: [],
           sourceScopes: [{ include: ['mega.ts', 'other1.ts'], exclude: [] }],
-          sourceRanges: [{ path: 'mega.ts', start: 60, end: 90 }],
+          sourceSymbols: [{ path: 'mega.ts', symbols: ['gamma'] }],
         },
         {
           id: 'u2-b',
@@ -653,8 +678,8 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
       {
         declarations: {
           'lib.ts': [
-            decl('a_init', 'init', 'method', 2, 10),
-            decl('b_init', 'init', 'method', 15, 25),
+            decl('a_init', 'init', 'method', 2, 10, null, 'ClassA.init'),
+            decl('b_init', 'init', 'method', 15, 25, null, 'ClassB.init'),
           ],
           'dead_caller.ts': [decl('d1', 'deadFn', 'function', 1, 10)],
           'live_caller.ts': [decl('l1', 'liveFn', 'function', 1, 10)],
@@ -677,6 +702,19 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
     });
     const libUnit = plan.units.find(u => u.id === 'lib')!;
 
+    await expect(validateUnitTasks(spec, refSource, plan, libUnit, {
+      tasks: [{
+        id: 'lib-t1',
+        description: 'Port ClassA.init',
+        sources: ['lib.ts'],
+        paths: ['src/lib/lib.js'],
+        dependsOn: [],
+        ranges: [{ path: 'lib.ts', start: 2, end: 10 }],
+      }],
+      skippedSources: [],
+      skippedSymbols: [{ path: 'lib.ts', symbol: 'init', reason: 'Ambiguous bare name' }],
+    })).rejects.toThrow(/Ambiguous symbol "init" in lib\.ts.*ClassA\.init \(a_init\).*ClassB\.init \(b_init\)/);
+
     const result = await validateUnitTasks(spec, refSource, plan, libUnit, {
       tasks: [{
         id: 'lib-t1',
@@ -687,7 +725,7 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
         ranges: [{ path: 'lib.ts', start: 2, end: 10 }],
       }],
       skippedSources: [],
-      skippedSymbols: [{ path: 'lib.ts', name: 'init', startLine: 15, endLine: 25, reason: 'Unused ClassB.init' }],
+      skippedSymbols: [{ path: 'lib.ts', symbol: 'ClassB.init', reason: 'Unused ClassB.init' }],
     });
     expect(result.skippedSymbols).toHaveLength(1);
 
@@ -700,7 +738,7 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
           contract: 'LibA',
           dependsOn: [],
           sourceScopes: [{ include: ['lib.ts'], exclude: [] }],
-          sourceRanges: [{ path: 'lib.ts', start: 2, end: 10 }],
+          sourceSymbols: [{ path: 'lib.ts', symbols: ['ClassA.init'] }],
         },
         {
           id: 'lib-b',
@@ -708,7 +746,7 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
           contract: 'LibB',
           dependsOn: [],
           sourceScopes: [{ include: ['lib.ts', 'live_caller.ts'], exclude: [] }],
-          sourceRanges: [{ path: 'lib.ts', start: 15, end: 25 }],
+          sourceSymbols: [{ path: 'lib.ts', symbols: ['b_init'] }],
         },
       ],
       skippedScopes: [{ pattern: 'dead_caller.ts', reason: 'Dead' }],
@@ -716,6 +754,19 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
       dependencyBreaks: [{ fromUnit: 'lib-b', toUnit: 'lib-a', reason: 'Decoupled' }],
     });
     const libA = slicedPlan.units.find(u => u.id === 'lib-a')!;
+    const inheritedOk = await validateUnitTasks(spec, refSource, slicedPlan, libA, {
+      tasks: [{
+        id: 'lib-a-t1',
+        description: 'Inherits unit sourceSymbols without manual ranges',
+        sources: ['lib.ts'],
+        paths: ['src/lib-a/a.js'],
+        dependsOn: [],
+      }],
+      skippedSources: [],
+      skippedSymbols: [],
+    });
+    expect(inheritedOk.tasks).toHaveLength(1);
+
     await expect(validateUnitTasks(spec, refSource, slicedPlan, libA, {
       tasks: [{
         id: 'lib-a-t1',
@@ -727,7 +778,7 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
       }],
       skippedSources: [],
       skippedSymbols: [],
-    })).rejects.toThrow(/exceeds unit lib-a sourceRanges/);
+    })).rejects.toThrow(/exceeds unit lib-a sourceSymbols/);
 
     await expect(validateUnitTasks(spec, refSource, slicedPlan, libA, {
       tasks: [{
@@ -739,8 +790,8 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
         ranges: [{ path: 'lib.ts', start: 2, end: 10 }],
       }],
       skippedSources: [],
-      skippedSymbols: [{ path: 'lib.ts', name: 'init', startLine: 15, endLine: 25, reason: 'Sibling slice' }],
-    })).rejects.toThrow(/exceeds unit lib-a sourceRanges/);
+      skippedSymbols: [{ path: 'lib.ts', symbol: 'ClassB.init', reason: 'Sibling slice' }],
+    })).rejects.toThrow(/exceeds unit lib-a sourceSymbols/);
   });
 
   it('preserves leaf planState on empty-task planPatch, prunes removed dependencyBreaks, and validates effective planned task ownership', async () => {
@@ -819,24 +870,24 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
     await expect(validate(spec, source, plannedWithSkippedFile)).resolves.toBeDefined();
   });
 
-  it('rejects straddling leaf declarations and overlapping cross-unit sourceRanges on shared files', async () => {
+  it('rejects duplicate symbol ownership, unknown symbols, and ambiguous bare names on shared files', async () => {
     const fiftyLines = Array.from({ length: 50 }, (_, i) => `export const l${i + 1} = ${i + 1};`).join('\n') + '\n';
     const sharedSource = makeSource(
-      '/tmp/straddle-test',
+      '/tmp/symbol-ownership-test',
       { 'shared.ts': fiftyLines },
       {
         declarations: {
           'shared.ts': [
-            decl('f1', 'topFn', 'function', 1, 15),
-            decl('f2', 'straddleFn', 'function', 20, 30),
-            decl('f3', 'bottomFn', 'function', 35, 50),
+            decl('f1', 'topFn', 'function', 1, 15, null, 'topFn'),
+            decl('f2', 'sharedFn', 'function', 20, 30, null, 'sharedFn'),
+            decl('f3', 'bottomFn', 'function', 35, 50, null, 'bottomFn'),
           ],
         },
       },
     );
 
     await expect(validateUnitPartition(spec, sharedSource, {
-      architecture: 'Straddling split across adjacent ranges',
+      architecture: 'Duplicate symbol ownership across units',
       units: [
         {
           id: 'u1',
@@ -844,7 +895,7 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
           contract: 'U1',
           dependsOn: [],
           sourceScopes: [{ include: ['shared.ts'], exclude: [] }],
-          sourceRanges: [{ path: 'shared.ts', start: 1, end: 25 }],
+          sourceSymbols: [{ path: 'shared.ts', symbols: ['topFn', 'sharedFn'] }],
         },
         {
           id: 'u2',
@@ -852,16 +903,16 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
           contract: 'U2',
           dependsOn: [],
           sourceScopes: [{ include: ['shared.ts'], exclude: [] }],
-          sourceRanges: [{ path: 'shared.ts', start: 26, end: 50 }],
+          sourceSymbols: [{ path: 'shared.ts', symbols: ['sharedFn', 'bottomFn'] }],
         },
       ],
       skippedScopes: [],
       skippedSymbols: [],
       dependencyBreaks: [],
-    })).rejects.toThrow(/Uncovered symbol straddleFn/);
+    })).rejects.toThrow(/Duplicate symbol ownership for sharedFn in shared\.ts: claimed by units u1 and u2/);
 
     await expect(validateUnitPartition(spec, sharedSource, {
-      architecture: 'Overlapping sourceRanges across distinct units',
+      architecture: 'Unknown symbol selector',
       units: [
         {
           id: 'u1',
@@ -869,7 +920,7 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
           contract: 'U1',
           dependsOn: [],
           sourceScopes: [{ include: ['shared.ts'], exclude: [] }],
-          sourceRanges: [{ path: 'shared.ts', start: 1, end: 32 }],
+          sourceSymbols: [{ path: 'shared.ts', symbols: ['nonExistent'] }],
         },
         {
           id: 'u2',
@@ -877,13 +928,13 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
           contract: 'U2',
           dependsOn: [],
           sourceScopes: [{ include: ['shared.ts'], exclude: [] }],
-          sourceRanges: [{ path: 'shared.ts', start: 20, end: 50 }],
+          sourceSymbols: [{ path: 'shared.ts', symbols: ['topFn', 'sharedFn', 'bottomFn'] }],
         },
       ],
       skippedScopes: [],
       skippedSymbols: [],
       dependencyBreaks: [],
-    })).rejects.toThrow(/Overlapping sourceRanges on shared file shared\.ts between units u1 .* and u2/);
+    })).rejects.toThrow(/Unknown symbol "nonExistent" in shared\.ts/);
   });
 
   it('preserves transitive dependencies during validateAndSpliceSplit while ignoring skipped edges', async () => {
@@ -963,7 +1014,7 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
           contract: 'Helper slice',
           dependsOn: [],
           sourceScopes: [{ include: ['shared.ts'], exclude: [] }],
-          sourceRanges: [{ path: 'shared.ts', start: 1, end: 40 }],
+          sourceSymbols: [{ path: 'shared.ts', symbols: ['helper', 'other'] }],
         },
         {
           id: 'u2',
@@ -971,7 +1022,7 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
           contract: 'Caller slice',
           dependsOn: [],
           sourceScopes: [{ include: ['shared.ts'], exclude: [] }],
-          sourceRanges: [{ path: 'shared.ts', start: 45, end: 90 }],
+          sourceSymbols: [{ path: 'shared.ts', symbols: ['caller'] }],
         },
       ],
       skippedScopes: [],
@@ -1000,15 +1051,15 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
         ranges: [{ path: 'shared.ts', start: 36, end: 40 }],
       }],
       skippedSources: [],
-      skippedSymbols: [{ path: 'shared.ts', name: 'helper', startLine: 5, endLine: 35, reason: 'Try skipping' }],
+      skippedSymbols: [{ path: 'shared.ts', symbol: 'helper', reason: 'Try skipping' }],
     })).rejects.toThrow(/cannot skip symbol helper in shared\.ts: referenced by unit u2/);
   });
 
-  it('supports un-skipping symbols and removing dependencyBreaks in mergePlanPatch', () => {
+  it('supports un-skipping symbols, removing dependencyBreaks, and sourceScopes with coarse sizing in mergePlanPatch', () => {
     const basePlan = {
       ...makeMultiUnitPlan(),
       skippedSymbols: [
-        { path: 'a.ts', name: 'oldHelper', startLine: 1, endLine: 1, reason: 'Initially dropped' },
+        { path: 'a.ts', symbol: 'oldHelper', reason: 'Initially dropped' },
       ],
       dependencyBreaks: [
         { fromUnit: 'alpha', toUnit: 'beta', reason: 'Temporary inversion' },
@@ -1021,7 +1072,7 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
       skippedSources: [],
       removeSkippedSources: [],
       skippedSymbols: [],
-      removeSkippedSymbols: [{ path: 'a.ts', name: 'oldHelper', startLine: 1, endLine: 1 }],
+      removeSkippedSymbols: [{ path: 'a.ts', symbol: 'oldHelper' }],
       dependencyBreaks: [],
       removeDependencyBreaks: [{ fromUnit: 'alpha', toUnit: 'beta' }],
     });
@@ -1034,7 +1085,7 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
       skippedSources: [],
       removeSkippedSources: [],
       skippedSymbols: [],
-      removeSkippedSymbols: [{ path: 'a.ts', name: 'missing', startLine: 1, endLine: 1 }],
+      removeSkippedSymbols: [{ path: 'a.ts', symbol: 'missing' }],
       dependencyBreaks: [],
       removeDependencyBreaks: [],
     })).toThrow(/unknown skipped symbol/i);
@@ -1044,8 +1095,8 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
       removeUnits: [],
       skippedSources: [],
       removeSkippedSources: [],
-      skippedSymbols: [{ path: 'a.ts', name: 'oldHelper', startLine: 1, endLine: 1, reason: 'Re-skip' }],
-      removeSkippedSymbols: [{ path: 'a.ts', name: 'oldHelper', startLine: 1, endLine: 1 }],
+      skippedSymbols: [{ path: 'a.ts', symbol: 'oldHelper', reason: 'Re-skip' }],
+      removeSkippedSymbols: [{ path: 'a.ts', symbol: 'oldHelper' }],
       dependencyBreaks: [],
       removeDependencyBreaks: [],
     })).toThrow(/both removed and updated/i);
@@ -1060,6 +1111,36 @@ describe('hierarchical plan, symbol coverage, and edge audit validator', () => {
       dependencyBreaks: [],
       removeDependencyBreaks: [{ fromUnit: 'beta', toUnit: 'alpha' }],
     })).toThrow(/unknown dependencyBreak/i);
+
+    const scopedCoarse = mergePlanPatch(
+      basePlan,
+      {
+        units: [{
+          id: 'beta',
+          root: 'src/beta',
+          contract: 'Expanded beta',
+          dependsOn: [],
+          sourceScopes: [{ include: ['a.ts', 'b.ts', 'c.ts'], exclude: [] }],
+          tasks: [],
+        }],
+        removeUnits: ['alpha'],
+        skippedSources: [],
+        removeSkippedSources: [],
+        skippedSymbols: [],
+        removeSkippedSymbols: [],
+        dependencyBreaks: [],
+        removeDependencyBreaks: [],
+      },
+      {
+        allFiles: ['a.ts', 'b.ts', 'c.ts', 'main.ts'],
+        fileLines: new Map([['a.ts', 10], ['b.ts', 10], ['c.ts', 10], ['main.ts', 10]]),
+        budgets: { maxUnitFiles: 2, maxUnitLines: 100 },
+      },
+    );
+    const expandedBeta = scopedCoarse.units.find(u => u.id === 'beta')!;
+    expect(expandedBeta.sources).toEqual(['a.ts', 'b.ts', 'c.ts']);
+    expect(expandedBeta.sourceLines).toBe(30);
+    expect(expandedBeta.planState).toBe('coarse');
   });
 
   it('treats single-file oversized units consistently across isOversizedUnit and validateUnitPartition and fast-paths scope expansion', async () => {

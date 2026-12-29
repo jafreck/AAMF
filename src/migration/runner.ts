@@ -10,6 +10,7 @@ import {
 } from '../contracts.ts';
 import { copyAssets, deliverables } from '../knowledge/assets.ts';
 import { sourceManifest } from '../knowledge/index.ts';
+import { resolveTaskSourceRanges } from '../knowledge/plan-audit.ts';
 import {
   activeGuidanceFor,
   finishAttempt,
@@ -72,7 +73,8 @@ async function runTask(
     signal.throwIfAborted();
     const taskBase = unitBranch.current();
     const guidance = activeGuidanceFor(s.writer.db, unit.id, member.id);
-    const sourceContext = await s.source.context(member.sources, member.ranges);
+    const effectiveRanges = await resolveTaskSourceRanges(s.source, unit, member);
+    const sourceContext = await s.source.context(member.sources, effectiveRanges);
     const upstream = upstreamContractsFor(plan, unit);
     const relevantBreaks = dependencyBreaksFor(plan, unit.id);
     const maxRetries = s.spec.budgets.maxRepairAttempts;

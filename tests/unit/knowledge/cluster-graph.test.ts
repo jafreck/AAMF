@@ -267,4 +267,69 @@ describe('cluster graph and unit graph extraction', () => {
     );
     expect(missingDecls.fileDeclarations).toBeUndefined();
   });
+
+  it('clusters flat directories into deterministic call-graph communities with sampleFiles instead of one opaque (other) bucket', () => {
+    const fileLines = new Map<string, number>();
+    const declarations = new Map<string, SourceDeclaration[]>();
+    const edges: CrossFileEdge[] = [];
+
+    for (let i = 1; i <= 45; i++) {
+      const aFile = `src/a_${String(i).padStart(2, '0')}.c`;
+      const bFile = `src/b_${String(i).padStart(2, '0')}.c`;
+      fileLines.set(aFile, i === 1 ? 300 : 40);
+      fileLines.set(bFile, i === 1 ? 280 : 35);
+      declarations.set(aFile, [decl(`a${i}`, `a_fn_${i}`, 'function', 1, 20)]);
+      declarations.set(bFile, [decl(`b${i}`, `b_fn_${i}`, 'function', 1, 20)]);
+      if (i > 1) {
+        edges.push({ from: aFile, to: 'src/a_01.c', kind: 'call', name: 'a_fn_1', line: 5 });
+        edges.push({ from: bFile, to: 'src/b_01.c', kind: 'call', name: 'b_fn_1', line: 5 });
+      }
+      if (i > 2) {
+        const prevA = `src/a_${String(i - 1).padStart(2, '0')}.c`;
+        const prevB = `src/b_${String(i - 1).padStart(2, '0')}.c`;
+        edges.push({ from: aFile, to: prevA, kind: 'call', name: `a_fn_${i - 1}`, line: 8 });
+        edges.push({ from: bFile, to: prevB, kind: 'call', name: `b_fn_${i - 1}`, line: 8 });
+      }
+    }
+    edges.push({ from: 'src/b_01.c', to: 'src/a_01.c', kind: 'call', name: 'a_fn_1', line: 12 });
+
+    for (let i = 1; i <= 10; i++) {
+      const isoFile = `src/iso_${String(i).padStart(2, '0')}.c`;
+      fileLines.set(isoFile, 20);
+      declarations.set(isoFile, [decl(`iso${i}`, `iso_fn_${i}`, 'function', 1, 10)]);
+    }
+
+    const graph = buildClusterGraph(fileLines, declarations, edges, {
+      maxClusters: 20,
+      maxInlineFiles: 200,
+    });
+
+    expect(graph.totalFiles).toBe(100);
+    expect(graph.fileDeclarations).toBeUndefined();
+    expect(graph.clusters.length).toBeLessThanOrEqual(20);
+    expect(graph.clusters.map(c => c.id)).toEqual(['src#a_01', 'src#b_01', 'src/(isolated)']);
+    expect(graph.clusters.every(c => c.prefix === 'src' && !c.canDrillDown)).toBe(true);
+
+    const commA = graph.clusters.find(c => c.id === 'src#a_01')!;
+    const commB = graph.clusters.find(c => c.id === 'src#b_01')!;
+    const iso = graph.clusters.find(c => c.id === 'src/(isolated)')!;
+    expect(commA.fileCount).toBe(45);
+    expect(commB.fileCount).toBe(45);
+    expect(iso.fileCount).toBe(10);
+    expect(commA.sampleFiles).toHaveLength(20);
+    expect(commA.sampleFiles!.every(f => f.startsWith('src/a_'))).toBe(true);
+    expect(commB.sampleFiles).toHaveLength(20);
+    expect(commB.sampleFiles!.every(f => f.startsWith('src/b_'))).toBe(true);
+    expect(iso.sampleFiles).toHaveLength(10);
+    expect(iso.sampleFiles!.every(f => f.startsWith('src/iso_'))).toBe(true);
+    expect(graph.edges).toEqual([
+      { from: 'src#b_01', to: 'src#a_01', count: 1, topSymbols: ['a_fn_1'] },
+    ]);
+
+    const tight = buildClusterGraph(fileLines, declarations, edges, { maxClusters: 2 });
+    expect(tight.clusters).toHaveLength(2);
+    expect(tight.clusters.map(c => c.id)).toEqual(['src#a_01', 'src/(other)']);
+    expect(tight.clusters.reduce((sum, c) => sum + c.fileCount, 0)).toBe(100);
+    expect(tight.fileDeclarations).toBeUndefined();
+  });
 });

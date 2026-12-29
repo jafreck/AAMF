@@ -145,6 +145,7 @@ function extractFileDeclarations(lore: LoreIndex, rootDir: string, file: string)
       return {
         id: symbol.id,
         name: symbol.name,
+        ...(symbol.qualifiedName ? { qualifiedName: symbol.qualifiedName } : {}),
         kind: symbol.kind,
         signature,
         startLine,

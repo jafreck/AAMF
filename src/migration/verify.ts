@@ -12,7 +12,11 @@ import {
   type Task,
   type Unit,
 } from '../contracts.ts';
-import { computeUnitSourceLines } from '../knowledge/plan-audit.ts';
+import {
+  computeUnitSourceLines,
+  resolveTaskSourceRanges,
+  resolveUnitSymbolRangesForSource,
+} from '../knowledge/plan-audit.ts';
 import {
   activeGuidanceFor,
   finishAttempt,
@@ -40,6 +44,16 @@ const DIFF_SUMMARY_TOP_DIRS = 30;
 
 async function unitSourceContext(source: Source, plan: Plan, unit: Unit): Promise<string | undefined> {
   const skipped = new Set(plan.skippedSources.map(item => item.path));
+  const unitSymbolRanges = await resolveUnitSymbolRangesForSource(
+    source,
+    unit.sourceSymbols?.filter(selection => !skipped.has(selection.path)),
+  );
+  const unitRangesByFile = new Map<string, SourceRange[]>();
+  for (const range of unitSymbolRanges ?? []) {
+    const list = unitRangesByFile.get(range.path);
+    if (list) list.push(range);
+    else unitRangesByFile.set(range.path, [range]);
+  }
   let files: string[];
   let ranges: readonly SourceRange[] | undefined;
   if (unit.tasks.length > 0) {
@@ -47,7 +61,7 @@ async function unitSourceContext(source: Source, plan: Plan, unit: Unit): Promis
       .filter(file => !skipped.has(file))
       .sort(compareText);
     const taskRanges: SourceRange[] = [];
-    let hasTaskRanges = false;
+    let hasEffectiveRanges = false;
     for (const file of files) {
       const explicit: SourceRange[] = [];
       let hasWholeTask = false;
@@ -55,23 +69,29 @@ async function unitSourceContext(source: Source, plan: Plan, unit: Unit): Promis
         if (!task.sources.includes(file)) continue;
         const matched = (task.ranges ?? []).filter(r => r.path === file);
         if (matched.length) {
-          hasTaskRanges = true;
+          hasEffectiveRanges = true;
           for (const r of matched) explicit.push(r);
         } else {
           hasWholeTask = true;
         }
       }
       if (hasWholeTask) {
-        const count = source.lines.get(file) ?? 0;
-        if (count > 0) taskRanges.push({ path: file, start: 1, end: count });
+        const owned = unitRangesByFile.get(file);
+        if (owned?.length) {
+          hasEffectiveRanges = true;
+          for (const r of owned) taskRanges.push(r);
+        } else {
+          const count = source.lines.get(file) ?? 0;
+          if (count > 0) taskRanges.push({ path: file, start: 1, end: count });
+        }
       } else {
         for (const r of explicit) taskRanges.push(r);
       }
     }
-    ranges = hasTaskRanges ? taskRanges : unit.sourceRanges?.filter(r => !skipped.has(r.path));
+    ranges = hasEffectiveRanges ? taskRanges : unitSymbolRanges;
   } else {
     files = unit.sources.filter(file => !skipped.has(file));
-    ranges = unit.sourceRanges?.filter(r => !skipped.has(r.path));
+    ranges = unitSymbolRanges;
   }
   if (!files.length) return undefined;
   const totalLines = computeUnitSourceLines(files, ranges, source.lines);
@@ -336,7 +356,7 @@ export async function runReviewLoop(
         : undefined;
     const diff = await boundedTargetDiff(s, params.base, current, diffPaths);
     const sourceContext = params.task
-      ? await s.source.context(params.task.sources, params.task.ranges)
+      ? await s.source.context(params.task.sources, await resolveTaskSourceRanges(s.source, params.unit, params.task))
       : params.unit
         ? (await unitSourceContext(s.source, params.plan, params.unit)) ?? JSON.stringify(await s.source.clusterGraph())
         : JSON.stringify(await s.source.clusterGraph());

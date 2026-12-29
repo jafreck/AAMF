@@ -11,7 +11,6 @@ import {
   type Plan,
   type Source,
   type SourceDeclaration,
-  type SourceRange,
   type Unit,
   type UnitSplit,
 } from '../contracts.ts';
@@ -19,12 +18,14 @@ import {
   assertUnique,
   buildAncestorsMap,
   buildOwnershipIndex,
+  collectSlicedFiles,
   edgeOriginatesInSkipped,
   edgeTargetsSkipped,
-  groupSkippedSymbolsByFile,
-  rangesContainSpan,
   resolveEdgeSourceUnits,
   resolveEdgeTargetUnits,
+  resolveSkippedSymbolsByFile,
+  resolveSymbolSelector,
+  resolveUnitOwnedLeafIds,
   rollupUncoveredFiles,
   validateCrossUnitEdges,
   validateInboundRefsForSkips,
@@ -131,8 +132,17 @@ export async function validateAndSpliceSplit(
   }
 
   const parentSourceSet = new Set(parent.sources);
+  const symbolDeclFiles = new Set<string>();
+  for (const sel of parent.sourceSymbols ?? []) symbolDeclFiles.add(sel.path);
+  for (const partition of parsed.units) {
+    for (const sel of partition.sourceSymbols ?? []) symbolDeclFiles.add(sel.path);
+  }
+  const initialSymbolDecls = symbolDeclFiles.size
+    ? await source.declarationsFor([...symbolDeclFiles].sort(compareText))
+    : new Map<string, readonly SourceDeclaration[]>();
+
   const children = parsed.units.map(partition =>
-    materializeUnitFromPartition(spec, source, partition, parent.sources, problems, parentSourceSet),
+    materializeUnitFromPartition(spec, source, partition, parent.sources, problems, parentSourceSet, initialSymbolDecls),
   );
 
   const { byFile: skippedByFile, unmatched } = expandSkippedScopes(parent.sources, parsed.skippedScopes, parentSourceSet);
@@ -153,12 +163,7 @@ export async function validateAndSpliceSplit(
     problems.push(`Split of ${parentId} must produce at least 2 child units, skip files, or provide atomicReason`);
   }
 
-  const parentRangesByFile = new Map<string, SourceRange[]>();
-  for (const range of parent.sourceRanges ?? []) {
-    const list = parentRangesByFile.get(range.path);
-    if (list) list.push(range);
-    else parentRangesByFile.set(range.path, [range]);
-  }
+  const parentOwnedLeafIdsByFile = resolveUnitOwnedLeafIds(initialSymbolDecls, parent.sourceSymbols);
 
   const assignedFiles = new Set<string>();
   for (const child of children) {
@@ -169,15 +174,21 @@ export async function validateAndSpliceSplit(
       }
       assignedFiles.add(file);
     }
-    for (const range of child.sourceRanges ?? []) {
-      const parentRanges = parentRangesByFile.get(range.path);
-      if (parentRanges?.length && !rangesContainSpan(parentRanges, range.start, range.end)) {
-        problems.push(`Child unit ${child.id} sourceRange for ${range.path} exceeds parent ${parentId} sourceRanges`);
+    for (const selection of child.sourceSymbols ?? []) {
+      const parentLeaves = parentOwnedLeafIdsByFile.get(selection.path);
+      if (!parentLeaves) continue;
+      const fileDecls = initialSymbolDecls.get(selection.path) ?? [];
+      for (const selector of selection.symbols) {
+        const resolved = resolveSymbolSelector(fileDecls, selector);
+        if (resolved.ok && resolved.leaves.some(leaf => !parentLeaves.has(leaf.id))) {
+          problems.push(`Child unit ${child.id} sourceSymbols for ${selection.path} exceeds parent ${parentId} sourceSymbols`);
+          break;
+        }
       }
     }
-    for (const [file] of parentRangesByFile) {
-      if (child.sources.includes(file) && !(child.sourceRanges?.some(r => r.path === file))) {
-        problems.push(`Child unit ${child.id} must specify sourceRanges for parent-sliced file ${file}`);
+    for (const file of parentOwnedLeafIdsByFile.keys()) {
+      if (child.sources.includes(file) && !(child.sourceSymbols?.some(sel => sel.path === file))) {
+        problems.push(`Child unit ${child.id} must specify sourceSymbols for parent-sliced file ${file}`);
       }
     }
   }
@@ -194,7 +205,6 @@ export async function validateAndSpliceSplit(
   );
   const mergedSkippedFileSet = new Set(mergedSkippedSources.map(item => item.path));
   const combinedSkippedSymbols = deduplicateSkippedSymbols([...currentPlan.skippedSymbols, ...parsed.skippedSymbols]);
-  const combinedSkippedSymsByFile = groupSkippedSymbolsByFile(combinedSkippedSymbols);
 
   const splitDecls = await validateSharedFileSymbolCoverage({
     units: children,
@@ -203,7 +213,7 @@ export async function validateAndSpliceSplit(
     entryPoints,
     allowedFiles: parentSourceSet,
     skippedFiles: splitSkippedFileSet,
-    restrictedOwnedRanges: parentRangesByFile.size ? parentRangesByFile : undefined,
+    restrictedOwnedLeafIds: parentOwnedLeafIdsByFile.size ? parentOwnedLeafIdsByFile : undefined,
     problems,
   });
 
@@ -211,7 +221,7 @@ export async function validateAndSpliceSplit(
     subjectLabel: `Split of ${parentId}`,
     otherUnits,
     skippedFiles: splitSkippedFileSet,
-    skippedSymsByFile: groupSkippedSymbolsByFile(parsed.skippedSymbols),
+    skippedSymbols: parsed.skippedSymbols,
     existingSkippedFiles: new Set(currentPlan.skippedSources.map(item => item.path)),
     existingSkippedSymbols: currentPlan.skippedSymbols,
     source,
@@ -222,30 +232,35 @@ export async function validateAndSpliceSplit(
   const terminalChildren = children.filter(child => !childDepSet.has(child.id)).map(child => child.id).sort(compareText);
   const fallbackChildren = terminalChildren.length ? terminalChildren : children.map(child => child.id).sort(compareText);
 
-  const { wholeOwners: childWhole, slicedOwners: childSliced } = buildOwnershipIndex(children);
-  const { wholeOwners: otherWhole, slicedOwners: otherSliced } = buildOwnershipIndex(otherUnits);
+  const extraDeclFiles = new Set<string>();
+  for (const file of [...collectSlicedFiles(children), ...collectSlicedFiles(otherUnits)]) {
+    if (!splitDecls.has(file) && !initialSymbolDecls.has(file)) extraDeclFiles.add(file);
+  }
+  for (const sym of combinedSkippedSymbols) {
+    if (!splitDecls.has(sym.path) && !initialSymbolDecls.has(sym.path)) extraDeclFiles.add(sym.path);
+  }
+  const extraOtherDecls = extraDeclFiles.size
+    ? await source.declarationsFor([...extraDeclFiles].sort(compareText))
+    : new Map<string, readonly SourceDeclaration[]>();
+  const allDecls = new Map<string, readonly SourceDeclaration[]>([
+    ...initialSymbolDecls,
+    ...splitDecls,
+    ...extraOtherDecls,
+  ]);
+
+  const { wholeOwners: childWhole, slicedOwners: childSliced } = buildOwnershipIndex(children, allDecls);
+  const { wholeOwners: otherWhole, slicedOwners: otherSliced } = buildOwnershipIndex(otherUnits, allDecls);
   const sharedWithOther = parent.sources.filter(file => otherWhole.has(file) || otherSliced.has(file));
   const crossEdges = await source.incidentEdgesFor(parent.sources);
   const sameFileEdges = sharedWithOther.length ? await source.sameFileEdgesFor(sharedWithOther) : [];
   const edges = sameFileEdges.length ? [...crossEdges, ...sameFileEdges] : crossEdges;
 
-  const extraDeclFiles = new Set<string>();
-  for (const file of otherSliced.keys()) {
-    if (!splitDecls.has(file)) extraDeclFiles.add(file);
-  }
-  for (const file of combinedSkippedSymsByFile.keys()) {
-    if (!splitDecls.has(file)) extraDeclFiles.add(file);
-  }
-  const extraOtherDecls = extraDeclFiles.size
-    ? await source.declarationsFor([...extraDeclFiles].sort(compareText))
-    : new Map<string, readonly SourceDeclaration[]>();
-  const allDecls = new Map<string, readonly SourceDeclaration[]>([...splitDecls, ...extraOtherDecls]);
-
+  const combinedResolvedSkipped = resolveSkippedSymbolsByFile(allDecls, combinedSkippedSymbols);
   const childrenReferencedByOther = new Map<string, Set<string>>();
   const childrenReferencingOther = new Map<string, Set<string>>();
   for (const edge of edges) {
-    if (edgeOriginatesInSkipped(edge, mergedSkippedFileSet, combinedSkippedSymsByFile)) continue;
-    if (edgeTargetsSkipped(edge, mergedSkippedFileSet, combinedSkippedSymsByFile, allDecls)) continue;
+    if (edgeOriginatesInSkipped(edge, mergedSkippedFileSet, combinedResolvedSkipped)) continue;
+    if (edgeTargetsSkipped(edge, mergedSkippedFileSet, combinedResolvedSkipped, allDecls)) continue;
     const fromOthers = resolveEdgeSourceUnits(edge, otherWhole, otherSliced);
     const toChildren = resolveEdgeTargetUnits(edge, childWhole, childSliced, allDecls);
     for (const otherId of fromOthers) {

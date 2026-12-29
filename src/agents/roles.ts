@@ -64,7 +64,7 @@ export const ROLES: Record<Role, RoleDefinition> = {
     duties: [
       'Design a clear, modular migration architecture with strictly acyclic unit and task DAGs.',
       'Partition source files using POSIX sourceScopes globs (include/exclude) and choose natural target unit boundaries with strictly disjoint roots.',
-      'When splitting declarations from a shared source file across units, supply explicit line sourceRanges on every owning unit so every leaf declaration (including nested class/struct/module methods and members) is mapped or recorded in skippedSymbols with a reason.',
+      'When splitting declarations from a shared source file across units, supply explicit sourceSymbols on every owning unit (matching symbol id, qualifiedName, unambiguous bare name, or container name) so every leaf declaration (including nested class/struct/module methods and members) is mapped or recorded in skippedSymbols ({ path, symbol, reason }).',
       'Keep unit.dependsOn strictly acyclic; whenever cross-unit Lore edges deviate from unit.dependsOn (for example when breaking a source cycle), record an explicit dependencyBreaks entry explaining the architectural break.',
       'Account for every source file via unit sourceScopes or skippedScopes, and never skip entry points. During macro plan-architecture you may drop out-of-scope or stdlib-replaced code in skippedScopes/skippedSymbols with an explicit reason; during split-unit and JIT plan-unit you may not skip files or symbols referenced by other non-skipped units.',
       'For right-sized units (within maxUnitFiles and maxUnitLines) whenever details.canInlineTasks is true and fileDeclarations are provided inline, emit concrete inline tasks directly on those units so planning completes in a single call with zero extra plan-unit calls; omit tasks (deferring to split-unit or JIT plan-unit) only for oversized units or when fileDeclarations are not provided inline.',
@@ -105,13 +105,13 @@ export function outputSchemaFor(job: AgentJob) {
 export function jobInstruction(job: AgentJob): string {
   switch (job) {
     case 'plan-architecture':
-      return 'Return the architectural partition in "architecturePlan" with acyclic unit dependencies, POSIX sourceScopes, optional sourceRanges for shared files, skippedScopes/skippedSymbols, and explicit dependencyBreaks. When details.canInlineTasks is true, emit concrete inline tasks directly on every right-sized unit (within maxUnitFiles and maxUnitLines) so small codebases finish planning in one call; omit tasks for oversized units or when details.canInlineTasks is false.';
+      return 'Return the architectural partition in "architecturePlan" with acyclic unit dependencies, POSIX sourceScopes, optional sourceSymbols for shared files, skippedScopes/skippedSymbols, and explicit dependencyBreaks. When details.canInlineTasks is true, emit concrete inline tasks directly on every right-sized unit (within maxUnitFiles and maxUnitLines) so small codebases finish planning in one call; omit tasks for oversized units or when details.canInlineTasks is false.';
     case 'split-unit':
       return 'Split the oversized parent unit into smaller disjoint child units strictly inside the parent root and return "unitSplit" preserving complete parent source/symbol coverage and acyclic dependencies. When details.canInlineTasks is true, emit inline tasks directly on right-sized child units; omit tasks for any child unit that still exceeds unit budgets.';
     case 'plan-unit':
       return 'Plan concrete, declaration-complete implementation tasks for this unit on the current merged target head and return "unitTaskPlan".';
     case 'replan':
-      return 'Return a minimal "planPatch" updating only the affected unfinished units without altering completed units.';
+      return 'Return a minimal "planPatch" updating only the affected unfinished units without altering completed units. Patched units may specify POSIX sourceScopes (and optional sourceSymbols) just like plan-architecture and split-unit; oversized patched units without tasks are automatically split.';
     case 'scaffold':
       return 'Create the workspace skeleton and manifests for the assigned target scope. For details.mode "full", verify the workspace build before returning pass; for "workspace-root" or "batch", create only the assigned root or batch unit skeletons so the full workspace compiles once all batches merge.';
     case 'task':

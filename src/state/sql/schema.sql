@@ -24,7 +24,7 @@ CREATE TABLE units (
   package_name TEXT,
   contract TEXT NOT NULL,
   sources_json TEXT NOT NULL DEFAULT '[]',
-  source_ranges_json TEXT,
+  source_symbols_json TEXT,
   source_lines INTEGER NOT NULL DEFAULT 0 CHECK (source_lines >= 0),
   plan_state TEXT NOT NULL DEFAULT 'planned' CHECK (plan_state IN ('coarse', 'leaf', 'planned')),
   atomic_reason TEXT,

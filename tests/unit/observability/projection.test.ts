@@ -255,5 +255,19 @@ describe('observability projection and reporting', () => {
     expect(
       matchClusterToUnits('src/big/b', 'src/big/b', 2, 4, unplanned, exactFileToUnits, prefixToPlannedUnits),
     ).toEqual(['big-b']);
+
+    const flatExact = new Map<string, ReadonlySet<string>>([
+      ['src/a_01.c', new Set(['unit-a'])],
+      ['src/b_01.c', new Set(['unit-b'])],
+    ]);
+    const flatPrefix = new Map<string, ReadonlySet<string>>([
+      ['src', new Set(['unit-a', 'unit-b'])],
+    ]);
+    expect(
+      matchClusterToUnits('src#a_01', 'src', 50, 2, [], flatExact, flatPrefix, ['src/a_01.c', 'src/a_02.c']),
+    ).toEqual(['unit-a']);
+    expect(
+      matchClusterToUnits('src#b_01', 'src', 50, 2, [], flatExact, flatPrefix, ['src/b_01.c', 'src/b_02.c']),
+    ).toEqual(['unit-b']);
   });
 });

@@ -291,6 +291,7 @@ describe('relational SQLite plan and guidance store', () => {
           contract: 'Core A',
           dependsOn: [],
           sources: ['core/a.ts'],
+          sourceSymbols: [{ path: 'core/a.ts', symbols: ['alpha'] }],
           sourceLines: 250,
           planState: 'leaf',
           tasks: [],
@@ -332,14 +333,17 @@ describe('relational SQLite plan and guidance store', () => {
         dependsOn: [],
       }],
       skippedSources: [],
-      skippedSymbols: [{ path: 'core/a.ts', name: 'deadHelper', startLine: 1, endLine: 2, reason: 'Unused' }],
+      skippedSymbols: [{ path: 'core/a.ts', symbol: 'deadHelper', reason: 'Unused' }],
     });
 
     const loaded = loadPlan(db)!;
     expect(loaded.units.find(u => u.id === 'core-a')?.planState).toBe('planned');
+    expect(loaded.units.find(u => u.id === 'core-a')?.sourceSymbols).toEqual([
+      { path: 'core/a.ts', symbols: ['alpha'] },
+    ]);
     expect(loaded.units.find(u => u.id === 'core-a')?.tasks).toHaveLength(1);
     expect(loaded.units.find(u => u.id === 'core-b')?.planState).toBe('leaf');
-    expect(loaded.skippedSymbols).toHaveLength(1);
+    expect(loaded.skippedSymbols).toEqual([{ path: 'core/a.ts', symbol: 'deadHelper', reason: 'Unused' }]);
     expect(loaded.dependencyBreaks).toEqual([{ fromUnit: 'core-b', toUnit: 'app', reason: 'Inverted callback' }]);
     expect(listAttempts(db).map(a => a.kind)).toEqual(['split-unit', 'plan-unit']);
   });

@@ -98,7 +98,8 @@ export function LoreGraph({
         !query
         || cluster.id.toLowerCase().includes(query)
         || cluster.prefix.toLowerCase().includes(query)
-        || cluster.topSymbols.some(sym => sym.toLowerCase().includes(query)),
+        || cluster.topSymbols.some(sym => sym.toLowerCase().includes(query))
+        || Boolean(cluster.sampleFiles?.some(file => file.toLowerCase().includes(query))),
       );
       const visibleIds = new Set(visible.map(c => c.id));
       const failedPalette = paletteFor('failed');
@@ -165,7 +166,12 @@ export function LoreGraph({
       });
     }
     for (const cluster of lore.clusters) {
-      if (query && !cluster.id.toLowerCase().includes(query) && !cluster.prefix.toLowerCase().includes(query)) {
+      if (
+        query
+        && !cluster.id.toLowerCase().includes(query)
+        && !cluster.prefix.toLowerCase().includes(query)
+        && !cluster.sampleFiles?.some(file => file.toLowerCase().includes(query))
+      ) {
         continue;
       }
       const owners = matchClusterToUnits(
@@ -176,6 +182,7 @@ export function LoreGraph({
         unplannedVisibleUnits,
         exactFileToUnits,
         prefixToPlannedUnits,
+        cluster.sampleFiles,
       ).filter(id => visibleUnitIds.has(id));
       const drillMark = cluster.canDrillDown && canDrillDown ? ' ▸' : '';
       items.push({

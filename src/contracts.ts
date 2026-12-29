@@ -30,6 +30,7 @@ export type SourceRange = z.infer<typeof sourceRange>;
 export const sourceDeclarationSchema = z.strictObject({
   id: z.string(),
   name: z.string(),
+  qualifiedName: z.string().optional(),
   kind: z.string(),
   signature: z.string().nullable(),
   startLine: line,
@@ -37,6 +38,12 @@ export const sourceDeclarationSchema = z.strictObject({
   parentId: z.string().nullable().default(null),
 });
 export type SourceDeclaration = z.infer<typeof sourceDeclarationSchema>;
+
+export const sourceSymbolSelectionSchema = z.strictObject({
+  path,
+  symbols: z.array(z.string().trim().min(1)).min(1),
+});
+export type SourceSymbolSelection = z.infer<typeof sourceSymbolSelectionSchema>;
 
 export const crossFileEdgeSchema = z.strictObject({
   from: path,
@@ -57,6 +64,7 @@ export const clusterNodeSchema = z.strictObject({
   hasEntryPoint: z.boolean(),
   topSymbols: z.array(z.string()),
   canDrillDown: z.boolean(),
+  sampleFiles: z.array(path).optional(),
 });
 export type ClusterNode = z.infer<typeof clusterNodeSchema>;
 
@@ -161,18 +169,14 @@ export type SkippedScope = z.infer<typeof skippedScopeSchema>;
 
 export const skippedSymbolRefSchema = z.strictObject({
   path,
-  name: z.string().trim().min(1),
-  startLine: line,
-  endLine: line,
-}).refine(item => item.endLine >= item.startLine, 'Skipped symbol ends before its first line');
+  symbol: z.string().trim().min(1),
+});
 
 export const skippedSymbolSchema = z.strictObject({
   path,
-  name: z.string().trim().min(1),
-  startLine: line,
-  endLine: line,
+  symbol: z.string().trim().min(1),
   reason: z.string().trim().min(1),
-}).refine(item => item.endLine >= item.startLine, 'Skipped symbol ends before its first line');
+});
 export type SkippedSymbol = z.infer<typeof skippedSymbolSchema>;
 
 export const dependencyBreakRefSchema = z.strictObject({
@@ -197,7 +201,7 @@ export const unitPartitionSchema = z.strictObject({
   contract: z.string().min(1),
   dependsOn: z.array(id).default([]),
   sourceScopes: z.array(sourceScopeSchema).min(1),
-  sourceRanges: z.array(sourceRange).min(1).optional(),
+  sourceSymbols: z.array(sourceSymbolSelectionSchema).min(1).optional(),
   atomicReason: z.string().trim().min(1).optional(),
   tasks: z.array(taskSchema).min(1).optional(),
 });
@@ -235,7 +239,7 @@ export const unitSchema = z.strictObject({
   tasks: z.array(taskSchema).default([]),
   packageName: packageName.optional(),
   sources: z.array(path).default([]),
-  sourceRanges: z.array(sourceRange).min(1).optional(),
+  sourceSymbols: z.array(sourceSymbolSelectionSchema).min(1).optional(),
   sourceLines: z.int().nonnegative().default(0),
   planState: planStateSchema.default('planned'),
   atomicReason: z.string().trim().min(1).optional(),
@@ -259,7 +263,8 @@ export const unitPatchSchema = z.strictObject({
   tasks: z.array(taskSchema).default([]),
   packageName: packageName.optional(),
   sources: z.array(path).optional(),
-  sourceRanges: z.array(sourceRange).min(1).optional(),
+  sourceScopes: z.array(sourceScopeSchema).min(1).optional(),
+  sourceSymbols: z.array(sourceSymbolSelectionSchema).min(1).optional(),
   atomicReason: z.string().trim().min(1).optional(),
 });
 export type UnitPatch = z.infer<typeof unitPatchSchema>;
@@ -525,8 +530,8 @@ export function compareText(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-export function skippedSymbolKey(item: Pick<SkippedSymbol, 'path' | 'name' | 'startLine' | 'endLine'>): string {
-  return `${item.path}\0${item.name}\0${item.startLine}\0${item.endLine}`;
+export function skippedSymbolKey(item: Pick<SkippedSymbol, 'path' | 'symbol'>): string {
+  return `${item.path}\0${item.symbol}`;
 }
 
 export function mergeSkippedSources(
@@ -542,6 +547,6 @@ export function deduplicateSkippedSymbols(symbols: readonly SkippedSymbol[]): Sk
   const byKey = new Map<string, SkippedSymbol>();
   for (const sym of symbols) byKey.set(skippedSymbolKey(sym), sym);
   return [...byKey.values()].sort((a, b) =>
-    compareText(a.path, b.path) || a.startLine - b.startLine || a.endLine - b.endLine || compareText(a.name, b.name),
+    compareText(a.path, b.path) || compareText(a.symbol, b.symbol),
   );
 }

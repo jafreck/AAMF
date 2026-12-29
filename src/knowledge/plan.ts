@@ -17,6 +17,7 @@ import {
   type SkippedScope,
   type SkippedSource,
   type Source,
+  type SourceDeclaration,
   type SourceRange,
   type SourceScope,
   type Unit,
@@ -28,11 +29,14 @@ import {
   checkUnitTaskDagAndPaths,
   computeUnitSourceLines,
   isOversizedUnit,
+  leafDeclarations,
   rangesContainSpan,
+  resolveSymbolSelector,
+  resolveUnitOwnedLeafIds,
+  resolveUnitSymbolRanges,
   rollupUncoveredFiles,
   validateCrossUnitEdges,
   validateInboundRefsForSkips,
-  validateLeafCoverageInRanges,
   validateSharedFileSymbolCoverage,
   validateSkippedSymbolsInScope,
 } from './plan-audit.ts';
@@ -43,6 +47,12 @@ interface CompiledPatternSet {
   readonly literals: Set<string>;
   readonly prefixes: string[];
   readonly globs: string[];
+}
+
+export interface MergePlanPatchOptions {
+  readonly allFiles?: readonly string[];
+  readonly fileLines?: ReadonlyMap<string, number>;
+  readonly budgets?: Pick<Spec['budgets'], 'maxUnitFiles' | 'maxUnitLines'>;
 }
 
 function compilePatternSet(patterns: readonly string[]): CompiledPatternSet {
@@ -217,12 +227,16 @@ export function materializeUnitFromPartition(
   candidateFiles: readonly string[],
   problems: string[],
   knownFileSet?: ReadonlySet<string>,
+  declsByFile?: ReadonlyMap<string, readonly SourceDeclaration[]>,
 ): Unit {
   const sources = expandUnitScopes(candidateFiles, partition.sourceScopes, knownFileSet);
   if (!sources.length) {
     problems.push(`Unit ${partition.id} sourceScopes matched zero source files`);
   }
-  const sourceLines = computeUnitSourceLines(sources, partition.sourceRanges, source.lines);
+  const resolvedRanges = partition.sourceSymbols?.length && declsByFile
+    ? resolveUnitSymbolRanges(declsByFile, partition.sourceSymbols)
+    : undefined;
+  const sourceLines = computeUnitSourceLines(sources, resolvedRanges, source.lines);
   const oversized = isOversizedUnit(spec.budgets, {
     atomicReason: partition.atomicReason,
     sources,
@@ -248,7 +262,9 @@ export function materializeUnitFromPartition(
     dependsOn: [...partition.dependsOn],
     ...(partition.packageName ? { packageName: partition.packageName } : {}),
     sources,
-    ...(partition.sourceRanges ? { sourceRanges: [...partition.sourceRanges] } : {}),
+    ...(partition.sourceSymbols
+      ? { sourceSymbols: partition.sourceSymbols.map(s => ({ path: s.path, symbols: [...s.symbols] })) }
+      : {}),
     sourceLines,
     planState,
     ...(partition.atomicReason ? { atomicReason: partition.atomicReason } : {}),
@@ -283,15 +299,9 @@ export async function validateUnitTasks(
   checkUnitTaskDagAndPaths(spec, unit, parsed.tasks, problems);
 
   const unitSourceSet = new Set(unit.sources);
-  const unitRangesByFile = new Map<string, SourceRange[]>();
-  for (const range of unit.sourceRanges ?? []) {
-    const list = unitRangesByFile.get(range.path);
-    if (list) list.push(range);
-    else unitRangesByFile.set(range.path, [range]);
-  }
-
   const otherUnits = plan.units.filter(candidate => candidate.id !== unit.id);
   const otherOwnedFiles = new Set(otherUnits.flatMap(other => other.sources));
+  const unitSlicedFiles = new Set((unit.sourceSymbols ?? []).map(sel => sel.path));
 
   const skippedFiles = new Set<string>();
   for (const skipped of parsed.skippedSources) {
@@ -306,7 +316,7 @@ export async function validateUnitTasks(
     if (entryPoints.has(skipped.path)) {
       problems.push(`Entry point cannot be skipped: ${skipped.path}`);
     }
-    if (unitRangesByFile.has(skipped.path) || otherOwnedFiles.has(skipped.path)) {
+    if (unitSlicedFiles.has(skipped.path) || otherOwnedFiles.has(skipped.path)) {
       problems.push(
         `Shared/sliced file ${skipped.path} in unit ${unit.id} cannot be skipped as a whole file; use skippedSymbols`,
       );
@@ -315,15 +325,37 @@ export async function validateUnitTasks(
     skippedFiles.add(skipped.path);
   }
 
-  const skippedSymsByFile = validateSkippedSymbolsInScope({
+  const filesNeedingDecls = new Set<string>(unitSlicedFiles);
+  for (const sym of parsed.skippedSymbols) {
+    if (unitSourceSet.has(sym.path)) filesNeedingDecls.add(sym.path);
+  }
+  for (const task of parsed.tasks) {
+    for (const range of task.ranges ?? []) {
+      if (unitSourceSet.has(range.path)) filesNeedingDecls.add(range.path);
+    }
+  }
+
+  const declsByFile = filesNeedingDecls.size
+    ? await source.declarationsFor([...filesNeedingDecls].sort(compareText))
+    : new Map<string, readonly SourceDeclaration[]>();
+
+  const unitOwnedLeafIdsByFile = resolveUnitOwnedLeafIds(declsByFile, unit.sourceSymbols);
+  const unitRangesByFile = new Map<string, SourceRange[]>();
+  for (const range of resolveUnitSymbolRanges(declsByFile, unit.sourceSymbols)) {
+    const list = unitRangesByFile.get(range.path);
+    if (list) list.push(range);
+    else unitRangesByFile.set(range.path, [range]);
+  }
+
+  const { skippedByFile: skippedSymsByFile, skippedLeafIdsByFile } = validateSkippedSymbolsInScope({
     skippedSymbols: parsed.skippedSymbols,
     allowedFiles: unitSourceSet,
     unknownFileMessage: filePath => `Skipped symbol file ${filePath} is not owned by unit ${unit.id}`,
     skippedFiles,
     entryPoints,
-    fileLines: source.lines,
-    restrictedOwnedRanges: unitRangesByFile.size ? unitRangesByFile : undefined,
-    rangeExceedsMessage: sym => `Skipped symbol ${sym.name} in ${sym.path} exceeds unit ${unit.id} sourceRanges`,
+    declsByFile,
+    restrictedOwnedLeafIds: unitOwnedLeafIdsByFile.size ? unitOwnedLeafIdsByFile : undefined,
+    exceedsMessage: sym => `Skipped symbol ${sym.symbol} in ${sym.path} exceeds unit ${unit.id} sourceSymbols`,
     problems,
   });
 
@@ -345,7 +377,7 @@ export async function validateUnitTasks(
       }
       const ownedRanges = unitRangesByFile.get(range.path);
       if (ownedRanges?.length && !rangesContainSpan(ownedRanges, range.start, range.end)) {
-        problems.push(`Range in task ${task.id} for ${range.path} exceeds unit ${unit.id} sourceRanges`);
+        problems.push(`Range in task ${task.id} for ${range.path} exceeds unit ${unit.id} sourceSymbols`);
       }
       const list = localRangesByFile.get(range.path);
       if (list) list.push(range);
@@ -366,14 +398,11 @@ export async function validateUnitTasks(
       const maxLine = source.lines.get(file) ?? 0;
       const ownedRanges = unitRangesByFile.get(file);
       const explicitForFile = localRangesByFile.get(file);
-      if (task.ranges?.length && !explicitForFile && maxLine > 0) {
+      if (task.ranges?.length && !explicitForFile && !ownedRanges?.length && maxLine > 0) {
         problems.push(`Task ${task.id} specifies ranges but omits range for source ${file}`);
       }
-      if (ownedRanges?.length && !explicitForFile && maxLine > 0) {
-        problems.push(`Task ${task.id} must specify ranges for sliced source ${file}`);
-      }
       const effective = explicitForFile
-        ?? (maxLine > 0 ? [{ path: file, start: 1, end: maxLine }] : []);
+        ?? (ownedRanges?.length ? ownedRanges : maxLine > 0 ? [{ path: file, start: 1, end: maxLine }] : []);
       const bucket = taskRangesByFile.get(file);
       if (bucket) {
         for (const range of effective) bucket.push(range);
@@ -392,7 +421,7 @@ export async function validateUnitTasks(
     subjectLabel: `Unit ${unit.id}`,
     otherUnits,
     skippedFiles,
-    skippedSymsByFile,
+    skippedSymbols: parsed.skippedSymbols,
     existingSkippedFiles: new Set(plan.skippedSources.map(item => item.path)),
     existingSkippedSymbols: plan.skippedSymbols,
     source,
@@ -403,19 +432,33 @@ export async function validateUnitTasks(
     .filter(file => unitSourceSet.has(file) && !skippedFiles.has(file))
     .sort(compareText);
   if (checkableFiles.length) {
-    const declsByFile = await source.declarationsFor(checkableFiles);
+    const missing = checkableFiles.filter(file => !declsByFile.has(file));
+    const extra = missing.length
+      ? await source.declarationsFor(missing)
+      : new Map<string, readonly SourceDeclaration[]>();
+    const fullDecls = extra.size
+      ? new Map<string, readonly SourceDeclaration[]>([...declsByFile, ...extra])
+      : declsByFile;
     for (const file of checkableFiles) {
-      validateLeafCoverageInRanges({
-        declarations: declsByFile.get(file) ?? [],
-        ownerRangeSets: [taskRangesByFile.get(file) ?? []],
-        skippedSymbols: skippedSymsByFile.get(file) ?? [],
-        restrictedRanges: unitRangesByFile.get(file),
-        bothMessage: leaf =>
-          `Symbol ${leaf.name} in ${file}:${leaf.startLine}-${leaf.endLine} is both covered by tasks and listed in skippedSymbols`,
-        uncoveredMessage: leaf =>
-          `Unit ${unit.id} tasks do not cover symbol ${leaf.name} (${leaf.kind}) in ${file}:${leaf.startLine}-${leaf.endLine}`,
-        problems,
-      });
+      const allLeaves = leafDeclarations(fullDecls.get(file) ?? []);
+      const ownedIds = unitOwnedLeafIdsByFile.get(file);
+      const targetLeaves = ownedIds ? allLeaves.filter(leaf => ownedIds.has(leaf.id)) : allLeaves;
+      const coveredRanges = taskRangesByFile.get(file) ?? [];
+      const skippedIds = skippedLeafIdsByFile.get(file) ?? new Set<string>();
+      for (const leaf of targetLeaves) {
+        const covered = rangesContainSpan(coveredRanges, leaf.startLine, leaf.endLine);
+        const skipped = skippedIds.has(leaf.id);
+        const label = leaf.qualifiedName ?? leaf.name;
+        if (covered && skipped) {
+          problems.push(
+            `Symbol ${label} in ${file}:${leaf.startLine}-${leaf.endLine} is both covered by tasks and listed in skippedSymbols`,
+          );
+        } else if (!covered && !skipped) {
+          problems.push(
+            `Unit ${unit.id} tasks do not cover symbol ${label} (${leaf.kind}) in ${file}:${leaf.startLine}-${leaf.endLine}`,
+          );
+        }
+      }
     }
   }
 
@@ -449,8 +492,18 @@ export async function validateUnitPartition(
   }
 
   const allFileSet = new Set(source.files);
+  const symbolFiles = new Set<string>();
+  for (const partition of parsed.units) {
+    for (const sel of partition.sourceSymbols ?? []) {
+      if (allFileSet.has(sel.path)) symbolFiles.add(sel.path);
+    }
+  }
+  const symbolDecls = symbolFiles.size
+    ? await source.declarationsFor([...symbolFiles].sort(compareText))
+    : new Map<string, readonly SourceDeclaration[]>();
+
   const units = parsed.units.map(partition =>
-    materializeUnitFromPartition(spec, source, partition, source.files, problems, allFileSet),
+    materializeUnitFromPartition(spec, source, partition, source.files, problems, allFileSet, symbolDecls),
   );
 
   const { byFile: skippedByFile, unmatched } = expandSkippedScopes(source.files, parsed.skippedScopes, allFileSet);
@@ -535,13 +588,28 @@ export async function validateUnitPartition(
 
 export async function validate(spec: Spec, source: Source, input: Plan): Promise<Plan> {
   const parsed = planSchema.parse(input);
+  const knownFiles = new Set(source.files);
+
+  const initialSymbolFiles = new Set<string>();
+  for (const unit of parsed.units) {
+    for (const sel of unit.sourceSymbols ?? []) {
+      if (knownFiles.has(sel.path)) initialSymbolFiles.add(sel.path);
+    }
+  }
+  const initialSymbolDecls = initialSymbolFiles.size
+    ? await source.declarationsFor([...initialSymbolFiles].sort(compareText))
+    : new Map<string, readonly SourceDeclaration[]>();
+
   const plan: Plan = {
     ...parsed,
     units: parsed.units.map(unit => {
       const sources = unit.sources.length
         ? [...new Set(unit.sources)].sort(compareText)
         : [...new Set(unit.tasks.flatMap(task => task.sources))].sort(compareText);
-      const sourceLines = computeUnitSourceLines(sources, unit.sourceRanges, source.lines);
+      const resolvedRanges = unit.sourceSymbols?.length
+        ? resolveUnitSymbolRanges(initialSymbolDecls, unit.sourceSymbols)
+        : undefined;
+      const sourceLines = computeUnitSourceLines(sources, resolvedRanges, source.lines);
       const planState: PlanState = unit.tasks.length > 0 ? 'planned' : unit.planState;
       return { ...unit, sources, sourceLines, planState };
     }),
@@ -575,7 +643,6 @@ export async function validate(spec: Spec, source: Source, input: Plan): Promise
     problems.push(error instanceof Error ? error.message : String(error));
   }
 
-  const knownFiles = new Set(source.files);
   const skippedFiles = new Set<string>();
   for (const skipped of plan.skippedSources) {
     if (!knownFiles.has(skipped.path)) {
@@ -593,6 +660,7 @@ export async function validate(spec: Spec, source: Source, input: Plan): Promise
   }
 
   const assignedFiles = new Set<string>();
+  const effectiveTaskRangesByUnit = new Map<string, Map<string, SourceRange[]>>();
   for (const unit of plan.units) {
     const unitSourceSet = new Set(unit.sources);
     const taskCoveredFiles = new Set<string>();
@@ -611,7 +679,7 @@ export async function validate(spec: Spec, source: Source, input: Plan): Promise
       assignedFiles.add(file);
     }
     const unitRangesByFile = new Map<string, SourceRange[]>();
-    for (const range of unit.sourceRanges ?? []) {
+    for (const range of resolveUnitSymbolRanges(initialSymbolDecls, unit.sourceSymbols)) {
       const list = unitRangesByFile.get(range.path);
       if (list) list.push(range);
       else unitRangesByFile.set(range.path, [range]);
@@ -644,7 +712,7 @@ export async function validate(spec: Spec, source: Source, input: Plan): Promise
         }
         const ownedRanges = unitRangesByFile.get(range.path);
         if (ownedRanges?.length && !rangesContainSpan(ownedRanges, range.start, range.end)) {
-          problems.push(`Range in task ${task.id} for ${range.path} exceeds unit ${unit.id} sourceRanges`);
+          problems.push(`Range in task ${task.id} for ${range.path} exceeds unit ${unit.id} sourceSymbols`);
         }
       }
     }
@@ -653,6 +721,24 @@ export async function validate(spec: Spec, source: Source, input: Plan): Promise
       if (missingInTasks.length) {
         problems.push(`Unit ${unit.id} has uncovered source files: ${missingInTasks.join(', ')}`);
       }
+      const perFile = new Map<string, SourceRange[]>();
+      for (const file of taskCoveredFiles) {
+        const explicit: SourceRange[] = [];
+        let hasWholeTask = false;
+        for (const task of unit.tasks) {
+          if (!task.sources.includes(file)) continue;
+          const matched = (task.ranges ?? []).filter(r => r.path === file);
+          if (matched.length) {
+            for (const r of matched) explicit.push(r);
+          } else {
+            hasWholeTask = true;
+          }
+        }
+        if (explicit.length && !hasWholeTask) {
+          perFile.set(file, explicit);
+        }
+      }
+      if (perFile.size) effectiveTaskRangesByUnit.set(unit.id, perFile);
     }
   }
 
@@ -664,33 +750,7 @@ export async function validate(spec: Spec, source: Source, input: Plan): Promise
   const effectiveUnits = plan.units.map(unit => {
     if (!unit.tasks.length) return unit;
     const taskSources = [...new Set(unit.tasks.flatMap(task => task.sources))].sort(compareText);
-    const ranges: SourceRange[] = [];
-    let hasAnyTaskRange = false;
-    for (const file of taskSources) {
-      const explicit: SourceRange[] = [];
-      let hasWholeTask = false;
-      for (const task of unit.tasks) {
-        if (!task.sources.includes(file)) continue;
-        const matched = (task.ranges ?? []).filter(r => r.path === file);
-        if (matched.length) {
-          hasAnyTaskRange = true;
-          for (const r of matched) explicit.push(r);
-        } else {
-          hasWholeTask = true;
-        }
-      }
-      if (hasWholeTask) {
-        const count = source.lines.get(file) ?? 0;
-        if (count > 0) ranges.push({ path: file, start: 1, end: count });
-      } else {
-        for (const r of explicit) ranges.push(r);
-      }
-    }
-    return {
-      ...unit,
-      sources: taskSources,
-      sourceRanges: hasAnyTaskRange || unit.sourceRanges?.length ? ranges : undefined,
-    };
+    return { ...unit, sources: taskSources };
   });
 
   const preloadedDecls = await validateSharedFileSymbolCoverage({
@@ -699,6 +759,7 @@ export async function validate(spec: Spec, source: Source, input: Plan): Promise
     source,
     entryPoints,
     skippedFiles,
+    effectiveTaskRangesByUnit: effectiveTaskRangesByUnit.size ? effectiveTaskRangesByUnit : undefined,
     problems,
   });
 
@@ -717,15 +778,19 @@ export async function validate(spec: Spec, source: Source, input: Plan): Promise
   if (!problems.length) {
     for (const unit of plan.units) {
       if (!unit.tasks.length) continue;
-      const hasRanges = Boolean(unit.sourceRanges?.length) || unit.tasks.some(t => Boolean(t.ranges?.length));
-      if (!hasRanges) continue;
       const unitSourceSet = new Set(unit.sources);
+      const hasTaskRanges = unit.tasks.some(t => Boolean(t.ranges?.length));
+      const hasSkippedSym = plan.skippedSymbols.some(s => unitSourceSet.has(s.path));
+      if (!unit.sourceSymbols?.length && !hasTaskRanges && !hasSkippedSym) continue;
       const unitSkippedSources = plan.skippedSources.filter(s => unitSourceSet.has(s.path));
       const unitSkippedSymbols = plan.skippedSymbols.filter(s => unitSourceSet.has(s.path));
-      const effectiveSkippedSymbols = unit.sourceRanges?.length
+      const unitOwnedLeafIds = resolveUnitOwnedLeafIds(preloadedDecls, unit.sourceSymbols);
+      const effectiveSkippedSymbols = unitOwnedLeafIds.size
         ? unitSkippedSymbols.filter(sym => {
-            const ranges = unit.sourceRanges!.filter(r => r.path === sym.path);
-            return !ranges.length || rangesContainSpan(ranges, sym.startLine, sym.endLine);
+            const ownedIds = unitOwnedLeafIds.get(sym.path);
+            if (!ownedIds) return true;
+            const resolved = resolveSymbolSelector(preloadedDecls.get(sym.path) ?? [], sym.symbol);
+            return resolved.ok && resolved.leaves.every(leaf => ownedIds.has(leaf.id));
           })
         : unitSkippedSymbols;
       try {
@@ -748,7 +813,7 @@ function dependencyBreakKey(item: Pick<DependencyBreak, 'fromUnit' | 'toUnit'>):
   return `${item.fromUnit}->${item.toUnit}`;
 }
 
-export function mergePlanPatch(current: Plan, patch: PlanPatch): Plan {
+export function mergePlanPatch(current: Plan, patch: PlanPatch, options?: MergePlanPatchOptions): Plan {
   const next = structuredClone(current);
   if (patch.architecture) next.architecture = patch.architecture;
 
@@ -768,14 +833,40 @@ export function mergePlanPatch(current: Plan, patch: PlanPatch): Plan {
   for (const replacement of patch.units) {
     const index = next.units.findIndex(unit => unit.id === replacement.id);
     const prev = index >= 0 ? next.units[index] : undefined;
-    const sources = replacement.sources?.length
-      ? [...new Set(replacement.sources)].sort(compareText)
-      : replacement.tasks.length
-        ? [...new Set(replacement.tasks.flatMap(t => t.sources))].sort(compareText)
-        : prev
-          ? [...prev.sources]
-          : [];
-    const nextPlanState: PlanState = replacement.tasks.length > 0 ? 'planned' : 'leaf';
+    let sources: string[];
+    if (replacement.sourceScopes?.length) {
+      if (!options?.allFiles) {
+        throw new Error(`Unit ${replacement.id} uses sourceScopes but source file list was not provided`);
+      }
+      const expanded = expandUnitScopes(options.allFiles, replacement.sourceScopes);
+      if (!expanded.length) {
+        throw new Error(`Unit ${replacement.id} sourceScopes matched zero source files`);
+      }
+      sources = replacement.sources?.length
+        ? [...new Set([...expanded, ...replacement.sources])].sort(compareText)
+        : expanded;
+    } else if (replacement.sources?.length) {
+      sources = [...new Set(replacement.sources)].sort(compareText);
+    } else if (replacement.tasks.length) {
+      sources = [...new Set(replacement.tasks.flatMap(t => t.sources))].sort(compareText);
+    } else if (prev) {
+      sources = [...prev.sources];
+    } else {
+      sources = [];
+    }
+
+    const sourceLines = options?.fileLines
+      ? computeUnitSourceLines(sources, undefined, options.fileLines)
+      : (prev?.sourceLines ?? 0);
+    const nextPlanState: PlanState = replacement.tasks.length > 0
+      ? 'planned'
+      : options?.budgets && isOversizedUnit(options.budgets, {
+          atomicReason: replacement.atomicReason,
+          sources,
+          sourceLines,
+        })
+        ? 'coarse'
+        : 'leaf';
     const normalized: Unit = {
       id: replacement.id,
       root: replacement.root,
@@ -784,8 +875,8 @@ export function mergePlanPatch(current: Plan, patch: PlanPatch): Plan {
       tasks: structuredClone(replacement.tasks),
       ...(replacement.packageName ? { packageName: replacement.packageName } : {}),
       sources,
-      ...(replacement.sourceRanges ? { sourceRanges: structuredClone(replacement.sourceRanges) } : {}),
-      sourceLines: prev?.sourceLines ?? 0,
+      ...(replacement.sourceSymbols ? { sourceSymbols: structuredClone(replacement.sourceSymbols) } : {}),
+      sourceLines,
       planState: nextPlanState,
       ...(replacement.atomicReason ? { atomicReason: replacement.atomicReason } : {}),
     };
@@ -818,18 +909,14 @@ export function mergePlanPatch(current: Plan, patch: PlanPatch): Plan {
   for (const target of patch.removeSkippedSymbols) {
     const key = skippedSymbolKey(target);
     if (!skippedSymByKey.has(key)) {
-      throw new Error(
-        `Cannot remove unknown skipped symbol: ${target.path}:${target.name}:${target.startLine}-${target.endLine}`,
-      );
+      throw new Error(`Cannot remove unknown skipped symbol: ${target.path}:${target.symbol}`);
     }
     removedSymKeys.add(key);
   }
   for (const item of patch.skippedSymbols) {
     const key = skippedSymbolKey(item);
     if (removedSymKeys.has(key)) {
-      throw new Error(
-        `Skipped symbol cannot be both removed and updated: ${item.path}:${item.name}:${item.startLine}-${item.endLine}`,
-      );
+      throw new Error(`Skipped symbol cannot be both removed and updated: ${item.path}:${item.symbol}`);
     }
   }
   for (const key of removedSymKeys) {
