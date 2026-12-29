@@ -13,6 +13,7 @@ src/observability/client.generated.ts
 src/state/sql.generated.ts
 tests/sql.generated.ts
 examples/celeborn-worker/oracle/generated/
+examples/libarchive/oracle/.ref-build/
 
 # Environment
 .env
