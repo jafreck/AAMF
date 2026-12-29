@@ -557,6 +557,12 @@ it('detects format, security, delta-RSS, cross-read, and mutational fuzz regress
       { results: { a: { status: 'error', entries: [] } } },
     ),
   ).toBeNull();
+  expect(
+    compareMutationalFuzz(
+      { results: { a: { status: 'error', entries: [] } } },
+      { results: { a: { status: 'ok', entries: [] } } },
+    ),
+  ).toContain('candidate accepted corrupted input rejected by reference');
 });
 
 it('audits candidate workspace for #![forbid(unsafe_code)], zero unsafe/FFI, no shell-outs, and prohibited Cargo.lock crates', async () => {

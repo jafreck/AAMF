@@ -61,7 +61,6 @@ const CLI_FORMAT_MATRIX: readonly CliFormatCase[] = [
   { label: '7zip-lzma1', format: '7zip', options: ['7zip:compression=lzma1'], tree: 'portable', deterministic: true },
   { label: '7zip-lzma2', format: '7zip', options: ['7zip:compression=lzma2'], tree: 'portable', deterministic: true, crossExtract: true },
   { label: 'arbsd', format: 'arbsd', tree: 'ar', deterministic: true },
-  { label: 'argnu', format: 'argnu', tree: 'ar', deterministic: true },
   { label: 'iso9660-rr-joliet', format: 'iso9660', options: ['iso9660:rockridge', 'iso9660:joliet'], tree: 'rich' },
   { label: 'mtree', format: 'mtree', tree: 'portable', deterministic: true, skipData: true, inspectOptions: ['mtree:!checkfs'] },
   { label: 'xar', format: 'xar', tree: 'portable' },
@@ -234,6 +233,15 @@ const LIBRARY_METADATA_SPECS: Readonly<Record<string, CreateSpec>> = {
     options: ['gzip:!timestamp', `gzip:original-filename=${'long_gzip_name_'.repeat(80)}.tar`],
     entries: SIMPLE_ENTRIES,
   },
+  'argnu-string-table': {
+    format: 'argnu',
+    filters: [],
+    entries: [
+      { pathname: '//', filetype: 'file', mode: 0o644, uid: 0, gid: 0, mtime: 1700000100, dataB64: b64('very_long_gnu_member_name.o/\n') },
+      { pathname: 'short.o', filetype: 'file', mode: 0o644, uid: 1000, gid: 1000, mtime: 1700000100, dataB64: b64('object-code-gnu-1') },
+      { pathname: 'very_long_gnu_member_name.o', filetype: 'file', mode: 0o644, uid: 1000, gid: 1000, mtime: 1700000200, dataB64: b64('object-code-gnu-2') },
+    ],
+  },
 };
 
 export const FORMAT_SCENARIOS: readonly Scenario[] = [
@@ -260,6 +268,8 @@ export const FORMAT_SCENARIOS: readonly Scenario[] = [
           '1000',
           '--gid',
           '1000',
+          '--mtime',
+          '@1700000000',
           '-C',
           tree.root,
           ...tree.members,
@@ -327,6 +337,32 @@ export const FORMAT_SCENARIOS: readonly Scenario[] = [
           wrongPassphrase: item.wrongPassphrase,
           crossExtract: Boolean(item.crossExtract),
         });
+        if (item.format === 'iso9660') {
+          const jolietOpts: InspectOptions = { options: ['iso9660:!rockridge'] };
+          const jolietInspected = runProbeInspect(
+            binaries['libarchive-probe'],
+            out1,
+            jolietOpts,
+            exec,
+            caseId,
+            `inspect-${item.label}-joliet`,
+          );
+          if (jolietInspected.result.status !== 0 || jolietInspected.parsed.status !== 'ok') {
+            throw new MismatchError(
+              `ISO-9660 Joliet inspect (--option iso9660:!rockridge) failed: ${jolietInspected.parsed.error ?? asUtf8(jolietInspected.result.stderr)}`,
+              { caseId, phaseId: `inspect-${item.label}-joliet` },
+            );
+          }
+          const jolietNorm = normalizeInspectResult(jolietInspected.parsed);
+          results[`${item.label}:joliet`] = stripVolatileFields(jolietNorm, { format: 'iso9660', stripDiskTimes: true });
+          producedArchives.push({
+            label: `${item.label}-joliet`,
+            path: out1,
+            format: 'iso9660',
+            inspectOpts: jolietOpts,
+            selfInspected: jolietNorm,
+          });
+        }
       }
       return { result: results, producedArchives };
     },

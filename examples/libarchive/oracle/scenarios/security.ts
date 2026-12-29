@@ -69,6 +69,9 @@ export function compareMutationalFuzz(refResult: unknown, candResult: unknown): 
   for (const key of refKeys) {
     const refEntry = refMap[key];
     const candEntry = candMap[key];
+    if (refEntry.status !== 'ok' && candEntry.status === 'ok') {
+      return `$.results[${key}].status: candidate accepted corrupted input rejected by reference`;
+    }
     if (refEntry.status === 'ok' && candEntry.status === 'ok') {
       const diff = firstDiff(refEntry.entries, candEntry.entries, `$.results[${key}].entries`);
       if (diff) return diff;
@@ -189,6 +192,9 @@ export const SECURITY_SCENARIOS: readonly Scenario[] = [
       }
       for (const key of BOUNDED_NONCRASH_FIXTURES) {
         if (!candObj[key] || !refObj[key]) return `$.${key}: missing bounded parity entry`;
+        if (refObj[key].status !== 'ok' && candObj[key].status === 'ok') {
+          return `$.${key}.status: candidate accepted malformed input rejected by reference`;
+        }
       }
       return null;
     },
