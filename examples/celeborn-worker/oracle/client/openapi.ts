@@ -52,12 +52,43 @@ export const UnavailablePeersResponseSchema = z.object({
   ),
 });
 
+export const ConfigDataSchema = z.object({
+  name: z.string(),
+  value: z.string(),
+});
+
 export const ConfResponseSchema = z.object({
-  configs: z.array(z.object({ name: z.string(), value: z.string() })).min(1),
+  configs: z.array(ConfigDataSchema).min(1),
+});
+
+export const DynamicConfigResponseSchema = z.object({
+  configs: z.array(
+    z.object({
+      level: z.enum(['SYSTEM', 'TENANT', 'TENANT_USER']).nullish(),
+      desc: z.string().nullish(),
+      configs: z.array(ConfigDataSchema).nullish(),
+    }),
+  ),
+});
+
+export const ContainerInfoSchema = z.object({
+  containerName: z.string().nullish(),
+  containerAddress: z.string().nullish(),
+  containerHostName: z.string().nullish(),
+  containerDataCenter: z.string().nullish(),
+  containerAvailabilityZone: z.string().nullish(),
+  containerUser: z.string().nullish(),
+  containerCluster: z.string().nullish(),
+  containerTags: z.array(z.string()).nullish(),
+});
+
+export const LoggerInfoSchema = z.object({
+  name: z.string(),
+  level: z.string().min(1),
 });
 
 export const LoggersResponseSchema = z.object({
-  loggers: z.array(z.unknown()),
+  loggers: z.array(LoggerInfoSchema),
 });
 
 export const ShufflesResponseSchema = z.object({
@@ -68,8 +99,15 @@ export const ApplicationsResponseSchema = z.object({
   applications: z.array(z.string()),
 });
 
+export const ThreadStackSchema = z.object({
+  threadId: z.number().int(),
+  threadName: z.string().min(1),
+  threadState: z.string().min(1),
+  stackTrace: z.array(z.string()),
+});
+
 export const ThreadStackResponseSchema = z.object({
-  threadStacks: z.array(z.unknown()),
+  threadStacks: z.array(ThreadStackSchema),
 });
 
 export const MasterWorkersResponseSchema = z.object({

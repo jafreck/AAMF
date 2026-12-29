@@ -362,11 +362,19 @@ export const SECURITY_SCENARIOS: readonly Scenario[] = [
         { timeoutMs: 3000, intervalMs: 50, description: 'Proactively pushed ApplicationMeta on WorkerInternalEndpoint' },
       );
 
+      const pushShuffleKey = `${appPush}-120`;
+      const crossAppMarker = Buffer.from('cross-app-must-not-persist');
       let crossPushRejected = false;
       try {
-        using crossPc = await openSession(worker.ports.push, { sasl: saslPush, timeoutMs: ctx.timeoutMs });
-        const res = await pushData(crossPc, { shuffleKey, partitionUniqueId: '0-0', body: buildBatch(0, 0, 77, Buffer.from('cross-app')) }, 1500);
-        if (res.status !== STATUS_CODE.SUCCESS) crossPushRejected = true;
+        using crossPc = await openSession(worker.ports.push, { sasl, timeoutMs: ctx.timeoutMs });
+        const res = await pushData(
+          crossPc,
+          { shuffleKey: pushShuffleKey, partitionUniqueId: '0-0', body: buildBatch(0, 0, 77, crossAppMarker) },
+          1500,
+        );
+        if (res.status !== STATUS_CODE.SUCCESS && res.status !== STATUS_CODE.MAP_ENDED) {
+          crossPushRejected = true;
+        }
       } catch (error) {
         if (/Timed out/i.test(errorMessage(error))) {
           crossPushRejected = true;
@@ -375,7 +383,32 @@ export const SECURITY_SCENARIOS: readonly Scenario[] = [
           crossPushRejected = true;
         }
       }
-      assert(crossPushRejected, `Cross-app PushData (authenticated as ${appPush}, targeting ${appId}) was NOT rejected`);
+      assert(crossPushRejected, `Cross-app PushData (authenticated as ${appId}, targeting active slot ${pushShuffleKey}) was NOT rejected`);
+
+      const pushAppBatch = buildBatch(0, 0, 0, deterministicPayload('sasl-pushed-app-payload', 2048));
+      {
+        using validPushPc = await openSession(worker.ports.push, { sasl: saslPush, timeoutMs: ctx.timeoutMs });
+        assertStatus(
+          (await pushData(validPushPc, { shuffleKey: pushShuffleKey, partitionUniqueId: '0-0', body: pushAppBatch }, ctx.timeoutMs)).status,
+          STATUS_CODE.SUCCESS,
+          'PushData(proactively pushed app)',
+        );
+      }
+      assertStatus(
+        (await commitFiles(worker.ports.rpc, { applicationId: appPush, shuffleId: 120, primaryIds: ['0-0'], mapAttempts: [0], epoch: 1 }, { sasl: saslPush, timeoutMs: ctx.timeoutMs })).status,
+        STATUS_CODE.SUCCESS,
+        'CommitFiles(proactively pushed app)',
+      );
+      {
+        using validPushFc = await openSession(worker.ports.fetch, { sasl: saslPush, timeoutMs: ctx.timeoutMs });
+        const openedPush = requireOpenStream(
+          await openStream(validPushFc, { shuffleKey: pushShuffleKey, fileName: '0-0-0' }, ctx.timeoutMs),
+          'OpenStream(proactively pushed app) failed',
+        );
+        const fetchedPush = await readAllChunks(validPushFc, openedPush, ctx.timeoutMs);
+        assertBytesEqual(pushAppBatch, fetchedPush, 'proactively pushed app fetched bytes');
+        assert(!fetchedPush.includes(crossAppMarker), 'Cross-app PushData payload leaked into active partition');
+      }
 
       let crossCommitRejected = false;
       try {

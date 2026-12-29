@@ -17,6 +17,7 @@ import {
 import {
   assert,
   assertBytesEqual,
+  assertMapRecordPayloads,
   assertStatus,
   listFilesRecursive,
   requireOpenStream,
@@ -243,8 +244,7 @@ export const INTEROP_SCENARIOS: readonly Scenario[] = [
         );
         const { backlogSeen } = await assertNoDataWhileBlocked(fc, 250, 'Live map stream sent data before credit was granted');
         const { data } = await drainCreditStream(fc, opened.streamId, ctx.timeoutMs, Math.max(4, backlogSeen));
-        assert(data.includes(sub1), 'Live map stream missing subpartition 1 payload');
-        assert(!data.includes(sub0), 'Live map stream leaked subpartition 0 payload');
+        assertMapRecordPayloads(data, [sub1], 'live map credit stream subpartition [1,1]');
       }
       assertStatus((await unregisterShuffle(master.ports.rpc, { appId, shuffleId }, { timeoutMs: ctx.timeoutMs })).status, STATUS_CODE.SUCCESS, 'UnregisterShuffle(live map)');
       return 'Live JVM Master + MapPartition (RequestSlots, ReserveSlots, credit-flow OpenStream, UnregisterShuffle) verified';

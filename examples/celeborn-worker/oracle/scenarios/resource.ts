@@ -8,7 +8,6 @@ import {
   pushData,
   readAllChunks,
   reserveSlots,
-  sendBufferStreamEnd,
 } from '../client/worker-client.ts';
 import {
   assert,
@@ -20,7 +19,6 @@ import {
 import { createClusterHarness, makePartitionLocation } from '../harness/cluster.ts';
 import { buildBatch, deterministicPayload, parseBatches, parsePrometheusMetrics, sha256 } from '../wire/batch.ts';
 import { PARTITION_TYPE, STATUS_CODE, STORAGE_MASK } from '../wire/frame.ts';
-import { StreamType } from '../wire/transport.ts';
 import { PROMETHEUS_METRICS_PROPS } from './storage-helpers.ts';
 import type { Scenario } from './types.ts';
 
@@ -138,7 +136,6 @@ export const RESOURCE_SCENARIOS: readonly Scenario[] = [
           'OpenStream(resource warmup) failed',
         );
         await readAllChunks(fc, opened, ctx.timeoutMs);
-        sendBufferStreamEnd(fc, { streamType: StreamType.ChunkStream, streamId: opened.streamId });
       }
       assertStatus(
         (await unregisterShuffle(master.ports.rpc, { appId: warmupApp, shuffleId: 1 }, { timeoutMs: ctx.timeoutMs })).status,
@@ -259,7 +256,6 @@ export const RESOURCE_SCENARIOS: readonly Scenario[] = [
           );
           assert(opened.numChunks >= 8, `Expected >=8 multi-chunks for ${shuffleKey} ${partId}-0-0, got ${opened.numChunks}`);
           const actual = await readAllChunks(fc, opened, ctx.timeoutMs);
-          sendBufferStreamEnd(fc, { streamType: StreamType.ChunkStream, streamId: opened.streamId });
           const expectedDigests = expectedByPartition.get(`${shuffleKey}:${partId}-0`)!;
           const parsed = parseBatches(actual);
           assert(

@@ -85,6 +85,27 @@ export function buildMapRecord(partitionId: number, attemptId: number, batchId: 
   return Buffer.concat([header, payload]);
 }
 
+export function parseMapRecords(buffer: Buffer): CelebornBatch[] {
+  const records: CelebornBatch[] = [];
+  let offset = 0;
+  while (offset < buffer.length) {
+    if (offset + 16 > buffer.length) {
+      throw new Error(`Truncated Celeborn map record header at offset ${offset}/${buffer.length}`);
+    }
+    const mapId = buffer.readInt32BE(offset);
+    const attemptId = buffer.readInt32BE(offset + 4);
+    const batchId = buffer.readInt32BE(offset + 8);
+    const length = buffer.readInt32BE(offset + 12);
+    offset += 16;
+    if (length < 0 || offset + length > buffer.length) {
+      throw new Error(`Invalid Celeborn map record length ${length} at offset ${offset}/${buffer.length}`);
+    }
+    records.push({ mapId, attemptId, batchId, payload: Buffer.from(buffer.subarray(offset, offset + length)) });
+    offset += length;
+  }
+  return records;
+}
+
 export function deterministicPayload(tag: string, length: number): Buffer {
   const seed = Buffer.from(`celeborn-oracle:${tag}:`, 'utf8');
   const chunks: Buffer[] = [seed];

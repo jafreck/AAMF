@@ -1,6 +1,8 @@
 import {
   ApplicationsResponseSchema,
   ConfResponseSchema,
+  ContainerInfoSchema,
+  DynamicConfigResponseSchema,
   LoggersResponseSchema,
   PartitionLocationsResponseSchema,
   ShufflesResponseSchema,
@@ -92,8 +94,14 @@ export const OBSERVABILITY_SCENARIOS: readonly Scenario[] = [
       parseApiJson(await httpRequest(worker.ports.http, { path: '/api/v1/conf' }, ctx.timeoutMs), ConfResponseSchema, 'GET /api/v1/conf');
       const v1DynConf = await httpRequest(worker.ports.http, { path: '/api/v1/conf/dynamic' }, ctx.timeoutMs);
       assert(v1DynConf.status === 503 || v1DynConf.status === 200, `GET /api/v1/conf/dynamic unexpected status ${v1DynConf.status}`);
-      const v1Container = await httpRequest(worker.ports.http, { path: '/api/v1/container_info' }, ctx.timeoutMs);
-      assert(v1Container.status === 200 && v1Container.contentType === 'application/json', `GET /api/v1/container_info invalid: ${v1Container.status}`);
+      if (v1DynConf.status === 200) {
+        parseApiJson(v1DynConf, DynamicConfigResponseSchema, 'GET /api/v1/conf/dynamic');
+      }
+      parseApiJson(
+        await httpRequest(worker.ports.http, { path: '/api/v1/container_info' }, ctx.timeoutMs),
+        ContainerInfoSchema,
+        'GET /api/v1/container_info',
+      );
       parseApiJson(await httpRequest(worker.ports.http, { path: '/api/v1/loggers' }, ctx.timeoutMs), LoggersResponseSchema, 'GET /api/v1/loggers');
 
       const shuffles = parseApiJson(await httpRequest(worker.ports.http, { path: '/api/v1/shuffles' }, ctx.timeoutMs), ShufflesResponseSchema, 'GET /api/v1/shuffles');

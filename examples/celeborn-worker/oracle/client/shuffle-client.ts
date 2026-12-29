@@ -742,8 +742,65 @@ export interface StandardShuffleWriteResult {
   numMappers: number;
   numPartitions: number;
   rounds: number;
+  repeatPerPush: number;
   expectedTokens: Map<string, string>;
   discardedTokens: string[];
+}
+
+export interface ExpectedTaggedToken {
+  readonly token: string;
+  readonly repeat: number;
+}
+
+export function assertExactTaggedRecords(
+  actual: Buffer,
+  expectedEntries: readonly ExpectedTaggedToken[],
+  label: string,
+  discardedTokens: readonly string[] = [],
+): void {
+  const expectedLines = new Set<string>();
+  let expectedBytes = 0;
+  for (const { token, repeat } of expectedEntries) {
+    for (let i = 0; i < repeat; i += 1) {
+      const line = `${token}#${i}`;
+      expectedLines.add(line);
+      expectedBytes += Buffer.byteLength(line, 'utf8') + 1;
+    }
+  }
+  const text = actual.toString('utf8');
+  for (const discarded of discardedTokens) {
+    if (text.includes(discarded)) {
+      throw new MismatchError(`${label}: leaked uncommitted attempt token ${discarded}`);
+    }
+  }
+  if (actual.length !== expectedBytes) {
+    throw new MismatchError(`${label}: byte length mismatch (expected ${expectedBytes}B, got ${actual.length}B)`);
+  }
+  if (expectedBytes === 0) return;
+  if (actual[actual.length - 1] !== 0x0a) {
+    throw new MismatchError(`${label}: missing trailing newline`);
+  }
+  const actualLines = text.slice(0, -1).split('\n');
+  if (actualLines.length !== expectedLines.size) {
+    throw new MismatchError(`${label}: record count mismatch (expected ${expectedLines.size}, got ${actualLines.length})`);
+  }
+  const seen = new Set<string>();
+  for (const line of actualLines) {
+    if (!expectedLines.has(line)) {
+      throw new MismatchError(`${label}: unexpected or corrupted record ${JSON.stringify(line.slice(0, 120))}`);
+    }
+    if (seen.has(line)) {
+      throw new MismatchError(`${label}: duplicate record ${JSON.stringify(line)}`);
+    }
+    seen.add(line);
+  }
+  if (seen.size !== expectedLines.size) {
+    for (const expected of expectedLines) {
+      if (!seen.has(expected)) {
+        throw new MismatchError(`${label}: missing expected record ${JSON.stringify(expected)}`);
+      }
+    }
+  }
 }
 
 function makeTaggedPayload(tag: string, repeat: number): Buffer {
@@ -816,7 +873,7 @@ export async function writeStandardShuffle(
     await client.mapperEnd({ shuffleId, mapId, attemptId, numMappers, numPartitions });
   }
 
-  return { shuffleId, numMappers, numPartitions, rounds, expectedTokens, discardedTokens };
+  return { shuffleId, numMappers, numPartitions, rounds, repeatPerPush, expectedTokens, discardedTokens };
 }
 
 export async function verifyStandardShuffleReads(
@@ -824,40 +881,40 @@ export async function verifyStandardShuffleReads(
   written: StandardShuffleWriteResult,
   options: { checkSubRange?: boolean; checkEmptyRange?: boolean } = {},
 ): Promise<void> {
-  const { shuffleId, numMappers, numPartitions, rounds, expectedTokens, discardedTokens } = written;
+  const { shuffleId, numMappers, numPartitions, rounds, repeatPerPush, expectedTokens, discardedTokens } = written;
   const checkSubRange = options.checkSubRange ?? numMappers >= 3;
   const checkEmptyRange = options.checkEmptyRange ?? false;
 
   for (let partId = 0; partId < numPartitions; partId += 1) {
-    const full = (await client.read({ shuffleId, partitionId: partId })).toString('utf8');
+    const full = await client.read({ shuffleId, partitionId: partId });
+    const expectedEntries: ExpectedTaggedToken[] = [];
     for (let mapId = 0; mapId < numMappers; mapId += 1) {
       for (let round = 0; round < rounds; round += 1) {
         const token = expectedTokens.get(`${mapId}:${round}:${partId}`);
-        if (token && !full.includes(token)) {
-          throw new MismatchError(`[${client.kind}] Full read missing token ${token} for partition ${partId}`);
-        }
+        if (token) expectedEntries.push({ token, repeat: repeatPerPush });
       }
     }
-    for (const discarded of discardedTokens) {
-      if (full.includes(discarded)) {
-        throw new MismatchError(`[${client.kind}] Full read leaked uncommitted attempt token ${discarded}`);
-      }
-    }
+    assertExactTaggedRecords(
+      full,
+      expectedEntries,
+      `[${client.kind}] Full read partition ${partId}`,
+      discardedTokens,
+    );
   }
 
   if (checkSubRange && numMappers >= 3) {
-    const sub = (await client.read({ shuffleId, partitionId: 0, startMapIndex: 1, endMapIndex: 2 })).toString('utf8');
+    const sub = await client.read({ shuffleId, partitionId: 0, startMapIndex: 1, endMapIndex: 2 });
+    const expectedSubEntries: ExpectedTaggedToken[] = [];
     for (let round = 0; round < rounds; round += 1) {
       const expected = expectedTokens.get(`1:${round}:0`);
-      if (expected && !sub.includes(expected)) {
-        throw new MismatchError(`[${client.kind}] Sub-range [1,2) read missing map 1 token ${expected}`);
-      }
-      const m0 = expectedTokens.get(`0:${round}:0`);
-      const m2 = expectedTokens.get(`2:${round}:0`);
-      if ((m0 && sub.includes(m0)) || (m2 && sub.includes(m2))) {
-        throw new MismatchError(`[${client.kind}] Sub-range [1,2) read leaked out-of-range mapper data`);
-      }
+      if (expected) expectedSubEntries.push({ token: expected, repeat: repeatPerPush });
     }
+    assertExactTaggedRecords(
+      sub,
+      expectedSubEntries,
+      `[${client.kind}] Sub-range [1,2) read partition 0`,
+      discardedTokens,
+    );
   }
 
   if (checkEmptyRange) {
