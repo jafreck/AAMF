@@ -202,7 +202,7 @@ export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, 
     inputRoot?: string,
     invocationId?: string,
   ): Promise<AgentResponse> => {
-    const { cwd, sourceRoot, signal, retrieval } = env;
+    const { cwd, sourceRoot, signal, retrieval, oracleLogDir } = env;
     const grants = ROLES[assignment.role].grants;
     const adapter = adapterFor(grants);
     const writableRoots = grants.write ? [cwd] : [];
@@ -244,7 +244,7 @@ export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, 
           : undefined,
         filesystem: {
           writableRoots,
-          addDirs: [sourceRoot, ...(inputRoot ? [inputRoot] : [])],
+          addDirs: [sourceRoot, ...(inputRoot ? [inputRoot] : []), ...(oracleLogDir ? [oracleLogDir] : [])],
           readableRoots: retrieval?.readable,
         },
         timeout: { totalMs: timeoutMs, inactivityMs: inactivityTimeoutMs, progressMs: progressTimeoutMs },
@@ -260,6 +260,7 @@ export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, 
           ...agentEnv,
           RAA_SOURCE_PATH: sourceRoot,
           RAA_INPUT_PATH: inputRoot,
+          ...(oracleLogDir ? { RAA_ORACLE_LOG_DIR: oracleLogDir } : {}),
           ...(cacheRoot ? cacheEnvironment(adapterPack, cacheRoot) : {}),
           ...sharedCache,
           ...(grants.shell && spec.checks.offline ? adapterPack.env.offline : {}),

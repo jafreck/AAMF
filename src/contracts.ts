@@ -157,6 +157,7 @@ export const checkResultSchema = z.strictObject({
   exitCode: z.number().int().nullable(),
   durationMs: z.number(),
   output: z.string(),
+  logDir: z.string().optional(),
   skipped: z.boolean().optional(),
 });
 export type CheckResult = z.infer<typeof checkResultSchema>;
@@ -226,6 +227,7 @@ export interface Environment {
 export interface DispatchEnvironment extends Environment {
   readonly validateResponse?: (response: AgentResult) => Promise<void> | void;
   readonly retrieval?: SourceRetrieval;
+  readonly oracleLogDir?: string;
 }
 
 export interface AgentAssignment {

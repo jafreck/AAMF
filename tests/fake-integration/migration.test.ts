@@ -2060,4 +2060,93 @@ describe('end-to-end vNext migration engine', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it('forwards failed oracle logDir to workspace repair agents while keeping concise diagnostics', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-oracle-logdir-'));
+    try {
+      const spec = makeSpec(root, {
+        checks: { review: 'none' },
+        budgets: { maxRepairAttempts: 2 },
+        agents: { concurrency: 1 },
+      });
+      const source = makeSource(root, {
+        'a.ts': 'export const a = 1;\n',
+        'b.ts': 'export const b = 2;\n',
+        'c.ts': 'export const c = 3;\n',
+        'main.ts': 'export const main = 4;\n',
+      });
+      const plan = makeMultiUnitPlan();
+      const git = new FakeGit('oracle-logdir-run');
+      const expectedLogDir = join(root, 'state', 'oracle-logs', 'run-abc');
+      let oracleCalls = 0;
+      let observedOracleLogDir: string | undefined;
+      let observedDetails: Record<string, unknown> | undefined;
+      let observedDiagnostics: string | undefined;
+
+      const dispatch: Dispatch = async (assignment, env) => {
+        if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+        if (assignment.job === 'scaffold') {
+          await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
+          return { status: 'pass', summary: 'Scaffolded', findings: [] };
+        }
+        if (assignment.job === 'task') {
+          for (const file of assignment.scope) {
+            await writeTargetFile(env.cwd, file, 'export const v = 1;\n');
+          }
+          return { status: 'pass', summary: 'Implemented', findings: [] };
+        }
+        if (assignment.job === 'repair') {
+          observedOracleLogDir = env.oracleLogDir;
+          observedDetails = assignment.details;
+          observedDiagnostics = assignment.diagnostics;
+          await writeTargetFile(env.cwd, 'src/main.js', 'export const v = 2;\n');
+          return { status: 'pass', summary: 'Repaired oracle failure', findings: [] };
+        }
+        return { status: 'pass', summary: 'OK', findings: [] };
+      };
+
+      const check = async (req: { scope: string; includeOracle?: boolean }): Promise<CheckResult[]> => {
+        if (req.scope === 'workspace' && req.includeOracle) {
+          oracleCalls += 1;
+          if (oracleCalls === 1) {
+            return [
+              { name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' },
+              {
+                name: 'oracle',
+                passed: false,
+                severity: 'hard',
+                exitCode: 1,
+                durationMs: 25,
+                output: 'FAIL [case-a]',
+                logDir: expectedLogDir,
+              },
+            ];
+          }
+          return [
+            { name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' },
+            { name: 'oracle', passed: true, severity: 'hard', exitCode: 0, durationMs: 20, output: 'PASS' },
+          ];
+        }
+        return [{ name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' }];
+      };
+
+      const head = await migrate(spec, 'run', 'final', new AbortController().signal, {
+        index: async () => source,
+        dispatch,
+        check,
+        git,
+      });
+
+      expect(head.name).toBe('final');
+      expect(observedOracleLogDir).toBe(expectedLogDir);
+      expect(observedDetails).toEqual({
+        oracleLogDir: expectedLogDir,
+        oracleLogDirs: [expectedLogDir],
+      });
+      expect(observedDiagnostics).toContain(`Logs: ${expectedLogDir}`);
+      expect(observedDiagnostics).toContain('FAIL [case-a]');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });
