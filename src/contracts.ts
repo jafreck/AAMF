@@ -201,6 +201,7 @@ export interface VerifyMcpOptions {
   readonly signal: AbortSignal;
   readonly oracleLogDirs?: readonly string[];
   readonly includeOracle?: boolean;
+  readonly progressIntervalMs?: number;
 }
 
 export interface VerifyMcpServer {

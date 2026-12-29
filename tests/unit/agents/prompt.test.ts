@@ -353,10 +353,11 @@ describe('3-role agents and prompt builder', () => {
       architecture: 'Modular',
       scope: ['.'],
       guidance: [],
-      diagnostics: '[oracle (hard, exit 1)]\nFAIL',
-      details: { verifyMcp: true },
+      diagnostics: '[oracle (hard, exit 1)]\nLogs: /tmp/state/oracle-logs/run-1',
+      details: { oracleLogDir: '/tmp/state/oracle-logs/run-1', verifyMcp: true },
     });
     expect(withMcp.system).toContain('raa-verify');
     expect(withMcp.system).toContain('verify_workspace');
+    expect(withMcp.system).not.toContain('$RAA_ORACLE_LOG_DIR');
   });
 });

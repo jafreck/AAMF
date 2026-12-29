@@ -103,4 +103,171 @@ describe('host-side verify MCP HTTP server', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it('streams SSE progress notifications during verify_workspace when Accept includes text/event-stream', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-verify-mcp-sse-'));
+    try {
+      let finishVerify!: () => void;
+      const verifyGate = new Promise<void>(resolveGate => {
+        finishVerify = resolveGate;
+      });
+      const server = await startVerifyMcpServer({
+        cwd: root,
+        sourceRoot: root,
+        signal: new AbortController().signal,
+        progressIntervalMs: 15,
+        check: async () => {
+          await verifyGate;
+          return [{ name: 'oracle', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' }];
+        },
+      });
+      try {
+        const res = await fetch(server.url, {
+          method: 'POST',
+          headers: {
+            ...server.headers,
+            'content-type': 'application/json',
+            accept: 'application/json, text/event-stream',
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 7,
+            method: 'tools/call',
+            params: {
+              name: 'verify_workspace',
+              arguments: {},
+              _meta: { progressToken: 'tok-7' },
+            },
+          }),
+        });
+        expect(res.status).toBe(200);
+        expect(res.headers.get('content-type')).toContain('text/event-stream');
+        const reader = res.body!.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let released = false;
+        const messages: Array<Record<string, unknown>> = [];
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (value) buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split('\n\n');
+          buffer = frames.pop() ?? '';
+          for (const frame of frames) {
+            const dataLine = frame.split('\n').find(line => line.startsWith('data: '));
+            if (!dataLine) continue;
+            const parsed = JSON.parse(dataLine.slice('data: '.length)) as Record<string, unknown>;
+            messages.push(parsed);
+            if (!released && parsed.method === 'notifications/progress') {
+              released = true;
+              finishVerify();
+            }
+          }
+          if (done) break;
+        }
+        expect(messages.some(msg => msg.method === 'notifications/progress')).toBe(true);
+        const finalMsg = messages.find(msg => msg.id === 7);
+        expect(finalMsg).toBeDefined();
+      } finally {
+        await server.close();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('emits SSE keepalive comments when progressToken is omitted and aborts in-flight checks on close', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-verify-mcp-keepalive-'));
+    try {
+      let releaseKeepalive!: () => void;
+      const keepaliveGate = new Promise<void>(resolveGate => {
+        releaseKeepalive = resolveGate;
+      });
+      let abortedDuringClose = false;
+      let startedInflight!: () => void;
+      const inflightStarted = new Promise<void>(resolveStart => {
+        startedInflight = resolveStart;
+      });
+      let calls = 0;
+
+      const server = await startVerifyMcpServer({
+        cwd: root,
+        sourceRoot: root,
+        signal: new AbortController().signal,
+        progressIntervalMs: 15,
+        check: async req => {
+          calls += 1;
+          if (calls === 1) {
+            await keepaliveGate;
+            return [{ name: 'oracle', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' }];
+          }
+          startedInflight();
+          await new Promise<void>((_resolve, reject) => {
+            if (req.signal.aborted) {
+              abortedDuringClose = true;
+              reject(new Error('aborted'));
+              return;
+            }
+            req.signal.addEventListener('abort', () => {
+              abortedDuringClose = true;
+              reject(new Error('aborted'));
+            }, { once: true });
+          });
+          return [];
+        },
+      });
+
+      try {
+        const res = await fetch(server.url, {
+          method: 'POST',
+          headers: {
+            ...server.headers,
+            'content-type': 'application/json',
+            accept: 'application/json, text/event-stream',
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 8,
+            method: 'tools/call',
+            params: { name: 'verify_workspace', arguments: {} },
+          }),
+        });
+        expect(res.status).toBe(200);
+        const reader = res.body!.getReader();
+        const decoder = new TextDecoder();
+        let raw = '';
+        let released = false;
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (value) raw += decoder.decode(value, { stream: true });
+          if (!released && raw.includes(': keepalive')) {
+            released = true;
+            releaseKeepalive();
+          }
+          if (done) break;
+        }
+        expect(raw).toContain(': keepalive');
+        expect(raw).not.toContain('notifications/progress');
+        expect(raw).toContain('"id":8');
+
+        const inflightFetch = fetch(server.url, {
+          method: 'POST',
+          headers: { ...server.headers, 'content-type': 'application/json' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 9,
+            method: 'tools/call',
+            params: { name: 'verify_workspace', arguments: {} },
+          }),
+        }).catch(() => undefined);
+        await inflightStarted;
+        await server.close();
+        await inflightFetch;
+        expect(abortedDuringClose).toBe(true);
+      } finally {
+        await server.close();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

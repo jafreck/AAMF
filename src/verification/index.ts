@@ -116,6 +116,9 @@ async function runCommandCheck(
   const result = await job.exec(command, vars, { oracle });
   const durationMs = Math.round(performance.now() - start);
   const logDir = result.logDir ? { logDir: result.logDir } : {};
+  const logRef = result.logDir
+    ? `Full logs stored at ${result.logDir}; inspect via list_oracle_logs / read_oracle_log.`
+    : undefined;
   if (result.timedOut) {
     return {
       name,
@@ -123,7 +126,7 @@ async function runCommandCheck(
       severity,
       exitCode: result.exitCode,
       durationMs,
-      output: trimOutput(result.stdout, result.stderr, 'Timed out'),
+      output: logRef ? `Timed out. ${logRef}` : trimOutput(result.stdout, result.stderr, 'Timed out'),
       ...logDir,
     };
   }
@@ -137,7 +140,7 @@ async function runCommandCheck(
       severity,
       exitCode: result.exitCode,
       durationMs,
-      output: trimOutput(result.stdout, result.stderr, `Signal ${result.signal}`),
+      output: logRef ? `Signal ${result.signal}. ${logRef}` : trimOutput(result.stdout, result.stderr, `Signal ${result.signal}`),
       ...logDir,
     };
   }
@@ -148,7 +151,9 @@ async function runCommandCheck(
     severity,
     exitCode: result.exitCode,
     durationMs,
-    output: trimOutput(result.stdout, result.stderr, passed ? undefined : `Exit ${result.exitCode}`),
+    output: !passed && logRef
+      ? `Exit ${result.exitCode}. ${logRef}`
+      : trimOutput(result.stdout, result.stderr, passed ? undefined : `Exit ${result.exitCode}`),
     ...(passed ? {} : logDir),
   };
 }
