@@ -1,9 +1,10 @@
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { SandboxUnavailableError } from '@cadre-dev/framework/sandbox';
+import { Sandbox, SandboxUnavailableError } from '@cadre-dev/framework/sandbox';
 import { describe, expect, it } from 'vitest';
 import { parseConfig } from '../../../src/config.ts';
+import { cleanupOrphans } from '../../../src/knowledge/index.ts';
 import { createChecker, createFormatter } from '../../../src/verification/index.ts';
 import { formatInSandbox, reconcileInSandbox } from '../../../src/verification/sandbox.ts';
 import { OracleServiceError, startOracleServices } from '../../../src/verification/services.ts';
@@ -686,6 +687,137 @@ describe('sandboxed invariant checks', () => {
       expect(caught).toBeInstanceOf(OracleServiceError);
       expect((caught as OracleServiceError).code).toBe('SERVICE_STARTUP_FAILED');
       expect(elapsedMs).toBeLessThan(10_000);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('streams untruncated oracle logs via pre-opened fds, resists symlink redirection, cleans up on pass/orphan sweep, and mounts read-only for repair', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-oracle-logs-'));
+    try {
+      const sourceDir = join(root, 'source');
+      const targetDir = join(root, 'target');
+      const stateDir = join(root, 'state');
+      const victimFile = join(root, 'host-victim.txt');
+      await mkdir(join(targetDir, 'src'), { recursive: true });
+      await mkdir(sourceDir, { recursive: true });
+      await writeFile(victimFile, 'UNTOUCHED\n', 'utf8');
+      await writeFile(join(targetDir, 'package.json'), '{"name":"demo","type":"module"}\n', 'utf8');
+      await writeFile(join(targetDir, 'src/index.js'), 'export const mode = "pass";\n', 'utf8');
+      await writeFile(
+        join(sourceDir, 'oracle.mjs'),
+        [
+          "import fs from 'node:fs';",
+          "import path from 'node:path';",
+          'const logDir = process.env.RAA_ORACLE_LOG_DIR;',
+          "if (!logDir) throw new Error('missing RAA_ORACLE_LOG_DIR');",
+          "fs.writeFileSync(path.join(logDir, 'worker.log'), 'WORKER_OK\\n', 'utf8');",
+          "const src = fs.readFileSync(path.join(process.env.RAA_TARGET_PATH, 'src', 'index.js'), 'utf8');",
+          "if (src.includes('symlink-attack')) {",
+          "  fs.rmSync(path.join(logDir, 'oracle.stdout.log'), { force: true });",
+          `  fs.symlinkSync(${JSON.stringify(victimFile)}, path.join(logDir, 'oracle.stdout.log'));`,
+          "  console.log('ATTACKER_PAYLOAD');",
+          '  process.exit(1);',
+          '}',
+          "if (src.includes('fail')) {",
+          "  console.log('HEAD_MARK_' + 'X'.repeat(70000) + '_TAIL_MARK');",
+          "  console.error('oracle-failed-detail');",
+          '  process.exitCode = 1;',
+          '} else {',
+          "  console.log('oracle-passed');",
+          '}',
+        ].join('\n') + '\n',
+        'utf8',
+      );
+
+      const spec = parseConfig({
+        name: 'oracle-logs-sys',
+        stateDir,
+        source: { path: sourceDir, languages: ['typescript'] },
+        target: {
+          path: targetDir,
+          language: 'javascript',
+          commands: { build: 'node --check src/index.js', test: 'node --check src/index.js' },
+          oracle: {
+            command: process.platform === 'win32'
+              ? 'node "%RAA_SOURCE_PATH%\\oracle.mjs"'
+              : 'node "$RAA_SOURCE_PATH/oracle.mjs"',
+            network: 'loopback',
+          },
+        },
+        checks: { lint: 'off', autoFormat: false },
+      }, root);
+
+      const checker = createChecker(spec);
+      const req = {
+        cwd: targetDir,
+        sourceRoot: sourceDir,
+        signal: new AbortController().signal,
+        scope: 'workspace' as const,
+        includeOracle: true,
+      };
+      if (process.platform === 'win32') {
+        await expect(checker(req)).rejects.toThrow(SandboxUnavailableError);
+      } else {
+        const passResults = await checker(req);
+        const passOracle = passResults.find(r => r.name === 'oracle');
+        expect(passOracle?.passed, passOracle?.output).toBe(true);
+        expect(passOracle?.logDir).toBeUndefined();
+        expect(await readdir(join(stateDir, 'oracle-logs'))).toEqual([]);
+
+        await writeFile(join(targetDir, 'src/index.js'), 'export const mode = "fail";\n', 'utf8');
+        const failResults = await checker(req);
+        const failOracle = failResults.find(r => r.name === 'oracle');
+        expect(failOracle?.passed).toBe(false);
+        const retainedLogDir = failOracle?.logDir;
+        expect(retainedLogDir).toBeTruthy();
+        expect(failOracle?.output).toContain(`Full logs: ${retainedLogDir!}`);
+        expect(failOracle?.output).toContain('oracle-failed-detail');
+        expect(failOracle?.output.length).toBeLessThan(6000);
+        expect(await readFile(join(retainedLogDir!, 'worker.log'), 'utf8')).toBe('WORKER_OK\n');
+        const fullStdout = await readFile(join(retainedLogDir!, 'oracle.stdout.log'), 'utf8');
+        expect(fullStdout).toContain(`HEAD_MARK_${'X'.repeat(70000)}_TAIL_MARK`);
+        expect(await readFile(join(retainedLogDir!, 'oracle.stderr.log'), 'utf8')).toContain('oracle-failed-detail');
+
+        const repairSandbox = new Sandbox({
+          mode: 'auto',
+          scratchBaseDir: join(stateDir, 'sandbox'),
+          protectedRoots: {
+            defaultDenyParentRoots: [stateDir],
+            deniedWriteRoots: [targetDir, sourceDir],
+          },
+        });
+        const repairRead = await repairSandbox.exec({
+          command: process.execPath,
+          args: ['-e', 'const fs = require("node:fs"); console.log(fs.readFileSync(process.env.RAA_ORACLE_LOG_DIR + "/worker.log", "utf8").trim());'],
+          cwd: root,
+          writableRoots: [],
+          readableRoots: [retainedLogDir!],
+          network: { mode: 'none' },
+          env: { RAA_ORACLE_LOG_DIR: retainedLogDir! },
+        });
+        expect(repairRead.exitCode, repairRead.stderr).toBe(0);
+        expect(repairRead.stdout.trim()).toBe('WORKER_OK');
+
+        const repairWrite = await repairSandbox.exec({
+          command: process.execPath,
+          args: ['-e', 'require("node:fs").writeFileSync(process.env.RAA_ORACLE_LOG_DIR + "/tamper.txt", "no");'],
+          cwd: root,
+          writableRoots: [],
+          readableRoots: [retainedLogDir!],
+          network: { mode: 'none' },
+          env: { RAA_ORACLE_LOG_DIR: retainedLogDir! },
+        });
+        expect(repairWrite.exitCode).not.toBe(0);
+
+        await writeFile(join(targetDir, 'src/index.js'), 'export const mode = "symlink-attack";\n', 'utf8');
+        const attackResults = await checker(req);
+        expect(attackResults.find(r => r.name === 'oracle')?.passed).toBe(false);
+        expect(await readFile(victimFile, 'utf8')).toBe('UNTOUCHED\n');
+
+        await cleanupOrphans(stateDir);
+        expect(await readdir(join(stateDir, 'oracle-logs'))).toEqual([]);
+      }
     } finally {
       await rm(root, { recursive: true, force: true });
     }
