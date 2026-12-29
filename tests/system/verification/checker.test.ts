@@ -822,4 +822,110 @@ describe('sandboxed invariant checks', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it('starts only oracle.services matching oracleFilter and uses a fresh service instance per check', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-oracle-services-filter-'));
+    try {
+      const sourceDir = join(root, 'source');
+      const targetDir = join(root, 'target');
+      const assetsDir = join(root, 'assets');
+      const launchesFile = join(root, 'launches.log');
+      await mkdir(join(targetDir, 'src'), { recursive: true });
+      await mkdir(sourceDir, { recursive: true });
+      await mkdir(assetsDir, { recursive: true });
+      await writeFile(join(targetDir, 'package.json'), '{"name":"demo","type":"module"}\n', 'utf8');
+      await writeFile(join(targetDir, 'src/index.js'), 'export const ok = true;\n', 'utf8');
+      await writeFile(
+        join(assetsDir, 'service.mjs'),
+        [
+          "import fs from 'node:fs';",
+          "import http from 'node:http';",
+          'const name = process.argv[2];',
+          `const launchesFile = ${JSON.stringify(launchesFile)};`,
+          "const server = http.createServer((_req, res) => res.end(`PONG:${name}:${process.pid}`));",
+          "await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });",
+          'const { port } = server.address();',
+          'fs.appendFileSync(launchesFile, `${name}:${process.pid}\\n`, "utf8");',
+          'console.log(JSON.stringify({ ready: true, env: { [`SVC_${name.toUpperCase()}_URL`]: `http://127.0.0.1:${port}` }, ports: [port] }));',
+          "const shutdown = () => { server.close(() => process.exit(0)); };",
+          "process.on('SIGTERM', shutdown);",
+          "process.on('SIGINT', shutdown);",
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      await writeFile(
+        join(assetsDir, 'oracle.mjs'),
+        [
+          "const filter = process.env.RAA_ORACLE_FILTER ?? '';",
+          'const alpha = process.env.SVC_ALPHA_URL ?? "";',
+          'const beta = process.env.SVC_BETA_URL ?? "";',
+          'console.log(`FILTER=${filter} ALPHA=${alpha ? "yes" : "no"} BETA=${beta ? "yes" : "no"}`);',
+          'if (alpha) { const r = await fetch(alpha); if (!r.ok) process.exit(1); console.log(await r.text()); }',
+          'if (beta) { const r = await fetch(beta); if (!r.ok) process.exit(1); console.log(await r.text()); }',
+        ].join('\n') + '\n',
+        'utf8',
+      );
+
+      const svcCmd = (name: string) =>
+        process.platform === 'win32'
+          ? `node "%RAA_ORACLE_ASSETS%\\service.mjs" ${name}`
+          : `node "$RAA_ORACLE_ASSETS/service.mjs" ${name}`;
+
+      const spec = parseConfig({
+        name: 'oracle-services-filter-sys',
+        stateDir: join(root, 'state'),
+        source: { path: sourceDir, languages: ['typescript'] },
+        target: {
+          path: targetDir,
+          language: 'javascript',
+          commands: { build: 'node --check src/index.js', test: 'node --check src/index.js' },
+          oracle: {
+            command: process.platform === 'win32'
+              ? 'node "%RAA_ORACLE_ASSETS%\\oracle.mjs"'
+              : 'node "$RAA_ORACLE_ASSETS/oracle.mjs"',
+            assetsPath: assetsDir,
+            network: 'loopback',
+            services: [
+              { name: 'alpha', command: svcCmd('alpha'), matchFilters: ['alpha', 'alpha-*'], readyTimeoutMs: 10_000 },
+              { name: 'beta', command: svcCmd('beta'), matchFilters: ['beta', 'beta-*'], readyTimeoutMs: 10_000 },
+            ],
+          },
+        },
+        checks: { lint: 'off', autoFormat: false },
+      }, root);
+
+      const checker = createChecker(spec);
+      const baseReq = {
+        cwd: targetDir,
+        sourceRoot: sourceDir,
+        signal: new AbortController().signal,
+        scope: 'workspace' as const,
+        includeOracle: true,
+      };
+      if (process.platform === 'win32') {
+        await expect(checker({ ...baseReq, oracleFilter: 'core' })).rejects.toThrow(SandboxUnavailableError);
+      } else {
+        const coreRun = (await checker({ ...baseReq, oracleFilter: 'core' })).find(r => r.name === 'oracle');
+        expect(coreRun?.passed, coreRun?.output).toBe(true);
+        expect(coreRun?.output).toContain('ALPHA=no BETA=no');
+        await expect(readFile(launchesFile, 'utf8')).rejects.toThrow();
+
+        const alphaRun1 = (await checker({ ...baseReq, oracleFilter: 'alpha-case-1' })).find(r => r.name === 'oracle');
+        expect(alphaRun1?.passed, alphaRun1?.output).toBe(true);
+        expect(alphaRun1?.output).toContain('ALPHA=yes BETA=no');
+
+        const alphaRun2 = (await checker({ ...baseReq, oracleFilter: 'alpha' })).find(r => r.name === 'oracle');
+        expect(alphaRun2?.passed, alphaRun2?.output).toBe(true);
+        expect(alphaRun2?.output).toContain('ALPHA=yes BETA=no');
+
+        const launches = (await readFile(launchesFile, 'utf8')).trim().split('\n');
+        expect(launches).toHaveLength(2);
+        expect(launches[0]).toMatch(/^alpha:\d+$/);
+        expect(launches[1]).toMatch(/^alpha:\d+$/);
+        expect(launches[0]).not.toBe(launches[1]);
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

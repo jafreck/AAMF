@@ -10,12 +10,14 @@ import {
   reserveSlots,
   sendBufferStreamEnd,
 } from '../client/worker-client.ts';
-import { assert, assertBytesEqual, assertStatus, requireOpenStream, waitFor } from '../harness/assert.ts';
+import { assert, assertBytesEqual, assertStatus, delay, listFilesRecursive, requireOpenStream, waitFor } from '../harness/assert.ts';
 import {
   type OracleContext,
   type WorkerNode,
   createClusterHarness,
   makePartitionLocation,
+  sendSignal,
+  waitForExitOrTimeout,
 } from '../harness/cluster.ts';
 import { buildBatch, decodeRoaringBitmap, deterministicPayload, parsePrometheusMetrics } from '../wire/batch.ts';
 import { STATUS_CODE, STORAGE_MASK, STORAGE_TYPE } from '../wire/frame.ts';
@@ -25,6 +27,7 @@ import {
   matchesShufflePath,
   memoryEvictionProps,
   verifyMemoryEvictionReads,
+  withRecoveryWorkspace,
   writeMemoryEvictionShuffle,
 } from './storage-helpers.ts';
 import type { Scenario } from './types.ts';
@@ -126,10 +129,22 @@ export const S3_SCENARIOS: readonly Scenario[] = [
         assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '1-0', body: bAbort }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(Garage S3 abort target)');
       }
 
-      const activeUploadsBeforeDestroy = await ctx.s3.listMultipartUploads();
+      const activeUploadsBeforeDestroy = await waitFor(
+        async () => {
+          const uploads = await ctx.s3!.listMultipartUploadEntries();
+          return uploads.some(u => u.key.endsWith('/0-0-0')) && uploads.some(u => u.key.endsWith('/1-0-0'))
+            ? uploads
+            : null;
+        },
+        {
+          timeoutMs: Math.min(ctx.timeoutMs, 15000),
+          intervalMs: 150,
+          description: 'in-progress multipart uploads for both 0-0-0 and 1-0-0 in Garage before DestroyWorkerSlots',
+        },
+      );
       assert(
-        activeUploadsBeforeDestroy.length >= 1,
-        `Expected >=1 in-progress multipart upload in Garage before DestroyWorkerSlots/CommitFiles, got ${activeUploadsBeforeDestroy.length}`,
+        activeUploadsBeforeDestroy !== null && activeUploadsBeforeDestroy.length >= 2,
+        `Expected >=2 in-progress multipart uploads in Garage before DestroyWorkerSlots/CommitFiles, got ${JSON.stringify(activeUploadsBeforeDestroy)}`,
       );
 
       assertStatus(
@@ -414,6 +429,115 @@ export const S3_SCENARIOS: readonly Scenario[] = [
         { timeoutMs: Math.min(ctx.timeoutMs, 15000), intervalMs: 250, description: `Garage S3 cleanup for replicated shuffle ${shuffleKey}` },
       );
       return 'Garage S3 rangeReadFilter mapIdBitmap, 2-worker primary->replica replication, and expiry cleanup verified';
+    },
+  },
+  {
+    id: 's3-garage-crash-recovery',
+    suite: 's3',
+    tags: ['s3', 'garage', 'recovery'],
+    async run(ctx) {
+      assert(ctx.s3, 'Garage S3 backend required');
+      await using cluster = createClusterHarness(ctx);
+      const master = await cluster.startMaster({ extraProps: garageBaseProps(ctx) });
+
+      await withRecoveryWorkspace(
+        cluster,
+        's3-crash',
+        garageBaseProps(ctx),
+        async ({ storageDir, recoveryDir, fixedPorts, recoveryProps }) => {
+          const w1 = await cluster.startWorker({
+            id: 's3-before-crash',
+            prefix: 'worker',
+            master,
+            storageDir,
+            recoveryDir,
+            ports: fixedPorts,
+            extraProps: recoveryProps,
+          });
+
+          const appId = 'oracle-garage-s3-crash';
+          const shuffleId = 205;
+          const shuffleKey = `${appId}-${shuffleId}`;
+          assertStatus(
+            (
+              await requestSlots(
+                master.ports.rpc,
+                { applicationId: appId, shuffleId, partitionIdList: [0], availableStorageTypes: STORAGE_MASK.S3 },
+                { timeoutMs: ctx.timeoutMs },
+              )
+            ).status,
+            STATUS_CODE.SUCCESS,
+            'Master RequestSlots(Garage S3 crash)',
+          );
+          assertStatus(
+            (
+              await reserveSlots(
+                w1.ports.rpc,
+                {
+                  applicationId: appId,
+                  shuffleId,
+                  primaryLocations: [makeS3Location(w1, { id: 0 })],
+                  availableStorageTypes: STORAGE_MASK.S3,
+                },
+                { timeoutMs: ctx.timeoutMs },
+              )
+            ).status,
+            STATUS_CODE.SUCCESS,
+            'ReserveSlots(Garage S3 crash)',
+          );
+
+          const batch = buildBatch(0, 0, 0, deterministicPayload('s3-durable-crash', 65536));
+          {
+            using pc = await openSession(w1.ports.push, { timeoutMs: ctx.timeoutMs });
+            assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: batch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(Garage S3 crash)');
+          }
+          const commit = await commitFiles(
+            w1.ports.rpc,
+            { applicationId: appId, shuffleId, primaryIds: ['0-0'], mapAttempts: [0], epoch: 1 },
+            { timeoutMs: ctx.timeoutMs },
+          );
+          assertStatus(commit.status, STATUS_CODE.SUCCESS, 'CommitFiles(Garage S3 crash)');
+          const info0 = commit.committedPrimaryStorageInfos['0-0'];
+          if (info0?.type !== STORAGE_TYPE.S3) throw new MismatchError(`Expected S3 storage type, got ${info0?.type}`);
+          await waitFor(
+            async () => (await listFilesRecursive(recoveryDir)).length > 0,
+            { timeoutMs: Math.min(ctx.timeoutMs, 10000), intervalMs: 50, description: 'S3 recovery metadata under recoverPath' },
+          );
+          await delay(150);
+
+          sendSignal(w1, 'SIGKILL');
+          const exited = await waitForExitOrTimeout(w1.child, 5000);
+          assert(exited && w1.exit?.signal === 'SIGKILL', 'S3 worker did not terminate with SIGKILL');
+
+          const w2 = await cluster.startWorker({
+            id: 's3-after-crash',
+            prefix: 'worker',
+            master,
+            storageDir,
+            recoveryDir,
+            ports: fixedPorts,
+            extraProps: recoveryProps,
+          });
+
+          {
+            using fc = await openSession(w2.ports.fetch, { timeoutMs: ctx.timeoutMs });
+            const opened = requireOpenStream(
+              await openStream(fc, { shuffleKey, fileName: '0-0-0', startIndex: 0, endIndex: 0x7fffffff }, ctx.timeoutMs),
+              'Post-SIGKILL OpenStream(Garage S3 0-0-0) failed',
+            );
+            assert(opened.numChunks === 0, `Expected post-SIGKILL S3 OpenStream numChunks=0, got ${opened.numChunks}`);
+            sendBufferStreamEnd(fc, { streamType: StreamType.ChunkStream, streamId: opened.streamId });
+          }
+          assertBytesEqual(batch, await ctx.s3!.readObject(info0.filePath), 'Garage S3 committed object after SIGKILL recovery');
+          assertStatus((await unregisterShuffle(master.ports.rpc, { appId, shuffleId }, { timeoutMs: ctx.timeoutMs })).status, STATUS_CODE.SUCCESS, 'UnregisterShuffle(Garage S3 crash)');
+          await waitFor(
+            async () => !(await ctx.s3!.objectExists(info0.filePath)),
+            { timeoutMs: Math.min(ctx.timeoutMs, 15000), intervalMs: 250, description: `Recovered Garage S3 object ${info0.filePath} deletion after UnregisterShuffle` },
+          );
+        },
+      );
+
+      return 'Garage S3 committed FileInfo metadata, object data, and expiry cleanup survived SIGKILL worker restart';
     },
   },
 ];

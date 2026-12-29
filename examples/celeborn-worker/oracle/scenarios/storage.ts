@@ -176,8 +176,9 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = [
       const disks = parseDiskEntries(entry?.diskInfos);
       assert(disks.length >= 1, `Expected >=1 disk on Master /api/v1/workers, got ${disks.length}`);
       const hasMultiMount = disks.length >= 2;
-      const ssdDisk = disks.find(d => d.storageType === STORAGE_TYPE.SSD) ?? disks[0];
-      const hddDisk = disks.find(d => d.storageType === STORAGE_TYPE.HDD) ?? disks[disks.length - 1];
+      const ssdDisk = disks.find(d => d.storageType === STORAGE_TYPE.SSD);
+      assert(ssdDisk !== undefined, `Expected explicit :disktype=SSD to register as SSD on Master /api/v1/workers, got ${JSON.stringify(disks)}`);
+      const hddDisk = disks.find(d => d.storageType === STORAGE_TYPE.HDD) ?? ssdDisk;
 
       const appId = 'oracle-disk-routing';
       const shuffleId = 29;
@@ -378,9 +379,67 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = [
         STATUS_CODE.SUCCESS,
         'ReserveSlots after local disk health recovery',
       );
+
+      const dedicatedHddDir = join(baseDir, 'dedicated-hdd');
+      await mkdir(dedicatedHddDir, { recursive: true });
+      const hddWorker = await cluster.startWorker({
+        id: 'worker-hdd',
+        prefix: 'worker-hdd',
+        master,
+        storageDir: dedicatedHddDir,
+        extraProps: {
+          'celeborn.worker.storage.dirs': `${dedicatedHddDir}:disktype=HDD`,
+          'celeborn.worker.flusher.buffer.size': '4k',
+        },
+      });
+      const hddEntry = (await master.getWorkers()).workers.find(item => matchWorkerEntry(item, hddWorker));
+      const hddOnlyDisks = parseDiskEntries(hddEntry?.diskInfos);
+      const explicitHdd = hddOnlyDisks.find(d => d.storageType === STORAGE_TYPE.HDD);
+      assert(explicitHdd !== undefined, `Expected explicit :disktype=HDD worker to report HDD disk, got ${JSON.stringify(hddOnlyDisks)}`);
+      const hddApp = 'oracle-hdd-routing';
+      const hddShuffleId = 41;
+      const hddKey = `${hddApp}-${hddShuffleId}`;
+      assertStatus(
+        (
+          await reserveSlots(hddWorker.ports.rpc, {
+            applicationId: hddApp,
+            shuffleId: hddShuffleId,
+            primaryLocations: [
+              makePartitionLocation(hddWorker, {
+                id: 0,
+                storageInfo: { type: STORAGE_TYPE.HDD, mountPoint: explicitHdd.mountPoint, availableStorageTypes: STORAGE_MASK.LOCAL_DISK },
+              }),
+            ],
+            availableStorageTypes: STORAGE_MASK.LOCAL_DISK,
+          })
+        ).status,
+        STATUS_CODE.SUCCESS,
+        'ReserveSlots(dedicated HDD worker)',
+      );
+      {
+        using pc = await openSession(hddWorker.ports.push, { timeoutMs: ctx.timeoutMs });
+        assertStatus(
+          (await pushData(pc, { shuffleKey: hddKey, partitionUniqueId: '0-0', body: buildBatch(0, 0, 0, deterministicPayload('explicit-hdd', 2048)) }, ctx.timeoutMs)).status,
+          STATUS_CODE.SUCCESS,
+          'PushData(dedicated HDD worker)',
+        );
+      }
+      const hddCommit = await commitFiles(hddWorker.ports.rpc, {
+        applicationId: hddApp,
+        shuffleId: hddShuffleId,
+        primaryIds: ['0-0'],
+        mapAttempts: [0],
+        epoch: 1,
+      });
+      assertStatus(hddCommit.status, STATUS_CODE.SUCCESS, 'CommitFiles(dedicated HDD worker)');
+      assert(
+        hddCommit.committedPrimaryStorageInfos['0-0']?.type === STORAGE_TYPE.HDD,
+        `Expected committed partition on explicit HDD worker to report STORAGE_TYPE.HDD, got ${hddCommit.committedPrimaryStorageInfos['0-0']?.type}`,
+      );
+
       return hasMultiMount
-        ? 'multi-disk SSD/HDD mount routing, DiskMonitor unhealthy->NO_AVAILABLE_WORKING_DIR->healthy recovery, and healthy-disk resilience verified'
-        : 'explicit mountPoint routing, DiskMonitor unhealthy->NO_AVAILABLE_WORKING_DIR->healthy recovery verified on single-mount host';
+        ? 'multi-disk SSD/HDD mount routing, explicit SSD/HDD disktype verification, DiskMonitor unhealthy->NO_AVAILABLE_WORKING_DIR->healthy recovery, and healthy-disk resilience verified'
+        : 'explicit SSD & HDD disktype routing, DiskMonitor unhealthy->NO_AVAILABLE_WORKING_DIR->healthy recovery verified';
     },
   },
 ];

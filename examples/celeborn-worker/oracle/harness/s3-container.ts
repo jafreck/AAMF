@@ -66,6 +66,7 @@ export interface S3Backend {
   objectExists(keyOrUri: string): Promise<boolean>;
   listKeys(prefix?: string): Promise<string[]>;
   listMultipartUploads(): Promise<string[]>;
+  listMultipartUploadEntries(): Promise<Array<{ key: string; uploadId: string }>>;
   close(): Promise<void>;
 }
 
@@ -231,10 +232,17 @@ function createS3ClientBackend(params: {
       if (!res.ok) throw new Error(`S3 ListObjectsV2 failed: HTTP ${res.status} ${await res.text()}`);
       return parseXmlTagValues(await res.text(), 'contents', 'key').sort();
     },
-    async listMultipartUploads(): Promise<string[]> {
+    async listMultipartUploadEntries(): Promise<Array<{ key: string; uploadId: string }>> {
       const res = await signedFetch('GET', `/${params.bucket}?uploads=`);
       if (!res.ok) throw new Error(`S3 ListMultipartUploads failed: HTTP ${res.status} ${await res.text()}`);
-      return parseXmlTagValues(await res.text(), 'upload', 'uploadid');
+      const xml = await res.text();
+      const keys = parseXmlTagValues(xml, 'upload', 'key');
+      const ids = parseXmlTagValues(xml, 'upload', 'uploadid');
+      return ids.map((uploadId, idx) => ({ key: keys[idx] ?? '', uploadId }));
+    },
+    async listMultipartUploads(): Promise<string[]> {
+      const entries = await this.listMultipartUploadEntries();
+      return entries.map(entry => entry.uploadId);
     },
     close: params.close,
   };

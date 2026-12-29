@@ -25,6 +25,7 @@ import {
 } from '../wire/batch.ts';
 import { PARTITION_TYPE, SPLIT_MODE, STATUS_CODE, STORAGE_MASK } from '../wire/frame.ts';
 import { StreamType } from '../wire/transport.ts';
+import { PROMETHEUS_METRICS_PROPS } from './storage-helpers.ts';
 import type { Scenario } from './types.ts';
 
 function assertStorageAccounting(
@@ -944,6 +945,8 @@ export const REDUCE_SCENARIOS: readonly Scenario[] = [
           'celeborn.shuffle.minPartitionSizeToEstimate': '1b',
           'celeborn.worker.sortPartition.reservedMemoryPerPartition': '64k',
           'celeborn.worker.partitionSorter.directMemoryRatioThreshold': '0.05',
+          'celeborn.worker.sortPartition.indexCache.maxWeight': '4',
+          ...PROMETHEUS_METRICS_PROPS,
         },
       });
       const appId = 'oracle-sort-edge';
@@ -1034,6 +1037,8 @@ export const REDUCE_SCENARIOS: readonly Scenario[] = [
         for (const [label, fileName, startIndex, endIndex] of [
           ['primary [4,9)', '0-0-0', 4, 9],
           ['replica [2,6)', '0-0-1', 2, 6],
+          ['primary index-reload [8,14)', '0-0-0', 8, 14],
+          ['replica index-reload [10,15)', '0-0-1', 10, 15],
         ] as const) {
           const subOpen = requireOpenStream(
             await openStream(fc, { shuffleKey, fileName, startIndex, endIndex }, ctx.timeoutMs),
@@ -1049,13 +1054,31 @@ export const REDUCE_SCENARIOS: readonly Scenario[] = [
           );
         }
 
+        const storageFiles = await listFilesRecursive(worker.storage);
+        assert(
+          storageFiles.some(file => file.endsWith('0-0-0.sorted')) && storageFiles.some(file => file.endsWith('0-0-0.index')),
+          `Expected persisted .sorted and .index files for primary 0-0-0 on disk, got ${JSON.stringify(storageFiles)}`,
+        );
+        assert(
+          storageFiles.some(file => file.endsWith('0-0-1.sorted')) && storageFiles.some(file => file.endsWith('0-0-1.index')),
+          `Expected persisted .sorted and .index files for replica 0-0-1 on disk, got ${JSON.stringify(storageFiles)}`,
+        );
+
+        const prom = await httpRequest(worker.ports.http, { path: '/metrics/prometheus' }, ctx.timeoutMs);
+        assert(prom.status === 200, `GET /metrics/prometheus (sort-edge) failed: ${prom.status}`);
+        const sortedCount = parsePrometheusMetrics(prom.body).find(s => s.name === 'metrics_SortedFiles_Value');
+        assert(
+          sortedCount !== undefined && typeof sortedCount.value === 'number' && sortedCount.value >= 2,
+          `Expected metrics_SortedFiles_Value >= 2 after primary+replica sort, got ${sortedCount?.value}`,
+        );
+
         const largeOpen = requireOpenStream(
           await openStream(fc, { shuffleKey, fileName: '2-0-0', startIndex: 0, endIndex: 0x7fffffff }, ctx.timeoutMs),
           'OpenStream(large >2MiB partition) failed',
         );
         assertBytesEqual(largeBatch, await readAllChunks(fc, largeOpen, ctx.timeoutMs), 'large >2MiB batch round-trip');
       }
-      return 'tight-memory 16-mapper sorted primary & replica range fetch, 0-byte empty partition commit, and >2MiB single-batch round-trip verified';
+      return 'tight-memory 16-mapper sorted primary & replica range fetch (.sorted/.index persistence + indexCache reload + metrics), 0-byte empty partition commit, and >2MiB single-batch round-trip verified';
     },
   },
 ];

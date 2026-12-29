@@ -136,6 +136,7 @@ export interface StartWorkerOptions {
   includeInternal?: boolean;
   extraProps?: Record<string, string>;
   extraEnv?: NodeJS.ProcessEnv;
+  extraJvmArgs?: readonly string[];
   storageDir?: string;
   recoveryDir?: string;
   ports?: WorkerPorts;
@@ -247,10 +248,14 @@ export async function resolveCandidateBinary(
   throw new SetupError(`Missing Celeborn Worker executable (${profile}); tried: ${candidates.join(', ')}`);
 }
 
-export function createJvmWorkerLauncher(classpath: string, extraEnv: NodeJS.ProcessEnv = {}): WorkerLauncher {
+export function createJvmWorkerLauncher(
+  classpath: string,
+  extraEnv: NodeJS.ProcessEnv = {},
+  extraJvmArgs: readonly string[] = [],
+): WorkerLauncher {
   return (workerArgs, env) => ({
     command: 'java',
-    args: [...JVM_FLAGS, '-cp', classpath, 'org.apache.celeborn.service.deploy.worker.Worker', ...workerArgs],
+    args: [...JVM_FLAGS, ...extraJvmArgs, '-cp', classpath, 'org.apache.celeborn.service.deploy.worker.Worker', ...workerArgs],
     env: { ...env, CELEBORN_LOCAL_HOSTNAME: '127.0.0.1', ...extraEnv },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -657,6 +662,7 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
     includeInternal = false,
     extraProps = {},
     extraEnv = {},
+    extraJvmArgs = [],
     storageDir,
     recoveryDir,
     ports: fixedPorts,
@@ -723,7 +729,11 @@ export function createClusterHarness(ctx: OracleContext): ClusterHarness {
     let spawnSpec: WorkerLaunchSpec;
     let cwd: string;
     const workerEnv: NodeJS.ProcessEnv = { ...process.env, ...extraEnv };
-    if (kind === ctx.subjectKind && ctx.workerLauncher) {
+    if (kind === 'jvm' && extraJvmArgs.length > 0) {
+      if (!ctx.source || !ctx.classpath) throw new SetupError(`${id} requires JVM source and classpath`);
+      spawnSpec = createJvmWorkerLauncher(ctx.classpath, {}, extraJvmArgs)(workerArgs, workerEnv);
+      cwd = ctx.source;
+    } else if (kind === ctx.subjectKind && ctx.workerLauncher) {
       spawnSpec = ctx.workerLauncher(workerArgs, workerEnv);
       cwd = ctx.target;
     } else if (kind === 'jvm') {

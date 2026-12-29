@@ -275,6 +275,8 @@ export const REPLICATION_SCENARIOS: readonly Scenario[] = [
       const pMissing = makePartitionLocation(w1, { id: 1, mode: 0, peer: rMissing });
       const rOk = makePartitionLocation(w2, { id: 2, mode: 1 });
       const pOk = makePartitionLocation(w1, { id: 2, mode: 0, peer: rOk });
+      const rSoft = makePartitionLocation(w2, { id: 4, mode: 1 });
+      const pSoft = makePartitionLocation(w1, { id: 4, mode: 0, peer: rSoft });
       assertStatus(
         (
           await reserveSlots(w1.ports.rpc, {
@@ -303,6 +305,34 @@ export const REPLICATION_SCENARIOS: readonly Scenario[] = [
         STATUS_CODE.SUCCESS,
         'ReserveSlots(rep split replica)',
       );
+      assertStatus(
+        (
+          await reserveSlots(w1.ports.rpc, {
+            applicationId: appId,
+            shuffleId: splitShuffleId,
+            primaryLocations: [pSoft],
+            splitThreshold: 4096,
+            splitMode: SPLIT_MODE.SOFT,
+            partitionSplitEnabled: true,
+          })
+        ).status,
+        STATUS_CODE.SUCCESS,
+        'ReserveSlots(rep SOFT_SPLIT primary)',
+      );
+      assertStatus(
+        (
+          await reserveSlots(w2.ports.rpc, {
+            applicationId: appId,
+            shuffleId: splitShuffleId,
+            replicaLocations: [rSoft],
+            splitThreshold: 4096,
+            splitMode: SPLIT_MODE.SOFT,
+            partitionSplitEnabled: true,
+          })
+        ).status,
+        STATUS_CODE.SUCCESS,
+        'ReserveSlots(rep SOFT_SPLIT replica)',
+      );
 
       assertStatus(
         (await destroyWorkerSlots(w2.ports.rpc, { shuffleKey: splitKey, replicaLocations: ['1-0'] })).status,
@@ -310,6 +340,8 @@ export const REPLICATION_SCENARIOS: readonly Scenario[] = [
         'Destroy replica slot 1-0 on live peer',
       );
       const okBatch = buildBatch(0, 0, 12, deterministicPayload('rep-merged-ok', 1024));
+      const repSoftBatches: Buffer[] = [];
+      let sawRepSoftSplit = false;
       {
         using pc = await openSession(w1.ports.push, { timeoutMs: ctx.timeoutMs });
         let sawSplit = false;
@@ -322,6 +354,18 @@ export const REPLICATION_SCENARIOS: readonly Scenario[] = [
           assertStatus(res.status, STATUS_CODE.SUCCESS, `Replicated PushData before split ${i}`);
         }
         assert(sawSplit, 'Replicated partition never triggered HARD_SPLIT');
+
+        for (let i = 0; i < 6; i += 1) {
+          const batch = buildBatch(0, 0, 30 + i, deterministicPayload(`rep-soft-${i}`, 5000));
+          const res = await pushData(pc, { shuffleKey: splitKey, partitionUniqueId: '4-0', body: batch }, ctx.timeoutMs);
+          repSoftBatches.push(batch);
+          if (res.status === STATUS_CODE.SOFT_SPLIT) {
+            sawRepSoftSplit = true;
+            break;
+          }
+          assertStatus(res.status, STATUS_CODE.SUCCESS, `Replicated SOFT_SPLIT PushData ${i}`);
+        }
+        assert(sawRepSoftSplit, 'Replicated SOFT_SPLIT partition never returned SOFT_SPLIT');
 
         const mergedTrigger = buildBatch(0, 0, 11, deterministicPayload('rep-merged-split', 5000));
         const mergedSplitRes = await pushMergedData(
@@ -351,15 +395,18 @@ export const REPLICATION_SCENARIOS: readonly Scenario[] = [
         );
       }
 
-      assertStatus((await commitFiles(w1.ports.rpc, { applicationId: appId, shuffleId: splitShuffleId, primaryIds: ['2-0'], mapAttempts: [0], epoch: 1 })).status, STATUS_CODE.SUCCESS, 'CommitFiles(rep ok primary)');
-      assertStatus((await commitFiles(w2.ports.rpc, { applicationId: appId, shuffleId: splitShuffleId, replicaIds: ['2-0'], mapAttempts: [0], epoch: 1 })).status, STATUS_CODE.SUCCESS, 'CommitFiles(rep ok replica)');
-      for (const [label, worker, fileName] of [
-        ['primary 2-0', w1, '2-0-0'],
-        ['replica 2-0', w2, '2-0-1'],
+      assertStatus((await commitFiles(w1.ports.rpc, { applicationId: appId, shuffleId: splitShuffleId, primaryIds: ['2-0', '4-0'], mapAttempts: [0], epoch: 1 })).status, STATUS_CODE.SUCCESS, 'CommitFiles(rep ok+soft primary)');
+      assertStatus((await commitFiles(w2.ports.rpc, { applicationId: appId, shuffleId: splitShuffleId, replicaIds: ['2-0', '4-0'], mapAttempts: [0], epoch: 1 })).status, STATUS_CODE.SUCCESS, 'CommitFiles(rep ok+soft replica)');
+      const expectedRepSoft = Buffer.concat(repSoftBatches);
+      for (const [label, worker, fileName, expected] of [
+        ['primary 2-0', w1, '2-0-0', okBatch],
+        ['replica 2-0', w2, '2-0-1', okBatch],
+        ['primary SOFT_SPLIT 4-0', w1, '4-0-0', expectedRepSoft],
+        ['replica SOFT_SPLIT 4-0', w2, '4-0-1', expectedRepSoft],
       ] as const) {
         using fc = await openSession(worker.ports.fetch, { timeoutMs: ctx.timeoutMs });
         const opened = requireOpenStream(await openStream(fc, { shuffleKey: splitKey, fileName }, ctx.timeoutMs), `OpenStream(${label}) failed`);
-        assertBytesEqual(okBatch, await readAllChunks(fc, opened, ctx.timeoutMs), `${label} non-split bytes`);
+        assertBytesEqual(expected, await readAllChunks(fc, opened, ctx.timeoutMs), `${label} bytes`);
       }
 
       const replicaDownLoc = makePartitionLocation(w2, { id: 3, mode: 1 });

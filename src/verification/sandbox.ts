@@ -29,7 +29,7 @@ import {
   type SandboxCommandRunner,
 } from '../languages/index.ts';
 import { containsPath, errorCode, makeWritableRecursive, preservesPosixMode, verifyConfinement } from '../platform.ts';
-import { startOracleServices, type OracleServiceCluster } from './services.ts';
+import { selectOracleServices, startOracleServices, type OracleServiceCluster } from './services.ts';
 
 const SHELL_BUILTINS = new Set([
   'assoc', 'break', 'call', 'cd', 'chdir', 'cls', 'color', 'copy', 'date', 'del', 'dir',
@@ -582,8 +582,12 @@ export async function runInSandbox<T>(
               openExclusiveLogStream(join(oracleLogDir, 'oracle.stdout.log')),
               openExclusiveLogStream(join(oracleLogDir, 'oracle.stderr.log')),
             ]);
-            if (spec.target.oracle?.services?.length) {
-              services = await startOracleServices(spec.target.oracle.services, {
+            const selectedServices = selectOracleServices(
+              spec.target.oracle?.services ?? [],
+              vars?.RAA_ORACLE_FILTER,
+            );
+            if (selectedServices.length) {
+              services = await startOracleServices(selectedServices, {
                 cwd: ctx.cwd,
                 env: {
                   ...process.env,
