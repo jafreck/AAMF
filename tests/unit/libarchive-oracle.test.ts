@@ -579,7 +579,7 @@ it('certifies reference determinism, runs parallel differential checks, and fail
   ).rejects.toThrow(SetupError);
 });
 
-it('detects format, security, delta-RSS, cross-read, and mutational fuzz regressions while allowing stricter safe rejection', async () => {
+it('detects format, security, and cross-read regressions', async () => {
   const root = await makeTempDir('libarchive-reg-');
   const refDir = join(root, 'ref');
   const candDir = join(root, 'cand');
@@ -587,8 +587,6 @@ it('detects format, security, delta-RSS, cross-read, and mutational fuzz regress
   await createFakeCargoWorkspace(targetDir);
   const refBins = await createExecutableStubs(refDir);
   const candBins = await createExecutableStubs(candDir);
-  const rusageExec = join(refDir, 'rusage-exec');
-  await writeFile(rusageExec, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
 
   const runCase = (caseId: string, behavior: FakeBehavior) =>
     differential(
@@ -597,7 +595,6 @@ it('detects format, security, delta-RSS, cross-read, and mutational fuzz regress
         exec: createFakeExec(candDir, behavior),
         referenceBinaries: refBins,
         candidateBinaries: candBins,
-        rusageExec,
         log: () => {},
         logError: () => {},
       },
@@ -607,46 +604,75 @@ it('detects format, security, delta-RSS, cross-read, and mutational fuzz regress
   await expect(runCase('security-extraction-hardening', { escapeTraversal: true })).rejects.toThrow(MismatchError);
   await expect(runCase('security-malformed-and-cve', { acceptBadMalformed: true })).rejects.toThrow(MismatchError);
   await expect(runCase('formats-library-metadata-and-stacked-filters', { corruptCrossRead: true })).rejects.toThrow(MismatchError);
+});
 
-  const highBaselinePasses = await runCase('streaming-memory-and-bomb-bounds', {
-    rssSmallBytes: 52 * 1024 * 1024,
-    rssLargeBytes: 56 * 1024 * 1024,
-  });
-  expect(highBaselinePasses.passed).toBe(1);
+it('enforces O(1) read and write delta-RSS bounds and requires rusage-exec', async () => {
+  const root = await makeTempDir('libarchive-rss-');
+  const refDir = join(root, 'ref');
+  const candDir = join(root, 'cand');
+  const targetDir = join(root, 'target');
+  await createFakeCargoWorkspace(targetDir);
+  const refBins = await createExecutableStubs(refDir);
+  const candBins = await createExecutableStubs(candDir);
+  const rusageExec = join(refDir, 'rusage-exec');
+  await writeFile(rusageExec, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
 
-  await expect(
-    runCase('streaming-memory-and-bomb-bounds', {
-      rssSmallBytes: 10 * 1024 * 1024,
-      rssLargeBytes: 60 * 1024 * 1024,
-    }),
-  ).rejects.toThrow(MismatchError);
-
-  await expect(
-    runCase('streaming-memory-and-bomb-bounds', {
-      rssSmallBytes: 10 * 1024 * 1024,
-      rssLargeBytes: 14 * 1024 * 1024,
-      writeRssLargeBytes: 50 * 1024 * 1024,
-    }),
-  ).rejects.toThrow(MismatchError);
-
-  await expect(
+  const runStreaming = (behavior: FakeBehavior, withRusage = true) =>
     differential(
       { target: targetDir, case: 'streaming-memory-and-bomb-bounds', 'skip-upstream-uu': true },
       {
-        exec: createFakeExec(candDir),
+        exec: createFakeExec(candDir, behavior),
+        referenceBinaries: refBins,
+        candidateBinaries: candBins,
+        ...(withRusage ? { rusageExec } : {}),
+        log: () => {},
+        logError: () => {},
+      },
+    );
+
+  const [highBaselinePasses, readRssRes, writeRssRes, noRusageRes] = await Promise.allSettled([
+    runStreaming({ rssSmallBytes: 52 * 1024 * 1024, rssLargeBytes: 56 * 1024 * 1024 }),
+    runStreaming({ rssSmallBytes: 10 * 1024 * 1024, rssLargeBytes: 60 * 1024 * 1024 }),
+    runStreaming({ rssSmallBytes: 10 * 1024 * 1024, rssLargeBytes: 14 * 1024 * 1024, writeRssLargeBytes: 50 * 1024 * 1024 }),
+    runStreaming({}, false),
+  ]);
+  expect(highBaselinePasses.status).toBe('fulfilled');
+  if (highBaselinePasses.status === 'fulfilled') expect(highBaselinePasses.value.passed).toBe(1);
+  expect(readRssRes.status === 'rejected' && readRssRes.reason instanceof MismatchError).toBe(true);
+  expect(writeRssRes.status === 'rejected' && writeRssRes.reason instanceof MismatchError).toBe(true);
+  expect(noRusageRes.status === 'rejected' && noRusageRes.reason instanceof SetupError).toBe(true);
+});
+
+it('detects mutational fuzz regressions while allowing stricter safe rejection', async () => {
+  const root = await makeTempDir('libarchive-fuzz-');
+  const refDir = join(root, 'ref');
+  const candDir = join(root, 'cand');
+  const targetDir = join(root, 'target');
+  await createFakeCargoWorkspace(targetDir);
+  const refBins = await createExecutableStubs(refDir);
+  const candBins = await createExecutableStubs(candDir);
+
+  const runFuzz = (behavior: FakeBehavior) =>
+    differential(
+      { target: targetDir, case: 'security-mutational-fuzz', 'skip-upstream-uu': true },
+      {
+        exec: createFakeExec(candDir, behavior),
         referenceBinaries: refBins,
         candidateBinaries: candBins,
         log: () => {},
         logError: () => {},
       },
-    ),
-  ).rejects.toThrow(SetupError);
+    );
 
-  const stricterRustPasses = await runCase('security-mutational-fuzz', { strictMutReject: true });
-  expect(stricterRustPasses.passed).toBe(1);
-
-  await expect(runCase('security-mutational-fuzz', { mutEntryMismatch: true })).rejects.toThrow(MismatchError);
-  await expect(runCase('security-mutational-fuzz', { crashOnMutFuzz: true })).rejects.toThrow(MismatchError);
+  const [stricterRustPasses, mismatchRes, crashRes] = await Promise.allSettled([
+    runFuzz({ strictMutReject: true }),
+    runFuzz({ mutEntryMismatch: true }),
+    runFuzz({ crashOnMutFuzz: true }),
+  ]);
+  expect(stricterRustPasses.status).toBe('fulfilled');
+  if (stricterRustPasses.status === 'fulfilled') expect(stricterRustPasses.value.passed).toBe(1);
+  expect(mismatchRes.status === 'rejected' && mismatchRes.reason instanceof MismatchError).toBe(true);
+  expect(crashRes.status === 'rejected' && crashRes.reason instanceof MismatchError).toBe(true);
 
   expect(
     compareMutationalFuzz(

@@ -880,11 +880,11 @@ function getBaseRandomBlock(wordCount: number): Uint32Array {
 function makeIncompressibleChunk(byteLength: number, mask: number): Buffer {
   const buf = Buffer.allocUnsafe(byteLength);
   const words = byteLength >>> 2;
-  const base = getBaseRandomBlock(16 * 1024);
+  const base = getBaseRandomBlock(64 * 1024);
   const out = new Uint32Array(buf.buffer, buf.byteOffset, words);
   const uMask = mask >>> 0;
   for (let i = 0; i < words; i += 1) {
-    out[i] = (base[i] ^ uMask) >>> 0;
+    out[i] = (base[i % base.length] ^ uMask) >>> 0;
   }
   for (let i = words << 2; i < byteLength; i += 1) {
     buf[i] = (buf[i - 4] ^ (uMask & 0xff)) & 0xff;
@@ -897,7 +897,7 @@ export async function writeIncompressibleFile(
   totalBytes: number,
   seed = 0x13579bdf,
 ): Promise<{ totalBytes: number }> {
-  const chunkBytes = 64 * 1024;
+  const chunkBytes = 256 * 1024;
   async function* chunks(): AsyncGenerator<Buffer> {
     let remaining = totalBytes;
     let blockIdx = 0;
@@ -917,7 +917,7 @@ export async function writeStreamingTarGz(
   entryBytes: number = LARGE_STREAM_ENTRY_BYTES,
   entryCount: number = LARGE_STREAM_ENTRY_COUNT,
 ): Promise<{ totalBytes: number; entryCount: number }> {
-  const chunkBytes = 64 * 1024;
+  const chunkBytes = 256 * 1024;
   async function* tarChunks(): AsyncGenerator<Buffer> {
     for (let idx = 0; idx < entryCount; idx += 1) {
       yield buildTarHeader({

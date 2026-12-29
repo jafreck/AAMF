@@ -220,12 +220,13 @@ async function materializeFixtures(
   exec: ExecFn,
   selected: readonly Scenario[],
   options: OracleCliOptions,
+  hasRusageExec: boolean,
 ): Promise<number> {
   const fixtures = buildSyntheticFixtures();
   const needsUpstream = selected.some(item => item.id === 'corpus-upstream-uu' || item.id === 'security-mutational-fuzz');
   const needsMutationalSeeds = selected.some(item => item.id === 'security-mutational-fuzz');
   const needsStreamingSeeds = selected.some(item => item.id === 'streaming-chunk-boundaries');
-  const needsStreamingPayload = selected.some(item => item.id === 'streaming-memory-and-bomb-bounds');
+  const needsStreamingPayload = hasRusageExec && selected.some(item => item.id === 'streaming-memory-and-bomb-bounds');
   if (needsUpstream && sourceDir && !options['skip-upstream-uu']) {
     const limit = parseOptionalInt(options['upstream-uu-limit'], 'upstream-uu-limit', DEFAULT_UPSTREAM_UU_LIMIT);
     Object.assign(fixtures, await collectUpstreamUuFixtures(sourceDir, { limit }));
@@ -361,7 +362,7 @@ export async function differential(options: OracleCliOptions, deps: OracleDeps =
     });
 
     const fixturesDir = join(work, 'fixtures');
-    await materializeFixtures(fixturesDir, ref.sourceDir, ref.binaries.bsdtar, exec, selected, options);
+    await materializeFixtures(fixturesDir, ref.sourceDir, ref.binaries.bsdtar, exec, selected, options, Boolean(ref.rusageExec));
     const requireUpstreamUu = Boolean(ref.sourceDir && !options['skip-upstream-uu']);
     const refOutputs = new Map<string, ScenarioRunOutput>();
 
@@ -693,7 +694,7 @@ export async function certifyReference(
     });
 
     const fixturesDir = join(work, 'fixtures');
-    await materializeFixtures(fixturesDir, ref.sourceDir, ref.binaries.bsdtar, exec, selected, options);
+    await materializeFixtures(fixturesDir, ref.sourceDir, ref.binaries.bsdtar, exec, selected, options, Boolean(ref.rusageExec));
     const requireUpstreamUu = Boolean(ref.sourceDir && !options['skip-upstream-uu']);
 
     const outcomes = await runWithConcurrency(selected, concurrency, Boolean(options['fail-fast']), async scenario => {
