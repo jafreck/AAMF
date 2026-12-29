@@ -177,6 +177,7 @@ typedef struct {
   FILE *fp;
   uint8_t *buf;
   size_t chunk_size;
+  la_int64_t file_size;
 } chunk_reader;
 
 static la_ssize_t read_chunk_cb(struct archive *a, void *client_data, const void **buff) {
@@ -192,7 +193,12 @@ static la_int64_t skip_chunk_cb(struct archive *a, void *client_data, la_int64_t
   (void)a;
   chunk_reader *reader = (chunk_reader *)client_data;
   if (request <= 0) return 0;
-  if (fseeko(reader->fp, (off_t)request, SEEK_CUR) == 0) return request;
+  off_t cur = ftello(reader->fp);
+  if (cur < 0) return 0;
+  la_int64_t remaining = reader->file_size >= (la_int64_t)cur ? (reader->file_size - (la_int64_t)cur) : 0;
+  la_int64_t step = request > remaining ? remaining : request;
+  if (step <= 0) return 0;
+  if (fseeko(reader->fp, (off_t)step, SEEK_CUR) == 0) return step;
   return 0;
 }
 
@@ -264,14 +270,36 @@ static int cmd_inspect(int argc, char **argv) {
   archive_read_support_filter_all(a);
   if (raw) archive_read_support_format_raw(a);
   else archive_read_support_format_all(a);
-  for (int i = 0; i < passphrase_count; i++) archive_read_add_passphrase(a, passphrases[i]);
-  for (int i = 0; i < option_count; i++) archive_read_set_options(a, options[i]);
+  for (int i = 0; i < passphrase_count; i++) {
+    if (archive_read_add_passphrase(a, passphrases[i]) != ARCHIVE_OK) {
+      fputs("{\"status\":\"error\",\"warning_count\":0,\"warnings\":[],\"error\":", stdout);
+      fprint_json_string(stdout, archive_error_string(a));
+      fputs(",\"entries\":[]}\n", stdout);
+      archive_read_free(a);
+      return 1;
+    }
+  }
+  for (int i = 0; i < option_count; i++) {
+    if (archive_read_set_options(a, options[i]) != ARCHIVE_OK) {
+      fputs("{\"status\":\"error\",\"warning_count\":0,\"warnings\":[],\"error\":", stdout);
+      fprint_json_string(stdout, archive_error_string(a));
+      fputs(",\"entries\":[]}\n", stdout);
+      archive_read_free(a);
+      return 1;
+    }
+  }
 
   chunk_reader reader;
   reader.fp = fopen(input_path, "rb");
   if (!reader.fp) {
     archive_read_free(a);
     return 2;
+  }
+  reader.file_size = 0;
+  if (fseeko(reader.fp, 0, SEEK_END) == 0) {
+    off_t end_pos = ftello(reader.fp);
+    if (end_pos > 0) reader.file_size = (la_int64_t)end_pos;
+    rewind(reader.fp);
   }
   reader.chunk_size = chunk_size;
   reader.buf = (uint8_t *)malloc(chunk_size);
@@ -282,8 +310,10 @@ static int cmd_inspect(int argc, char **argv) {
   }
 
   archive_read_set_read_callback(a, read_chunk_cb);
-  archive_read_set_skip_callback(a, skip_chunk_cb);
-  if (!no_seek) archive_read_set_seek_callback(a, seek_chunk_cb);
+  if (!no_seek) {
+    archive_read_set_skip_callback(a, skip_chunk_cb);
+    archive_read_set_seek_callback(a, seek_chunk_cb);
+  }
   archive_read_set_close_callback(a, close_chunk_cb);
   archive_read_set_callback_data(a, &reader);
 
@@ -470,30 +500,55 @@ static int cmd_inspect(int argc, char **argv) {
   }
   fputc(']', mem);
   fclose(mem);
+  const char *fmt_name_raw = archive_format_name(a);
+  char *fmt_name = fmt_name_raw ? strdup(fmt_name_raw) : NULL;
+  int fmt_code = archive_format(a);
+  char *filters_buf = NULL;
+  size_t filters_len = 0;
+  FILE *filters_mem = open_memstream(&filters_buf, &filters_len);
+  if (filters_mem) {
+    int fcount = archive_filter_count(a);
+    int printed_filters = 0;
+    for (int fi = 0; fi < fcount; fi++) {
+      const char *fname = archive_filter_name(a, fi);
+      if (!fname || strcmp(fname, "none") == 0) continue;
+      if (printed_filters > 0) fputc(',', filters_mem);
+      fprint_json_string(filters_mem, fname);
+      printed_filters++;
+    }
+    fclose(filters_mem);
+  }
+  const char *prior_err = archive_error_string(a);
+  char *err_copy = prior_err ? strdup(prior_err) : NULL;
+  int close_rc = archive_read_close(a);
+  if (close_rc == ARCHIVE_WARN) {
+    record_warning(warn_mem, &warn_count, a);
+  } else if (close_rc != ARCHIVE_OK && (final_rc == ARCHIVE_EOF || final_rc == ARCHIVE_OK)) {
+    final_rc = close_rc;
+    if (archive_error_string(a)) {
+      free(err_copy);
+      err_copy = strdup(archive_error_string(a));
+    }
+  }
   fclose(warn_mem);
 
   int ok = (final_rc == ARCHIVE_EOF || final_rc == ARCHIVE_OK);
   fputs("{\"status\":", stdout);
   fprint_json_string(stdout, ok ? "ok" : "error");
   fputs(",\"format\":", stdout);
-  fprint_json_string(stdout, archive_format_name(a));
-  printf(",\"format_code\":%d,\"filters\":[", archive_format(a));
-  int fcount = archive_filter_count(a);
-  int printed_filters = 0;
-  for (int fi = 0; fi < fcount; fi++) {
-    const char *fname = archive_filter_name(a, fi);
-    if (!fname || strcmp(fname, "none") == 0) continue;
-    if (printed_filters > 0) putchar(',');
-    fprint_json_string(stdout, fname);
-    printed_filters++;
-  }
+  fprint_json_string(stdout, fmt_name);
+  printf(",\"format_code\":%d,\"filters\":[", fmt_code);
+  if (filters_buf) fwrite(filters_buf, 1, filters_len, stdout);
   printf("],\"warning_count\":%d,\"warnings\":[", warn_count);
   fwrite(warn_buf, 1, warn_len, stdout);
   fputs("],\"error\":", stdout);
-  fprint_json_string(stdout, ok ? NULL : archive_error_string(a));
+  fprint_json_string(stdout, ok ? NULL : err_copy);
   fputs(",\"entries\":", stdout);
   fwrite(entries_buf, 1, entries_len, stdout);
   fputs("}\n", stdout);
+  free(fmt_name);
+  free(filters_buf);
+  free(err_copy);
   free(warn_buf);
   free(entries_buf);
   archive_read_free(a);
