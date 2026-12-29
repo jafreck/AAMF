@@ -8,16 +8,6 @@ import type {
   TaskCodeFileResponse,
   TaskCodePayload,
 } from '../model.ts';
-import {
-  isCheckpointRecord,
-  isConfigDocument,
-  isControlStateResponse,
-  isGuidanceRecord,
-  isPreflightSummary,
-  isRetryPreview,
-  isTaskCodeFileResponse,
-  isTaskCodePayload,
-} from './validation.ts';
 
 async function readErrorMessage(res: Response): Promise<string> {
   try {
@@ -29,12 +19,6 @@ async function readErrorMessage(res: Response): Promise<string> {
     return `Request failed (HTTP ${res.status})`;
   }
   return `Request failed (HTTP ${res.status})`;
-}
-
-async function parseJson<T>(res: Response, guard: (value: unknown) => value is T, path: string): Promise<T> {
-  const parsed: unknown = await res.json();
-  if (!guard(parsed)) throw new Error(`Invalid response payload from ${path}`);
-  return parsed;
 }
 
 export interface ControlClient {
@@ -64,11 +48,7 @@ export interface ControlClient {
 }
 
 export function createControlClient(token: string): ControlClient {
-  const post = async <T>(
-    path: string,
-    body: unknown,
-    guard: (value: unknown) => value is T,
-  ): Promise<T> => {
+  const post = async <T>(path: string, body: unknown = {}): Promise<T> => {
     const res = await fetch(path, {
       method: 'POST',
       headers: {
@@ -78,44 +58,43 @@ export function createControlClient(token: string): ControlClient {
       body: JSON.stringify(body),
     });
     if (!res.ok) throw new Error(await readErrorMessage(res));
-    return parseJson(res, guard, path);
+    return res.json();
   };
 
-  const get = async <T>(path: string, guard: (value: unknown) => value is T): Promise<T> => {
+  const get = async <T>(path: string): Promise<T> => {
     const res = await fetch(path);
     if (!res.ok) throw new Error(await readErrorMessage(res));
-    return parseJson(res, guard, path);
+    return res.json();
   };
 
   return {
-    config: () => get('/api/config', isConfigDocument),
-    preflight: skipIndex => post('/api/preflight', skipIndex !== undefined ? { skipIndex } : {}, isPreflightSummary),
-    start: until => post('/api/run', until ? { until } : {}, isControlStateResponse),
-    resume: until => post('/api/resume', until ? { until } : {}, isControlStateResponse),
-    cancel: () => post('/api/cancel', {}, isControlStateResponse),
-    previewRetry: target => post('/api/retry/preview', { target }, isRetryPreview),
+    config: () => get('/api/config'),
+    preflight: skipIndex => post('/api/preflight', skipIndex !== undefined ? { skipIndex } : {}),
+    start: until => post('/api/run', until ? { until } : {}),
+    resume: until => post('/api/resume', until ? { until } : {}),
+    cancel: () => post('/api/cancel'),
+    previewRetry: target => post('/api/retry/preview', { target }),
     retry: (target, options) => post('/api/retry', {
       target,
       ...(options.until ? { until: options.until } : {}),
       ...(options.model ? { model: options.model } : {}),
       ...(options.guidance?.length ? { guidance: options.guidance } : {}),
-    }, isControlStateResponse),
+    }),
     replan: (unitId, options) => post('/api/replan', {
       unitId,
       ...(options.reason ? { reason: options.reason } : {}),
       ...(options.guidance?.length ? { guidance: options.guidance } : {}),
-    }, isControlStateResponse),
-    addGuidance: input => post('/api/guidance', input, isGuidanceRecord),
-    toggleGuidance: (id, active) => post(`/api/guidance/${id}/toggle`, { active }, isGuidanceRecord),
+    }),
+    addGuidance: input => post('/api/guidance', input),
+    toggleGuidance: (id, active) => post(`/api/guidance/${id}/toggle`, { active }),
     exportRef: (source, ref, expected) => post('/api/export', {
       source,
       ref,
       ...(expected ? { expected } : {}),
-    }, isCheckpointRecord),
-    taskCode: taskId => get(`/api/task/${encodeURIComponent(taskId)}/code`, isTaskCodePayload),
+    }),
+    taskCode: taskId => get(`/api/task/${encodeURIComponent(taskId)}/code`),
     taskCodeFile: (taskId, side, filePath) => get(
       `/api/task/${encodeURIComponent(taskId)}/file?side=${encodeURIComponent(side)}&path=${encodeURIComponent(filePath)}`,
-      isTaskCodeFileResponse,
     ),
   };
 }

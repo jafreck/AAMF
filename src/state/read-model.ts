@@ -143,23 +143,41 @@ export function readAttemptById(db: Statements, attemptId: number): AttemptRecor
   return row ? mapAttempt(row) : undefined;
 }
 
+export interface TaskCodeRecord {
+  readonly id: string;
+  readonly unitId: string;
+  readonly description: string;
+  readonly sources: readonly string[];
+  readonly paths: readonly string[];
+  readonly status: TaskRecord['status'];
+  readonly baseCommit: string | null;
+  readonly commitSha: string | null;
+}
+
 export interface TaskContext {
-  readonly run: RunRecord;
-  readonly task: TaskRecord;
-  readonly unit: UnitRecord | null;
+  readonly runId: string;
+  readonly task: TaskCodeRecord;
 }
 
 export function readTaskContext(db: Statements, taskId: string): TaskContext | null {
-  const rawRun = db.prepare(sql.READ_RUN).get();
-  if (!rawRun) return null;
+  const head = readHeadMarker(db);
+  if (!head) return null;
   const rawTask = db.prepare(sql.READ_TASK_BY_ID).get(taskId);
   if (!rawTask) return null;
-  const run = mapRun(rawRun);
-  const taskDeps = readTaskDepsMap(db);
-  const task = mapTask(rawTask, taskDeps);
-  const rawUnit = db.prepare(sql.READ_UNIT_BY_ID).get(task.unitId);
-  const unit = rawUnit ? mapUnit(rawUnit, readUnitDepsMap(db)) : null;
-  return { run, task, unit };
+  const task = mapTask(rawTask, new Map());
+  return {
+    runId: head.runId,
+    task: {
+      id: task.id,
+      unitId: task.unitId,
+      description: task.description,
+      sources: task.sources,
+      paths: task.paths,
+      status: task.status,
+      baseCommit: task.baseCommit,
+      commitSha: task.commitSha,
+    },
+  };
 }
 
 export function queryRun<T>(file: string, body: (db: DatabaseSync) => T): T {

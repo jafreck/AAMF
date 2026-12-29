@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import {
   checkResultSchema,
+  DomainError,
   issue,
   skippedSourceSchema,
   sourceRange,
@@ -666,14 +667,14 @@ export function addGuidance(
 ): GuidanceRecord {
   const targetId = input.scope === 'global' ? null : (input.targetId ?? null);
   if (input.scope !== 'global' && !targetId) {
-    throw new Error(`Guidance with scope ${input.scope} requires a targetId`);
+    throw new DomainError('bad_request', `Guidance with scope ${input.scope} requires a targetId`);
   }
   return atomic(db, () => {
     if (input.scope === 'unit' && !getUnit(db, targetId!)) {
-      throw new Error(`Unknown unit for guidance: ${targetId}`);
+      throw new DomainError('not_found', `Unknown unit for guidance: ${targetId}`);
     }
     if (input.scope === 'task' && !getTask(db, targetId!)) {
-      throw new Error(`Unknown task for guidance: ${targetId}`);
+      throw new DomainError('not_found', `Unknown task for guidance: ${targetId}`);
     }
     const now = Date.now();
     const origin = input.origin ?? 'operator';
@@ -690,7 +691,7 @@ export function addGuidance(
 export function setGuidanceActive(db: DatabaseSync, guidanceId: number, active: boolean): GuidanceRecord {
   return atomic(db, () => {
     const changed = db.prepare('UPDATE guidance SET active = ? WHERE id = ?').run(active ? 1 : 0, guidanceId).changes;
-    if (!changed) throw new Error(`Unknown guidance id: ${guidanceId}`);
+    if (!changed) throw new DomainError('not_found', `Unknown guidance id: ${guidanceId}`);
     const row = db.prepare('SELECT * FROM guidance WHERE id = ?').get(guidanceId);
     const mapped = mapGuidance(row);
     db.prepare("INSERT INTO events(kind, target, detail_json, created_at) VALUES('guidance', ?, ?, ?)")
@@ -928,19 +929,19 @@ export function resolveSelector(
 ): { readonly kind: 'unit'; readonly unitId: string } | { readonly kind: 'task'; readonly unitId: string; readonly taskId: string } {
   if (selector.startsWith('unit:')) {
     const unitId = selector.slice(5);
-    if (!getUnit(db, unitId)) throw new Error(`Unknown unit: ${unitId}`);
+    if (!getUnit(db, unitId)) throw new DomainError('not_found', `Unknown unit: ${unitId}`);
     return { kind: 'unit', unitId };
   }
   if (selector.startsWith('task:')) {
     const taskId = selector.slice(5);
     const task = getTask(db, taskId);
-    if (!task) throw new Error(`Unknown task: ${taskId}`);
+    if (!task) throw new DomainError('not_found', `Unknown task: ${taskId}`);
     return { kind: 'task', unitId: task.unitId, taskId };
   }
   const unit = getUnit(db, selector);
   const task = getTask(db, selector);
-  if (unit && task) throw new Error(`Ambiguous target ${selector}; use unit:${selector} or task:${selector}`);
+  if (unit && task) throw new DomainError('bad_request', `Ambiguous target ${selector}; use unit:${selector} or task:${selector}`);
   if (unit) return { kind: 'unit', unitId: unit.id };
   if (task) return { kind: 'task', unitId: task.unitId, taskId: task.id };
-  throw new Error(`Unknown target: ${selector}`);
+  throw new DomainError('not_found', `Unknown target: ${selector}`);
 }

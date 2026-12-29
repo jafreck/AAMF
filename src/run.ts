@@ -6,6 +6,7 @@ import { Scheduler } from '@cadre-dev/framework/graph';
 import { createDispatch } from './agents/index.ts';
 import type { Spec } from './config.ts';
 import {
+  DomainError,
   immutable,
   type CheckRunner,
   type CodeFileContent,
@@ -358,28 +359,28 @@ export async function addRunGuidance(
   input: { readonly scope: GuidanceScope; readonly targetId?: string | null; readonly body: string },
 ): Promise<GuidanceRecord> {
   const file = database(spec);
-  if (!existsSync(file)) throw new Error('No run exists; start with run');
+  if (!existsSync(file)) throw new DomainError('bad_request', 'No run exists; start with run');
   using db = open(file);
   return addGuidance(db, { ...input, origin: 'operator' });
 }
 
 export async function toggleRunGuidance(spec: Spec, guidanceId: number, active: boolean): Promise<GuidanceRecord> {
   const file = database(spec);
-  if (!existsSync(file)) throw new Error('No run exists');
+  if (!existsSync(file)) throw new DomainError('bad_request', 'No run exists');
   using db = open(file);
   return setGuidanceActive(db, guidanceId, active);
 }
 
 export function listRunGuidance(spec: Spec, activeOnly = false): GuidanceRecord[] {
   const file = database(spec);
-  if (!existsSync(file)) throw new Error('No run exists');
+  if (!existsSync(file)) throw new DomainError('bad_request', 'No run exists');
   using db = open(file, true);
   return listGuidance(db, activeOnly);
 }
 
 export function previewRetryTarget(spec: Spec, target: string): UndoPreview {
   const file = database(spec);
-  if (!existsSync(file)) throw new Error('No run exists');
+  if (!existsSync(file)) throw new DomainError('bad_request', 'No run exists');
   using db = open(file, true);
   return snapshot(db, () => previewUndo(db, target));
 }
@@ -432,9 +433,9 @@ async function readSourcePreviewFile(sourceRoot: string, relPath: string): Promi
 
 function loadTaskCodeRecord(spec: Spec, taskId: string) {
   const file = database(spec);
-  if (runAvailability(file) !== 'ready') throw new Error('No run exists');
+  if (runAvailability(file) !== 'ready') throw new DomainError('bad_request', 'No run exists');
   const context = queryRun(file, db => readTaskContext(db, taskId));
-  if (!context) throw new Error(`Unknown task: ${taskId}`);
+  if (!context) throw new DomainError('not_found', `Unknown task: ${taskId}`);
   return context;
 }
 
@@ -455,7 +456,7 @@ export async function readTaskCode(spec: Spec, taskId: string, adapters: Adapter
     };
   }
 
-  await using git = adapters.git ?? await openGit(spec, data.run.id, { readOnly: true });
+  await using git = adapters.git ?? await openGit(spec, data.runId, { readOnly: true });
   const headRev = await git.resolveCommit(commitSha);
   const baseRev = await git.parentCommit(headRev.commit);
   const [changedPaths, headFiles, baseFiles] = await Promise.all([
@@ -502,7 +503,7 @@ export async function readTaskCodeFile(
   const data = loadTaskCodeRecord(spec, taskId);
   if (side === 'source') {
     if (!data.task.sources.includes(filePath)) {
-      throw new Error(`Unknown source file for task ${taskId}: ${filePath}`);
+      throw new DomainError('not_found', `Unknown source file for task ${taskId}: ${filePath}`);
     }
     return { file: await readSourcePreviewFile(spec.source.path, filePath), diff: null };
   }
@@ -510,7 +511,7 @@ export async function readTaskCodeFile(
   const commitSha = data.task.commitSha;
   if (!commitSha) {
     if (!data.task.paths.includes(filePath)) {
-      throw new Error(`Unknown target file for task ${taskId}: ${filePath}`);
+      throw new DomainError('not_found', `Unknown target file for task ${taskId}: ${filePath}`);
     }
     return {
       file: { path: filePath, content: null, missing: true, binary: false, truncated: false },
@@ -518,7 +519,7 @@ export async function readTaskCodeFile(
     };
   }
 
-  await using git = adapters.git ?? await openGit(spec, data.run.id, { readOnly: true });
+  await using git = adapters.git ?? await openGit(spec, data.runId, { readOnly: true });
   const headRev = await git.resolveCommit(commitSha);
   const baseRev = await git.parentCommit(headRev.commit);
   const allowed = new Set<string>(data.task.paths);
@@ -526,7 +527,7 @@ export async function readTaskCodeFile(
     for (const changed of await git.changed(baseRev, headRev)) allowed.add(changed);
   }
   if (!allowed.has(filePath)) {
-    throw new Error(`Unknown target file for task ${taskId}: ${filePath}`);
+    throw new DomainError('not_found', `Unknown target file for task ${taskId}: ${filePath}`);
   }
   const [raw, diff] = await Promise.all([
     git.readFile(headRev, filePath),
@@ -544,12 +545,12 @@ export async function deliver(
 ): Promise<CheckpointRecord> {
   signal?.throwIfAborted();
   const file = database(spec);
-  if (!existsSync(file)) throw new Error('No run to export');
+  if (!existsSync(file)) throw new DomainError('bad_request', 'No run to export');
   const release = await lock(spec);
   try {
     using db = open(file);
     const run = getRun(db);
-    if (!run) throw new Error('No run to export');
+    if (!run) throw new DomainError('bad_request', 'No run to export');
     let target: CheckpointRecord | undefined;
     if (source === 'head') {
       if (run.headCommit && run.headTree) {
@@ -568,7 +569,7 @@ export async function deliver(
     } else {
       target = getCheckpoint(db, source);
     }
-    if (!target) throw new Error(`Unknown export source: ${source}`);
+    if (!target) throw new DomainError('not_found', `Unknown export source: ${source}`);
 
     await using git = await openGit(spec, run.id);
     const rev = await git.resolveCommit(target.commit);
