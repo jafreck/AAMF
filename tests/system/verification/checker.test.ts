@@ -481,9 +481,11 @@ describe('sandboxed invariant checks', () => {
         const failResults = await checker(req);
         const failOracle = failResults.find(r => r.name === 'oracle');
         expect(failOracle?.passed).toBe(false);
-        expect(failOracle?.output).toContain('... [truncated] ...');
+        expect(failOracle?.output).not.toContain('MID_MARKER_');
+        expect(failOracle?.output).not.toContain('... [truncated] ...');
         const retainedLogDir = failOracle?.logDir;
         expect(retainedLogDir).toBeTruthy();
+        expect(failOracle?.output).toContain(retainedLogDir!);
         expect(await readFile(join(retainedLogDir!, 'worker.log'), 'utf8')).toBe('JAVA_VERSION="17.0.0"\n');
         const fullStdout = await readFile(join(retainedLogDir!, 'oracle.stdout.log'), 'utf8');
         expect(fullStdout).toContain(`MID_MARKER_${'X'.repeat(40000)}_TAIL`);
