@@ -1,10 +1,10 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { access, lstat, mkdir, realpath, rm, stat, statfs } from 'node:fs/promises';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { Sandbox } from '@cadre-dev/framework/sandbox';
+import { Sandbox, trackProcess } from '@cadre-dev/framework/sandbox';
 import { defaultCliForRuntime } from './agents/provider.ts';
 import { explain, type Spec } from './config.ts';
 import { probeSource } from './knowledge/index.ts';
@@ -109,6 +109,7 @@ export function targetTools(spec: Spec): string[] {
     commands.format?.check,
     spec.target.oracle?.command,
     spec.target.oracle?.finalCommand,
+    spec.target.oracle?.preflightCommand,
   ].filter((cmd): cmd is string => Boolean(cmd));
   const env = adapter.env.localBinDirs.length
     ? {
@@ -157,6 +158,92 @@ async function probeRuntime(spec: Spec, sandbox: Sandbox, cwd: string, signal: A
   return { runtime, version: `${result.stdout}\n${result.stderr}`.trim().split('\n')[0] };
 }
 
+export async function runOraclePreflight(
+  spec: Spec,
+  signal: AbortSignal,
+): Promise<{ readonly ran: boolean; readonly output?: string }> {
+  const command = spec.target.oracle?.preflightCommand;
+  if (!command) return { ran: false };
+  signal.throwIfAborted();
+  const timeoutMs = Math.min(spec.target.oracle?.timeoutMs ?? 60_000, 60_000);
+  return new Promise((resolveResult, rejectResult) => {
+    const useProcessGroup = process.platform !== 'win32';
+    const child = spawn(command, {
+      cwd: spec.source.path,
+      detached: useProcessGroup,
+      shell: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: {
+        ...process.env,
+        RAA_SOURCE_PATH: spec.source.path,
+        RAA_TARGET_PATH: spec.target.path,
+        ...(spec.target.oracle?.assetsPath ? { RAA_ORACLE_ASSETS: spec.target.oracle.assetsPath } : {}),
+      },
+    });
+    trackProcess(child);
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const terminateChild = (): void => {
+      const pid = child.pid;
+      if (process.platform === 'win32' && pid !== undefined && pid > 0) {
+        execFile('taskkill', ['/T', '/F', '/PID', String(pid)], error => {
+          if (error && child.exitCode === null && child.signalCode === null) {
+            try {
+              child.kill('SIGKILL');
+            } catch {
+              return;
+            }
+          }
+        });
+        return;
+      }
+      if (useProcessGroup && pid !== undefined && pid > 0) {
+        try {
+          process.kill(-pid, 'SIGTERM');
+          return;
+        } catch {
+          return;
+        }
+      }
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        return;
+      }
+    };
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+    };
+    const finish = (error?: Error, output?: string): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (error) rejectResult(error);
+      else resolveResult({ ran: true, output });
+    };
+    const onAbort = (): void => {
+      terminateChild();
+      finish(new Error('Oracle preflight aborted'));
+    };
+    const timer = setTimeout(() => {
+      terminateChild();
+      finish(new Error(`Oracle preflight timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    timer.unref();
+    signal.addEventListener('abort', onAbort, { once: true });
+    child.stdout?.on('data', (chunk: Buffer) => { stdout += chunk.toString('utf8'); });
+    child.stderr?.on('data', (chunk: Buffer) => { stderr += chunk.toString('utf8'); });
+    child.once('error', error => finish(new Error(`Oracle preflight failed to start: ${error.message}`)));
+    child.once('close', (code, sig) => {
+      const detail = [stderr.trim(), stdout.trim()].filter(Boolean).join('\n').trim();
+      if (code === 0) finish(undefined, detail || undefined);
+      else finish(new Error(`Oracle preflight failed (${sig ? `signal ${sig}` : `exit ${code ?? 1}`})${detail ? `: ${detail}` : ''}`));
+    });
+  });
+}
+
 export async function preflight(spec: Spec, skipIndex: boolean, signal: AbortSignal) {
   signal.throwIfAborted();
   checkCapabilities(spec);
@@ -164,6 +251,7 @@ export async function preflight(spec: Spec, skipIndex: boolean, signal: AbortSig
   const git = await gitHealth(target.path, spec.target.git.autoInit, signal);
   const source = await probeSource(spec, skipIndex);
   const commands = targetTools(spec);
+  const oraclePreflight = await runOraclePreflight(spec, signal);
   const scratch = join(state.existing, `.raa-probe-${randomUUID()}`);
   await mkdir(scratch, { mode: 0o700 });
   try {
@@ -179,6 +267,7 @@ export async function preflight(spec: Spec, skipIndex: boolean, signal: AbortSig
       commands,
       confinement,
       agent,
+      oraclePreflight,
       files: source.files.length,
       indexers: source.indexers,
       settings: explain(spec),

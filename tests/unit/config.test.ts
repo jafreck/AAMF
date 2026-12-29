@@ -91,6 +91,9 @@ describe('config schema', () => {
         oracle: {
           command: 'run-oracle',
           finalCommand: 'run-oracle --release',
+          preflightCommand: 'run-oracle preflight',
+          reportFile: 'report.json',
+          readableEnvPaths: ['JAVA_HOME'],
           assetsPath: '../fixtures/oracle-data',
         },
       },
@@ -98,6 +101,9 @@ describe('config schema', () => {
 
     expect(first.target.oracle?.assetsPath).toBe('/workspace/fixtures/oracle-data');
     expect(first.target.oracle?.finalCommand).toBe('run-oracle --release');
+    expect(first.target.oracle?.preflightCommand).toBe('run-oracle preflight');
+    expect(first.target.oracle?.reportFile).toBe('report.json');
+    expect(first.target.oracle?.readableEnvPaths).toEqual(['JAVA_HOME']);
     expect(first.target.oracle?.confinement).toBe('confined');
     const roundTripped = parseConfig(first, '/workspace/project');
     expect(roundTripped).toEqual(first);

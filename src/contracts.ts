@@ -150,6 +150,27 @@ export interface Revision {
 export const checkNameSchema = z.enum(['build', 'test', 'lint', 'format', 'oracle', 'dependencies']);
 export type CheckName = z.infer<typeof checkNameSchema>;
 
+export const oracleScenarioOutcomeSchema = z.object({
+  id: z.string().min(1),
+  suite: z.string().min(1).optional(),
+  ok: z.boolean(),
+  elapsedMs: z.number().nonnegative().optional(),
+  message: z.string().optional(),
+  logDir: z.string().optional(),
+});
+export type OracleScenarioOutcome = z.infer<typeof oracleScenarioOutcomeSchema>;
+
+export const oracleReportSchema = z.object({
+  summary: z.object({
+    selected: z.number().int().nonnegative(),
+    executed: z.number().int().nonnegative(),
+    passed: z.number().int().nonnegative(),
+    failed: z.number().int().nonnegative(),
+  }),
+  scenarios: z.array(oracleScenarioOutcomeSchema),
+});
+export type OracleReport = z.infer<typeof oracleReportSchema>;
+
 export const checkResultSchema = z.strictObject({
   name: checkNameSchema,
   passed: z.boolean(),
@@ -158,6 +179,7 @@ export const checkResultSchema = z.strictObject({
   durationMs: z.number(),
   output: z.string(),
   logDir: z.string().optional(),
+  oracleReport: oracleReportSchema.optional(),
   skipped: z.boolean().optional(),
 });
 export type CheckResult = z.infer<typeof checkResultSchema>;
@@ -317,6 +339,7 @@ export interface CheckRequest extends Environment {
   readonly includeFormatCheck?: boolean;
   readonly includeOracle?: boolean;
   readonly oracleFilter?: string;
+  readonly failFastOracleFilter?: string;
   readonly oracleMode?: 'default' | 'final';
   readonly serviceSession?: OracleServiceSession;
 }

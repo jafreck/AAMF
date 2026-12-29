@@ -88,6 +88,7 @@ export const ALL_SCENARIO_IDS: readonly string[] = ALL_SCENARIOS.map(s => s.id);
 export interface SelectScenariosOptions {
   suite?: ScenarioSuite;
   caseId?: string;
+  caseIds?: readonly string[];
   tag?: string;
   includeMixedOnly?: boolean;
 }
@@ -97,16 +98,29 @@ export function selectScenarios(options: SelectScenariosOptions = {}): Scenario[
     ? ALL_SCENARIOS.filter(item => item.suite === options.suite)
     : ALL_SCENARIOS;
 
-  if (options.caseId) {
-    const found = pool.find(item => item.id === options.caseId);
-    if (!found) {
-      const scope = options.suite ? `${options.suite} oracle` : 'oracle';
-      throw new SetupError(`Unknown ${scope} case: ${options.caseId}. Valid cases: ${pool.map(s => s.id).join(', ')}`);
+  const requestedCases = options.caseIds?.length
+    ? options.caseIds
+    : options.caseId
+      ? options.caseId.split(',').map(part => part.trim()).filter(Boolean)
+      : undefined;
+
+  if (requestedCases && requestedCases.length > 0) {
+    const selected: Scenario[] = [];
+    const seen = new Set<string>();
+    for (const id of requestedCases) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const found = pool.find(item => item.id === id);
+      if (!found) {
+        const scope = options.suite ? `${options.suite} oracle` : 'oracle';
+        throw new SetupError(`Unknown ${scope} case: ${id}. Valid cases: ${pool.map(s => s.id).join(', ')}`);
+      }
+      if (found.mixedOnly && !options.includeMixedOnly) {
+        throw new SetupError(`Oracle case ${id} requires a Rust --target <rust-dir>`);
+      }
+      selected.push(found);
     }
-    if (found.mixedOnly && !options.includeMixedOnly) {
-      throw new SetupError(`Oracle case ${options.caseId} requires a Rust --target <rust-dir>`);
-    }
-    return [found];
+    return selected;
   }
   return pool.filter(item => {
     if (item.mixedOnly && !options.includeMixedOnly) return false;

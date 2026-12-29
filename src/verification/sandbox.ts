@@ -22,7 +22,14 @@ import {
 } from '@cadre-dev/framework/sandbox';
 import { cloneDirCow } from '@cadre-dev/workspace';
 import type { OracleConfinement, OracleNetwork, Spec } from '../config.ts';
-import { path as relPath, type Environment, type OracleServiceLease, type OracleServiceSession } from '../contracts.ts';
+import {
+  oracleReportSchema,
+  path as relPath,
+  type Environment,
+  type OracleReport,
+  type OracleServiceLease,
+  type OracleServiceSession,
+} from '../contracts.ts';
 import {
   cacheEnvironment,
   isIgnoredPath,
@@ -257,6 +264,7 @@ async function listFiles(root: string, adapter?: LanguageAdapter): Promise<strin
 
 export interface SandboxJobResult extends SandboxExecResult {
   readonly logDir?: string;
+  readonly oracleReport?: OracleReport;
 }
 
 export interface SandboxJob {
@@ -444,6 +452,42 @@ async function resolveExistingReadableRoots(rawPath: string | undefined): Promis
   }
 }
 
+async function readOracleReportIfPresent(
+  oracleLogDir: string,
+  reportFile: string | undefined,
+): Promise<OracleReport | undefined> {
+  const rel = reportFile ?? 'report.json';
+  const lexicalTarget = resolve(oracleLogDir, rel);
+  if (!containsPath(oracleLogDir, lexicalTarget)) return undefined;
+  let canonicalDir: string;
+  let canonicalTarget: string;
+  try {
+    [canonicalDir, canonicalTarget] = await Promise.all([
+      realpath(oracleLogDir),
+      realpath(lexicalTarget),
+    ]);
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') return undefined;
+    throw error;
+  }
+  if (!containsPath(canonicalDir, canonicalTarget)) return undefined;
+  let raw: string;
+  try {
+    raw = await readFile(canonicalTarget, 'utf8');
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') return undefined;
+    throw error;
+  }
+  let json: unknown;
+  try {
+    json = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  const parsed = oracleReportSchema.safeParse(json);
+  return parsed.success ? parsed.data : undefined;
+}
+
 export async function runInSandbox<T>(
   spec: Spec,
   env: Environment,
@@ -451,7 +495,18 @@ export async function runInSandbox<T>(
 ): Promise<T> {
   const oracleAssets = spec.target.oracle?.assetsPath;
   const oracleNetwork = spec.target.oracle?.network === 'unix-socket';
-  const javaHomeRoots = await resolveExistingReadableRoots(process.env.JAVA_HOME);
+  const envPathNames = spec.target.oracle?.readableEnvPaths ?? [];
+  const envPathRoots: string[] = [];
+  const envPathVars: Record<string, string> = {};
+  for (const name of envPathNames) {
+    const raw = process.env[name];
+    if (!raw) continue;
+    const roots = await resolveExistingReadableRoots(raw);
+    if (roots.length > 0) {
+      envPathRoots.push(...roots);
+      envPathVars[name] = raw;
+    }
+  }
   const oracleLogsBase = join(resolve(spec.stateDir), 'oracle-logs');
   let oracleSocketDir: string | undefined;
   let oracleNetworkDir: string | undefined;
@@ -518,7 +573,7 @@ export async function runInSandbox<T>(
             readableRoots: [
               env.sourceRoot,
               ...(oracleAssets ? [oracleAssets] : []),
-              ...(options.oracle ? javaHomeRoots : []),
+              ...(options.oracle ? envPathRoots : []),
               ...(oracleLogDir ? [oracleLogDir] : []),
               ...(options.readableRoots ?? []),
             ],
@@ -534,7 +589,7 @@ export async function runInSandbox<T>(
               RAA_ORACLE_ASSETS: oracleAssets,
               RAA_ORACLE_SOCKET_DIR: options.oracle ? oracleSocketDir : undefined,
               RAA_ORACLE_LOG_DIR: oracleLogDir,
-              ...(options.oracle && javaHomeRoots.length > 0 ? { JAVA_HOME: process.env.JAVA_HOME } : undefined),
+              ...(options.oracle ? envPathVars : undefined),
               ...serviceLease?.env,
               ...vars,
             },
@@ -546,6 +601,7 @@ export async function runInSandbox<T>(
           await transientServices?.close();
         }
         if (oracleLogDir) {
+          const oracleReport = await readOracleReportIfPresent(oracleLogDir, spec.target.oracle?.reportFile);
           if (
             !result.timedOut
             && !result.cancelled
@@ -553,13 +609,13 @@ export async function runInSandbox<T>(
             && result.exitCode === 0
           ) {
             await removeTree(oracleLogDir);
-            return result;
+            return oracleReport ? { ...result, oracleReport } : result;
           }
           await Promise.all([
             writeFile(join(oracleLogDir, 'oracle.stdout.log'), result.stdout, 'utf8'),
             writeFile(join(oracleLogDir, 'oracle.stderr.log'), result.stderr, 'utf8'),
           ]);
-          return { ...result, logDir: oracleLogDir };
+          return { ...result, logDir: oracleLogDir, ...(oracleReport ? { oracleReport } : {}) };
         }
         return result;
       },

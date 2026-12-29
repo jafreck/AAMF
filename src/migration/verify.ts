@@ -20,12 +20,58 @@ import {
 import { dispatchAttempt, toTaskRef, toUnitRef, upstreamContractsFor } from './dispatch.ts';
 import { MigrationPausedError, type Services } from './services.ts';
 
-function formatCheckDiagnostics(checks: readonly CheckResult[]): string {
+interface OracleProgressSummary {
+  readonly passed: number;
+  readonly failed: number;
+  readonly selected: number;
+  readonly failedIds: readonly string[];
+  readonly regressions: readonly string[];
+}
+
+function summarizeOracleReport(
+  checks: readonly CheckResult[],
+  everPassed: Set<string>,
+): OracleProgressSummary | undefined {
+  const report = [...checks].reverse().find(item => item.oracleReport)?.oracleReport;
+  if (!report) return undefined;
+  const failedIds: string[] = [];
+  const regressions: string[] = [];
+  for (const scenario of report.scenarios) {
+    if (scenario.ok) {
+      everPassed.add(scenario.id);
+    } else {
+      failedIds.push(scenario.id);
+      if (everPassed.has(scenario.id)) regressions.push(scenario.id);
+    }
+  }
+  return {
+    passed: report.summary.passed,
+    failed: report.summary.failed,
+    selected: report.summary.selected,
+    failedIds,
+    regressions,
+  };
+}
+
+function formatCheckDiagnostics(
+  checks: readonly CheckResult[],
+  oracleSummary?: OracleProgressSummary,
+): string {
   return checks
     .filter(item => !item.passed)
     .map(item => {
       if (item.logDir) {
-        return `[${item.name} (${item.severity}, exit ${item.exitCode ?? 'n/a'})]\nLogs: ${item.logDir}\nFull output stored on disk; inspect via list_oracle_logs / read_oracle_log or $RAA_ORACLE_LOG_DIR.`;
+        const lines = [
+          `[${item.name} (${item.severity}, exit ${item.exitCode ?? 'n/a'})]`,
+          `Logs: ${item.logDir}`,
+        ];
+        if (item.name === 'oracle' && oracleSummary) {
+          lines.push(`Oracle: ${oracleSummary.passed}/${oracleSummary.selected} passed, ${oracleSummary.failed} failed`);
+          if (oracleSummary.failedIds.length) lines.push(`Failed scenarios: ${oracleSummary.failedIds.join(', ')}`);
+          if (oracleSummary.regressions.length) lines.push(`Regressions (previously passing): ${oracleSummary.regressions.join(', ')}`);
+        }
+        lines.push('Full output stored on disk; inspect via list_oracle_logs / read_oracle_log or $RAA_ORACLE_LOG_DIR.');
+        return lines.join('\n');
       }
       return `[${item.name} (${item.severity}, exit ${item.exitCode ?? 'n/a'})]\n${item.output}`;
     })
@@ -58,12 +104,14 @@ async function runCheckAttempt(
     readonly priority?: number;
     readonly passLabel: string;
     readonly failLabel: string;
+    readonly everPassed?: Set<string>;
     readonly buildRequest: (cwd: string) => CheckRequest;
   },
   signal: AbortSignal,
 ): Promise<{
   readonly checks: CheckResult[];
   readonly hardFailures: CheckResult[];
+  readonly oracleSummary: OracleProgressSummary | undefined;
   readonly diagnostics: string;
 }> {
   const attemptId = startAttempt(s.writer, {
@@ -86,7 +134,8 @@ async function runCheckAttempt(
     throw error;
   }
   const hardFailures = checks.filter(item => !item.passed && item.severity === 'hard');
-  const diagnostics = formatCheckDiagnostics(checks);
+  const oracleSummary = params.everPassed ? summarizeOracleReport(checks, params.everPassed) : undefined;
+  const diagnostics = formatCheckDiagnostics(checks, oracleSummary);
   finishAttempt(s.writer, attemptId, {
     status: hardFailures.length === 0 ? 'passed' : 'failed',
     resultCommit: params.revision.commit,
@@ -94,7 +143,7 @@ async function runCheckAttempt(
     diagnostics: hardFailures.length ? diagnostics : null,
     checks,
   });
-  return { checks, hardFailures, diagnostics };
+  return { checks, hardFailures, oracleSummary, diagnostics };
 }
 
 export async function runCheckAndRepair(
@@ -127,6 +176,10 @@ export async function runCheckAndRepair(
     && s.createOracleServiceSession
     ? s.createOracleServiceSession()
     : undefined;
+  const everPassed = new Set<string>();
+  let pendingFailedIds: string[] = [];
+  let pendingFailedFromFinal = false;
+  let lastSelectedCount = 0;
   let current = params.subject;
   let lastFormatted = params.scope === 'workspace' || pauseMode !== 'branch' ? params.subject : params.base;
 
@@ -147,6 +200,15 @@ export async function runCheckAndRepair(
         lastFormatted = current;
       }
 
+      const failFastFilter = round > 0
+        && params.scope === 'workspace'
+        && params.includeOracle !== false
+        && !pendingFailedFromFinal
+        && pendingFailedIds.length > 0
+        && pendingFailedIds.length <= Math.max(1, Math.floor(lastSelectedCount / 2))
+        ? pendingFailedIds.join(',')
+        : undefined;
+
       const primary = await runCheckAttempt(
         s,
         {
@@ -155,6 +217,7 @@ export async function runCheckAndRepair(
           priority: params.priority,
           passLabel: 'Checks passed',
           failLabel: 'check(s) failed',
+          everPassed,
           buildRequest: cwd => ({
             cwd,
             sourceRoot: s.source.root,
@@ -164,6 +227,7 @@ export async function runCheckAndRepair(
             includeLint: params.includeLint,
             includeFormatCheck: params.includeFormatCheck,
             includeOracle: params.includeOracle,
+            ...(failFastFilter ? { failFastOracleFilter: failFastFilter } : {}),
             ...(hasFinalOracle ? { oracleMode: 'default' as const } : {}),
             ...(serviceSession ? { serviceSession } : {}),
           }),
@@ -173,7 +237,9 @@ export async function runCheckAndRepair(
 
       let checks = primary.checks;
       let hardFailures = primary.hardFailures;
+      let oracleSummary = primary.oracleSummary;
       let diagnostics = primary.diagnostics;
+      let failedInFinal = false;
 
       if (hardFailures.length === 0 && hasFinalOracle) {
         const finalGate = await runCheckAttempt(
@@ -184,6 +250,7 @@ export async function runCheckAndRepair(
             priority: params.priority,
             passLabel: 'Final oracle gate passed',
             failLabel: 'final gate check(s) failed',
+            everPassed,
             buildRequest: cwd => ({
               cwd,
               sourceRoot: s.source.root,
@@ -202,7 +269,19 @@ export async function runCheckAndRepair(
         );
         checks = [...checks, ...finalGate.checks];
         hardFailures = finalGate.hardFailures;
+        oracleSummary = finalGate.oracleSummary;
         diagnostics = finalGate.diagnostics;
+        failedInFinal = hardFailures.length > 0;
+      }
+
+      if (oracleSummary) {
+        pendingFailedIds = [...oracleSummary.failedIds];
+        lastSelectedCount = oracleSummary.selected;
+        pendingFailedFromFinal = failedInFinal;
+      } else {
+        pendingFailedIds = [];
+        lastSelectedCount = 0;
+        pendingFailedFromFinal = false;
       }
 
       if (hardFailures.length === 0) {
@@ -270,6 +349,7 @@ export async function runCheckAndRepair(
           : undefined;
         const details: Record<string, unknown> = {
           ...(oracleLogDir ? { oracleLogDir, oracleLogDirs } : {}),
+          ...(oracleSummary ? { oracleSummary } : {}),
           ...(verifyMcp ? { verifyMcp: true } : {}),
         };
         try {

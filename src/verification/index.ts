@@ -134,6 +134,14 @@ async function runCommandCheck(
   );
   const durationMs = Math.round(performance.now() - start);
   const logDir = result.logDir ? { logDir: result.logDir } : {};
+  const oracleReport = result.oracleReport ? { oracleReport: result.oracleReport } : {};
+  const failedScenarios = result.oracleReport
+    ? result.oracleReport.scenarios.filter(item => !item.ok).map(item => item.id)
+    : [];
+  const reportSummary = result.oracleReport
+    ? ` (${result.oracleReport.summary.passed}/${result.oracleReport.summary.selected} passed`
+      + `${failedScenarios.length ? `; failed: ${failedScenarios.join(', ')}` : ''})`
+    : '';
   const logRef = result.logDir
     ? `Full logs stored at ${result.logDir}; inspect via list_oracle_logs / read_oracle_log.`
     : undefined;
@@ -144,12 +152,22 @@ async function runCommandCheck(
       severity,
       exitCode: result.exitCode,
       durationMs,
-      output: logRef ? `Timed out. ${logRef}` : trimOutput(result.stdout, result.stderr, 'Timed out'),
+      output: logRef ? `Timed out${reportSummary}. ${logRef}` : trimOutput(result.stdout, result.stderr, 'Timed out'),
       ...logDir,
+      ...oracleReport,
     };
   }
   if (result.cancelled) {
-    return { name, passed: false, severity, exitCode: result.exitCode, durationMs, output: 'Cancelled', ...logDir };
+    return {
+      name,
+      passed: false,
+      severity,
+      exitCode: result.exitCode,
+      durationMs,
+      output: 'Cancelled',
+      ...logDir,
+      ...oracleReport,
+    };
   }
   if (result.signal) {
     return {
@@ -158,21 +176,30 @@ async function runCommandCheck(
       severity,
       exitCode: result.exitCode,
       durationMs,
-      output: logRef ? `Signal ${result.signal}. ${logRef}` : trimOutput(result.stdout, result.stderr, `Signal ${result.signal}`),
+      output: logRef
+        ? `Signal ${result.signal}${reportSummary}. ${logRef}`
+        : trimOutput(result.stdout, result.stderr, `Signal ${result.signal}`),
       ...logDir,
+      ...oracleReport,
     };
   }
   const passed = result.exitCode === 0;
+  const passOutput = result.oracleReport
+    ? `Oracle passed (${result.oracleReport.summary.passed}/${result.oracleReport.summary.selected})`
+    : trimOutput(result.stdout, result.stderr);
   return {
     name,
     passed,
     severity,
     exitCode: result.exitCode,
     durationMs,
-    output: !passed && logRef
-      ? `Exit ${result.exitCode}. ${logRef}`
-      : trimOutput(result.stdout, result.stderr, passed ? undefined : `Exit ${result.exitCode}`),
+    output: passed
+      ? passOutput
+      : logRef
+        ? `Exit ${result.exitCode}${reportSummary}. ${logRef}`
+        : trimOutput(result.stdout, result.stderr, `Exit ${result.exitCode}`),
     ...(passed ? {} : logDir),
+    ...oracleReport,
   };
 }
 
@@ -294,6 +321,23 @@ export function createChecker(spec: Spec): CheckRunner {
       if (request.scope === 'workspace' && request.includeOracle !== false && spec.target.oracle) {
         const finalOracle = request.oracleMode === 'final' && Boolean(spec.target.oracle.finalCommand);
         const oracleCommand = finalOracle ? spec.target.oracle.finalCommand! : spec.target.oracle.command;
+        if (request.failFastOracleFilter && !request.oracleFilter) {
+          const failFastResult = await runCommandCheck(
+            job,
+            'oracle',
+            oracleCommand,
+            'hard',
+            { ...vars, RAA_ORACLE_FILTER: request.failFastOracleFilter },
+            {
+              oracleFilter: request.failFastOracleFilter,
+              serviceSession: request.serviceSession,
+            },
+          );
+          if (!failFastResult.passed) {
+            results.push(failFastResult);
+            return;
+          }
+        }
         const oracleVars: Record<string, string> = request.oracleFilter
           ? { ...vars, RAA_ORACLE_FILTER: request.oracleFilter }
           : vars;

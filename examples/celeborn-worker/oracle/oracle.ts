@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
 import { mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -12,9 +13,11 @@ import {
   createClusterHarness,
   createDirectBinaryLauncher,
   createJvmWorkerLauncher,
+  missingCelebornJvmOutputs,
   resolveCandidateBinary,
   verifyPinnedCelebornSource,
 } from './harness/cluster.ts';
+import { detectContainerRuntime } from './harness/container-runtime.ts';
 import { type HdfsBackend, startHdfsBackend } from './harness/hdfs-container.ts';
 import { type S3Backend, startGarageBackend } from './harness/s3-container.ts';
 import {
@@ -97,9 +100,10 @@ class ReportedSuiteError extends Error {
 
 function usage(): string {
   return [
-    'oracle.ts <verify|certify-jvm|list> [options]',
-    '  verify [--target <rust-dir>] --source <celeborn-0.7.0-dir> [--suite <core|hdfs|s3>] [--case <id>] [--tag <tag>] [--binary <path>] [--profile <debug|release>] [--concurrency <n>] [--log-dir <dir>] [--skip-build] [--container-runtime <docker|podman|nerdctl|colima>] [--hdfs-image <image>] [--hdfs-uri <uri>] [--webhdfs-uri <uri>] [--garage-image <image>] [--s3-endpoint <url>] [--s3-bucket <name>] [--s3-region <region>] [--s3-access-key <key>] [--s3-secret-key <secret>] [--timeout <ms>]',
-    '  certify-jvm --source <celeborn-0.7.0-dir> [--suite <core|hdfs|s3>] [--case <id>] [--tag <tag>] [--concurrency <n>] [--log-dir <dir>] [--skip-build] [--container-runtime <docker|podman|nerdctl|colima>] [--hdfs-image <image>] [--hdfs-uri <uri>] [--webhdfs-uri <uri>] [--garage-image <image>] [--s3-endpoint <url>] [--s3-bucket <name>] [--s3-region <region>] [--s3-access-key <key>] [--s3-secret-key <secret>] [--timeout <ms>]',
+    'oracle.ts <verify|certify-jvm|preflight|list> [options]',
+    '  verify [--target <rust-dir>] --source <celeborn-0.7.0-dir> [--suite <core|hdfs|s3>] [--case <id[,id...]>] [--tag <tag>] [--binary <path>] [--profile <debug|release>] [--concurrency <n>] [--log-dir <dir>] [--skip-build] [--container-runtime <docker|podman|nerdctl|colima>] [--hdfs-image <image>] [--hdfs-uri <uri>] [--webhdfs-uri <uri>] [--garage-image <image>] [--s3-endpoint <url>] [--s3-bucket <name>] [--s3-region <region>] [--s3-access-key <key>] [--s3-secret-key <secret>] [--timeout <ms>]',
+    '  certify-jvm --source <celeborn-0.7.0-dir> [--suite <core|hdfs|s3>] [--case <id[,id...]>] [--tag <tag>] [--concurrency <n>] [--log-dir <dir>] [--skip-build] [--container-runtime <docker|podman|nerdctl|colima>] [--hdfs-image <image>] [--hdfs-uri <uri>] [--webhdfs-uri <uri>] [--garage-image <image>] [--s3-endpoint <url>] [--s3-bucket <name>] [--s3-region <region>] [--s3-access-key <key>] [--s3-secret-key <secret>] [--timeout <ms>]',
+    '  preflight --source <celeborn-0.7.0-dir> [--container-runtime <docker|podman|nerdctl|colima>] [--hdfs-uri <uri>] [--s3-endpoint <url>]',
     '  list [--suite <core|hdfs|s3>] [--tag <tag>]',
   ].join('\n');
 }
@@ -277,27 +281,64 @@ async function persistReport(logDir: string, outcomes: readonly ScenarioOutcome[
 function resolveFilterSelection(
   suiteRaw: string | undefined,
   caseRaw: string | undefined,
-): { readonly suite?: ScenarioSuite; readonly caseId?: string } {
+  tagRaw: string | undefined,
+): { readonly suite?: ScenarioSuite; readonly caseId?: string; readonly tag?: string } {
   const explicitSuite = parseSuite(suiteRaw);
-  if (explicitSuite !== undefined || caseRaw !== undefined) {
-    return { suite: explicitSuite, caseId: caseRaw };
+  if (explicitSuite !== undefined || caseRaw !== undefined || tagRaw !== undefined) {
+    return { suite: explicitSuite, caseId: caseRaw, tag: tagRaw };
   }
   const envFilter = process.env.RAA_ORACLE_FILTER?.trim();
   if (!envFilter) return {};
   if ((VALID_SUITES as readonly string[]).includes(envFilter)) {
     return { suite: envFilter as ScenarioSuite };
   }
+  if (envFilter.startsWith('tag:')) {
+    const tag = envFilter.slice(4).trim();
+    if (!tag) throw new SetupError('Empty tag in RAA_ORACLE_FILTER');
+    return { tag };
+  }
   return { caseId: envFilter };
+}
+
+function checkRequiredTool(command: string, args: readonly string[], label: string): void {
+  const res = spawnSync(command, args, { encoding: 'utf8', timeout: 10000 });
+  if (res.error || res.status !== 0) {
+    const detail = res.error ? res.error.message : (res.stderr || res.stdout || `exit ${res.status}`).trim();
+    throw new SetupError(`Oracle preflight missing ${label} (${command}): ${detail}`);
+  }
+}
+
+function runPreflight(options: CliOptions): void {
+  const source = resolve(requireOption(options.source ?? process.env.RAA_SOURCE_PATH, 'source'));
+  checkRequiredTool('java', ['-version'], 'Java runtime');
+  checkRequiredTool('openssl', ['version'], 'OpenSSL CLI');
+  verifyPinnedCelebornSource(source);
+  const missingOutputs = missingCelebornJvmOutputs(source);
+  if (missingOutputs.length > 0) {
+    throw new SetupError(
+      [
+        `Pinned Celeborn 0.7.0 JVM outputs are not built in ${source}:`,
+        ...missingOutputs.map(item => `  - ${item}`),
+        'Pre-build them with: mvn -q -DskipTests -Paws -pl worker,master,client,multipart-uploader/multipart-uploader-s3 -am package dependency:copy-dependencies -DincludeScope=runtime -DoutputDirectory=target/jars',
+      ].join('\n'),
+    );
+  }
+  const hasExternalHdfs = Boolean(options['hdfs-uri'] ?? process.env.RAA_HDFS_URI);
+  const hasExternalS3 = Boolean(options['s3-endpoint'] ?? process.env.RAA_S3_ENDPOINT);
+  if (!hasExternalHdfs || !hasExternalS3) {
+    detectContainerRuntime(options['container-runtime']);
+  }
+  console.log(`Oracle preflight OK (source=${source})`);
 }
 
 async function executeOracle(subjectKind: SubjectKind, options: CliOptions): Promise<void> {
   const timeoutMs = parseTimeout(options.timeout);
-  const { suite, caseId } = resolveFilterSelection(options.suite, options.case);
+  const { suite, caseId, tag } = resolveFilterSelection(options.suite, options.case, options.tag);
   const logDir = resolveLogDir(options['log-dir']);
   const selected = selectScenarios({
     suite,
     caseId,
-    tag: options.tag,
+    tag,
     includeMixedOnly: subjectKind === 'rust',
   });
 
@@ -420,14 +461,18 @@ async function main(): Promise<void> {
     return;
   }
   if (command === 'list') {
-    const { suite, caseId } = resolveFilterSelection(values.suite, values.case);
+    const { suite, caseId, tag } = resolveFilterSelection(values.suite, values.case, values.tag);
     const scenarios = selectScenarios({
       suite,
       caseId,
-      tag: values.tag,
+      tag,
       includeMixedOnly: true,
     });
     console.log(scenarios.map(s => s.id).join('\n'));
+    return;
+  }
+  if (command === 'preflight') {
+    runPreflight(values);
     return;
   }
   if (command === 'verify') return executeOracle('rust', values);

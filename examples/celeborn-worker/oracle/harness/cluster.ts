@@ -173,17 +173,24 @@ export function verifyPinnedCelebornSource(source: string): void {
   }
 }
 
-export function buildCelebornJvmClasspath(source: string, skipBuild: boolean | undefined): string {
+export function missingCelebornJvmOutputs(source: string): string[] {
   const requiredOutputs = [
     join(source, 'worker/target/classes'),
     join(source, 'master/target/classes'),
     join(source, 'client/target/classes'),
     join(source, 'common/target/classes'),
+    join(source, 'service/target/classes'),
+    join(source, 'spi/target/classes'),
+    join(source, 'multipart-uploader/multipart-uploader-s3/target/classes'),
     join(source, 'worker/target/scala-2.12/jars'),
     join(source, 'master/target/scala-2.12/jars'),
     join(source, 'client/target/jars'),
   ];
-  const alreadyBuilt = requiredOutputs.every(path => existsSync(path));
+  return requiredOutputs.filter(path => !existsSync(path));
+}
+
+export function buildCelebornJvmClasspath(source: string, skipBuild: boolean | undefined): string {
+  const alreadyBuilt = missingCelebornJvmOutputs(source).length === 0;
   if (!skipBuild && !alreadyBuilt) {
     const build = spawnSync(
       'mvn',

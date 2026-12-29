@@ -35,7 +35,7 @@ const verifyWorkspaceArgsSchema = z.strictObject({
   includeTest: z.boolean().optional(),
   includeOracle: z.boolean().optional(),
   includeLint: z.boolean().optional(),
-  oracleFilter: z.string().regex(/^[A-Za-z0-9_.:/-]{1,128}$/).optional(),
+  oracleFilter: z.string().regex(/^[A-Za-z0-9_.:/,-]{1,2048}$/).optional(),
   oracleMode: z.enum(['default', 'final']).optional(),
 });
 

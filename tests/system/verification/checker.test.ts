@@ -437,7 +437,12 @@ describe('sandboxed invariant checks', () => {
           "fs.writeFileSync(path.join(logDir, 'worker.log'), `${release}\\n`, 'utf8');",
           "const src = fs.readFileSync(path.join(process.env.RAA_TARGET_PATH, 'src', 'index.js'), 'utf8');",
           "console.log(`LOG_DIR=${logDir}`);",
-          "if (src.includes('fail')) { console.log('MID_MARKER_' + 'X'.repeat(40000) + '_TAIL'); console.error('oracle-failed'); process.exit(1); }",
+          "if (src.includes('fail')) {",
+          "  fs.writeFileSync(path.join(logDir, 'report.json'), JSON.stringify({ summary: { selected: 2, executed: 2, passed: 1, failed: 1 }, scenarios: [{ id: 'case-ok', ok: true }, { id: 'case-bad', ok: false, message: 'boom' }] }), 'utf8');",
+          "  console.log('MID_MARKER_' + 'X'.repeat(40000) + '_TAIL');",
+          "  console.error('oracle-failed');",
+          "  process.exit(1);",
+          "}",
         ].join('\n') + '\n',
         'utf8',
       );
@@ -455,6 +460,8 @@ describe('sandboxed invariant checks', () => {
             command: process.platform === 'win32'
               ? 'node "%RAA_SOURCE_PATH%\\oracle.mjs"'
               : 'node "$RAA_SOURCE_PATH/oracle.mjs"',
+            reportFile: 'report.json',
+            readableEnvPaths: ['JAVA_HOME'],
             network: 'loopback',
           },
         },
@@ -484,6 +491,8 @@ describe('sandboxed invariant checks', () => {
         expect(failOracle?.passed).toBe(false);
         expect(failOracle?.output).not.toContain('MID_MARKER_');
         expect(failOracle?.output).not.toContain('... [truncated] ...');
+        expect(failOracle?.output).toContain('case-bad');
+        expect(failOracle?.oracleReport?.summary).toEqual({ selected: 2, executed: 2, passed: 1, failed: 1 });
         const retainedLogDir = failOracle?.logDir;
         expect(retainedLogDir).toBeTruthy();
         expect(failOracle?.output).toContain(retainedLogDir!);
@@ -815,6 +824,133 @@ describe('sandboxed invariant checks', () => {
         }
       } finally {
         await session.close();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('runs failFastOracleFilter in the same built sandbox, compacts pass output, and blocks report symlink escapes', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-failfast-oracle-'));
+    try {
+      const sourceDir = join(root, 'source');
+      const targetDir = join(root, 'target');
+      const outsideReport = join(sourceDir, 'outside-report.json');
+      await mkdir(join(targetDir, 'src'), { recursive: true });
+      await mkdir(sourceDir, { recursive: true });
+      await writeFile(join(targetDir, 'package.json'), '{"name":"demo","type":"module"}\n', 'utf8');
+      await writeFile(join(targetDir, 'src/index.js'), 'export const state = "fail";\n', 'utf8');
+      await writeFile(
+        outsideReport,
+        JSON.stringify({
+          summary: { selected: 1, executed: 1, passed: 1, failed: 0 },
+          scenarios: [{ id: 'escaped', ok: true }],
+        }),
+        'utf8',
+      );
+      await writeFile(
+        join(sourceDir, 'build.mjs'),
+        [
+          "import fs from 'node:fs';",
+          "const count = fs.existsSync('build-count.txt') ? Number(fs.readFileSync('build-count.txt', 'utf8')) : 0;",
+          "fs.writeFileSync('build-count.txt', String(count + 1), 'utf8');",
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      await writeFile(
+        join(sourceDir, 'oracle.mjs'),
+        [
+          "import fs from 'node:fs';",
+          "import path from 'node:path';",
+          "const logDir = process.env.RAA_ORACLE_LOG_DIR;",
+          "const filter = process.env.RAA_ORACLE_FILTER || 'ALL';",
+          "const buildCount = fs.readFileSync('build-count.txt', 'utf8').trim();",
+          "const src = fs.readFileSync('src/index.js', 'utf8');",
+          "const runs = fs.existsSync('oracle-runs.txt') ? fs.readFileSync('oracle-runs.txt', 'utf8') : '';",
+          "fs.writeFileSync('oracle-runs.txt', `${runs}${filter}:${buildCount}\\n`, 'utf8');",
+          "if (src.includes('symlink')) {",
+          `  fs.symlinkSync(${JSON.stringify(outsideReport)}, path.join(logDir, 'report.json'));`,
+          "  console.log('SYMLINK_MODE');",
+          '  process.exit(0);',
+          '}',
+          "if (src.includes('fail')) {",
+          "  fs.writeFileSync(path.join(logDir, 'report.json'), JSON.stringify({ summary: { selected: 1, executed: 1, passed: 0, failed: 1 }, scenarios: [{ id: 'case-b', ok: false }] }));",
+          '  process.exit(1);',
+          '}',
+          "console.log('NOISY_' + 'X'.repeat(4000));",
+          "const allRuns = fs.readFileSync('oracle-runs.txt', 'utf8').trim().split('\\n');",
+          "fs.writeFileSync(path.join(logDir, 'report.json'), JSON.stringify({",
+          "  summary: { selected: 2, executed: 2, passed: 2, failed: 0 },",
+          "  scenarios: [{ id: 'case-a', ok: true }, { id: allRuns.join('|'), ok: true }],",
+          '}));',
+        ].join('\n') + '\n',
+        'utf8',
+      );
+
+      const spec = parseConfig({
+        name: 'failfast-oracle-sys',
+        stateDir: join(root, 'state'),
+        source: { path: sourceDir, languages: ['typescript'] },
+        target: {
+          path: targetDir,
+          language: 'javascript',
+          commands: {
+            build: process.platform === 'win32'
+              ? 'node "%RAA_SOURCE_PATH%\\build.mjs"'
+              : 'node "$RAA_SOURCE_PATH/build.mjs"',
+            test: false,
+            lint: false,
+            format: false,
+          },
+          oracle: {
+            command: process.platform === 'win32'
+              ? 'node "%RAA_SOURCE_PATH%\\oracle.mjs"'
+              : 'node "$RAA_SOURCE_PATH/oracle.mjs"',
+          },
+        },
+        checks: { lint: 'off', autoFormat: false },
+      }, root);
+
+      const checker = createChecker(spec);
+      const failed = await checker({
+        cwd: targetDir,
+        sourceRoot: sourceDir,
+        signal: new AbortController().signal,
+        scope: 'workspace',
+        includeOracle: true,
+        failFastOracleFilter: 'case-b',
+      });
+      const failedOracle = failed.find(r => r.name === 'oracle');
+      expect(failedOracle?.passed).toBe(false);
+      expect(failedOracle?.oracleReport?.summary.selected).toBe(1);
+
+      await writeFile(join(targetDir, 'src/index.js'), 'export const state = "pass";\n', 'utf8');
+      const passed = await checker({
+        cwd: targetDir,
+        sourceRoot: sourceDir,
+        signal: new AbortController().signal,
+        scope: 'workspace',
+        includeOracle: true,
+        failFastOracleFilter: 'case-b',
+      });
+      const passedOracles = passed.filter(r => r.name === 'oracle');
+      expect(passedOracles).toHaveLength(1);
+      expect(passedOracles[0]?.passed).toBe(true);
+      expect(passedOracles[0]?.output).toBe('Oracle passed (2/2)');
+      expect(passedOracles[0]?.oracleReport?.scenarios[1]?.id).toBe('case-b:1|ALL:1');
+
+      if (process.platform !== 'win32') {
+        await writeFile(join(targetDir, 'src/index.js'), 'export const state = "symlink";\n', 'utf8');
+        const symlinked = await checker({
+          cwd: targetDir,
+          sourceRoot: sourceDir,
+          signal: new AbortController().signal,
+          scope: 'workspace',
+          includeOracle: true,
+        });
+        const symlinkOracle = symlinked.find(r => r.name === 'oracle');
+        expect(symlinkOracle?.passed).toBe(true);
+        expect(symlinkOracle?.oracleReport).toBeUndefined();
       }
     } finally {
       await rm(root, { recursive: true, force: true });

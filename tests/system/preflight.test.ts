@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { parseConfig } from '../../src/config.ts';
 import { preservesPosixMode } from '../../src/platform.ts';
-import { checkPaths } from '../../src/preflight.ts';
+import { checkPaths, runOraclePreflight } from '../../src/preflight.ts';
 
 describe('preflight checkPaths oracle assetsPath validation', () => {
   it('accepts a readable oracle assets directory and rejects missing or non-directory paths', async () => {
@@ -87,6 +87,65 @@ describe('preflight checkPaths oracle assetsPath validation', () => {
       await expect(checkPaths(unreadableSpec)).rejects.toMatchObject({ code: 'EACCES' });
     } finally {
       if (locked) await chmod(assetsDir, 0o700);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('executes oracle.preflightCommand and surfaces failures cleanly', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-oracle-preflight-'));
+    try {
+      const sourceDir = join(root, 'source');
+      const targetDir = join(root, 'target');
+      const assetsDir = join(root, 'assets');
+      await mkdir(sourceDir, { recursive: true });
+      await mkdir(targetDir, { recursive: true });
+      await mkdir(assetsDir, { recursive: true });
+      await writeFile(
+        join(assetsDir, 'preflight.mjs'),
+        [
+          "if (!process.env.RAA_SOURCE_PATH || !process.env.RAA_ORACLE_ASSETS) process.exit(2);",
+          "if (process.argv[2] === 'fail') { console.error('missing jvm jars'); process.exit(2); }",
+          "console.log('preflight-ready');",
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      const okSpec = parseConfig({
+        name: 'preflight-oracle-ok',
+        stateDir: './state',
+        source: { path: './source', languages: ['typescript'] },
+        target: {
+          path: './target',
+          language: 'javascript',
+          oracle: {
+            command: 'node oracle.mjs',
+            preflightCommand: process.platform === 'win32'
+              ? 'node "%RAA_ORACLE_ASSETS%\\preflight.mjs" ok'
+              : 'node "$RAA_ORACLE_ASSETS/preflight.mjs" ok',
+            assetsPath: 'assets',
+          },
+        },
+      }, root);
+      const okResult = await runOraclePreflight(okSpec, new AbortController().signal);
+      expect(okResult).toEqual({ ran: true, output: 'preflight-ready' });
+
+      const failSpec = parseConfig({
+        name: 'preflight-oracle-fail',
+        stateDir: './state',
+        source: { path: './source', languages: ['typescript'] },
+        target: {
+          path: './target',
+          language: 'javascript',
+          oracle: {
+            command: 'node oracle.mjs',
+            preflightCommand: process.platform === 'win32'
+              ? 'node "%RAA_ORACLE_ASSETS%\\preflight.mjs" fail'
+              : 'node "$RAA_ORACLE_ASSETS/preflight.mjs" fail',
+            assetsPath: 'assets',
+          },
+        },
+      }, root);
+      await expect(runOraclePreflight(failSpec, new AbortController().signal)).rejects.toThrow(/missing jvm jars/);
+    } finally {
       await rm(root, { recursive: true, force: true });
     }
   });

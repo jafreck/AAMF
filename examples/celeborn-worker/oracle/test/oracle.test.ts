@@ -51,6 +51,9 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     expect(spec.target.oracle?.command).toContain('$RAA_SOURCE_PATH');
     expect(spec.target.oracle?.finalCommand).toContain('--release');
     expect(spec.target.oracle?.finalCommand).toContain('--profile release');
+    expect(spec.target.oracle?.preflightCommand).toContain('preflight');
+    expect(spec.target.oracle?.reportFile).toBe('report.json');
+    expect(spec.target.oracle?.readableEnvPaths).toEqual(['JAVA_HOME']);
     expect(spec.target.oracle?.services?.map(service => service.name)).toEqual(['hdfs', 's3']);
     expect(spec.target.oracle?.services?.map(service => service.filters)).toEqual([['hdfs'], ['s3']]);
     expect(spec.budgets.maxRepairAttempts).toBe(15);
@@ -75,6 +78,23 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     const filteredCase = runOracle(['list'], { RAA_ORACLE_FILTER: 'hdfs-reduce-push-commit-read' });
     expect(filteredCase.status).toBe(0);
     expect(filteredCase.stdout.trim().split('\n')).toEqual(['hdfs-reduce-push-commit-read']);
+
+    const multiCase = runOracle(['list'], {
+      RAA_ORACLE_FILTER: 'hdfs-reduce-push-commit-read,s3-garage-reduce-multipart-and-expiry',
+    });
+    expect(multiCase.status).toBe(0);
+    expect(multiCase.stdout.trim().split('\n')).toEqual([
+      'hdfs-reduce-push-commit-read',
+      's3-garage-reduce-multipart-and-expiry',
+    ]);
+
+    const tagFilter = runOracle(['list'], { RAA_ORACLE_FILTER: 'tag:garage' });
+    expect(tagFilter.status).toBe(0);
+    expect(tagFilter.stdout.trim().split('\n')).toEqual(S3_SCENARIO_IDS);
+
+    const preflightMissing = runOracle(['preflight', '--source', celebornRoot]);
+    expect(preflightMissing.status).toBe(2);
+    expect(preflightMissing.stderr).toContain('pinned commit');
 
     const badFilter = runOracle(['list'], { RAA_ORACLE_FILTER: 'no-such-scenario' });
     expect(badFilter.status).toBe(2);

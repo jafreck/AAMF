@@ -2307,4 +2307,142 @@ describe('end-to-end vNext migration engine', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it('re-runs previously failed oracle scenarios fail-fast and reports regressions in repair diagnostics', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-oracle-failfast-'));
+    try {
+      const spec = makeSpec(root, {
+        checks: { review: 'none' },
+        budgets: { maxRepairAttempts: 4 },
+        agents: { concurrency: 1 },
+      });
+      const source = makeSource(root, {
+        'a.ts': 'export const a = 1;\n',
+        'b.ts': 'export const b = 2;\n',
+        'c.ts': 'export const c = 3;\n',
+        'main.ts': 'export const main = 4;\n',
+      });
+      const plan = makeMultiUnitPlan();
+      const git = new FakeGit('oracle-failfast-run');
+      const seenFilters: Array<string | undefined> = [];
+      const seenSummaries: Array<Record<string, unknown> | undefined> = [];
+      const seenDiagnostics: Array<string | undefined> = [];
+      let repairRound = 0;
+      let workspaceOracleCall = 0;
+
+      const dispatch: Dispatch = async (assignment, env) => {
+        if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+        if (assignment.job === 'scaffold') {
+          await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
+          return { status: 'pass', summary: 'Scaffolded', findings: [] };
+        }
+        if (assignment.job === 'task') {
+          for (const file of assignment.scope) {
+            await writeTargetFile(env.cwd, file, 'export const v = 1;\n');
+          }
+          return { status: 'pass', summary: 'Implemented', findings: [] };
+        }
+        if (assignment.job === 'repair') {
+          repairRound += 1;
+          seenSummaries.push(assignment.details?.oracleSummary as Record<string, unknown> | undefined);
+          seenDiagnostics.push(assignment.diagnostics);
+          await writeTargetFile(env.cwd, 'src/main.js', `export const v = ${repairRound + 1};\n`);
+          return { status: 'pass', summary: `Repair ${repairRound}`, findings: [] };
+        }
+        return { status: 'pass', summary: 'OK', findings: [] };
+      };
+
+      const check = async (req: {
+        scope: string;
+        includeOracle?: boolean;
+        failFastOracleFilter?: string;
+      }): Promise<CheckResult[]> => {
+        if (req.scope === 'workspace' && req.includeOracle) {
+          seenFilters.push(req.failFastOracleFilter);
+          workspaceOracleCall += 1;
+          const logDir = join(root, 'state', 'oracle-logs', `run-${workspaceOracleCall}`);
+          if (workspaceOracleCall === 1) {
+            return [{
+              name: 'oracle',
+              passed: false,
+              severity: 'hard',
+              exitCode: 1,
+              durationMs: 10,
+              output: 'Exit 1',
+              logDir,
+              oracleReport: {
+                summary: { selected: 2, executed: 2, passed: 1, failed: 1 },
+                scenarios: [
+                  { id: 'case-a', ok: true },
+                  { id: 'case-b', ok: false, message: 'broken' },
+                ],
+              },
+            }];
+          }
+          if (workspaceOracleCall === 2) {
+            return [{
+              name: 'oracle',
+              passed: false,
+              severity: 'hard',
+              exitCode: 1,
+              durationMs: 10,
+              output: 'Exit 1',
+              logDir,
+              oracleReport: {
+                summary: { selected: 2, executed: 2, passed: 1, failed: 1 },
+                scenarios: [
+                  { id: 'case-a', ok: false, message: 'regressed' },
+                  { id: 'case-b', ok: true },
+                ],
+              },
+            }];
+          }
+          if (workspaceOracleCall === 3) {
+            return [{
+              name: 'build',
+              passed: false,
+              severity: 'hard',
+              exitCode: 1,
+              durationMs: 10,
+              output: 'compile error',
+            }];
+          }
+          return [{
+            name: 'oracle',
+            passed: true,
+            severity: 'hard',
+            exitCode: 0,
+            durationMs: 10,
+            output: 'Oracle passed (2/2)',
+            oracleReport: {
+              summary: { selected: 2, executed: 2, passed: 2, failed: 0 },
+              scenarios: [
+                { id: 'case-a', ok: true },
+                { id: 'case-b', ok: true },
+              ],
+            },
+          }];
+        }
+        return [{ name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' }];
+      };
+
+      const head = await migrate(spec, 'run', 'final', new AbortController().signal, {
+        index: async () => source,
+        dispatch,
+        check,
+        git,
+      });
+
+      expect(head.name).toBe('final');
+      expect(seenFilters).toEqual([undefined, 'case-b', 'case-a', undefined]);
+      expect(seenSummaries[0]).toMatchObject({ failedIds: ['case-b'], regressions: [] });
+      expect(seenSummaries[1]).toMatchObject({ failedIds: ['case-a'], regressions: ['case-a'] });
+      expect(seenDiagnostics[1]).toContain('Regressions (previously passing): case-a');
+      expect(seenSummaries[2]).toBeUndefined();
+      expect(seenDiagnostics[2]).toContain('compile error');
+      expect(seenDiagnostics[2]).not.toContain('Regressions');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });
