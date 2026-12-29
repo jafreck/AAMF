@@ -171,6 +171,10 @@ function batchFingerprints(raw: Buffer): string[] {
     .sort();
 }
 
+function batchPayloadFingerprints(raw: Buffer): string[] {
+  return parseBatches(raw).map(b => `${b.mapId}:${b.attemptId}:${sha256(b.payload)}`);
+}
+
 export async function verifyReplicaByteParity(options: {
   readonly workerA: WorkerNode;
   readonly workerB: WorkerNode;
@@ -239,18 +243,19 @@ export async function verifyReplicaByteParity(options: {
           `Primary/replica batch payload mismatch for ${shuffleKey} ${idEpoch} (${primaryWorker.id} -> ${replicaWorker.id})`,
         );
       } else {
-        for (const fp of primaryBatches) primaryUnique.add(fp);
-        for (const fp of replicaBatches) replicaUnique.add(fp);
+        for (const fp of batchPayloadFingerprints(primaryBytes)) primaryUnique.add(fp);
+        for (const fp of batchPayloadFingerprints(replicaBytes)) replicaUnique.add(fp);
       }
       verifiedPairs += 1;
     }
     if (entries.length > 1) {
       const primarySorted = [...primaryUnique].sort();
       const replicaSorted = [...replicaUnique].sort();
+      const onlyPrimary = primarySorted.filter(fp => !replicaUnique.has(fp));
+      const onlyReplica = replicaSorted.filter(fp => !primaryUnique.has(fp));
       assert(
-        primarySorted.length === replicaSorted.length &&
-          primarySorted.every((entry, idx) => entry === replicaSorted[idx]),
-        `Split partition ${partId} primary/replica batch set mismatch for ${shuffleKey}`,
+        onlyPrimary.length === 0 && onlyReplica.length === 0,
+        `Split partition ${partId} primary/replica batch set mismatch for ${shuffleKey}: epochs=[${entries.map(e => `${e.idEpoch}:${e.primaryWorker.id}->${e.replicaWorker.id}`).join(',')}], primary=${primarySorted.length}, replica=${replicaSorted.length}, onlyPrimary=${onlyPrimary.length} (${onlyPrimary.slice(0, 2).join(',')}), onlyReplica=${onlyReplica.length} (${onlyReplica.slice(0, 2).join(',')})`,
       );
     }
   }

@@ -4,7 +4,11 @@ import java.io.FileInputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import org.apache.celeborn.client.LifecycleManager;
 import org.apache.celeborn.client.ShuffleClient;
 import org.apache.celeborn.client.read.CelebornInputStream;
@@ -87,6 +91,7 @@ public class ShuffleClientBridge {
         new UserIdentifier("default", "oracle"));
 
     long nextTaskId = 1L;
+    Map<Integer, Set<Integer>> endedMappers = new HashMap<>();
     try {
       reply("READY");
       BufferedReader reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
@@ -141,6 +146,11 @@ public class ShuffleClientBridge {
               int numMappers = Integer.parseInt(parts[4]);
               int numParts = Integer.parseInt(parts[5]);
               client.mapperEnd(shuffleId, mapId, attemptId, numMappers, numParts);
+              Set<Integer> ended = endedMappers.computeIfAbsent(shuffleId, k -> new HashSet<>());
+              ended.add(mapId);
+              if (ended.size() >= numMappers) {
+                lm.commitManager().waitStageEnd(shuffleId);
+              }
               reply("OK");
               break;
             }
@@ -164,7 +174,9 @@ public class ShuffleClientBridge {
             }
             case "CLEANUP_SHUFFLE": {
               int shuffleId = Integer.parseInt(parts[1]);
+              endedMappers.remove(shuffleId);
               client.cleanupShuffle(shuffleId);
+              lm.unregisterShuffle(shuffleId);
               reply("OK");
               break;
             }
