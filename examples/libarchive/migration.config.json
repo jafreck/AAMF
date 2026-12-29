@@ -1,0 +1,187 @@
+{
+  "name": "libarchive-rs",
+  "stateDir": "./state",
+  "source": {
+    "path": "./source",
+    "languages": [
+      "c"
+    ],
+    "include": [
+      "libarchive/**",
+      "libarchive_fe/**",
+      "tar/**",
+      "cpio/**",
+      "cat/**",
+      "unzip/**"
+    ],
+    "exclude": [
+      ".git",
+      "libarchive/test",
+      "tar/test",
+      "cpio/test",
+      "cat/test",
+      "unzip/test",
+      "**/*_windows.c",
+      "**/*_windows.h",
+      "**/archive_windows.c",
+      "**/archive_windows.h",
+      "**/archive_entry_copy_bhfi.c",
+      "**/archive_disk_acl_darwin.c",
+      "**/archive_disk_acl_freebsd.c",
+      "**/archive_disk_acl_linux.c",
+      "**/archive_disk_acl_sunos.c"
+    ],
+    "entryPoints": [
+      "libarchive/archive.h",
+      "libarchive/archive_entry.h",
+      "libarchive/archive_read.c",
+      "libarchive/archive_write.c",
+      "tar/bsdtar.c",
+      "cpio/cpio.c",
+      "cat/bsdcat.c",
+      "unzip/bsdunzip.c"
+    ],
+    "indexers": {
+      "c": {
+        "command": "/bin/sh",
+        "args": [
+          "-c",
+          "set -eu\nscip=\"${SCIP_CLANG:-}\"\nif [ -z \"$scip\" ]; then\n  if command -v scip-clang >/dev/null 2>&1; then scip=\"$(command -v scip-clang)\"; else scip=\"$HOME/.lore/bin/scip-clang\"; fi\nfi\nout=\"$1\"\ntmp=\"${TMPDIR:-/tmp}/raa-libarchive-scip-$$\"\nmkdir -p \"$tmp\"\ntrap 'rm -rf \"$tmp\"' EXIT\ncmake -S \"$PWD\" -B \"$tmp/build\" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DENABLE_TEST=OFF -DENABLE_WERROR=OFF -DENABLE_ACL=OFF\n\"$scip\" --compdb-path \"$tmp/build/compile_commands.json\" --index-output-path \"$out\"",
+          "sh",
+          "{output}"
+        ],
+        "timeoutMs": 1800000
+      }
+    },
+    "assets": [
+      {
+        "path": "CMakeLists.txt",
+        "role": "reference"
+      },
+      {
+        "path": "build/version",
+        "role": "reference"
+      },
+      {
+        "path": "tar/bsdtar.1",
+        "role": "reference"
+      },
+      {
+        "path": "cpio/bsdcpio.1",
+        "role": "reference"
+      },
+      {
+        "path": "cat/bsdcat.1",
+        "role": "reference"
+      },
+      {
+        "path": "unzip/bsdunzip.1",
+        "role": "reference"
+      }
+    ]
+  },
+  "target": {
+    "path": "./target",
+    "language": "rust",
+    "commands": {
+      "build": {
+        "workspace": "cargo build --workspace --all-targets --all-features --locked",
+        "unit": "cargo build -p {unit} --all-targets --all-features --locked"
+      },
+      "test": {
+        "workspace": "cargo test --workspace --all-features --locked",
+        "unit": "cargo test -p {unit} --all-features --locked"
+      },
+      "lint": {
+        "workspace": "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings",
+        "unit": "cargo clippy -p {unit} --all-targets --all-features --locked -- -D warnings"
+      },
+      "format": {
+        "fix": "cargo fmt --all",
+        "check": "cargo fmt --all --check"
+      }
+    },
+    "oracle": {
+      "command": "node \"$RAA_ORACLE_ASSETS/oracle.mjs\" differential --target \"$RAA_TARGET_PATH\" --source \"$RAA_SOURCE_PATH\" --baseline \"$RAA_ORACLE_ASSETS/baseline\"",
+      "timeoutMs": 1800000,
+      "assetsPath": "oracle",
+      "network": "none"
+    }
+  },
+  "guidance": [
+    "Replace libarchive v3.8.12 (commit 68acf70c1fb6e490e45bbd0c29590945c29a069d) in Rust: the full streaming archive library (archive_read, archive_write, archive_entry, archive_match, archive_read_disk, archive_write_disk, archive_entry_linkresolver) and all four CLI tools (bsdtar, bsdcpio, bsdcat, bsdunzip).",
+    "Keep every core library, parser, format, filter, crypto, matcher, linkresolver, and CLI crate root strictly safe with #![forbid(unsafe_code)]. Narrowly scoped unsafe OS syscall wrappers are permitted only inside a single dedicated internal platform abstraction crate (libarchive-pal, using #![deny(unsafe_op_in_unsafe_fn)]) exposing safe Rust APIs for TOCTOU-free dirfd-relative extraction (openat/mkdirat/unlinkat/symlinkat/linkat/fchmodat/fchownat with O_NOFOLLOW/O_DIRECTORY), special files (mkfifo/mknod), symlink/directory nanosecond timestamps (utimensat AT_SYMLINK_NOFOLLOW), user/group lookups (getpwuid_r/getgrgid_r), sparse hole discovery (lseek SEEK_DATA/SEEK_HOLE), xattrs, disk file flags (chflags/FS_IOC_GETFLAGS/FS_IOC_SETFLAGS), and CLI TTY/process controls (termios, umask, chroot).",
+    "Cover every archive read and write format (tar/pax/paxr/ustar/gnutar/v7tar with PAX global headers and GNU sparse 0.0/0.1/1.0, cpio/odc/newc with deferred hardlink payloads/bin/pwb write plus crc read, zip/zip64 streaming and seeking with store/deflate/bzip2/lzma/zstd and ZipCrypto/WinZip AES-128/256 encryption plus UTF-8/CP437 hdrcharset, 7zip including store/deflate/bzip2/lzma1/lzma2/Delta/BCJ filters, ar/arbsd/argnu, iso9660 with Rock Ridge and Joliet, mtree, xar, shar/shardump write-only, warc, empty, raw, plus read-only rar, rar5, cab, lha, and rpm) and every native filter (none, gzip, bzip2, xz, lzma, zstd, lz4, compress, uuencode, b64encode, lzip, lzop, and multi-layer stacked filter chains; detect lrzip/grzip headers cleanly without spawning external binaries). Do not omit, stub, or silently downgrade any native format or filter.",
+    "Use a Cargo workspace with a crate per migration unit and Cargo.lock committed. Pure-Rust compression, hashing, cipher, XML, and character-encoding crates are allowed; third-party archive libraries, C bindings, native -sys crates, nix, memmap, io-uring, and shelling out to host archive or compression binaries are forbidden.",
+    "Expose five workspace binaries under target/debug/: bsdtar, bsdcpio, bsdcat, bsdunzip, and libarchive-probe. Route libarchive-probe directly through the production Rust library crates without bypassing production parsers, codecs, writers, matchers, link resolvers, or disk-extraction security checks, matching the CLI and JSON contract of oracle/c/probe.c (version with library details, inspect with ARCHIVE_WARN reporting and --max-expand-bytes, create, match, extract with deferred directory fixups, linkresolver, read-disk with full metadata and --logical/--physical symlink modes).",
+    "Match libarchive v3.8.12 semantics, format/filter auto-detection, ARCHIVE_WARN diagnostics, bidirectional on-wire archive compatibility, true O(1)-memory streaming without whole-archive buffering, sparse block maps, hardlink/symlink resolution, normal archive_write_disk extraction (deferred read-only dir permissions, nanosecond mtimes, sparse disk files, unlink/no-overwrite), extended attributes, in-memory ACL text formatting, file flags, CLI flags (including bsdtar --mode, verbose listing, append, @archive merging), and error exit codes. Bound all allocations, header lengths, chained -s substitution expansions (CVE-2025-60753), sparse maps (CVE-2026-15028), malformed ZIPs (CVE-2025-1632), oversized gzip filenames (CVE-2025-64031), decompression bombs, and recursion depth; enforce default TOCTOU-free extraction safety without panicking."
+  ],
+  "policy": {
+    "prohibitedDependencies": [
+      "libarchive",
+      "libarchive2",
+      "libarchive-sys",
+      "libarchive3-sys",
+      "compress-tools",
+      "tar",
+      "zip",
+      "sevenz-rust",
+      "sevenz-rust2",
+      "cpio",
+      "ar",
+      "xar",
+      "mtree",
+      "libz-sys",
+      "libz-ng-sys",
+      "libdeflate-sys",
+      "zstd",
+      "zstd-safe",
+      "zstd-sys",
+      "lzma-sys",
+      "liblzma-sys",
+      "xz2",
+      "bzip2-sys",
+      "lz4",
+      "lzzzz",
+      "lz4-sys",
+      "lzo-sys",
+      "liblzo2-sys",
+      "libb2-sys",
+      "unrar",
+      "unrar_sys",
+      "openssl",
+      "openssl-sys",
+      "native-tls",
+      "ring",
+      "aws-lc-sys",
+      "iconv-sys",
+      "libxml2-sys",
+      "expat-sys",
+      "libacl-sys",
+      "cc",
+      "cmake",
+      "bindgen",
+      "cxx",
+      "pkg-config",
+      "vcpkg",
+      "nix",
+      "memmap2",
+      "memmap",
+      "io-uring"
+    ]
+  },
+  "checks": {
+    "lint": "hard",
+    "offline": true,
+    "timeoutMs": 1800000
+  },
+  "budgets": {
+    "maxRepairAttempts": 5,
+    "maxReviewRounds": 3
+  },
+  "agents": {
+    "runtime": "antigravity",
+    "concurrency": 4,
+    "timeoutMs": 1800000
+  }
+}
