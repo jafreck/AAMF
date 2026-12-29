@@ -35,7 +35,7 @@ const FLAGS = {
   suite: { type: 'string' },
   case: { type: 'string' },
   tag: { type: 'string' },
-  client: { type: 'string', default: 'both' },
+  client: { type: 'string', default: 'jvm' },
   timeout: { type: 'string', default: '30000' },
   concurrency: { type: 'string' },
   'log-dir': { type: 'string' },
@@ -110,8 +110,8 @@ class ReportedSuiteError extends Error {
 function usage(): string {
   return [
     'oracle.ts <verify|certify-jvm|list> [options]',
-    '  verify [--target <rust-dir>] --source <celeborn-0.7.0-dir> [--suite <core|hdfs|s3>] [--case <id>] [--tag <tag>] [--client <both|jvm|wire>] [--binary <path>] [--profile <debug|release>] [--concurrency <n>] [--log-dir <dir>] [--skip-build] [--container-runtime <docker|podman|nerdctl|colima>] [--hdfs-image <image>] [--hdfs-uri <uri>] [--webhdfs-uri <uri>] [--garage-image <image>] [--s3-endpoint <url>] [--s3-bucket <name>] [--s3-region <region>] [--s3-access-key <key>] [--s3-secret-key <secret>] [--timeout <ms>]',
-    '  certify-jvm --source <celeborn-0.7.0-dir> [--suite <core|hdfs|s3>] [--case <id>] [--tag <tag>] [--client <both|jvm|wire>] [--concurrency <n>] [--log-dir <dir>] [--skip-build] [--container-runtime <docker|podman|nerdctl|colima>] [--hdfs-image <image>] [--hdfs-uri <uri>] [--webhdfs-uri <uri>] [--garage-image <image>] [--s3-endpoint <url>] [--s3-bucket <name>] [--s3-region <region>] [--s3-access-key <key>] [--s3-secret-key <secret>] [--timeout <ms>]',
+    '  verify [--target <rust-dir>] --source <celeborn-0.7.0-dir> [--suite <core|hdfs|s3>] [--case <id>] [--tag <tag>] [--client <jvm|wire|both>] [--binary <path>] [--profile <debug|release>] [--concurrency <n>] [--log-dir <dir>] [--skip-build] [--container-runtime <docker|podman|nerdctl|colima>] [--hdfs-image <image>] [--hdfs-uri <uri>] [--webhdfs-uri <uri>] [--garage-image <image>] [--s3-endpoint <url>] [--s3-bucket <name>] [--s3-region <region>] [--s3-access-key <key>] [--s3-secret-key <secret>] [--timeout <ms>]',
+    '  certify-jvm --source <celeborn-0.7.0-dir> [--suite <core|hdfs|s3>] [--case <id>] [--tag <tag>] [--client <jvm|wire|both>] [--concurrency <n>] [--log-dir <dir>] [--skip-build] [--container-runtime <docker|podman|nerdctl|colima>] [--hdfs-image <image>] [--hdfs-uri <uri>] [--webhdfs-uri <uri>] [--garage-image <image>] [--s3-endpoint <url>] [--s3-bucket <name>] [--s3-region <region>] [--s3-access-key <key>] [--s3-secret-key <secret>] [--timeout <ms>]',
     '  list [--suite <core|hdfs|s3>] [--tag <tag>]',
   ].join('\n');
 }
@@ -151,7 +151,7 @@ function parseSuite(raw: string | undefined): ScenarioSuite | undefined {
 }
 
 function parseClientMode(raw: string | undefined): ClientMode {
-  const mode = raw ?? 'both';
+  const mode = raw ?? 'jvm';
   if ((VALID_CLIENT_MODES as readonly string[]).includes(mode)) return mode as ClientMode;
   throw new SetupError(`Invalid --client: ${mode} (expected one of: ${VALID_CLIENT_MODES.join(', ')})`);
 }
