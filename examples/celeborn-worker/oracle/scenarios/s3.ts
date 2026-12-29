@@ -1,5 +1,6 @@
 import { requestSlots, unregisterShuffle } from '../client/master-client.ts';
-import { MismatchError, openSession } from '../client/session.ts';
+import { MismatchError, httpRequest, openSession } from '../client/session.ts';
+import { createShuffleClient, verifyStandardShuffleReads, writeStandardShuffle } from '../client/shuffle-client.ts';
 import {
   commitFiles,
   destroyWorkerSlots,
@@ -17,10 +18,16 @@ import {
   createClusterHarness,
   makePartitionLocation,
 } from '../harness/cluster.ts';
-import { buildBatch, deterministicPayload } from '../wire/batch.ts';
+import { buildBatch, deterministicPayload, parsePrometheusMetrics } from '../wire/batch.ts';
 import { STATUS_CODE, STORAGE_MASK, STORAGE_TYPE } from '../wire/frame.ts';
 import { type PartitionLocationInit, StreamType } from '../wire/transport.ts';
-import { PROMETHEUS_METRICS_PROPS, memoryEvictionProps, runMemoryEvictionFlow } from './storage-helpers.ts';
+import {
+  PROMETHEUS_METRICS_PROPS,
+  matchesShufflePath,
+  memoryEvictionProps,
+  verifyMemoryEvictionReads,
+  writeMemoryEvictionShuffle,
+} from './storage-helpers.ts';
 import type { Scenario } from './types.ts';
 
 function garageBaseProps(ctx: OracleContext, extra: Record<string, string> = {}): Record<string, string> {
@@ -61,7 +68,7 @@ export const S3_SCENARIOS: readonly Scenario[] = [
       assert(ctx.s3, 'Garage S3 backend required');
       await using cluster = createClusterHarness(ctx);
       const master = await cluster.startMaster({
-        extraProps: { 'celeborn.storage.s3.dir': ctx.s3.s3Dir },
+        extraProps: garageBaseProps(ctx),
       });
       const worker = await cluster.startWorker({
         id: 's3-garage-worker',
@@ -206,28 +213,94 @@ export const S3_SCENARIOS: readonly Scenario[] = [
   {
     id: 's3-garage-memory-eviction-to-s3',
     suite: 's3',
+    dualClient: true,
     tags: ['s3', 'garage', 'tiering'],
     async run(ctx) {
       assert(ctx.s3, 'Garage S3 backend required');
       await using cluster = createClusterHarness(ctx);
+      const master = await cluster.startMaster({
+        extraProps: garageBaseProps(ctx),
+      });
       const worker = await cluster.startWorker({
         id: 's3-garage-evict-worker',
         prefix: 'worker',
+        master,
         extraProps: garageBaseProps(ctx, memoryEvictionProps('MEMORY,S3', PROMETHEUS_METRICS_PROPS)),
       });
 
-      const { largeExpected, largeInfo } = await runMemoryEvictionFlow({
-        ctx,
-        worker,
-        appId: 'oracle-garage-evict',
+      await using client = await createShuffleClient(ctx, {
+        masters: master,
+        codec: 'NONE',
+        availableStorageTypes: STORAGE_MASK.MEMORY | STORAGE_MASK.S3,
+        extraProps: garageBaseProps(ctx, { 'celeborn.storage.availableTypes': 'MEMORY,S3' }),
+      });
+      const written = await writeMemoryEvictionShuffle(client, {
         shuffleId: 202,
         tagPrefix: 'garage-evict',
-        storageMask: STORAGE_MASK.MEMORY | STORAGE_MASK.S3,
-        expectedEvictedType: STORAGE_TYPE.S3,
-        evictedMetricNames: ['metrics_EvictedFileCount_Value', 'metrics_EvictedDfsFileCount_Value'],
       });
-      assertBytesEqual(largeExpected, await ctx.s3.readObject(largeInfo.filePath), 'Evicted Garage S3 partition 1-0-0 bytes');
-      return 'MEMORY->Garage S3 eviction (small stays in MEMORY, large evicted to Garage S3 with byte-exact persistence and metrics) verified';
+      const s3Keys = await ctx.s3.listKeys();
+      assert(
+        s3Keys.some(k => matchesShufflePath(k, written.appId, written.shuffleId) && k.endsWith('/1-0-0')),
+        `Expected evicted partition 1-0-0 in Garage S3, got ${JSON.stringify(s3Keys)}`,
+      );
+      assert(
+        !s3Keys.some(k => matchesShufflePath(k, written.appId, written.shuffleId) && k.endsWith('/0-0-0')),
+        `Expected small partition 0-0-0 to stay in MEMORY rather than Garage S3, got ${JSON.stringify(s3Keys)}`,
+      );
+      await verifyMemoryEvictionReads(client, written);
+
+      const prom = await httpRequest(worker.ports.http, { path: '/metrics/prometheus' }, ctx.timeoutMs);
+      assert(prom.status === 200, `Expected 200 from /metrics/prometheus, got ${prom.status}`);
+      const evicted = parsePrometheusMetrics(prom.body).find(
+        s => s.name === 'metrics_EvictedFileCount_Value' || s.name === 'metrics_EvictedDfsFileCount_Value',
+      );
+      assert(evicted && typeof evicted.value === 'number' && evicted.value >= 1, 'Expected evicted DFS file metric >= 1');
+      await client.cleanupShuffle(written.shuffleId);
+      return `[${ctx.clientKind}] MEMORY->Garage S3 eviction (small in MEMORY, large evicted to Garage S3), eviction metrics, and byte-exact read verified`;
+    },
+  },
+  {
+    id: 's3-garage-reduce-and-expiry',
+    suite: 's3',
+    dualClient: true,
+    tags: ['s3', 'garage', 'reduce'],
+    async run(ctx) {
+      assert(ctx.s3, 'Garage S3 backend required');
+      await using cluster = createClusterHarness(ctx);
+      const master = await cluster.startMaster({
+        extraProps: garageBaseProps(ctx),
+      });
+      await cluster.startWorker({
+        id: 's3-garage-client-worker',
+        prefix: 'worker',
+        master,
+        extraProps: garageBaseProps(ctx, { 'celeborn.worker.heartbeat.timeout': '2000' }),
+      });
+
+      await using client = await createShuffleClient(ctx, {
+        masters: master,
+        codec: 'LZ4',
+        availableStorageTypes: STORAGE_MASK.S3,
+        extraProps: garageBaseProps(ctx),
+      });
+      const written = await writeStandardShuffle(client, {
+        shuffleId: 203,
+        tagPrefix: 'garage-red',
+        numMappers: 3,
+        numPartitions: 2,
+        repeatPerPush: 256,
+      });
+      await verifyStandardShuffleReads(client, written, { checkSubRange: true });
+      await client.cleanupShuffle(written.shuffleId);
+      await waitFor(
+        async () => !(await ctx.s3!.listKeys()).some(k => matchesShufflePath(k, client.appId, written.shuffleId)),
+        {
+          timeoutMs: Math.min(ctx.timeoutMs, 15000),
+          intervalMs: 250,
+          description: `Garage S3 object cleanup for ${client.appId}-${written.shuffleId}`,
+        },
+      );
+      return `[${ctx.clientKind}] Garage S3 reduce push/merge/commit, sub-range read, and expiry cleanup verified`;
     },
   },
 ];

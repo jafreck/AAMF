@@ -70,6 +70,10 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     expect(filteredCase.status).toBe(0);
     expect(filteredCase.stdout.trim().split('\n')).toEqual(['hdfs-reduce-push-commit-read']);
 
+    const filteredClientCase = runOracle(['list'], { RAA_ORACLE_FILTER: 'hdfs-reduce-push-commit-read:jvm' });
+    expect(filteredClientCase.status).toBe(0);
+    expect(filteredClientCase.stdout.trim().split('\n')).toEqual(['hdfs-reduce-push-commit-read']);
+
     const badFilter = runOracle(['list'], { RAA_ORACLE_FILTER: 'no-such-scenario' });
     expect(badFilter.status).toBe(2);
     expect(badFilter.stderr).toContain('Unknown oracle case');
@@ -109,6 +113,10 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     const badSuite = runOracle(['verify', '--target', target, '--profile', 'release', '--suite', 'live']);
     expect(badSuite.status).toBe(2);
     expect(badSuite.stderr).toContain('Invalid --suite');
+
+    const badClient = runOracle(['verify', '--target', target, '--profile', 'release', '--client', 'bogus']);
+    expect(badClient.status).toBe(2);
+    expect(badClient.stderr).toContain('Invalid --client');
 
     const mixedRequiresRust = runOracle([
       'certify-jvm',

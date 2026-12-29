@@ -1,7 +1,6 @@
-import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import { applicationLost, requestSlots, unregisterShuffle } from '../client/master-client.ts';
 import { MismatchError, type TlsConnectionOptions, openSession } from '../client/session.ts';
+import { createShuffleClient, verifyStandardShuffleReads, writeStandardShuffle } from '../client/shuffle-client.ts';
 import {
   commitFiles,
   openStream,
@@ -19,20 +18,17 @@ import {
   waitFor,
 } from '../harness/assert.ts';
 import {
-  JVM_FLAGS,
   type WorkerNode,
   assertProcessAlive,
   createClusterHarness,
-  makePartitionLocation,
   matchWorkerEntry,
 } from '../harness/cluster.ts';
 import { getSharedTlsFixtures, sslPropsFor } from '../harness/tls.ts';
 import { buildBatch, decodeRoaringBitmap, deterministicPayload, parseBatches } from '../wire/batch.ts';
 import { STATUS_CODE, STORAGE_MASK } from '../wire/frame.ts';
 import type { DecodedRequestSlotsResponse, PbPartitionLocation } from '../wire/transport.ts';
+import { verifyReplicaByteParity } from './storage-helpers.ts';
 import type { Scenario } from './types.ts';
-
-const SHUFFLE_CLIENT_DRIVER_PATH = fileURLToPath(new URL('../harness/ShuffleClientDriver.java', import.meta.url));
 
 function partitionUniqueId(loc: PbPartitionLocation): string {
   return `${loc.id}-${loc.epoch}`;
@@ -46,121 +42,6 @@ function findMasterAllocatedLocations(resp: DecodedRequestSlotsResponse, worker:
     for (const loc of resource.replicaPartitions) if (loc.rpcPort === worker.ports.rpc) replicas.push(loc);
   }
   return { primaries, replicas };
-}
-
-function runJvmShuffleClientDriver(
-  classpath: string,
-  masterEndpoint: string,
-  codec: 'LZ4' | 'ZSTD',
-  timeoutMs: number,
-  options: { replicate?: boolean; splitThreshold?: string } = {},
-): Promise<string> {
-  const args = [
-    ...JVM_FLAGS,
-    '-cp',
-    classpath,
-    SHUFFLE_CLIENT_DRIVER_PATH,
-    masterEndpoint,
-    codec,
-    String(Boolean(options.replicate)),
-    options.splitThreshold ?? '',
-  ];
-  return new Promise((resolveOut, rejectOut) => {
-    const child = spawn('java', args, {
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    let output = '';
-    child.stdout?.on('data', (chunk: Buffer) => {
-      output += chunk.toString('utf8');
-    });
-    child.stderr?.on('data', (chunk: Buffer) => {
-      output += chunk.toString('utf8');
-    });
-    const label = `${codec}, replicate=${Boolean(options.replicate)}${options.splitThreshold ? `, split=${options.splitThreshold}` : ''}`;
-    const timer = setTimeout(() => {
-      child.kill('SIGKILL');
-      rejectOut(new MismatchError(`ShuffleClientDriver (${label}) timed out after ${timeoutMs}ms\n${output}`));
-    }, timeoutMs);
-    child.once('error', error => {
-      clearTimeout(timer);
-      rejectOut(new MismatchError(`ShuffleClientDriver (${label}) failed to spawn: ${error.message}`));
-    });
-    child.once('exit', (code, signal) => {
-      clearTimeout(timer);
-      if (code === 0 && output.includes('JVM_SHUFFLE_CLIENT_OK')) {
-        resolveOut(output);
-      } else {
-        rejectOut(
-          new MismatchError(`ShuffleClientDriver (${label}) failed (code=${code}, signal=${signal}):\n${output}`),
-        );
-      }
-    });
-  });
-}
-
-async function runReplicationPair(
-  label: string,
-  primary: WorkerNode,
-  replica: WorkerNode,
-  shuffleId: number,
-  timeoutMs: number,
-  tls?: TlsConnectionOptions,
-): Promise<void> {
-  const appId = 'qualify-mixed-cluster';
-  const shuffleKey = `${appId}-${shuffleId}`;
-  const makePair = (id: number) => {
-    const replicaLoc = makePartitionLocation(replica, { id, mode: 1, storageInfo: null });
-    const primaryLoc = makePartitionLocation(primary, { id, mode: 0, peer: replicaLoc, storageInfo: null });
-    return { primaryLoc, replicaLoc };
-  };
-  const pair0 = makePair(0);
-  const pair1 = makePair(1);
-  assertStatus((await reserveSlots(primary.ports.rpc, { applicationId: appId, shuffleId, primaryLocations: [pair0.primaryLoc, pair1.primaryLoc] })).status, STATUS_CODE.SUCCESS, `${label}: ReserveSlots(primary)`);
-  assertStatus((await reserveSlots(replica.ports.rpc, { applicationId: appId, shuffleId, replicaLocations: [pair0.replicaLoc, pair1.replicaLoc] })).status, STATUS_CODE.SUCCESS, `${label}: ReserveSlots(replica)`);
-
-  const p0m2Payload = deterministicPayload(`${label}-p0-m2`, 32768);
-  const p0m0Payload = deterministicPayload(`${label}-p0-m0`, 16384);
-  const p0m1Payload = deterministicPayload(`${label}-p0-m1`, 16384);
-  const p1m0Payload = deterministicPayload(`${label}-p1-m0`, 12288);
-  const batchA = buildBatch(2, 0, 0, p0m2Payload);
-  const batchB = buildBatch(0, 0, 0, p0m0Payload);
-  const batchC = buildBatch(1, 0, 0, p0m1Payload);
-  const batchP1 = buildBatch(0, 0, 0, p1m0Payload);
-
-  {
-    using pc = await openSession(primary.ports.push, { tls, timeoutMs });
-    assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: batchA }, timeoutMs)).status, STATUS_CODE.SUCCESS, `${label}: PushData(0-0)`);
-    assertStatus(
-      (await pushMergedData(pc, { shuffleKey, partitionUniqueIds: ['0-0', '1-0'], batchOffsets: [0, batchB.length], body: Buffer.concat([batchB, batchP1]) }, timeoutMs)).status,
-      STATUS_CODE.SUCCESS,
-      `${label}: PushMergedData(0-0, 1-0)`,
-    );
-    assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: batchC }, timeoutMs)).status, STATUS_CODE.SUCCESS, `${label}: PushData(0-0, m1)`);
-  }
-
-  const c1 = await commitFiles(primary.ports.rpc, { applicationId: appId, shuffleId, primaryIds: ['0-0', '1-0'], mapAttempts: [0, 0, 0], epoch: 1 });
-  const c2 = await commitFiles(replica.ports.rpc, { applicationId: appId, shuffleId, replicaIds: ['0-0', '1-0'], mapAttempts: [0, 0, 0], epoch: 1 });
-  assertStatus(c1.status, STATUS_CODE.SUCCESS, `${label}: CommitFiles(primary)`);
-  assertStatus(c2.status, STATUS_CODE.SUCCESS, `${label}: CommitFiles(replica)`);
-  assert(c1.committedPrimaryIds.includes('0-0') && c1.committedPrimaryIds.includes('1-0'), `${label}: CommitFiles(primary) missing IDs`);
-  assert(c2.committedReplicaIds.includes('0-0') && c2.committedReplicaIds.includes('1-0'), `${label}: CommitFiles(replica) missing IDs`);
-
-  const expected0 = Buffer.concat([batchA, batchB, batchC]);
-  for (const [side, worker, mode] of [
-    ['primary', primary, 0],
-    ['replica', replica, 1],
-  ] as const) {
-    using fc = await openSession(worker.ports.fetch, { tls, timeoutMs });
-    const opened0 = requireOpenStream(await openStream(fc, { shuffleKey, fileName: `0-0-${mode}` }, timeoutMs), `${label}: ${side} OpenStream(0-0-${mode}) failed`);
-    assertBytesEqual(expected0, await readAllChunks(fc, opened0, timeoutMs), `${label}: ${side} 0-0-${mode}`);
-
-    const opened1 = requireOpenStream(await openStream(fc, { shuffleKey, fileName: `1-0-${mode}` }, timeoutMs), `${label}: ${side} OpenStream(1-0-${mode}) failed`);
-    assertBytesEqual(batchP1, await readAllChunks(fc, opened1, timeoutMs), `${label}: ${side} 1-0-${mode}`);
-
-    const subOpen = requireOpenStream(await openStream(fc, { shuffleKey, fileName: `0-0-${mode}`, startIndex: 1, endIndex: 2 }, timeoutMs), `${label}: ${side} sub-range OpenStream failed`);
-    const subBatches = parseBatches(await readAllChunks(fc, subOpen, timeoutMs));
-    assert(subBatches.length === 1 && subBatches[0].mapId === 1 && subBatches[0].payload.equals(p0m1Payload), `${label}: ${side} sub-range [1,2) sort/payload verification failed`);
-  }
 }
 
 export const INTEROP_SCENARIOS: readonly Scenario[] = [
@@ -299,56 +180,51 @@ export const INTEROP_SCENARIOS: readonly Scenario[] = [
     },
   },
   {
-    id: 'jvm-shuffle-client-interop',
-    suite: 'core',
-    tags: ['interop', 'client', 'compression', 'replication', 'split'],
-    async run(ctx) {
-      assert(ctx.classpath, 'Celeborn JVM classpath is required for jvm-shuffle-client-interop');
-      await using cluster = createClusterHarness(ctx);
-      const master = await cluster.startMaster();
-      const splitWorkerProps = {
-        'celeborn.worker.shuffle.partitionSplit.min': '4k',
-        'celeborn.worker.flusher.buffer.size': '4k',
-      };
-      await cluster.startWorker({
-        kind: ctx.subjectKind,
-        id: `${ctx.subjectKind}-client-interop-1`,
-        master,
-        extraProps: splitWorkerProps,
-      });
-      await cluster.startWorker({
-        kind: 'jvm',
-        id: ctx.subjectKind === 'jvm' ? 'jvm-client-interop-2' : 'jvm-client-interop-peer',
-        master,
-        extraProps: splitWorkerProps,
-      });
-
-      const masterEndpoint = `127.0.0.1:${master.ports.rpc}`;
-      const driverTimeout = Math.max(ctx.timeoutMs, 60000);
-      await runJvmShuffleClientDriver(ctx.classpath, masterEndpoint, 'LZ4', driverTimeout, { replicate: false });
-      await runJvmShuffleClientDriver(ctx.classpath, masterEndpoint, 'ZSTD', driverTimeout, { replicate: false });
-      await runJvmShuffleClientDriver(ctx.classpath, masterEndpoint, 'LZ4', driverTimeout, {
-        replicate: true,
-        splitThreshold: '16k',
-      });
-      return 'Real Celeborn 0.7.0 JVM LifecycleManager + ShuffleClient verified for LZ4, ZSTD, and replicated 2-worker split/revive';
-    },
-  },
-  {
     id: 'bidirectional-mixed-replication',
     suite: 'core',
     mixedOnly: true,
+    dualClient: true,
     tags: ['interop', 'mixed', 'replication', 'tls'],
     async run(ctx) {
       await using cluster = createClusterHarness(ctx);
+      const splitProps = {
+        'celeborn.worker.shuffle.partitionSplit.min': '4k',
+        'celeborn.worker.flusher.buffer.size': '4k',
+      };
       const master = await cluster.startMaster();
-      const jvmWorker = await cluster.startWorker({ kind: 'jvm', id: 'JVM Worker', master });
-      const rustWorker = await cluster.startWorker({ kind: 'rust', id: 'Rust Worker', master });
-      await runReplicationPair('jvm-primary-to-rust-replica', jvmWorker, rustWorker, 100, ctx.timeoutMs);
-      await runReplicationPair('rust-primary-to-jvm-replica', rustWorker, jvmWorker, 101, ctx.timeoutMs);
+      const jvmWorker = await cluster.startWorker({ kind: 'jvm', id: 'JVM Worker', master, extraProps: splitProps });
+      const rustWorker = await cluster.startWorker({ kind: 'rust', id: 'Rust Worker', master, extraProps: splitProps });
+
+      await using plainClient = await createShuffleClient(ctx, {
+        masters: master,
+        codec: 'LZ4',
+        replicate: true,
+        splitThreshold: '16k',
+        splitMode: 'HARD',
+      });
+      const plainWritten = await writeStandardShuffle(plainClient, {
+        shuffleId: 100,
+        tagPrefix: 'mixed-plain',
+        numPartitions: 4,
+        rounds: 3,
+        repeatPerPush: 512,
+      });
+      await verifyReplicaByteParity({
+        workerA: jvmWorker,
+        workerB: rustWorker,
+        appId: plainClient.appId,
+        shuffleId: plainWritten.shuffleId,
+        timeoutMs: ctx.timeoutMs,
+        requireBidirectional: true,
+      });
+      await verifyStandardShuffleReads(plainClient, plainWritten, { checkSubRange: true });
+      await plainClient.cleanupShuffle(plainWritten.shuffleId);
 
       const tls = await getSharedTlsFixtures();
       const sslProps = sslPropsFor(tls.serverKeyStore, tls.trustStore, 'TLSv1.3');
+      const tlsMaster = await cluster.startMaster();
+      const jvmTlsWorker = await cluster.startWorker({ kind: 'jvm', id: 'JVM TLS Worker', master: tlsMaster, extraProps: sslProps });
+      const rustTlsWorker = await cluster.startWorker({ kind: 'rust', id: 'Rust TLS Worker', master: tlsMaster, extraProps: sslProps });
       const validTls: TlsConnectionOptions = {
         ca: tls.ca,
         cert: tls.clientCert,
@@ -359,11 +235,31 @@ export const INTEROP_SCENARIOS: readonly Scenario[] = [
         rejectUnauthorized: true,
         expectedFingerprintSha256: tls.serverFingerprint,
       };
-      const jvmTlsWorker = await cluster.startWorker({ kind: 'jvm', id: 'JVM TLS Worker', master, extraProps: sslProps });
-      const rustTlsWorker = await cluster.startWorker({ kind: 'rust', id: 'Rust TLS Worker', master, extraProps: sslProps });
-      await runReplicationPair('jvm-tls-to-rust-replica', jvmTlsWorker, rustTlsWorker, 104, ctx.timeoutMs, validTls);
-      await runReplicationPair('rust-tls-to-jvm-replica', rustTlsWorker, jvmTlsWorker, 105, ctx.timeoutMs, validTls);
-      return 'Bidirectional live replication (JVM<->Rust) for reduce and TLSv1.3 verified';
+      await using tlsClient = await createShuffleClient(ctx, {
+        masters: tlsMaster,
+        codec: 'LZ4',
+        replicate: true,
+        tls: validTls,
+        sslProps: sslPropsFor(tls.serverKeyStore, tls.trustStore, 'TLSv1.3', ['data', 'push', 'fetch', 'replicate']),
+      });
+      const tlsWritten = await writeStandardShuffle(tlsClient, {
+        shuffleId: 104,
+        tagPrefix: 'mixed-tls',
+        numPartitions: 4,
+      });
+      await verifyReplicaByteParity({
+        workerA: jvmTlsWorker,
+        workerB: rustTlsWorker,
+        appId: tlsClient.appId,
+        shuffleId: tlsWritten.shuffleId,
+        timeoutMs: ctx.timeoutMs,
+        tls: validTls,
+        requireBidirectional: true,
+      });
+      await verifyStandardShuffleReads(tlsClient, tlsWritten, { checkSubRange: true });
+      await tlsClient.cleanupShuffle(tlsWritten.shuffleId);
+
+      return `[${ctx.clientKind}] Bidirectional mixed JVM<->Rust replication (plain + split + TLSv1.3, replica parity verified both directions) verified`;
     },
   },
 ];
