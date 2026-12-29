@@ -438,6 +438,17 @@ async function resolveExistingReadableRoots(rawPath: string | undefined): Promis
   }
 }
 
+async function resolveConfiguredReadableRoots(paths: readonly string[]): Promise<string[]> {
+  const roots: string[] = [];
+  for (const rawPath of paths) {
+    const resolved = resolve(rawPath);
+    const canonical = await realpath(resolved);
+    roots.push(resolved);
+    if (canonical !== resolved) roots.push(canonical);
+  }
+  return [...new Set(roots)];
+}
+
 export async function runInSandbox<T>(
   spec: Spec,
   env: Environment,
@@ -464,10 +475,14 @@ export async function runInSandbox<T>(
       adapter: ctx.adapter,
       async exec(command, vars, options = {}) {
         let oracleLogDir: string | undefined;
+        let oracleReadableRoots: string[] = [];
         let services: OracleServiceCluster | undefined;
         let result: SandboxExecResult;
         try {
           if (options.oracle) {
+            if (spec.target.oracle?.readablePaths?.length) {
+              oracleReadableRoots = await resolveConfiguredReadableRoots(spec.target.oracle.readablePaths);
+            }
             await mkdir(oracleLogsBase, { recursive: true, mode: 0o700 });
             oracleLogDir = await mkdtemp(join(oracleLogsBase, 'run-'));
             if (spec.target.oracle?.services?.length) {
@@ -494,6 +509,7 @@ export async function runInSandbox<T>(
               env.sourceRoot,
               ...(oracleAssets ? [oracleAssets] : []),
               ...(options.oracle ? javaHomeRoots : []),
+              ...(options.oracle ? oracleReadableRoots : []),
               ...(oracleLogDir ? [oracleLogDir] : []),
               ...(options.readableRoots ?? []),
             ],

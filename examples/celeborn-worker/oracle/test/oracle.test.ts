@@ -49,6 +49,7 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     expect(spec.target.oracle?.command).toContain('$RAA_SOURCE_PATH');
     expect(spec.target.oracle?.command).not.toContain('--release');
     expect(spec.target.oracle?.command).not.toContain('--profile release');
+    expect(spec.target.oracle?.readablePaths).toEqual([resolve('node_modules')]);
     expect(spec.target.oracle?.services?.map(service => service.name)).toEqual(['hdfs', 's3']);
     expect(spec.budgets.maxRepairAttempts).toBe(15);
   });
@@ -155,10 +156,18 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
       probeScript,
       [
         "import http from 'node:http';",
+        "import { writeFileSync } from 'node:fs';",
         "import { pathToFileURL } from 'node:url';",
         "import { join } from 'node:path';",
         'const assets = process.env.RAA_ORACLE_ASSETS;',
         "const { allocateFreePort, releasePorts } = await import(pathToFileURL(join(assets, 'harness', 'listeners.ts')).href);",
+        "const { validateWorkerApi } = await import(pathToFileURL(join(assets, 'client', 'session.ts')).href);",
+        "const { encodeRoaringBitmap, decodeRoaringBitmap } = await import(pathToFileURL(join(assets, 'wire', 'batch.ts')).href);",
+        'if (!validateWorkerApi("GET /api/v1/applications", { applications: ["a1"] }).ok) process.exit(2);',
+        'if (!decodeRoaringBitmap(encodeRoaringBitmap([7])).has(7)) process.exit(3);',
+        'let writeBlocked = false;',
+        'try { writeFileSync(join(assets, "..", "..", "..", "node_modules", ".raa-ro-probe"), "x"); } catch { writeBlocked = true; }',
+        'if (!writeBlocked) process.exit(4);',
         'const port = await allocateFreePort();',
         "const server = http.createServer((_req, res) => res.end('ok'));",
         "await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', resolve); });",
@@ -186,6 +195,7 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
             command,
             timeoutMs: 15000,
             assetsPath: 'oracle',
+            readablePaths: ['../../node_modules'],
             network: 'loopback',
           },
         },
