@@ -47,6 +47,8 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     expect(spec.target.oracle?.loopbackListeners).toBeUndefined();
     expect(spec.target.oracle?.command).toContain('verify');
     expect(spec.target.oracle?.command).toContain('$RAA_SOURCE_PATH');
+    expect(spec.target.oracle?.command).not.toContain('--release');
+    expect(spec.target.oracle?.command).not.toContain('--profile release');
     expect(spec.target.oracle?.services?.map(service => service.name)).toEqual(['hdfs', 's3']);
     expect(spec.budgets.maxRepairAttempts).toBe(15);
   });
