@@ -92,8 +92,14 @@ export function formatAttemptHighlights(
   return tags;
 }
 
-export function attemptDurationMs(attempt: Pick<AttemptRecord, 'startedAt' | 'endedAt' | 'durationMs'>): number | null {
+export function attemptDurationMs(
+  attempt: Pick<AttemptRecord, 'startedAt' | 'endedAt' | 'durationMs'> & Partial<Pick<AttemptRecord, 'status'>>,
+  nowMs?: number,
+): number | null {
   if (attempt.endedAt !== null) return Math.max(0, attempt.endedAt - attempt.startedAt);
   if (attempt.durationMs !== null) return Math.max(0, attempt.durationMs);
+  if (nowMs !== undefined && attempt.status === 'running') {
+    return Math.max(0, nowMs - attempt.startedAt);
+  }
   return null;
 }

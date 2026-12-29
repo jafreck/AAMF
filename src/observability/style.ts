@@ -195,11 +195,14 @@ html, body, #app { margin: 0; height: 100%; background: var(--bg-canvas); color:
 .finding-head code { min-width: 0; overflow-wrap: anywhere; }
 
 .timeline-pane { display: flex; flex-direction: column; height: 100%; }
+.timeline-empty-live { gap: 8px; color: var(--status-running-text); }
 .timeline-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 8px 12px; border-bottom: 1px solid var(--border-subtle); font-size: 12px; color: var(--text-muted); flex-wrap: wrap; }
+.timeline-toolbar-left { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .timeline-toolbar-right { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .timeline-legend { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
 .timeline-legend-item { display: inline-flex; align-items: center; gap: 4px; }
 .timeline-swatch { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
+.timeline-swatch.running { background-image: repeating-linear-gradient(-45deg, rgba(255, 255, 255, 0.32) 0 3px, transparent 3px 6px); }
 .timeline-zoom button { padding: 3px 8px; font-size: 11px; }
 .timeline-scroll { flex: 1; overflow: auto; background: var(--bg-canvas); }
 .timeline-grid { display: flex; flex-direction: column; min-width: 100%; }
@@ -210,13 +213,19 @@ html, body, #app { margin: 0; height: 100%; background: var(--bg-canvas); color:
 .timeline-tick.last { transform: translateX(-100%); padding-left: 0; padding-right: 4px; }
 .timeline-body { display: flex; }
 .timeline-labels { position: sticky; left: 0; z-index: 2; flex-shrink: 0; background: var(--bg-canvas); border-right: 1px solid var(--border-default); }
-.timeline-label { display: flex; align-items: center; height: 28px; padding: 0 10px; font-size: 12px; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; background: var(--bg-canvas); }
+.timeline-label { display: flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; font-size: 12px; color: var(--text-secondary); background: var(--bg-canvas); }
 .timeline-label.alt { background: var(--bg-subtle); }
+.timeline-label.running { color: var(--status-running-text); }
+.timeline-label-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .timeline-tracks { position: relative; flex-shrink: 0; background: var(--bg-canvas); }
 .timeline-gridline { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--border-subtle); pointer-events: none; }
+.timeline-now-line { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--status-running-text); box-shadow: 0 0 6px rgba(121, 192, 255, 0.65); pointer-events: none; z-index: 2; }
 .timeline-row { position: relative; height: 28px; background: var(--bg-canvas); }
 .timeline-row.alt { background: var(--bg-subtle); }
 .timeline-bar { position: absolute; top: 5px; bottom: 5px; padding: 0; border: 0; border-radius: 3px; cursor: pointer; overflow: hidden; }
+.timeline-bar.running { border-right: 2px solid #ffffff; box-shadow: 0 0 8px rgba(56, 139, 253, 0.45); background-image: repeating-linear-gradient(-45deg, rgba(255, 255, 255, 0.24) 0 6px, transparent 6px 12px); background-size: 17px 17px; animation: timeline-stripes 1s linear infinite; }
+@keyframes timeline-stripes { from { background-position: 0 0; } to { background-position: 17px 0; } }
+@media (prefers-reduced-motion: reduce) { .timeline-bar.running { animation: none; } }
 .timeline-bar-segments { display: flex; width: 100%; height: 100%; }
 .timeline-bar:hover { outline: 1px solid var(--text-secondary); z-index: 1; }
 .timeline-bar.selected { outline: 2px solid #ffffff; z-index: 2; }

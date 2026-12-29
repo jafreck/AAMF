@@ -9,14 +9,20 @@ import {
   buildTimelineTicks,
   clampZoom,
   computeAnchoredScrollLeft,
+  isAttemptRunning,
   MAX_ZOOM,
   MIN_ZOOM,
   TIMELINE_LEGEND,
+  timelineNowX,
 } from './timeline-model.ts';
 
 export interface TimelineViewProps {
   readonly attempts: readonly AttemptRecord[];
   readonly search?: string;
+  readonly nowMs?: number;
+  readonly isRunning?: boolean;
+  readonly livePhase?: string | null;
+  readonly liveDetail?: string | null;
   readonly selectedAttemptId: number | null;
   readonly onSelectAttempt: (id: number) => void;
 }
@@ -25,13 +31,25 @@ const ROW_HEIGHT = 28;
 const LABEL_WIDTH = 210;
 const CHART_RIGHT_PAD = 24;
 
-export function TimelineView({ attempts, search = '', selectedAttemptId, onSelectAttempt }: TimelineViewProps) {
+export function TimelineView({
+  attempts,
+  search = '',
+  nowMs,
+  isRunning = false,
+  livePhase = null,
+  liveDetail = null,
+  selectedAttemptId,
+  onSelectAttempt,
+}: TimelineViewProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const pendingScrollRef = useRef<number | null>(null);
   const [zoom, setZoom] = useState(1);
   const [paneWidth, setPaneWidth] = useState(900);
 
-  const model = useMemo(() => buildTimelineModel(attempts, search), [attempts, search]);
+  const model = useMemo(
+    () => buildTimelineModel(attempts, search, { nowMs, isRunning }),
+    [attempts, search, nowMs, isRunning],
+  );
   const hasVisibleLanes = model.lanes.length > 0;
 
   useEffect(() => {
@@ -102,6 +120,14 @@ export function TimelineView({ attempts, search = '', selectedAttemptId, onSelec
   };
 
   if (!attempts.length) {
+    if (isRunning) {
+      return (
+        <div className="empty-pane timeline-empty-live">
+          <span className="status-dot" aria-hidden="true" />
+          <span>{livePhase ?? 'running'}{liveDetail ? ` · ${liveDetail}` : ''} — waiting for first attempt…</span>
+        </div>
+      );
+    }
     return <div className="empty-pane">No attempts recorded yet.</div>;
   }
   if (!hasVisibleLanes) {
@@ -109,16 +135,28 @@ export function TimelineView({ attempts, search = '', selectedAttemptId, onSelec
   }
 
   const visibleAttempts = [...model.byLane.values()].reduce((sum, list) => sum + list.length, 0);
+  const nowX = timelineNowX(model, chartWidth);
 
   return (
     <div className="timeline-pane">
       <div className="timeline-toolbar">
-        <span className="tabular-nums">{visibleAttempts} attempts across {model.lanes.length} lanes</span>
+        <div className="timeline-toolbar-left">
+          <span className="tabular-nums">{visibleAttempts} attempts across {model.lanes.length} lanes</span>
+          {model.isLive ? (
+            <span className="pill" data-status="running">
+              <span className="status-dot" aria-hidden="true" />{' '}
+              {model.runningCount > 0 ? `${model.runningCount} running` : (livePhase ?? 'running')}
+            </span>
+          ) : null}
+        </div>
         <div className="timeline-toolbar-right">
           <div className="timeline-legend">
             {TIMELINE_LEGEND.map(item => (
               <span key={item.label} className="timeline-legend-item">
-                <span className="timeline-swatch" style={{ backgroundColor: item.color }} />
+                <span
+                  className={item.running ? 'timeline-swatch running' : 'timeline-swatch'}
+                  style={{ backgroundColor: item.color }}
+                />
                 {item.label}
               </span>
             ))}
@@ -169,20 +207,28 @@ export function TimelineView({ attempts, search = '', selectedAttemptId, onSelec
           </div>
           <div className="timeline-body">
             <div className="timeline-labels" style={{ width: LABEL_WIDTH, height: bodyHeight }}>
-              {model.lanes.map((lane, rowIndex) => (
-                <div
-                  key={lane}
-                  className={rowIndex % 2 === 1 ? 'timeline-label alt' : 'timeline-label'}
-                  title={lane}
-                >
-                  {lane}
-                </div>
-              ))}
+              {model.lanes.map((lane, rowIndex) => {
+                const laneRunning = model.isLive && model.runningLanes.has(lane);
+                const classes = [
+                  'timeline-label',
+                  rowIndex % 2 === 1 ? 'alt' : '',
+                  laneRunning ? 'running' : '',
+                ].filter(Boolean).join(' ');
+                return (
+                  <div key={lane} className={classes} title={lane}>
+                    {laneRunning ? <span className="status-dot" aria-hidden="true" /> : null}
+                    <span className="timeline-label-text">{lane}</span>
+                  </div>
+                );
+              })}
             </div>
             <div className="timeline-tracks" style={{ width: trackWidth, height: bodyHeight }}>
               {ticks.map((tick, index) => (
                 <div key={index} className="timeline-gridline" style={{ left: tick.x }} />
               ))}
+              {nowX !== null ? (
+                <div className="timeline-now-line" style={{ left: nowX }} aria-hidden="true" />
+              ) : null}
               {model.lanes.map((lane, rowIndex) => (
                 <div
                   key={lane}
@@ -190,20 +236,27 @@ export function TimelineView({ attempts, search = '', selectedAttemptId, onSelec
                 >
                   {(model.byLane.get(lane) ?? []).map(attempt => {
                     const { left, width, durationMs } = attemptBarMetrics(attempt, model, chartWidth);
-                    const segments = attemptBarSegments(attempt);
+                    const running = model.isLive && isAttemptRunning(attempt);
+                    const segments = running ? [] : attemptBarSegments(attempt);
                     const bg = attemptBarColor(attempt);
                     const label = formatAttemptLabel(attempt);
                     const highlights = formatAttemptHighlights(attempt).map(tag => tag.label).join(', ');
                     const elapsed = attempt.durationMs ?? durationMs;
-                    const suffix = highlights ? ` · ${highlights}` : '';
+                    const modelNote = running && attempt.model ? ` · ${attempt.model}` : '';
+                    const suffix = `${modelNote}${highlights ? ` · ${highlights}` : ''}`;
                     const tooltip = elapsed !== null
                       ? `${label} (${formatDuration(elapsed)}, ${attempt.status}${suffix})`
                       : `${label} (${attempt.status}${suffix})`;
+                    const classes = [
+                      'timeline-bar',
+                      running ? 'running' : '',
+                      attempt.id === selectedAttemptId ? 'selected' : '',
+                    ].filter(Boolean).join(' ');
                     return (
                       <button
                         key={attempt.id}
                         type="button"
-                        className={attempt.id === selectedAttemptId ? 'timeline-bar selected' : 'timeline-bar'}
+                        className={classes}
                         style={{
                           left,
                           width,

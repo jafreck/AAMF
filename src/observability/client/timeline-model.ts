@@ -20,13 +20,21 @@ const kindColors: Readonly<Record<string, string>> = {
 };
 
 const statusBarOverrides: Readonly<Record<string, string>> = {
+  running: 'var(--status-running-border)',
   failed: 'var(--status-failed-border)',
   paused: 'var(--status-paused-border)',
   cancelled: 'var(--status-cancelled-border)',
   interrupted: 'var(--status-interrupted-border)',
 };
 
-export const TIMELINE_LEGEND = [
+export interface TimelineLegendItem {
+  readonly label: string;
+  readonly color: string;
+  readonly running?: boolean;
+}
+
+export const TIMELINE_LEGEND: readonly TimelineLegendItem[] = [
+  { label: 'running', color: 'var(--status-running-border)', running: true },
   { label: 'setup', color: 'var(--status-running-border)' },
   { label: 'task', color: 'var(--status-done-border)' },
   { label: 'check', color: 'var(--status-verifying-border)' },
@@ -34,7 +42,7 @@ export const TIMELINE_LEGEND = [
   { label: 'repair', color: 'var(--status-paused-border)' },
   { label: 'review', color: 'var(--status-reviewing-border)' },
   { label: 'failed', color: 'var(--status-failed-border)' },
-] as const;
+];
 
 export function attemptBarColor(attempt: Pick<AttemptRecord, 'kind' | 'status'>): string {
   return statusBarOverrides[attempt.status] ?? kindColors[attempt.kind] ?? 'var(--status-running-border)';
@@ -102,15 +110,32 @@ export function attemptBarSegments(attempt: Pick<AttemptRecord, 'checks'>): read
   return segments;
 }
 
+export interface TimelineModelOptions {
+  readonly nowMs?: number;
+  readonly isRunning?: boolean;
+}
+
 export interface TimelineModel {
   readonly lanes: readonly string[];
   readonly minT: number;
   readonly maxT: number;
   readonly span: number;
   readonly byLane: ReadonlyMap<string, readonly AttemptRecord[]>;
+  readonly isLive: boolean;
+  readonly nowMs: number | null;
+  readonly runningCount: number;
+  readonly runningLanes: ReadonlySet<string>;
 }
 
-export function buildTimelineModel(attempts: readonly AttemptRecord[], search = ''): TimelineModel {
+export function isAttemptRunning(attempt: Pick<AttemptRecord, 'status' | 'endedAt'>): boolean {
+  return attempt.status === 'running' && attempt.endedAt === null;
+}
+
+export function buildTimelineModel(
+  attempts: readonly AttemptRecord[],
+  search = '',
+  options: TimelineModelOptions = {},
+): TimelineModel {
   const query = normalizeSearchQuery(search);
   const filtered = query
     ? attempts.filter(attempt => {
@@ -119,17 +144,29 @@ export function buildTimelineModel(attempts: readonly AttemptRecord[], search = 
         return lane.includes(query)
           || kind.includes(query)
           || attempt.kind.toLowerCase().includes(query)
+          || attempt.status.toLowerCase().includes(query)
+          || (attempt.model ?? '').toLowerCase().includes(query)
           || attempt.checks.some(c => c.name.toLowerCase().includes(query));
       })
     : attempts;
 
   if (!filtered.length) {
-    return { lanes: [], minT: 0, maxT: 1, span: 1, byLane: new Map() };
+    return {
+      lanes: [],
+      minT: 0,
+      maxT: 1,
+      span: 1,
+      byLane: new Map(),
+      isLive: false,
+      nowMs: null,
+      runningCount: 0,
+      runningLanes: new Set(),
+    };
   }
   const lanes: string[] = [];
   const byLane = new Map<string, AttemptRecord[]>();
-  let minT = Number.POSITIVE_INFINITY;
-  let maxT = Number.NEGATIVE_INFINITY;
+  const runningLanes = new Set<string>();
+  let runningCount = 0;
   for (const attempt of filtered) {
     const lane = formatAttemptTarget(attempt, attempt.kind);
     const bucket = byLane.get(lane);
@@ -138,12 +175,45 @@ export function buildTimelineModel(attempts: readonly AttemptRecord[], search = 
       lanes.push(lane);
       byLane.set(lane, [attempt]);
     }
+    if (isAttemptRunning(attempt)) {
+      runningCount++;
+      runningLanes.add(lane);
+    }
+  }
+
+  const isLive = options.nowMs !== undefined && (Boolean(options.isRunning) || runningCount > 0);
+  const effectiveNow = isLive ? options.nowMs! : null;
+  let minT = Number.POSITIVE_INFINITY;
+  let maxT = Number.NEGATIVE_INFINITY;
+  for (const attempt of filtered) {
     if (attempt.startedAt < minT) minT = attempt.startedAt;
-    const end = attempt.startedAt + (attemptDurationMs(attempt) ?? 0);
+    const duration = attemptDurationMs(attempt, effectiveNow ?? undefined);
+    const end = attempt.startedAt + (duration ?? 0);
     if (end > maxT) maxT = end;
   }
+  if (effectiveNow !== null && effectiveNow > maxT) {
+    maxT = effectiveNow;
+  }
   const clampedMaxT = Math.max(maxT, minT + 1000);
-  return { lanes, minT, maxT: clampedMaxT, span: Math.max(1, clampedMaxT - minT), byLane };
+  return {
+    lanes,
+    minT,
+    maxT: clampedMaxT,
+    span: Math.max(1, clampedMaxT - minT),
+    byLane,
+    isLive,
+    nowMs: effectiveNow,
+    runningCount,
+    runningLanes,
+  };
+}
+
+export function timelineNowX(
+  model: Pick<TimelineModel, 'isLive' | 'nowMs' | 'minT' | 'span'>,
+  chartWidth: number,
+): number | null {
+  if (!model.isLive || model.nowMs === null) return null;
+  return Math.min(chartWidth, Math.max(0, ((model.nowMs - model.minT) / model.span) * chartWidth));
 }
 
 export interface TimelineTick {
@@ -169,11 +239,11 @@ export interface AttemptBarMetrics {
 }
 
 export function attemptBarMetrics(
-  attempt: Pick<AttemptRecord, 'startedAt' | 'endedAt' | 'durationMs'>,
-  model: Pick<TimelineModel, 'minT' | 'span'>,
+  attempt: Pick<AttemptRecord, 'startedAt' | 'endedAt' | 'durationMs'> & Partial<Pick<AttemptRecord, 'status'>>,
+  model: Pick<TimelineModel, 'minT' | 'span'> & Partial<Pick<TimelineModel, 'nowMs'>>,
   chartWidth: number,
 ): AttemptBarMetrics {
-  const durationMs = attemptDurationMs(attempt);
+  const durationMs = attemptDurationMs(attempt, model.nowMs ?? undefined);
   const left = ((attempt.startedAt - model.minT) / model.span) * chartWidth;
   const rawWidth = ((durationMs ?? 0) / model.span) * chartWidth;
   return { left, width: Math.max(MIN_BAR_WIDTH, rawWidth), durationMs };

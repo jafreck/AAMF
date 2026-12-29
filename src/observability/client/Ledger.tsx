@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import type { DashboardSnapshot } from '../model.ts';
 import {
+  attemptDurationMs,
   formatAttemptHighlights,
   formatAttemptKind,
   formatAttemptTarget,
@@ -13,6 +14,7 @@ import { normalizeSearchQuery } from './graph-model.ts';
 export interface LedgerProps {
   readonly snapshot: DashboardSnapshot;
   readonly search: string;
+  readonly nowMs?: number;
   readonly selectedAttemptId: number | null;
   readonly canToggleGuidance?: boolean;
   readonly onSelectAttempt: (id: number) => void;
@@ -24,6 +26,7 @@ type LedgerTab = 'attempts' | 'events' | 'guidance';
 export function Ledger({
   snapshot,
   search,
+  nowMs,
   selectedAttemptId,
   canToggleGuidance,
   onSelectAttempt,
@@ -98,7 +101,7 @@ export function Ledger({
                   <td>{formatAttemptTarget(a)}</td>
                   <td><span className="pill" data-status={a.status}>{a.status}</span></td>
                   <td>{a.model ?? '-'}</td>
-                  <td>{formatDuration(a.durationMs)}</td>
+                  <td>{formatDuration(attemptDurationMs(a, nowMs))}</td>
                   <td>{formatCost(a.cost)}</td>
                   <td><code>{shortCommit(a.resultCommit)}</code></td>
                   <td className="truncate">

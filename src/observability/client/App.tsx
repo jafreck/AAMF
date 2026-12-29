@@ -760,6 +760,10 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
                   <TimelineView
                     attempts={snapshot.attempts}
                     search={search}
+                    nowMs={isRunning ? nowMs : undefined}
+                    isRunning={isRunning}
+                    livePhase={snapshot.live.phase}
+                    liveDetail={snapshot.live.detail}
                     selectedAttemptId={selection?.kind === 'attempt' ? selection.id : null}
                     onSelectAttempt={id => setSelection({ kind: 'attempt', id })}
                   />
@@ -768,6 +772,7 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
                   <Ledger
                     snapshot={snapshot}
                     search={search}
+                    nowMs={isRunning ? nowMs : undefined}
                     selectedAttemptId={selection?.kind === 'attempt' ? selection.id : null}
                     canToggleGuidance={control.status.writable}
                     onSelectAttempt={id => setSelection({ kind: 'attempt', id })}
@@ -779,6 +784,7 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
             <Inspector
               snapshot={snapshot}
               selection={selection}
+              nowMs={isRunning ? nowMs : undefined}
               actions={inspectorActions}
               onSelect={setSelection}
             />

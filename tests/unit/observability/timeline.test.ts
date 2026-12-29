@@ -21,9 +21,11 @@ import {
   buildTimelineTicks,
   clampZoom,
   computeAnchoredScrollLeft,
+  isAttemptRunning,
   MAX_ZOOM,
   MIN_BAR_WIDTH,
   MIN_ZOOM,
+  timelineNowX,
 } from '../../../src/observability/client/timeline-model.ts';
 import type { AttemptRecord } from '../../../src/state/store.ts';
 
@@ -204,9 +206,72 @@ describe('observability timeline model', () => {
     const oracleFiltered = buildTimelineModel(attempts, 'oracle');
     expect(oracleFiltered.lanes).toEqual(['finalization']);
 
+    expect(attemptBarColor({ kind: 'task', status: 'running' })).toBe('var(--status-running-border)');
     expect(attemptBarColor({ kind: 'task', status: 'paused' })).toBe('var(--status-paused-border)');
     expect(attemptBarColor({ kind: 'task', status: 'cancelled' })).toBe('var(--status-cancelled-border)');
     expect(attemptBarColor({ kind: 'task', status: 'interrupted' })).toBe('var(--status-interrupted-border)');
     expect(attemptBarColor({ kind: 'task', status: 'passed' })).toBe('var(--status-done-border)');
+  });
+
+  it('advances running agent bars and timeline span with nowMs until the run completes', () => {
+    const done = makeAttempt({
+      id: 1,
+      unitId: 'money',
+      taskId: 'money-types',
+      startedAt: 1000,
+      endedAt: 3000,
+      durationMs: 2000,
+      status: 'passed',
+    });
+    const running = makeAttempt({
+      id: 2,
+      unitId: 'money',
+      taskId: 'money-ops',
+      model: 'gemini-3-pro',
+      startedAt: 3000,
+      endedAt: null,
+      durationMs: null,
+      status: 'running',
+    });
+
+    expect(isAttemptRunning(done)).toBe(false);
+    expect(isAttemptRunning(running)).toBe(true);
+    expect(attemptDurationMs(running, 7000)).toBe(4000);
+    expect(attemptDurationMs(done, 7000)).toBe(2000);
+
+    const liveModel = buildTimelineModel([done, running], '', { nowMs: 7000, isRunning: true });
+    expect(liveModel.isLive).toBe(true);
+    expect(liveModel.runningCount).toBe(1);
+    expect([...liveModel.runningLanes]).toEqual(['money/money-ops']);
+    expect(liveModel.minT).toBe(1000);
+    expect(liveModel.maxT).toBe(7000);
+    expect(liveModel.span).toBe(6000);
+    expect(timelineNowX(liveModel, 600)).toBeCloseTo(600, 5);
+
+    const runningMetrics = attemptBarMetrics(running, liveModel, 600);
+    expect(runningMetrics.durationMs).toBe(4000);
+    expect(runningMetrics.left).toBeCloseTo(200, 5);
+    expect(runningMetrics.width).toBeCloseTo(400, 5);
+
+    const laterModel = buildTimelineModel([done, running], '', { nowMs: 11_000, isRunning: true });
+    expect(laterModel.maxT).toBe(11_000);
+    const laterRunning = attemptBarMetrics(running, laterModel, 1000);
+    expect(laterRunning.durationMs).toBe(8000);
+    expect(laterRunning.width).toBeCloseTo(800, 5);
+
+    const betweenAttempts = buildTimelineModel([done], '', { nowMs: 9000, isRunning: true });
+    expect(betweenAttempts.isLive).toBe(true);
+    expect(betweenAttempts.runningCount).toBe(0);
+    expect(betweenAttempts.maxT).toBe(9000);
+    expect(timelineNowX(betweenAttempts, 800)).toBeCloseTo(800, 5);
+
+    const completed = buildTimelineModel([done], '', { nowMs: 9000, isRunning: false });
+    expect(completed.isLive).toBe(false);
+    expect(completed.maxT).toBe(3000);
+    expect(timelineNowX(completed, 800)).toBeNull();
+
+    const statusFiltered = buildTimelineModel([done, running], 'running', { nowMs: 7000, isRunning: true });
+    expect(statusFiltered.lanes).toEqual(['money/money-ops']);
+    expect(statusFiltered.runningCount).toBe(1);
   });
 });
