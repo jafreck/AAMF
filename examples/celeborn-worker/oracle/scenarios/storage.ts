@@ -104,7 +104,45 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = [
       assert(evicted && typeof evicted.value === 'number' && evicted.value >= 1, 'Expected evicted file metric >= 1');
 
       await client.cleanupShuffle(written.shuffleId);
-      return `[${ctx.clientKind}] MEMORY/SSD/HDD tiering (small in MEMORY, large evicted to SSD over HDD), eviction metrics, and byte-exact read verified`;
+
+      const hddFallbackDir = join(baseDir, 'tier-mem-hdd');
+      await mkdir(hddFallbackDir, { recursive: true });
+      const fallbackMaster = await cluster.startMaster();
+      const fallbackWorker = await cluster.startWorker({
+        id: 'worker-mem-hdd',
+        prefix: 'worker',
+        master: fallbackMaster,
+        storageDir: hddFallbackDir,
+        extraProps: memoryEvictionProps('MEMORY,HDD', {
+          'celeborn.worker.storage.dirs': `${hddFallbackDir}:disktype=HDD`,
+          'celeborn.worker.memoryFileStorage.evict.ratio': '0.5',
+          ...PROMETHEUS_METRICS_PROPS,
+        }),
+      });
+      await using fallbackClient = await createShuffleClient(ctx, {
+        masters: fallbackMaster,
+        codec: 'NONE',
+        availableStorageTypes: STORAGE_MASK.MEMORY | STORAGE_MASK.LOCAL_DISK,
+        extraProps: { 'celeborn.storage.availableTypes': 'MEMORY,HDD' },
+      });
+      const fallbackWritten = await writeMemoryEvictionShuffle(fallbackClient, {
+        shuffleId: 41,
+        tagPrefix: 'mem-hdd-fallback',
+      });
+      const fallbackHddFiles = await listFilesRecursive(hddFallbackDir);
+      assert(
+        fallbackHddFiles.some(f => matchesShufflePath(f, fallbackWritten.appId, fallbackWritten.shuffleId) && /(?:^|\/)1-0-0$/.test(f)),
+        `Expected evicted partition 1-0-0 on HDD tier when SSD absent, got ${JSON.stringify(fallbackHddFiles)}`,
+      );
+      await verifyMemoryEvictionReads(fallbackClient, fallbackWritten);
+      const fallbackProm = await httpRequest(fallbackWorker.ports.http, { path: '/metrics/prometheus' }, ctx.timeoutMs);
+      assert(fallbackProm.status === 200, `Expected 200 from /metrics/prometheus, got ${fallbackProm.status}`);
+      const fallbackEvicted = parsePrometheusMetrics(fallbackProm.body).find(
+        s => s.name === 'metrics_EvictedFileCount_Value' || s.name === 'metrics_EvictedLocalFileCount_Value',
+      );
+      assert(fallbackEvicted && typeof fallbackEvicted.value === 'number' && fallbackEvicted.value >= 1, 'Expected HDD fallback evicted file metric >= 1');
+      await fallbackClient.cleanupShuffle(fallbackWritten.shuffleId);
+      return `[${ctx.clientKind}] MEMORY/SSD/HDD tiering (SSD preferred over HDD), MEMORY->HDD fallback, eviction metrics, and byte-exact reads verified`;
     },
   },
   {
@@ -236,7 +274,39 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = [
             STATUS_CODE.SUCCESS,
             'ReserveSlots on remaining healthy disk',
           );
+          await setDirTreeMode(ssdDir, 0o555, true);
+          await waitFor(
+            async () => {
+              const current = (await master.getWorkers()).workers.find(item => matchWorkerEntry(item, worker));
+              const currentDisks = parseDiskEntries(current?.diskInfos);
+              return currentDisks.length >= 1 && currentDisks.every(d => !d.healthy);
+            },
+            {
+              timeoutMs: Math.min(ctx.timeoutMs, 15000),
+              intervalMs: 150,
+              description: 'Master /api/v1/workers reporting all local disks unhealthy',
+              checkAlive,
+            },
+          );
+          assertStatus(
+            (
+              await reserveSlots(worker.ports.rpc, {
+                applicationId: appId,
+                shuffleId: 39,
+                primaryLocations: [
+                  makePartitionLocation(worker, {
+                    id: 0,
+                    storageInfo: { type: ssdDisk.storageType, mountPoint: ssdDisk.mountPoint, availableStorageTypes: STORAGE_MASK.LOCAL_DISK },
+                  }),
+                ],
+                availableStorageTypes: STORAGE_MASK.LOCAL_DISK,
+              })
+            ).status,
+            STATUS_CODE.NO_AVAILABLE_WORKING_DIR,
+            'ReserveSlots when all local working dirs are unhealthy',
+          );
         } finally {
+          await setDirTreeMode(ssdDir, 0o755, false);
           await setDirTreeMode(hddDir, 0o755, false);
         }
       } else {
@@ -246,7 +316,8 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = [
           await waitFor(
             async () => {
               const current = (await master.getWorkers()).workers.find(item => matchWorkerEntry(item, worker));
-              return parseDiskEntries(current?.diskInfos).some(d => !d.healthy);
+              const currentDisks = parseDiskEntries(current?.diskInfos);
+              return currentDisks.length >= 1 && currentDisks.every(d => !d.healthy);
             },
             {
               timeoutMs: Math.min(ctx.timeoutMs, 15000),
@@ -255,43 +326,61 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = [
               checkAlive,
             },
           );
+          assertStatus(
+            (
+              await reserveSlots(worker.ports.rpc, {
+                applicationId: appId,
+                shuffleId: 39,
+                primaryLocations: [
+                  makePartitionLocation(worker, {
+                    id: 0,
+                    storageInfo: { type: ssdDisk.storageType, mountPoint: ssdDisk.mountPoint, availableStorageTypes: STORAGE_MASK.LOCAL_DISK },
+                  }),
+                ],
+                availableStorageTypes: STORAGE_MASK.LOCAL_DISK,
+              })
+            ).status,
+            STATUS_CODE.NO_AVAILABLE_WORKING_DIR,
+            'ReserveSlots when all local working dirs are unhealthy',
+          );
         } finally {
           await setDirTreeMode(ssdDir, 0o755, false);
           await setDirTreeMode(hddDir, 0o755, false);
         }
-        await waitFor(
-          async () => {
-            const current = (await master.getWorkers()).workers.find(item => matchWorkerEntry(item, worker));
-            const currentDisks = parseDiskEntries(current?.diskInfos);
-            return currentDisks.length >= 1 && currentDisks.every(d => d.healthy);
-          },
-          {
-            timeoutMs: Math.min(ctx.timeoutMs, 15000),
-            intervalMs: 150,
-            description: 'Master /api/v1/workers recovering disk status to HEALTHY after permissions restored',
-            checkAlive,
-          },
-        );
-        assertStatus(
-          (
-            await reserveSlots(worker.ports.rpc, {
-              applicationId: appId,
-              shuffleId: 30,
-              primaryLocations: [
-                makePartitionLocation(worker, {
-                  id: 0,
-                  storageInfo: { type: ssdDisk.storageType, mountPoint: ssdDisk.mountPoint, availableStorageTypes: STORAGE_MASK.LOCAL_DISK },
-                }),
-              ],
-            })
-          ).status,
-          STATUS_CODE.SUCCESS,
-          'ReserveSlots after single-mount disk health recovery',
-        );
       }
+      await waitFor(
+        async () => {
+          const current = (await master.getWorkers()).workers.find(item => matchWorkerEntry(item, worker));
+          const currentDisks = parseDiskEntries(current?.diskInfos);
+          return currentDisks.length >= 1 && currentDisks.every(d => d.healthy);
+        },
+        {
+          timeoutMs: Math.min(ctx.timeoutMs, 15000),
+          intervalMs: 150,
+          description: 'Master /api/v1/workers recovering disk status to HEALTHY after permissions restored',
+          checkAlive,
+        },
+      );
+      assertStatus(
+        (
+          await reserveSlots(worker.ports.rpc, {
+            applicationId: appId,
+            shuffleId: 40,
+            primaryLocations: [
+              makePartitionLocation(worker, {
+                id: 0,
+                storageInfo: { type: ssdDisk.storageType, mountPoint: ssdDisk.mountPoint, availableStorageTypes: STORAGE_MASK.LOCAL_DISK },
+              }),
+            ],
+            availableStorageTypes: STORAGE_MASK.LOCAL_DISK,
+          })
+        ).status,
+        STATUS_CODE.SUCCESS,
+        'ReserveSlots after local disk health recovery',
+      );
       return hasMultiMount
-        ? 'multi-disk SSD/HDD mount routing, DiskMonitor unhealthy disk detection on live Master, and healthy-disk resilience verified'
-        : 'explicit mountPoint routing, DiskMonitor unhealthy/healthy transition on live Master, and recovery verified on single-mount host';
+        ? 'multi-disk SSD/HDD mount routing, DiskMonitor unhealthy->NO_AVAILABLE_WORKING_DIR->healthy recovery, and healthy-disk resilience verified'
+        : 'explicit mountPoint routing, DiskMonitor unhealthy->NO_AVAILABLE_WORKING_DIR->healthy recovery verified on single-mount host';
     },
   },
 ];

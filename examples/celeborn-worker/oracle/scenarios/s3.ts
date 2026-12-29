@@ -17,7 +17,7 @@ import {
   createClusterHarness,
   makePartitionLocation,
 } from '../harness/cluster.ts';
-import { buildBatch, deterministicPayload, parsePrometheusMetrics } from '../wire/batch.ts';
+import { buildBatch, decodeRoaringBitmap, deterministicPayload, parsePrometheusMetrics } from '../wire/batch.ts';
 import { STATUS_CODE, STORAGE_MASK, STORAGE_TYPE } from '../wire/frame.ts';
 import { type PartitionLocationInit, StreamType } from '../wire/transport.ts';
 import {
@@ -51,7 +51,10 @@ function garageBaseProps(ctx: OracleContext, extra: Record<string, string> = {})
   };
 }
 
-function makeS3Location(worker: WorkerNode, options: { id?: number; epoch?: number; mode?: number } = {}): PartitionLocationInit {
+function makeS3Location(
+  worker: WorkerNode,
+  options: { id?: number; epoch?: number; mode?: number; peer?: PartitionLocationInit } = {},
+): PartitionLocationInit {
   return makePartitionLocation(worker, {
     ...options,
     storageInfo: { type: STORAGE_TYPE.S3, mountPoint: '', availableStorageTypes: STORAGE_MASK.S3 },
@@ -295,6 +298,122 @@ export const S3_SCENARIOS: readonly Scenario[] = [
         },
       );
       return `[${ctx.clientKind}] Garage S3 reduce push/merge/commit, full read, and expiry cleanup verified`;
+    },
+  },
+  {
+    id: 's3-garage-range-bitmap-and-replication',
+    suite: 's3',
+    tags: ['s3', 'garage', 'replication', 'reduce'],
+    async run(ctx) {
+      assert(ctx.s3, 'Garage S3 backend required');
+      await using cluster = createClusterHarness(ctx);
+      const workerProps = garageBaseProps(ctx, { 'celeborn.worker.heartbeat.timeout': '2000' });
+      const master = await cluster.startMaster({ extraProps: garageBaseProps(ctx) });
+      const w1 = await cluster.startWorker({ id: 's3-rep-worker1', prefix: 'worker1', master, extraProps: workerProps });
+      const w2 = await cluster.startWorker({ id: 's3-rep-worker2', prefix: 'worker2', master, extraProps: workerProps });
+
+      const appId = 'oracle-garage-s3-rep';
+      const shuffleId = 204;
+      const shuffleKey = `${appId}-${shuffleId}`;
+      assertStatus(
+        (
+          await requestSlots(
+            master.ports.rpc,
+            { applicationId: appId, shuffleId, partitionIdList: [0, 1], shouldReplicate: true, availableStorageTypes: STORAGE_MASK.S3 },
+            { timeoutMs: ctx.timeoutMs },
+          )
+        ).status,
+        STATUS_CODE.SUCCESS,
+        'Master RequestSlots(Garage S3 replication)',
+      );
+      const replicaLoc0 = makeS3Location(w2, { id: 0, mode: 1 });
+      const primaryLoc0 = makeS3Location(w1, { id: 0, mode: 0, peer: replicaLoc0 });
+      const replicaLoc1 = makeS3Location(w2, { id: 1, mode: 1 });
+      const primaryLoc1 = makeS3Location(w1, { id: 1, mode: 0, peer: replicaLoc1 });
+
+      assertStatus(
+        (
+          await reserveSlots(
+            w1.ports.rpc,
+            {
+              applicationId: appId,
+              shuffleId,
+              primaryLocations: [primaryLoc0, primaryLoc1],
+              rangeReadFilter: true,
+              availableStorageTypes: STORAGE_MASK.S3,
+            },
+            { timeoutMs: ctx.timeoutMs },
+          )
+        ).status,
+        STATUS_CODE.SUCCESS,
+        'ReserveSlots(Garage S3 primary)',
+      );
+      assertStatus(
+        (
+          await reserveSlots(
+            w2.ports.rpc,
+            {
+              applicationId: appId,
+              shuffleId,
+              replicaLocations: [replicaLoc0, replicaLoc1],
+              rangeReadFilter: true,
+              availableStorageTypes: STORAGE_MASK.S3,
+            },
+            { timeoutMs: ctx.timeoutMs },
+          )
+        ).status,
+        STATUS_CODE.SUCCESS,
+        'ReserveSlots(Garage S3 replica)',
+      );
+
+      const b2 = buildBatch(2, 0, 0, deterministicPayload('s3-rep-m2', 24576));
+      const b0 = buildBatch(0, 0, 0, deterministicPayload('s3-rep-m0', 24576));
+      const b1 = buildBatch(1, 0, 0, deterministicPayload('s3-rep-m1', 24576));
+      const bRepOnly = buildBatch(0, 0, 0, deterministicPayload('s3-rep-only', 24576));
+      {
+        using pc = await openSession(w1.ports.push, { timeoutMs: ctx.timeoutMs });
+        for (const batch of [b2, b0, b1]) {
+          assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: batch }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(Garage S3 replicated 0-0)');
+        }
+        assertStatus((await pushData(pc, { shuffleKey, partitionUniqueId: '1-0', body: bRepOnly }, ctx.timeoutMs)).status, STATUS_CODE.SUCCESS, 'PushData(Garage S3 replicated 1-0)');
+      }
+
+      assertStatus(
+        (await destroyWorkerSlots(w1.ports.rpc, { shuffleKey, primaryLocations: ['1-0'] }, { timeoutMs: ctx.timeoutMs })).status,
+        STATUS_CODE.SUCCESS,
+        'Destroy primary 1-0 before committing replica 1-0 on Garage S3',
+      );
+      assertStatus(
+        (await destroyWorkerSlots(w2.ports.rpc, { shuffleKey, replicaLocations: ['0-0'] }, { timeoutMs: ctx.timeoutMs })).status,
+        STATUS_CODE.SUCCESS,
+        'Destroy replica 0-0 before committing primary 0-0 on Garage S3',
+      );
+
+      const c1 = await commitFiles(w1.ports.rpc, { applicationId: appId, shuffleId, primaryIds: ['0-0'], mapAttempts: [0, 0, 0], epoch: 1 }, { timeoutMs: ctx.timeoutMs });
+      const c2 = await commitFiles(w2.ports.rpc, { applicationId: appId, shuffleId, replicaIds: ['1-0'], mapAttempts: [0, 0, 0], epoch: 1 }, { timeoutMs: ctx.timeoutMs });
+      assertStatus(c1.status, STATUS_CODE.SUCCESS, 'CommitFiles(Garage S3 primary)');
+      assertStatus(c2.status, STATUS_CODE.SUCCESS, 'CommitFiles(Garage S3 replica)');
+
+      const bitmap = c1.mapIdBitmap['0-0'];
+      assert(bitmap !== undefined && bitmap.length > 0, 'Garage S3 CommitFiles missing mapIdBitmap for 0-0');
+      const mapIds = decodeRoaringBitmap(bitmap);
+      assert(mapIds.has(0) && mapIds.has(1) && mapIds.has(2), `Garage S3 mapIdBitmap missing expected map IDs: [${[...mapIds].join(',')}]`);
+
+      const pInfo0 = c1.committedPrimaryStorageInfos['0-0'];
+      const rInfo1 = c2.committedReplicaStorageInfos['1-0'];
+      assert(pInfo0?.type === STORAGE_TYPE.S3, `Expected primary 0-0 on S3, got ${pInfo0?.type}`);
+      assert(rInfo1?.type === STORAGE_TYPE.S3, `Expected replica 1-0 on S3 after primary destroy, got ${rInfo1?.type}`);
+      const expected0 = Buffer.concat([b2, b0, b1]);
+      assertBytesEqual(expected0, await ctx.s3.readObject(pInfo0.filePath), 'Garage S3 replicated primary 0-0-0');
+      assertBytesEqual(bRepOnly, await ctx.s3.readObject(rInfo1.filePath), 'Garage S3 replicated replica 1-0-1');
+      assert((await ctx.s3.listMultipartUploads()).length === 0, 'Expected 0 leaked multipart uploads after Garage S3 replicated commit');
+
+      assertStatus((await unregisterShuffle(master.ports.rpc, { appId, shuffleId }, { timeoutMs: ctx.timeoutMs })).status, STATUS_CODE.SUCCESS, 'Master UnregisterShuffle(Garage S3 replication)');
+      await waitFor(
+        async () => !(await ctx.s3!.listKeys()).some(k => matchesShufflePath(k, appId, shuffleId)),
+        { timeoutMs: Math.min(ctx.timeoutMs, 15000), intervalMs: 250, description: `Garage S3 cleanup for replicated shuffle ${shuffleKey}` },
+      );
+      return 'Garage S3 rangeReadFilter mapIdBitmap, 2-worker primary->replica replication, and expiry cleanup verified';
     },
   },
 ];

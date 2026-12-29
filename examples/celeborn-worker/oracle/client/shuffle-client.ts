@@ -426,7 +426,7 @@ async function createWireShuffleClient(
 
   async function ensureAuth(master: LiveMasterNode): Promise<void> {
     if (!options.authEnabled || sasl) return;
-    authSession = await registerApplication(master.ports.rpc, { appId, secret }, timeoutMs);
+    authSession = await registerApplication(master.ports.rpc, { appId, secret }, timeoutMs, rpcTls);
     sasl = { appId, secret };
   }
 
