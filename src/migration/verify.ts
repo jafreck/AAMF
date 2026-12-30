@@ -1,12 +1,17 @@
+import { dirname as posixDirname } from 'node:path/posix';
 import {
   blockingFinding,
+  compareText,
+  inScope,
   type CheckResult,
   type Issue,
   type Plan,
   type Revision,
+  type Source,
   type Task,
   type Unit,
 } from '../contracts.ts';
+import { computeUnitSourceLines } from '../knowledge/plan.ts';
 import {
   activeGuidanceFor,
   finishAttempt,
@@ -29,6 +34,72 @@ function formatCheckDiagnostics(checks: readonly CheckResult[]): string {
       return `[${item.name} (${item.severity}, exit ${item.exitCode ?? 'n/a'})]\n${logLine}${item.output}`;
     })
     .join('\n\n');
+}
+
+const MAX_INLINE_CONTEXT_FILES = 20;
+const MAX_INLINE_CONTEXT_LINES = 2_000;
+const MAX_INLINE_DIFF_FILES = 50;
+const MAX_INLINE_DIFF_BYTES = 128 * 1024;
+const DIFF_SUMMARY_SAMPLE_FILES = 100;
+const DIFF_SUMMARY_TOP_DIRS = 30;
+
+async function unitSourceContext(source: Source, unit: Unit): Promise<string | undefined> {
+  const files = unit.tasks.length > 0
+    ? [...new Set(unit.tasks.flatMap(task => task.sources))].sort(compareText)
+    : [...(unit.sources ?? [])];
+  if (!files.length) return undefined;
+  const totalLines = computeUnitSourceLines(files, source.lines);
+  if (files.length > MAX_INLINE_CONTEXT_FILES || totalLines > MAX_INLINE_CONTEXT_LINES) {
+    return JSON.stringify(await source.unitGraph(files));
+  }
+  return source.context(files);
+}
+
+function summarizeChangedFiles(scopedChanged: readonly string[], reason: string): string {
+  const byDir = new Map<string, number>();
+  for (const file of scopedChanged) {
+    const dir = posixDirname(file);
+    byDir.set(dir, (byDir.get(dir) ?? 0) + 1);
+  }
+  const dirs = [...byDir.entries()]
+    .sort((a, b) => b[1] - a[1] || compareText(a[0], b[0]))
+    .slice(0, DIFF_SUMMARY_TOP_DIRS)
+    .map(([dir, count]) => `${dir}: ${count} file(s)`);
+  const sample = scopedChanged.slice(0, DIFF_SUMMARY_SAMPLE_FILES);
+  return [
+    `Diff omitted (${reason}; inspect files directly in target checkout).`,
+    `Changed directories: ${dirs.join(', ')}`,
+    `Sample changed files:\n${sample.join('\n')}`,
+  ].join('\n');
+}
+
+async function boundedTargetDiff(
+  s: Services,
+  base: Revision,
+  head: Revision,
+  paths?: readonly string[],
+): Promise<string> {
+  if (base.tree === head.tree) return '';
+  const allChanged = await s.git.changed(base, head);
+  const scopedChanged = paths?.length
+    ? allChanged.filter(file => inScope(paths, file))
+    : allChanged;
+  if (!scopedChanged.length) return '';
+  if (scopedChanged.length > MAX_INLINE_DIFF_FILES) {
+    return summarizeChangedFiles(
+      scopedChanged,
+      `${scopedChanged.length} changed files exceed inline diff threshold ${MAX_INLINE_DIFF_FILES}`,
+    );
+  }
+  const rawDiff = await s.git.diff(base, head, paths);
+  const byteLength = Buffer.byteLength(rawDiff, 'utf8');
+  if (byteLength > MAX_INLINE_DIFF_BYTES) {
+    return summarizeChangedFiles(
+      scopedChanged,
+      `${byteLength} diff bytes across ${scopedChanged.length} file(s) exceed inline diff threshold ${MAX_INLINE_DIFF_BYTES}`,
+    );
+  }
+  return rawDiff;
 }
 
 export async function formatAndReconcile(
@@ -199,11 +270,8 @@ export async function runCheckAndRepair(
     }
 
     const guidance = activeGuidanceFor(s.writer.db, params.unit?.id);
-    const diff = await s.git.diff(params.base, current, params.unit ? [params.unit.root] : undefined);
-    const sourceFiles = params.unit
-      ? [...new Set(params.unit.tasks.flatMap(t => t.sources))]
-      : [];
-    const sourceContext = sourceFiles.length ? await s.source.context(sourceFiles) : undefined;
+    const diff = await boundedTargetDiff(s, params.base, current, params.unit ? [params.unit.root] : undefined);
+    const sourceContext = params.unit ? await unitSourceContext(s.source, params.unit) : undefined;
     const oracleLogDirs = [...new Set(checks.filter(item => !item.passed && item.logDir).map(item => item.logDir!))];
     const oracleLogDir = oracleLogDirs.at(-1);
 
@@ -306,14 +374,11 @@ export async function runReviewLoop(
       : params.unit
         ? [params.unit.root]
         : undefined;
-    const diff = await s.git.diff(params.base, current, diffPaths);
+    const diff = await boundedTargetDiff(s, params.base, current, diffPaths);
     const sourceContext = params.task
       ? await s.source.context(params.task.sources, params.task.ranges)
       : params.unit
-        ? await (async () => {
-            const files = [...new Set(params.unit!.tasks.flatMap(t => t.sources))];
-            return files.length ? s.source.context(files) : JSON.stringify(await s.source.clusterGraph());
-          })()
+        ? (await unitSourceContext(s.source, params.unit)) ?? JSON.stringify(await s.source.clusterGraph())
         : JSON.stringify(await s.source.clusterGraph());
     const guidance = activeGuidanceFor(s.writer.db, params.unit?.id, params.task?.id);
     const unitRef = params.unit ? toUnitRef(params.unit) : undefined;

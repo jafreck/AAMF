@@ -102,7 +102,7 @@ export function jobInstruction(job: AgentJob): string {
     case 'replan':
       return 'Return a minimal "planPatch" updating only the affected unfinished units without altering completed units. Patched units may use exact paths or POSIX globs in sources and may omit tasks for JIT planning.';
     case 'scaffold':
-      return 'Create a compiling workspace skeleton and manifests for all planned unit roots. Verify build before returning pass.';
+      return 'Create the workspace skeleton and manifests for the assigned target scope. For details.mode "full", verify the workspace build before returning pass; for "workspace-root" or "batch", create only the assigned root or batch unit skeletons so the full workspace compiles once all batches merge.';
     case 'task':
       return 'Implement the assigned task and matching unit tests in the target paths, preserving existing predecessor work.';
     case 'repair':

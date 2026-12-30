@@ -217,7 +217,7 @@ export function buildSetup(
   const livePhase = live?.status?.phase ?? null;
 
   const planAttempts = setupAttempts.filter(a => a.kind === 'plan');
-  const scaffoldAttempts = setupAttempts.filter(a => a.kind === 'scaffold');
+  const scaffoldAttempts = setupAttempts.filter(a => a.kind === 'scaffold' || a.kind === 'conflict');
   const verifyAttempts = setupAttempts.filter(a => a.kind === 'check' || a.kind === 'repair');
 
   const initRunning = !initCp && liveActive && livePhase === 'indexing';
@@ -269,9 +269,10 @@ export function buildSetup(
   );
 
   const latestScaffold = scaffoldAttempts.at(-1);
-  const scaffoldStatus: StageStepStatus = skeletonCp || latestScaffold?.status === 'passed'
+  const anyScaffoldRunning = scaffoldAttempts.some(a => a.status === 'running');
+  const scaffoldStatus: StageStepStatus = skeletonCp || (verifyAttempts.length > 0 && !anyScaffoldRunning)
     ? 'done'
-    : latestScaffold?.status === 'running' || (liveActive && livePhase === 'scaffolding' && verifyAttempts.length === 0)
+    : anyScaffoldRunning || (liveActive && livePhase === 'scaffolding' && latestScaffold?.status !== 'passed')
       ? 'running'
       : latestScaffold
         ? mapAttemptStatus(latestScaffold.status)

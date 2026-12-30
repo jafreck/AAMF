@@ -1,5 +1,6 @@
 import { planDag, task, type DagPlan, type GraphNode } from '@cadre-dev/framework/graph';
 import {
+  compareText,
   pathsOverlap,
   type Plan,
   type Revision,
@@ -528,6 +529,25 @@ export async function initialize(s: Services): Promise<void> {
   recordCheckpoint(s.writer, { name: 'init', stage: 0, revision: first });
 }
 
+function unitScaffoldSummary(unit: Unit) {
+  return {
+    id: unit.id,
+    root: unit.root,
+    ...(unit.packageName ? { packageName: unit.packageName } : {}),
+    contract: unit.contract,
+    dependsOn: unit.dependsOn,
+  };
+}
+
+function partitionScaffoldBatches(units: readonly Unit[], batchSize: number): Unit[][] {
+  const ordered = [...units].sort((a, b) => compareText(a.root, b.root) || compareText(a.id, b.id));
+  const batches: Unit[][] = [];
+  for (let i = 0; i < ordered.length; i += batchSize) {
+    batches.push(ordered.slice(i, i + batchSize));
+  }
+  return batches;
+}
+
 export async function scaffold(s: Services, signal: AbortSignal): Promise<void> {
   if (getCheckpoint(s.writer.db, 'skeleton')) return;
   s.onPhase?.('scaffolding', 'Creating compiling target skeleton');
@@ -547,39 +567,134 @@ export async function scaffold(s: Services, signal: AbortSignal): Promise<void> 
   }
 
   const guidance = activeGuidanceFor(s.writer.db);
-  const scaffolded = await s.git.checkout(base, async cwd => {
-    const { attemptId, output } = await dispatchAttempt(s, {
-      kind: 'scaffold',
-      base,
-      cwd,
-      signal,
-      assignment: {
-        role: 'worker',
-        job: 'scaffold',
-        workId: 'skeleton',
-        attempt: 1,
-        architecture: plan.architecture,
-        scope: ['.'],
-        guidance,
-        details: {
-          units: plan.units.map(u => ({
-            id: u.id,
-            root: u.root,
-            packageName: u.packageName,
-            contract: u.contract,
-            dependsOn: u.dependsOn,
-            paths: u.tasks.flatMap(t => t.paths),
-          })),
+  const batchSize = s.spec.budgets.scaffoldBatchSize;
+  let scaffolded: Revision;
+
+  if (plan.units.length <= batchSize) {
+    scaffolded = await s.git.checkout(base, async cwd => {
+      const { attemptId, output } = await dispatchAttempt(s, {
+        kind: 'scaffold',
+        base,
+        cwd,
+        signal,
+        assignment: {
+          role: 'worker',
+          job: 'scaffold',
+          workId: 'skeleton',
+          attempt: 1,
+          architecture: plan.architecture,
+          scope: ['.'],
+          guidance,
+          details: {
+            mode: 'full',
+            units: plan.units.map(unitScaffoldSummary),
+          },
         },
-      },
+      });
+      if (output.status !== 'pass') {
+        throw new Error(`Scaffold failed: ${output.summary}`);
+      }
+      const { revision } = await s.git.commitWorktree(cwd, base, 'scaffold:skeleton', { attemptId, kind: 'scaffold' });
+      if (revision.commit !== base.commit) setAttemptCommit(s.writer, attemptId, revision.commit);
+      return revision;
     });
-    if (output.status !== 'pass') {
-      throw new Error(`Scaffold failed: ${output.summary}`);
-    }
-    const { revision } = await s.git.commitWorktree(cwd, base, 'scaffold:skeleton', { attemptId, kind: 'scaffold' });
-    if (revision.commit !== base.commit) setAttemptCommit(s.writer, attemptId, revision.commit);
-    return revision;
-  });
+  } else {
+    const rootRev = await s.git.checkout(base, async cwd => {
+      const { attemptId, output } = await dispatchAttempt(s, {
+        kind: 'scaffold',
+        base,
+        cwd,
+        signal,
+        assignment: {
+          role: 'worker',
+          job: 'scaffold',
+          workId: 'skeleton:root',
+          attempt: 1,
+          architecture: plan.architecture,
+          scope: ['.'],
+          guidance,
+          details: {
+            mode: 'workspace-root',
+            unitRoots: plan.units.map(u => ({
+              id: u.id,
+              root: u.root,
+              ...(u.packageName ? { packageName: u.packageName } : {}),
+              dependsOn: u.dependsOn,
+            })),
+          },
+        },
+      });
+      if (output.status !== 'pass') {
+        throw new Error(`Workspace root scaffold failed: ${output.summary}`);
+      }
+      const { revision } = await s.git.commitWorktree(cwd, base, 'scaffold:root', { attemptId, kind: 'scaffold' });
+      if (revision.commit !== base.commit) setAttemptCommit(s.writer, attemptId, revision.commit);
+      return revision;
+    });
+
+    const batches = partitionScaffoldBatches(plan.units, batchSize);
+    let mergedScaffold = rootRev;
+    const nodes: GraphNode<Services>[] = batches.map((batch, index) =>
+      task<Services>({
+        id: `scaffold-batch-${index + 1}`,
+        lane: 'unit',
+        dependsOn: [],
+        weight: batch.length,
+        run: async ctx => {
+          const batchScope = batch.map(u => u.root);
+          const batchRev = await s.git.checkout(rootRev, async cwd => {
+            const { attemptId, output } = await dispatchAttempt(s, {
+              kind: 'scaffold',
+              base: rootRev,
+              cwd,
+              signal: ctx.signal,
+              assignment: {
+                role: 'worker',
+                job: 'scaffold',
+                workId: `skeleton:batch-${index + 1}`,
+                attempt: 1,
+                architecture: plan.architecture,
+                scope: batchScope,
+                guidance,
+                details: {
+                  mode: 'batch',
+                  batchIndex: index,
+                  totalBatches: batches.length,
+                  units: batch.map(unitScaffoldSummary),
+                },
+              },
+            });
+            if (output.status !== 'pass') {
+              throw new Error(`Scaffold batch ${index + 1} failed: ${output.summary}`);
+            }
+            const { revision } = await s.git.commitWorktree(
+              cwd,
+              rootRev,
+              `scaffold:batch-${index + 1}`,
+              { attemptId, kind: 'scaffold' },
+            );
+            if (revision.commit !== rootRev.commit) setAttemptCommit(s.writer, attemptId, revision.commit);
+            return revision;
+          });
+          if (batchRev.tree === rootRev.tree) return;
+          await s.mainQueue.run(async () => {
+            mergedScaffold = await mergeWithConflictRecovery(s, {
+              base: rootRev,
+              ours: mergedScaffold,
+              theirs: batchRev,
+              scope: 'setup',
+              plan,
+              message: `scaffold:merge-batch-${index + 1}`,
+              kind: 'scaffold',
+              signal: ctx.signal,
+            });
+          }, ctx.signal);
+        },
+      }),
+    );
+    await runGraph('scaffold-batches', nodes, s, signal);
+    scaffolded = mergedScaffold;
+  }
 
   const verified = await runCheckAndRepair(
     s,

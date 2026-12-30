@@ -265,6 +265,7 @@ export const schema = z.strictObject({
     tokenBudget: positive.optional(),
     maxUnitFiles: positive.default(100),
     maxUnitLines: positive.default(25_000),
+    scaffoldBatchSize: positive.default(15),
   }).prefault({}),
   agents: agentsSchema.prefault({}),
   languages: z.record(z.string().regex(/^[a-z0-9][a-z0-9.+#_-]*$/), customLanguageSchema).default({}),

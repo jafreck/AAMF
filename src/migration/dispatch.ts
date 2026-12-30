@@ -225,6 +225,7 @@ export async function resolveMergeConflict(
     readonly unit?: Unit;
     readonly unitId?: string | null;
     readonly taskId?: string | null;
+    readonly scope?: AttemptScope;
     readonly plan?: Plan;
     readonly message: string;
     readonly priority?: number;
@@ -256,7 +257,7 @@ export async function resolveMergeConflict(
     const resolved = await s.git.checkout(params.conflictRevision, async cwd => {
       const { attemptId, output } = await dispatchAttempt(s, {
         kind: 'conflict',
-        scope: params.unitId ? 'unit' : 'finalization',
+        scope: params.scope ?? (params.unitId ? 'unit' : 'finalization'),
         unitId: params.unitId,
         taskId: params.unitId ? params.taskId : null,
         base: params.conflictRevision,
@@ -309,6 +310,7 @@ export async function mergeWithConflictRecovery(
     readonly unit?: Unit;
     readonly unitId?: string | null;
     readonly taskId?: string | null;
+    readonly scope?: AttemptScope;
     readonly attemptId?: number;
     readonly plan?: Plan;
     readonly message: string;
