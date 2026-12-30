@@ -7,6 +7,7 @@ import { indexCodebase, openLore, resolveExecutable } from '@jafreck/lore';
 import { describe, expect, it } from 'vitest';
 import { parseConfig } from '../../../src/config.ts';
 import { canonical } from '../../../src/contracts.ts';
+import { copyAssets, deliverables } from '../../../src/knowledge/assets.ts';
 import {
   cleanupOrphans,
   indexSource,
@@ -16,6 +17,7 @@ import {
   readLoreCommunityGraph,
   releaseSource,
   reuseSource,
+  sourceAssetFiles,
   sourceManifest,
   sourceRetrieval,
 } from '../../../src/knowledge/index.ts';
@@ -758,6 +760,141 @@ describe('knowledge source management', () => {
         target: { path: join(root, 'target'), language: 'javascript' },
       }, root);
       await expect(probeSource(missingGlobSpec, true)).rejects.toThrow(/Asset glob matched no files/);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('copies deliverable asset globs verbatim into targetPath and rejects target collisions at probe time', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-deliverable-globs-'));
+    try {
+      const sourceDir = join(root, 'source');
+      const stateDir = join(root, 'state');
+      const targetDir = join(root, 'target');
+      await mkdir(join(sourceDir, 'catalog'), { recursive: true });
+      await mkdir(join(sourceDir, 'stopwords', 'extra'), { recursive: true });
+      await mkdir(join(sourceDir, 'conf'), { recursive: true });
+      await mkdir(join(sourceDir, 'libpq'), { recursive: true });
+      await mkdir(stateDir, { recursive: true });
+      await mkdir(targetDir, { recursive: true });
+
+      const codeBytes = Buffer.from('export const ok = 1;\n', 'utf8');
+      const procDat = Buffer.from('[ { oid => 42 } ]\n', 'utf8');
+      const typeDat = Buffer.from('[ { oid => 23 } ]\n', 'utf8');
+      const stopEn = Buffer.from('the\nand\n', 'utf8');
+      const stopFr = Buffer.from('le\nla\n', 'utf8');
+      const pgConf = Buffer.from('listen_addresses = "localhost"\n', 'utf8');
+      const hbaConf = Buffer.from('local all all trust\n', 'utf8');
+
+      await writeFile(join(sourceDir, 'index.ts'), codeBytes);
+      await writeFile(join(sourceDir, 'catalog', 'pg_proc.dat'), procDat);
+      await writeFile(join(sourceDir, 'catalog', 'pg_type.dat'), typeDat);
+      await writeFile(join(sourceDir, 'stopwords', 'en.stop'), stopEn);
+      await writeFile(join(sourceDir, 'stopwords', 'extra', 'fr.stop'), stopFr);
+      await writeFile(join(sourceDir, 'conf', 'postgresql.conf.sample'), pgConf);
+      await writeFile(join(sourceDir, 'libpq', 'pg_hba.conf.sample'), hbaConf);
+
+      const spec = parseConfig({
+        name: 'deliverable-globs-test',
+        stateDir,
+        source: {
+          path: sourceDir,
+          languages: ['typescript'],
+          entryPoints: ['index.ts'],
+          assets: [
+            { path: 'catalog/pg_*.dat', targetPath: 'assets/catalog', role: 'deliverable' },
+            { path: 'stopwords/**/*.stop', targetPath: 'assets/stopwords', role: 'deliverable' },
+            { path: 'conf/postgresql.conf.sample', targetPath: 'assets/conf/postgresql.conf.sample', role: 'deliverable' },
+            { path: 'libpq/pg_*.conf.sample', targetPath: 'assets/conf', role: 'deliverable' },
+          ],
+        },
+        target: { path: targetDir, language: 'javascript' },
+      }, root);
+
+      const probed = await probeSource(spec, true);
+      expect(probed.files).toEqual(['index.ts']);
+
+      const dbPath = join(stateDir, 'lore.db');
+      await indexCodebase({
+        rootDir: await realpath(sourceDir),
+        dbPath,
+        exclude: [
+          'catalog/pg_proc.dat',
+          'catalog/pg_type.dat',
+          'stopwords/en.stop',
+          'stopwords/extra/fr.stop',
+          'conf/postgresql.conf.sample',
+          'libpq/pg_hba.conf.sample',
+        ],
+        respectGitignore: false,
+        runIndexers: false,
+      });
+      const lore = openLore(dbPath);
+      const { structure } = loreStructuralDigest(lore, ['index.ts'], new Map([['index.ts', sha256(codeBytes)]]));
+      lore.close();
+
+      const manifest = canonical({
+        files: ['index.ts'],
+        inputs: {
+          'catalog/pg_proc.dat': sha256(procDat),
+          'catalog/pg_type.dat': sha256(typeDat),
+          'conf/postgresql.conf.sample': sha256(pgConf),
+          'index.ts': sha256(codeBytes),
+          'libpq/pg_hba.conf.sample': sha256(hbaConf),
+          'stopwords/en.stop': sha256(stopEn),
+          'stopwords/extra/fr.stop': sha256(stopFr),
+        },
+        lines: { 'index.ts': 1 },
+        executable: [],
+        structure,
+      });
+      const binding = { fingerprint: sha256(manifest), manifest };
+      const signal = new AbortController().signal;
+
+      const source = await reuseSource(spec, binding, signal);
+      expect(source).not.toBeNull();
+      try {
+        const expanded = deliverables(spec, sourceAssetFiles(source!));
+        expect(expanded).toEqual([
+          { source: 'catalog/pg_proc.dat', target: 'assets/catalog/pg_proc.dat' },
+          { source: 'catalog/pg_type.dat', target: 'assets/catalog/pg_type.dat' },
+          { source: 'stopwords/en.stop', target: 'assets/stopwords/en.stop' },
+          { source: 'stopwords/extra/fr.stop', target: 'assets/stopwords/extra/fr.stop' },
+          { source: 'conf/postgresql.conf.sample', target: 'assets/conf/postgresql.conf.sample' },
+          { source: 'libpq/pg_hba.conf.sample', target: 'assets/conf/pg_hba.conf.sample' },
+        ]);
+
+        await copyAssets((file, sig) => readBoundFile(source!, file, sig), expanded, targetDir, signal);
+        expect(await readFile(join(targetDir, 'assets/catalog/pg_proc.dat'))).toEqual(procDat);
+        expect(await readFile(join(targetDir, 'assets/catalog/pg_type.dat'))).toEqual(typeDat);
+        expect(await readFile(join(targetDir, 'assets/stopwords/en.stop'))).toEqual(stopEn);
+        expect(await readFile(join(targetDir, 'assets/stopwords/extra/fr.stop'))).toEqual(stopFr);
+        expect(await readFile(join(targetDir, 'assets/conf/postgresql.conf.sample'))).toEqual(pgConf);
+        expect(await readFile(join(targetDir, 'assets/conf/pg_hba.conf.sample'))).toEqual(hbaConf);
+
+        await copyAssets((file, sig) => readBoundFile(source!, file, sig), expanded, targetDir, signal);
+      } finally {
+        await releaseSource(source!);
+      }
+
+      await writeFile(join(sourceDir, 'conf', 'pg_hba.conf.sample'), Buffer.from('dup\n', 'utf8'));
+      const collidingSpec = parseConfig({
+        name: 'deliverable-globs-collision',
+        stateDir,
+        source: {
+          path: sourceDir,
+          languages: ['typescript'],
+          entryPoints: ['index.ts'],
+          assets: [
+            { path: 'conf/*.conf.sample', targetPath: 'assets/conf', role: 'deliverable' },
+            { path: 'libpq/*.conf.sample', targetPath: 'assets/conf', role: 'deliverable' },
+          ],
+        },
+        target: { path: targetDir, language: 'javascript' },
+      }, root);
+      await expect(probeSource(collidingSpec, true)).rejects.toThrow(
+        /Asset conflicts with generated path: assets\/conf\/pg_hba\.conf\.sample/,
+      );
     } finally {
       await rm(root, { recursive: true, force: true });
     }

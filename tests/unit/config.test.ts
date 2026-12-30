@@ -265,7 +265,7 @@ describe('config schema', () => {
     }
   });
 
-  it('supports globs in reference source.assets while rejecting globs in deliverable assets', () => {
+  it('supports globs in reference and deliverable source.assets while rejecting conflicting targets', () => {
     const spec = parseConfig({
       name: 'demo',
       source: {
@@ -275,6 +275,9 @@ describe('config schema', () => {
           { path: 'catalog/pg_*.dat', role: 'reference' },
           { path: 'stopwords/**/*.stop' },
           { path: 'schema.sql', targetPath: 'db/schema.sql', role: 'deliverable' },
+          { path: 'conf/postgresql.conf.sample', targetPath: 'assets/conf/postgresql.conf.sample' },
+          { path: 'conf/pg_*.conf.sample', targetPath: 'assets/conf' },
+          { path: 'extra/*.conf.sample', targetPath: 'assets/conf', role: 'deliverable' },
         ],
       },
       target: { path: './out', language: 'rust' },
@@ -284,6 +287,9 @@ describe('config schema', () => {
       { path: 'catalog/pg_*.dat', role: 'reference' },
       { path: 'stopwords/**/*.stop', role: 'reference' },
       { path: 'schema.sql', targetPath: 'db/schema.sql', role: 'deliverable' },
+      { path: 'conf/postgresql.conf.sample', targetPath: 'assets/conf/postgresql.conf.sample', role: 'deliverable' },
+      { path: 'conf/pg_*.conf.sample', targetPath: 'assets/conf', role: 'deliverable' },
+      { path: 'extra/*.conf.sample', targetPath: 'assets/conf', role: 'deliverable' },
     ]);
 
     expect(() => parseConfig({
@@ -291,7 +297,7 @@ describe('config schema', () => {
       source: {
         path: './src',
         languages: ['c'],
-        assets: [{ path: 'schemas/*.sql', targetPath: 'db/schema.sql', role: 'deliverable' }],
+        assets: [{ path: 'schemas/*.sql', role: 'deliverable' }],
       },
       target: { path: './out', language: 'rust' },
     }, '/workspace')).toThrow(ConfigurationError);
@@ -301,7 +307,23 @@ describe('config schema', () => {
       source: {
         path: './src',
         languages: ['c'],
-        assets: [{ path: 'schemas/*.sql', targetPath: 'db/schema.sql' }],
+        assets: [
+          { path: 'a.sql', targetPath: 'assets/conf', role: 'deliverable' },
+          { path: 'conf/*.sql', targetPath: 'assets/conf', role: 'deliverable' },
+        ],
+      },
+      target: { path: './out', language: 'rust' },
+    }, '/workspace')).toThrow(ConfigurationError);
+
+    expect(() => parseConfig({
+      name: 'demo',
+      source: {
+        path: './src',
+        languages: ['c'],
+        assets: [
+          { path: 'a.sql', targetPath: 'assets/conf', role: 'deliverable' },
+          { path: 'conf/*.sql', targetPath: 'assets/conf/nested', role: 'deliverable' },
+        ],
       },
       target: { path: './out', language: 'rust' },
     }, '/workspace')).toThrow(ConfigurationError);

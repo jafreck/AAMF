@@ -43,6 +43,9 @@ export const globPath = z.string().min(1).refine(
     && value.split('/').every(part => part && part !== '.' && part !== '..' && part.toLowerCase() !== '.git'),
   'Expected a relative POSIX path or glob',
 );
+export function isGlobPath(value: string): boolean {
+  return /[*?[{]/.test(value);
+}
 export const scope = z.union([path, z.literal('.')]);
 const line = z.int().positive();
 

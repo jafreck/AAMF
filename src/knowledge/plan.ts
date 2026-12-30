@@ -7,6 +7,7 @@ import {
   countScopedLines,
   deriveUnitScopeFromTasks,
   inScope,
+  isGlobPath,
   lineRangeCoveredBy,
   lineRangesOverlap,
   mergeLineRanges,
@@ -25,9 +26,11 @@ import {
   type Unit,
 } from '../contracts.ts';
 import { isIgnoredPath, language } from '../languages/index.ts';
+import { deliverableTargetPaths } from './assets.ts';
 
 export interface Evidence {
   readonly lines: ReadonlyMap<string, number>;
+  readonly assetFiles?: readonly string[];
 }
 
 export interface ValidateOptions {
@@ -44,12 +47,6 @@ interface ResolvedUnitScope {
   readonly sourceLines: number;
 }
 
-const GLOB_CHARS = /[*?[{]/;
-
-function isGlobPattern(value: string): boolean {
-  return GLOB_CHARS.test(value);
-}
-
 function expandPattern(
   pattern: string,
   allFiles: readonly string[],
@@ -58,7 +55,7 @@ function expandPattern(
   problems: string[],
 ): string[] {
   if (knownFiles.has(pattern)) return [pattern];
-  if (!isGlobPattern(pattern)) {
+  if (!isGlobPath(pattern)) {
     problems.push(`Unknown ${label}: ${pattern}`);
     return [];
   }
@@ -79,7 +76,7 @@ function expandSkippedSources(
   const exactEntries: SkippedSource[] = [];
   const globEntries: SkippedSource[] = [];
   for (const entry of entries) {
-    if (knownFiles.has(entry.path) || !isGlobPattern(entry.path)) exactEntries.push(entry);
+    if (knownFiles.has(entry.path) || !isGlobPath(entry.path)) exactEntries.push(entry);
     else globEntries.push(entry);
   }
   for (const entry of exactEntries) {
@@ -142,6 +139,7 @@ function checkTaskDagAndPaths(
   unitRoot: string,
   tasks: readonly Task[],
   problems: string[],
+  evidence?: Evidence,
 ): void {
   if (!tasks.length) return;
   let dag: ReturnType<typeof planDag>;
@@ -152,9 +150,7 @@ function checkTaskDagAndPaths(
     return;
   }
   const adapter = language(spec, spec.target.language);
-  const deliverablePaths = spec.source.assets
-    .filter(asset => asset.role === 'deliverable' && asset.targetPath)
-    .map(asset => asset.targetPath!);
+  const deliverablePaths = deliverableTargetPaths(spec, evidence?.assetFiles);
   const seenTasks: Task[] = [];
   for (const task of tasks) {
     assertUnique(task.paths, `path in task ${task.id}`, problems);
@@ -551,7 +547,7 @@ export function validate(
     }
     roots.push(unit.root);
     assertUnique(unit.dependsOn, `dependency in unit ${unit.id}`, problems);
-    checkTaskDagAndPaths(spec, unit.id, unit.root, unit.tasks, problems);
+    checkTaskDagAndPaths(spec, unit.id, unit.root, unit.tasks, problems, evidence);
   }
 
   try {
@@ -743,7 +739,7 @@ export function validateUnitTasks(
       problems.push(`Task ID ${task.id} collides with an existing unit or task ID`);
     }
   }
-  checkTaskDagAndPaths(spec, unit.id, unit.root, parsed.tasks, problems);
+  checkTaskDagAndPaths(spec, unit.id, unit.root, parsed.tasks, problems, evidence);
 
   const scope = resolveUnitScope(unit, source, knownFiles, evidence, problems);
   const { expanded: newlySkippedMap, problems: skipProblems } = expandSkippedSources(

@@ -1,7 +1,7 @@
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { z } from 'zod';
-import { digest, globPath, id, immutable, path, scope } from './contracts.ts';
+import { digest, globPath, id, immutable, isGlobPath, path, scope } from './contracts.ts';
 import { containsPath } from './platform.ts';
 
 const positive = z.int().positive();
@@ -56,8 +56,6 @@ const customLanguageSchema = z.strictObject({
   cacheEnv: z.record(z.string().regex(/^[A-Z_][A-Z_0-9]*$/i), path).optional(),
 });
 
-const GLOB_CHARS = /[*?[{]/;
-
 const assetSchema = z.strictObject({
   path: globPath,
   targetPath: path.optional(),
@@ -69,9 +67,6 @@ const assetSchema = z.strictObject({
 })).superRefine((item, ctx) => {
   if (item.role === 'deliverable' && !item.targetPath) {
     ctx.addIssue({ code: 'custom', path: ['targetPath'], message: 'Deliverable assets require targetPath' });
-  }
-  if (item.role === 'deliverable' && GLOB_CHARS.test(item.path)) {
-    ctx.addIssue({ code: 'custom', path: ['path'], message: 'Deliverable asset path cannot be a glob' });
   }
 });
 
@@ -96,7 +91,7 @@ function excludeGlobsSchema(defaultPatterns: readonly string[] = []) {
     const entries = new Set<string>();
     for (const pattern of patterns) {
       const value = pattern.replace(/^\.\//, '').replace(/\/+$/, '');
-      if (GLOB_CHARS.test(value)) entries.add(value);
+      if (isGlobPath(value)) entries.add(value);
       else {
         const directory = value.includes('/') ? value : `**/${value}`;
         entries.add(directory);
@@ -125,11 +120,23 @@ const sourceSchema = z.strictObject({
 }).superRefine((value, ctx) => {
   unique(value.entryPoints, 'entry point', ctx);
   unique(value.assets.map(item => item.path), 'asset path', ctx);
-  unique(
-    value.assets.flatMap(item => item.role === 'deliverable' && item.targetPath ? [item.targetPath] : []),
-    'asset target',
-    ctx,
-  );
+  const fileTargets: string[] = [];
+  for (const item of value.assets) {
+    if (item.role === 'deliverable' && item.targetPath && !isGlobPath(item.path)) {
+      fileTargets.push(item.targetPath);
+    }
+  }
+  unique(fileTargets, 'asset target', ctx);
+  for (const fileTarget of fileTargets) {
+    const conflict = value.assets.some(item => {
+      if (item.role !== 'deliverable' || !item.targetPath) return false;
+      if (item.targetPath === fileTarget) return isGlobPath(item.path);
+      return item.targetPath.startsWith(`${fileTarget}/`);
+    });
+    if (conflict) {
+      ctx.addIssue({ code: 'custom', path: ['assets'], message: `Conflicting asset target: ${fileTarget}` });
+    }
+  }
 });
 
 const oracleNetworkSchema = z.enum(['none', 'loopback', 'unix-socket']);

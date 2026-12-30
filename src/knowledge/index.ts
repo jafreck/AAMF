@@ -19,6 +19,7 @@ import { z } from 'zod';
 import { absolute, type Spec } from '../config.ts';
 import {
   canonical,
+  isGlobPath,
   path,
   type Plan,
   type SkippedSource,
@@ -34,6 +35,7 @@ import {
 } from '../contracts.ts';
 import { sourceAdapters } from '../languages/index.ts';
 import { makeWritableRecursive, preservesPosixMode } from '../platform.ts';
+import { deliverables } from './assets.ts';
 import { indexerConfiguration } from './indexers.ts';
 import { validate, validateUnitTasks, type Evidence, type ValidateOptions } from './plan.ts';
 import { nativeDatabase, projectInputs } from './project.ts';
@@ -42,6 +44,7 @@ import { assignedSnippets } from './snippets.ts';
 export { computeCommunityCycles, readLoreCommunityDetail, readLoreCommunityGraph } from './lore-dashboard.ts';
 
 interface Snapshot extends Evidence {
+  readonly assetFiles: readonly string[];
   readonly manifest: string;
   readonly digests: Map<string, string>;
   readonly executable: Set<string>;
@@ -179,6 +182,10 @@ export function sourceManifest(source: Source): string | undefined {
   return snapshots.get(source)?.manifest;
 }
 
+export function sourceAssetFiles(source: Source): readonly string[] | undefined {
+  return snapshots.get(source)?.assetFiles;
+}
+
 export function sourceRetrieval(source: Source): SourceRetrieval | undefined {
   return snapshots.get(source)?.retrieval;
 }
@@ -230,8 +237,6 @@ async function walkSelectedFiles(
   return results;
 }
 
-const ASSET_GLOB = /[*?[{]/;
-
 async function resolveAssetFiles(
   rootDir: string,
   assets: Spec['source']['assets'],
@@ -241,7 +246,7 @@ async function resolveAssetFiles(
   const resolved = new Set<string>();
   const globAssets: string[] = [];
   for (const asset of assets) {
-    if (ASSET_GLOB.test(asset.path)) {
+    if (isGlobPath(asset.path)) {
       globAssets.push(asset.path);
     } else {
       await regular(rootDir, asset.path);
@@ -295,6 +300,7 @@ async function selection(spec: Spec, skipIndex: boolean) {
     }
   }
   const assetFiles = await resolveAssetFiles(rootDir, source.assets, nestedSkips);
+  deliverables(spec, assetFiles);
   for (const file of assetFiles) excludeGlobs.push(file.replace(/[\\*?[\]{}()!+@]/g, '\\$&'));
   const adapters = sourceAdapters(spec);
   const extToLang = new Map<string, string>();
@@ -435,6 +441,7 @@ function resolveTopLevelSymbol(
 function createSourceSnapshot(params: {
   root: string;
   files: string[];
+  assetFiles: string[];
   manifest: string;
   fingerprint: string;
   lines: Map<string, number>;
@@ -446,7 +453,7 @@ function createSourceSnapshot(params: {
   signal: AbortSignal;
 }): Source {
   const {
-    root, files, manifest, fingerprint, lines, digests, executable,
+    root, files, assetFiles, manifest, fingerprint, lines, digests, executable,
     dbPath, release, isActive, signal,
   } = params;
 
@@ -659,6 +666,7 @@ function createSourceSnapshot(params: {
   };
   snapshots.set(snapshot, {
     lines,
+    assetFiles: Object.freeze([...assetFiles]),
     release: releaseAll,
     digests,
     manifest,
@@ -749,6 +757,7 @@ export async function reuseSource(
     return createSourceSnapshot({
       root,
       files: selected.files,
+      assetFiles: selected.assetFiles,
       manifest: binding.manifest,
       fingerprint: binding.fingerprint,
       lines,
@@ -845,6 +854,7 @@ export async function indexSource(spec: Spec, signal: AbortSignal, expectedFinge
     return createSourceSnapshot({
       root,
       files,
+      assetFiles: selected.assetFiles,
       manifest,
       fingerprint,
       lines,

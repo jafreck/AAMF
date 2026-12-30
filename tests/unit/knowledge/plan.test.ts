@@ -601,4 +601,49 @@ describe('plan validator, Lore deps, and unit task validation', () => {
     expect(validated.units[0]?.ranges).toBeUndefined();
     expect(validated.units[0]?.sourceLines).toBe(22);
   });
+
+  it('blocks task paths overlapping expanded deliverable asset globs while permitting non-overlapping siblings', () => {
+    const globSpec = makeSpec('/tmp/plan-glob-deliverable', {
+      source: {
+        path: '/tmp/plan-glob-deliverable/src',
+        languages: ['typescript'],
+        assets: [
+          { path: 'catalog/pg_*.dat', targetPath: 'out/catalog', role: 'deliverable' },
+        ],
+      },
+    });
+    const globSource = makeSource('/tmp/plan-glob-deliverable', {
+      'src/loader.ts': 'export const load = () => 1;\n',
+    });
+    const evidence = {
+      lines: globSource.lines,
+      assetFiles: ['catalog/pg_proc.dat', 'catalog/pg_type.dat'],
+    };
+
+    const makePlan = (taskPath: string): Plan => ({
+      architecture: 'Catalog loader',
+      skippedSources: [],
+      units: [{
+        id: 'catalog',
+        root: 'out/catalog',
+        contract: 'Catalog',
+        dependsOn: [],
+        tasks: [{
+          id: 't-load',
+          description: 'Load catalog',
+          sources: ['src/loader.ts'],
+          paths: [taskPath],
+          dependsOn: [],
+        }],
+      }],
+    });
+
+    expect(() => validate(globSpec, globSource, makePlan('out/catalog/pg_proc.dat'), evidence)).toThrow(
+      /overlaps deliverable asset/,
+    );
+    expect(() => validate(globSpec, globSource, makePlan('out/catalog/loader.js'), evidence)).not.toThrow();
+    expect(() => validate(globSpec, globSource, makePlan('out/catalog/loader.js'))).toThrow(
+      /overlaps deliverable asset/,
+    );
+  });
 });
