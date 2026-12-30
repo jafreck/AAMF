@@ -9,29 +9,38 @@ import { attributes, defineAdapter, nonEmpty } from './shared.ts';
 const CONFLICT_MARKER = /^(?:<{7}|={7}|>{7})(?:\s|$)/m;
 const SAFE_MANIFEST_PATH = /^[a-zA-Z0-9_./-]+$/;
 
+const CARGO_DEP_SECTIONS = ['dependencies', 'dev-dependencies', 'build-dependencies'] as const;
+
+function parseCargoDependencyTable(section: Record<string, unknown>): DependencyEntry[] {
+  const dependencies: DependencyEntry[] = [];
+  for (const key of CARGO_DEP_SECTIONS) {
+    for (const [dep, value] of Object.entries(attributes.parse(section[key] ?? {}))) {
+      const table = typeof value === 'string' ? {} : attributes.parse(value);
+      const source = nonEmpty.parse(table.package ?? dep);
+      dependencies.push({
+        name: source,
+        alias: source === dep ? undefined : dep,
+        local: nonEmpty.optional().parse(table.path),
+        workspace: table.workspace === true ? true : undefined,
+      });
+    }
+  }
+  return dependencies;
+}
+
 function parseCargoToml(text: string) {
   const toml = parse(text);
   const pkg = attributes.optional().parse(toml.package);
   const workspace = attributes.optional().parse(toml.workspace);
   if (!pkg && !workspace) throw new Error('Cargo manifest missing package or workspace');
   const targets = z.record(nonEmpty, attributes).parse(toml.target ?? {});
-  const dependencies: DependencyEntry[] = [];
-  for (const section of [toml, workspace, ...Object.values(targets)]) {
-    if (!section) continue;
-    for (const key of ['dependencies', 'dev-dependencies', 'build-dependencies']) {
-      for (const [dep, value] of Object.entries(attributes.parse(section[key] ?? {}))) {
-        const table = typeof value === 'string' ? {} : attributes.parse(value);
-        const source = nonEmpty.parse(table.package ?? dep);
-        dependencies.push({
-          name: source,
-          alias: source === dep ? undefined : dep,
-          local: nonEmpty.optional().parse(table.path),
-          workspace: table.workspace === true ? true : undefined,
-        });
-      }
-    }
-  }
-  return { name: pkg && nonEmpty.parse(pkg.name), dependencies };
+  const dependencies = [toml, ...Object.values(targets)].flatMap(parseCargoDependencyTable);
+  const workspaceDependencies = workspace ? parseCargoDependencyTable(workspace) : undefined;
+  return {
+    name: pkg && nonEmpty.parse(pkg.name),
+    dependencies,
+    ...(workspaceDependencies ? { workspaceDependencies } : {}),
+  };
 }
 
 export const rustAdapter = defineAdapter({
