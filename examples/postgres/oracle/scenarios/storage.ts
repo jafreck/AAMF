@@ -1,13 +1,33 @@
 import { spawn } from 'node:child_process';
-import { appendFile, cp, open, readFile, readdir, stat } from 'node:fs/promises';
+import { appendFile, cp, open, readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { MismatchError, SetupError } from '../errors.ts';
 import { PgWireClient, canonicalizeOutcome } from '../pgwire.ts';
 import { PINNED_REFERENCE } from '../reference.ts';
 import { ManagedPgServer } from '../server.ts';
 import type { ExecFn, Scenario, ScenarioContext } from '../types.ts';
-import { allocateFreePort, delay, sha256 } from '../util.ts';
+import { allocateFreePort, asUtf8, delay, sha256 } from '../util.ts';
 import { mustExec, mustQuery, runPsqlInput, runSqlFile, suitePath, withCandidateServer, withPairedServers } from './helpers.ts';
+
+function collectPlanIndexNames(node: unknown, out: Set<string>): void {
+  if (!node || typeof node !== 'object') return;
+  if (Array.isArray(node)) {
+    for (const item of node) collectPlanIndexNames(item, out);
+    return;
+  }
+  const obj = node as Record<string, unknown>;
+  if (typeof obj['Index Name'] === 'string') out.add(obj['Index Name']);
+  if (obj.Plan) collectPlanIndexNames(obj.Plan, out);
+  if (Array.isArray(obj.Plans)) collectPlanIndexNames(obj.Plans, out);
+}
+
+function readProcessRssKb(pid: number, exec: ExecFn): number | null {
+  if (process.platform === 'win32') return null;
+  const res = exec('ps', ['-o', 'rss=', '-p', String(pid)], { timeoutMs: 5000, isSetup: true });
+  if (res.status !== 0) return null;
+  const kb = Number.parseInt(asUtf8(res.stdout).trim(), 10);
+  return Number.isFinite(kb) && kb > 0 ? kb : null;
+}
 
 async function runWorkloadWithMultiXact(
   server: ManagedPgServer,
@@ -67,20 +87,32 @@ async function verifyClusterState(
         { caseId: 'storage-pgdata-wal-bidirectional', phaseId },
       );
     }
-    for (const [amName, sql] of [
-      ['btree', "EXPLAIN (FORMAT JSON) SELECT count(*)::int FROM pgdata_items WHERE code = 'beta-v2'"],
-      ['gin', "EXPLAIN (FORMAT JSON) SELECT count(*)::int FROM pgdata_items WHERE tags @> ARRAY['toast']"],
-      ['gist', 'EXPLAIN (FORMAT JSON) SELECT count(*)::int FROM pgdata_items WHERE loc <@ box(point(0.0, 0.0), point(12.0, 12.0))'],
-      ['spgist', 'EXPLAIN (FORMAT JSON) SELECT count(*)::int FROM pgdata_items WHERE loc2 <@ box(point(0.0, 0.0), point(12.0, 12.0))'],
-      ['brin', 'EXPLAIN (FORMAT JSON) SELECT count(*)::int FROM pgdata_items WHERE id >= 300'],
+    for (const [amName, expectedIndex, sql] of [
+      ['btree', 'pgdata_items_code_idx', "EXPLAIN (FORMAT JSON) SELECT count(*)::int FROM pgdata_items WHERE code = 'beta-v2'"],
+      ['hash', 'pgdata_items_hash_idx', "EXPLAIN (FORMAT JSON) SELECT count(*)::int FROM pgdata_items WHERE code_hash = 'hash-gamma-post-ckpt'"],
+      ['gin', 'pgdata_items_tags_gin', "EXPLAIN (FORMAT JSON) SELECT count(*)::int FROM pgdata_items WHERE tags @> ARRAY['toast']"],
+      ['gist', 'pgdata_items_loc_gist', 'EXPLAIN (FORMAT JSON) SELECT count(*)::int FROM pgdata_items WHERE loc <@ box(point(0.0, 0.0), point(12.0, 12.0))'],
+      ['spgist', 'pgdata_items_loc2_spgist', 'EXPLAIN (FORMAT JSON) SELECT count(*)::int FROM pgdata_items WHERE loc2 <@ box(point(0.0, 0.0), point(12.0, 12.0))'],
+      ['brin', 'pgdata_items_brin_idx', 'EXPLAIN (FORMAT JSON) SELECT count(*)::int FROM pgdata_items WHERE brin_key >= 300'],
     ] as const) {
       const planRes = await client.query(sql);
       const planJson = planRes.results[0]?.rows[0]?.[0] ?? '';
-      if (!planRes.ok || !/Index(?: Only)? Scan|Bitmap Index Scan/.test(planJson)) {
-        throw new MismatchError(`Expected index scan for ${amName} in ${phaseId}, got: ${planJson.slice(0, 300)}`, {
-          caseId: 'storage-pgdata-wal-bidirectional',
-          phaseId: `${phaseId}-plan-${amName}`,
-        });
+      const usedIndexes = new Set<string>();
+      if (planRes.ok && planJson) {
+        try {
+          collectPlanIndexNames(JSON.parse(planJson), usedIndexes);
+        } catch {
+          usedIndexes.clear();
+        }
+      }
+      if (!planRes.ok || !usedIndexes.has(expectedIndex)) {
+        throw new MismatchError(
+          `Expected ${amName} index ${expectedIndex} in ${phaseId}, observed [${[...usedIndexes].join(', ')}] in: ${planJson.slice(0, 300)}`,
+          {
+            caseId: 'storage-pgdata-wal-bidirectional',
+            phaseId: `${phaseId}-plan-${amName}`,
+          },
+        );
       }
     }
     if (runAmcheck) {
@@ -117,6 +149,21 @@ async function verifyClusterState(
   }
 }
 
+const CLEAN_WAL_END_PATTERN = /invalid record length at [0-9A-Fa-f]+\/[0-9A-Fa-f]+: expected at least \d+, got 0|could not find a valid record after/i;
+
+export function parseWalDumpRecords(stdout: string): string[] {
+  return stdout
+    .split('\n')
+    .map(line => line.trim())
+    .filter(line => line.startsWith('rmgr:'))
+    .map(line => {
+      const rmgr = /^rmgr:\s*([^\s]+)/.exec(line)?.[1] ?? '';
+      const len = /\blen\s*\(rec\/tot\):\s*([^,]+)/.exec(line)?.[1]?.trim() ?? '';
+      const lsn = /\blsn:\s*([^,]+)/.exec(line)?.[1]?.trim() ?? '';
+      return `${rmgr}|${lsn}|${len}`;
+    });
+}
+
 async function dumpWalRecords(
   waldumpBin: string,
   pgdata: string,
@@ -129,17 +176,13 @@ async function dumpWalRecords(
   const segments = (await readdir(walDir)).filter(name => /^[0-9A-F]{24}$/.test(name)).sort().map(n => join(walDir, n));
   if (segments.length === 0) throw new MismatchError(`No WAL segment files found in ${walDir}`, { caseId, phaseId });
   const args = segments.length > 1 ? ['-p', walDir, segments[0], segments[segments.length - 1]] : ['-p', walDir, segments[0]];
-  const stdout = mustExec(exec, waldumpBin, args, { timeoutMs, caseId, phaseId });
-  const records = stdout
-    .split('\n')
-    .map(line => line.trim())
-    .filter(line => line.startsWith('rmgr:'))
-    .map(line => {
-      const rmgr = /^rmgr:\s*([^\s]+)/.exec(line)?.[1] ?? '';
-      const len = /\blen\s*\(rec\/tot\):\s*([^,]+)/.exec(line)?.[1]?.trim() ?? '';
-      const lsn = /\blsn:\s*([^,]+)/.exec(line)?.[1]?.trim() ?? '';
-      return `${rmgr}|${lsn}|${len}`;
-    });
+  const res = exec(waldumpBin, args, { timeoutMs });
+  const stdout = asUtf8(res.stdout);
+  const stderr = asUtf8(res.stderr);
+  const records = parseWalDumpRecords(stdout);
+  if (res.status !== 0 && !(records.length > 0 && CLEAN_WAL_END_PATTERN.test(stderr))) {
+    throw new MismatchError(`${waldumpBin} failed in ${phaseId} (exit ${res.status}): ${stderr.trim()}`, { caseId, phaseId });
+  }
   if (records.length === 0) throw new MismatchError(`pg_waldump returned 0 records in ${walDir}`, { caseId, phaseId });
   return records;
 }
@@ -195,19 +238,6 @@ async function assertTpcbInvariants(
   }
 }
 
-async function findRelationPageFile(pgdata: string): Promise<string | null> {
-  const baseDir = join(pgdata, 'base');
-  for (const db of (await readdir(baseDir)).filter(n => /^\d+$/.test(n)).sort()) {
-    const dbDir = join(baseDir, db);
-    for (const file of (await readdir(dbDir)).filter(n => /^\d+$/.test(n)).sort()) {
-      const full = join(dbDir, file);
-      const info = await stat(full);
-      if (info.isFile() && info.size >= 8192) return full;
-    }
-  }
-  return null;
-}
-
 async function waitForRows(
   client: PgWireClient,
   sql: string,
@@ -238,18 +268,21 @@ async function runPgdataHandoff(
   mode: 'clean' | 'sigkill',
   workloadSql: string,
   verifySql: string,
+  walCompression: 'off' | 'pglz' | 'lz4' | 'zstd' = 'off',
 ): Promise<{ writerSnapshot?: unknown; readerSnapshot: unknown }> {
-  const dir = join(ctx.workDir, `pgdata-${direction}-${mode}`);
+  const dir = join(ctx.workDir, `pgdata-${direction}-${mode}-${walCompression}`);
   const writerRole = direction === 'c-to-rust' ? 'reference' : 'candidate';
   const readerRole = direction === 'c-to-rust' ? 'candidate' : 'reference';
   const writerBins = writerRole === 'reference' ? ctx.reference : ctx.candidate;
   const readerBins = readerRole === 'reference' ? ctx.reference : ctx.candidate;
+  const walArgs = walCompression === 'off' ? [] : ['-c', `wal_compression=${walCompression}`, '-c', 'full_page_writes=on'];
   const writer = new ManagedPgServer({
     role: writerRole,
     postgresBin: writerBins.postgres,
     initdbBin: writerBins.initdb,
     pgdata: dir,
     exec: ctx.exec,
+    extraArgs: walArgs,
     timeoutMs: ctx.queryTimeoutMs,
   });
   const reader = new ManagedPgServer({
@@ -258,9 +291,10 @@ async function runPgdataHandoff(
     initdbBin: readerBins.initdb,
     pgdata: dir,
     exec: ctx.exec,
+    extraArgs: walArgs,
     timeoutMs: ctx.queryTimeoutMs,
   });
-  const phase = `${direction}-${mode}`;
+  const phase = `${direction}-${mode}-${walCompression}`;
   try {
     writer.initCluster();
     await writer.start();
@@ -274,7 +308,7 @@ async function runPgdataHandoff(
       try {
         await inflight.query('BEGIN');
         await inflight.query(
-          "INSERT INTO pgdata_items (id, code, payload, tags, loc, loc2) VALUES (999, 'aborted', 'discard', ARRAY['bad'], point(0, 0), point(0, 0))",
+          "INSERT INTO pgdata_items (id, code, code_hash, brin_key, payload, tags, loc, loc2) VALUES (999, 'aborted', 'hash-aborted', 999, 'discard', ARRAY['bad'], point(0, 0), point(0, 0))",
         );
         await writer.killHard();
       } finally {
@@ -409,21 +443,21 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
           phaseId: 'c-to-rust-clean',
         });
       }
-      for (const [dir, mode] of [
-        ['c-to-rust', 'sigkill'],
-        ['rust-to-c', 'clean'],
-        ['rust-to-c', 'sigkill'],
+      for (const [dir, mode, walComp] of [
+        ['c-to-rust', 'sigkill', 'lz4'],
+        ['rust-to-c', 'clean', 'pglz'],
+        ['rust-to-c', 'sigkill', 'zstd'],
       ] as const) {
-        const { readerSnapshot } = await runPgdataHandoff(ctx, dir, mode, workloadSql, verifySql);
+        const { readerSnapshot } = await runPgdataHandoff(ctx, dir, mode, workloadSql, verifySql, walComp);
         if (JSON.stringify(readerSnapshot) !== JSON.stringify(expected)) {
-          throw new MismatchError(`PGDATA handoff (${dir} ${mode}) diverged`, {
+          throw new MismatchError(`PGDATA handoff (${dir} ${mode} wal_compression=${walComp}) diverged`, {
             caseId: 'storage-pgdata-wal-bidirectional',
-            phaseId: `${dir}-${mode}`,
+            phaseId: `${dir}-${mode}-${walComp}`,
           });
         }
       }
       return {
-        detail: 'bidirectional C<->Rust PGDATA/WAL (clean + SIGKILL) + EXPLAIN plans + pg_controldata + pg_checksums + pg_waldump + amcheck verified',
+        detail: 'bidirectional C<->Rust PGDATA/WAL (clean + SIGKILL + pglz/lz4/zstd WAL compression) + 6 index AM EXPLAIN plans + pg_controldata + pg_checksums + pg_waldump + amcheck verified',
         digest: sha256(JSON.stringify(expected)),
       };
     },
@@ -506,6 +540,7 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
       const logFile = join(ctx.workDir, 'pg_ctl.log');
       const pgOpts = `-h 127.0.0.1 -p ${port} -c listen_addresses=127.0.0.1 -c unix_socket_directories=`;
       let started = false;
+      let corruptProbeRelPath = '';
       try {
         mustExec(ctx.exec, ctx.candidate.pg_ctl, ['-D', pgdata, '-l', logFile, '-o', pgOpts, 'start'], { timeoutMs: ctx.queryTimeoutMs, caseId, phaseId: 'pg_ctl-start' });
         started = true;
@@ -526,6 +561,22 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
         }
         if (workMem !== '8MB') {
           throw new MismatchError(`pg_ctl reload did not apply work_mem='8MB' (observed "${workMem}")`, { caseId, phaseId: 'pg_ctl-reload-effect' });
+        }
+        const probeSetup = new PgWireClient({ host: '127.0.0.1', port, timeoutMs: ctx.queryTimeoutMs });
+        try {
+          await probeSetup.connect();
+          await mustQuery(probeSetup, 'CREATE TABLE corrupt_probe (id INT, pad TEXT)', caseId, 'corrupt-probe-setup');
+          await mustQuery(
+            probeSetup,
+            "INSERT INTO corrupt_probe SELECT g, repeat('X', 200) FROM generate_series(1, 40) AS g",
+            caseId,
+            'corrupt-probe-setup',
+          );
+          await mustQuery(probeSetup, 'CHECKPOINT', caseId, 'corrupt-probe-setup');
+          const relRes = await mustQuery(probeSetup, "SELECT pg_relation_filepath('corrupt_probe')", caseId, 'corrupt-probe-setup');
+          corruptProbeRelPath = relRes.results[0]?.rows[0]?.[0] ?? '';
+        } finally {
+          probeSetup.close();
         }
         mustExec(ctx.exec, ctx.candidate.pg_ctl, ['-D', pgdata, '-l', logFile, '-o', pgOpts, 'restart'], { timeoutMs: ctx.queryTimeoutMs, caseId, phaseId: 'pg_ctl-restart' });
         mustExec(ctx.exec, ctx.candidate.pg_ctl, ['-D', pgdata, '-m', 'fast', 'stop'], { timeoutMs: ctx.queryTimeoutMs, caseId, phaseId: 'pg_ctl-stop' });
@@ -557,8 +608,8 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
       }
       const corruptDir = join(ctx.workDir, 'cli-cluster-corrupt');
       await cp(pgdata, corruptDir, { recursive: true });
-      const relFile = await findRelationPageFile(corruptDir);
-      if (!relFile) throw new SetupError(`Could not find 8 KiB relation file under ${corruptDir}/base`);
+      if (!corruptProbeRelPath) throw new SetupError('pg_relation_filepath(corrupt_probe) returned empty path');
+      const relFile = join(corruptDir, corruptProbeRelPath);
       const fh = await open(relFile, 'r+');
       try {
         const b = Buffer.alloc(1);
@@ -570,6 +621,32 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
       }
       if (ctx.exec(ctx.candidate.pg_checksums, ['--check', '-D', corruptDir], { timeoutMs: ctx.queryTimeoutMs }).status === 0) {
         throw new MismatchError('Candidate pg_checksums --check failed to detect corrupted page', { caseId, phaseId: 'pg_checksums-corrupt' });
+      }
+      const corruptServer = new ManagedPgServer({
+        role: 'candidate',
+        postgresBin: ctx.candidate.postgres,
+        initdbBin: ctx.candidate.initdb,
+        pgdata: corruptDir,
+        exec: ctx.exec,
+        timeoutMs: ctx.queryTimeoutMs,
+      });
+      try {
+        await corruptServer.start();
+        const cClient = await corruptServer.openClient();
+        try {
+          const corruptRes = await cClient.query('SELECT count(*) FROM corrupt_probe');
+          if (corruptRes.ok || corruptRes.error?.sqlstate !== 'XX001') {
+            throw new MismatchError(
+              `Corrupt page query expected SQLSTATE XX001, got ok=${corruptRes.ok} sqlstate=${corruptRes.error?.sqlstate}`,
+              { caseId, phaseId: 'corrupt-page-xx001' },
+            );
+          }
+          await mustQuery(cClient, 'SELECT 1', caseId, 'corrupt-page-alive');
+        } finally {
+          cClient.close();
+        }
+      } finally {
+        await corruptServer.stop();
       }
 
       const refWal = await dumpWalRecords(ctx.reference.pg_waldump, pgdata, ctx.exec, ctx.queryTimeoutMs, caseId, 'pg_waldump-ref');
@@ -583,7 +660,7 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
       }
 
       return {
-        detail: 'pg_ctl (incl. SIGHUP reload), pg_controldata, pg_checksums (clean+corrupt), pg_waldump records, and pg_resetwal -n matched',
+        detail: 'pg_ctl (incl. SIGHUP reload), pg_controldata, pg_checksums (clean+corrupt), corrupt-page XX001 resilience, pg_waldump records, and pg_resetwal -n matched',
         digest: sha256(keys.map(k => `${k}=${candFields[k]}`).join('\n')),
       };
     },
@@ -656,21 +733,30 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
     id: 'storage-replication-parity',
     category: 'storage-durability-and-pgdata',
     unit: 'replication',
-    description: 'Physical streaming replication (pg_basebackup + hot standby) and logical replication (PUBLICATION/SUBSCRIPTION via pgoutput)',
+    description: 'Cross-engine physical streaming replication (C<->Rust pg_basebackup + hot standby) and logical replication (PUBLICATION/SUBSCRIPTION via pgoutput)',
     async run(ctx) {
       const caseId = 'storage-replication-parity';
       const replArgs = ['-c', 'wal_level=logical', '-c', 'max_wal_senders=6', '-c', 'max_replication_slots=6', '-c', 'max_logical_replication_workers=4'];
-      const mk = (name: string, extra: readonly string[] = []) =>
-        new ManagedPgServer({
-          role: 'candidate',
-          postgresBin: ctx.candidate.postgres,
-          initdbBin: ctx.candidate.initdb,
+      const mk = (role: 'reference' | 'candidate', name: string, extra: readonly string[] = []) => {
+        const bins = role === 'reference' ? ctx.reference : ctx.candidate;
+        return new ManagedPgServer({
+          role,
+          postgresBin: bins.postgres,
+          initdbBin: bins.initdb,
           pgdata: join(ctx.workDir, name),
           exec: ctx.exec,
           extraArgs: [...replArgs, ...extra],
           timeoutMs: ctx.queryTimeoutMs,
         });
-      const [primary, standby, subscriber] = [mk('repl-primary'), mk('repl-standby', ['-c', 'hot_standby=on']), mk('repl-subscriber')];
+      };
+      const [primary, standby, subscriber, refPrimary, candFromRefStandby, refSubscriber] = [
+        mk('candidate', 'repl-primary'),
+        mk('candidate', 'repl-standby', ['-c', 'hot_standby=on']),
+        mk('candidate', 'repl-subscriber'),
+        mk('reference', 'repl-ref-primary'),
+        mk('candidate', 'repl-cand-from-ref-standby', ['-c', 'hot_standby=on']),
+        mk('reference', 'repl-ref-subscriber'),
+      ];
       try {
         primary.initCluster();
         await appendFile(join(primary.pgdata, 'pg_hba.conf'), '\nhost replication all 127.0.0.1/32 trust\n', 'utf8');
@@ -702,18 +788,27 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
           );
 
           subscriber.initCluster();
-          await subscriber.start();
-          const subClient = await subscriber.openClient();
+          refSubscriber.initCluster();
+          await Promise.all([subscriber.start(), refSubscriber.start()]);
+          const [subClient, refSubClient] = await Promise.all([subscriber.openClient(), refSubscriber.openClient()]);
           try {
             const schema = 'CREATE TABLE repl_logical (id INT PRIMARY KEY, val TEXT NOT NULL)';
             await mustQuery(pubClient, schema, caseId, 'logical-setup');
             await mustQuery(subClient, schema, caseId, 'logical-setup');
+            await mustQuery(refSubClient, schema, caseId, 'logical-setup-ref', 'reference');
             await mustQuery(pubClient, 'CREATE PUBLICATION pub_raa FOR TABLE repl_logical', caseId, 'create-pub');
+            const connStr = `host=${primaryEp.host} port=${primaryEp.port} user=postgres dbname=postgres`;
             await mustQuery(
               subClient,
-              `CREATE SUBSCRIPTION sub_raa CONNECTION 'host=${primaryEp.host} port=${primaryEp.port} user=postgres dbname=postgres' PUBLICATION pub_raa`,
+              `CREATE SUBSCRIPTION sub_raa CONNECTION '${connStr}' PUBLICATION pub_raa`,
               caseId,
               'create-sub',
+            );
+            await mustQuery(
+              refSubClient,
+              `CREATE SUBSCRIPTION sub_raa_ref CONNECTION '${connStr}' PUBLICATION pub_raa`,
+              caseId,
+              'create-sub-ref',
             );
             for (const sql of [
               "INSERT INTO repl_logical VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma')",
@@ -722,27 +817,75 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
             ]) {
               await mustQuery(pubClient, sql, caseId, 'logical-dml');
             }
+            const expectedLogical = [['1', 'alpha'], ['2', 'beta-v2']];
             const logRows = await waitForRows(
               subClient,
               'SELECT id, val FROM repl_logical ORDER BY id',
-              [['1', 'alpha'], ['2', 'beta-v2']],
+              expectedLogical,
               20_000,
               caseId,
               'logical-verify',
             );
-            await subClient.query('DROP SUBSCRIPTION sub_raa');
-            return {
-              detail: 'physical streaming replication (pg_basebackup + hot standby) and logical replication (PUBLICATION/SUBSCRIPTION) verified',
-              digest: sha256(JSON.stringify({ phys: physRows, logical: logRows })),
-            };
+            const refLogRows = await waitForRows(
+              refSubClient,
+              'SELECT id, val FROM repl_logical ORDER BY id',
+              expectedLogical,
+              20_000,
+              caseId,
+              'logical-verify-ref-subscriber',
+            );
+            await Promise.all([
+              subClient.query('DROP SUBSCRIPTION sub_raa'),
+              refSubClient.query('DROP SUBSCRIPTION sub_raa_ref'),
+            ]);
+
+            refPrimary.initCluster();
+            await appendFile(join(refPrimary.pgdata, 'pg_hba.conf'), '\nhost replication all 127.0.0.1/32 trust\n', 'utf8');
+            await refPrimary.start();
+            const refPrimaryEp = refPrimary.endpoint();
+            mustExec(
+              ctx.exec,
+              ctx.reference.pg_basebackup,
+              ['-h', refPrimaryEp.host, '-p', String(refPrimaryEp.port), '-U', 'postgres', '-D', candFromRefStandby.pgdata, '-R', '-X', 'stream', '-c', 'fast'],
+              { timeoutMs: Math.max(ctx.queryTimeoutMs, 120_000), caseId, phaseId: 'pg_basebackup-ref-to-cand', isSetup: true },
+            );
+            await candFromRefStandby.start();
+            const [refPubClient, candStandbyClient] = await Promise.all([refPrimary.openClient(), candFromRefStandby.openClient()]);
+            try {
+              for (const sql of [
+                'CREATE TABLE repl_cross (id INT PRIMARY KEY, val TEXT NOT NULL)',
+                "INSERT INTO repl_cross VALUES (10, 'from-c'), (20, 'streamed')",
+              ]) {
+                await mustQuery(refPubClient, sql, caseId, 'cross-physical-write', 'reference');
+              }
+              const crossRows = await waitForRows(
+                candStandbyClient,
+                'SELECT id, val FROM repl_cross ORDER BY id',
+                [['10', 'from-c'], ['20', 'streamed']],
+                15_000,
+                caseId,
+                'cross-physical-verify',
+              );
+              return {
+                detail: 'cross-engine physical streaming (Cand->Cand & C->Cand) and logical pgoutput replication (Cand->Cand & Cand->C) verified',
+                digest: sha256(JSON.stringify({ phys: physRows, logical: logRows, refLogical: refLogRows, cross: crossRows })),
+              };
+            } finally {
+              refPubClient.close();
+              candStandbyClient.close();
+            }
           } finally {
             subClient.close();
+            refSubClient.close();
           }
         } finally {
           pubClient.close();
           standbyClient.close();
         }
       } finally {
+        await candFromRefStandby.stop();
+        await refPrimary.stop();
+        await refSubscriber.stop();
         await subscriber.stop();
         await standby.stop();
         await primary.stop();
@@ -753,7 +896,8 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
     id: 'storage-performance-and-eviction',
     category: 'storage-durability-and-pgdata',
     unit: 'performance',
-    description: 'Buffer-pool eviction stress (shared_buffers=4MB, scale=2, 8 clients), index plan check, and --release throughput floor vs C Postgres 19.0',
+    isolated: true,
+    description: 'Isolated buffer-pool eviction stress (shared_buffers=4MB, scale=2, 8 clients), index plan & RSS bound check, and --release throughput floor vs C Postgres 19.0',
     async run(ctx) {
       const caseId = 'storage-performance-and-eviction';
       return withPairedServers(
@@ -797,9 +941,18 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
               { caseId, phaseId: 'release-throughput-floor' },
             );
           }
-          await assertTpcbInvariants(candServer, 200_000, 0, caseId, 'eviction-invariants');
+          const candPid = candServer.pid();
+          const rssKb = candPid ? readProcessRssKb(candPid, ctx.exec) : null;
+          if (rssKb !== null && rssKb > 512 * 1024) {
+            throw new MismatchError(
+              `Candidate server RSS (${(rssKb / 1024).toFixed(1)} MiB) exceeded 512 MiB bound under shared_buffers=4MB`,
+              { caseId, phaseId: 'eviction-rss-bound' },
+            );
+          }
+          await assertTpcbInvariants(candServer, 200_000, 1, caseId, 'eviction-invariants');
+          const rssLabel = rssKb !== null ? `, rss=${(rssKb / 1024).toFixed(1)} MiB` : '';
           return {
-            detail: `shared_buffers=4MB eviction workload (200k accounts, 8 clients, ref=${refTps.toFixed(1)} tps, cand=${candTps.toFixed(1)} tps) passed`,
+            detail: `isolated shared_buffers=4MB eviction workload (200k accounts, 8 clients, ref=${refTps.toFixed(1)} tps, cand=${candTps.toFixed(1)} tps${rssLabel}) passed`,
             digest: sha256('perf-eviction:acct=200000:bal=t,t,t:index-scan'),
           };
         },

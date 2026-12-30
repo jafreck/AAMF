@@ -80,20 +80,6 @@ export interface OracleDeps {
   logError?: (line: string) => void;
 }
 
-export const RELEASE_VERIFICATION_SCENARIO_IDS: readonly string[] = Object.freeze([
-  'wire-startup-and-protocol-v3',
-  'wire-scram-sha256-auth',
-  'wire-tls-handshake',
-  'ref-pg-regress',
-  'ref-isolationtester',
-  'storage-crash-recovery-sigkill',
-  'storage-pgdata-wal-bidirectional',
-  'storage-pg-dump-roundtrip',
-  'storage-cluster-cli-parity',
-  'storage-replication-parity',
-  'storage-performance-and-eviction',
-]);
-
 function usage(): string {
   return [
     'oracle.ts <differential|certify-reference|build-reference|list> [options]',
@@ -146,7 +132,7 @@ async function resolveReference(
   );
 }
 
-async function executeScenarios(
+async function executeScenarioBatch(
   scenarios: readonly Scenario[],
   options: {
     concurrency: number;
@@ -203,6 +189,29 @@ async function executeScenarios(
 
   await Promise.all(Array.from({ length: effective }, () => loop()));
   return results.filter((item): item is ScenarioOutcome => item !== undefined);
+}
+
+async function executeScenarios(
+  scenarios: readonly Scenario[],
+  options: {
+    concurrency: number;
+    failFast: boolean;
+    idPrefix?: string;
+    log: (line: string) => void;
+    logError: (line: string) => void;
+    runOne: (scenario: Scenario) => Promise<ScenarioResult>;
+  },
+): Promise<ScenarioOutcome[]> {
+  const parallel = scenarios.filter(item => !item.isolated);
+  const isolated = scenarios.filter(item => item.isolated);
+  const outcomes: ScenarioOutcome[] = [];
+  if (parallel.length > 0) {
+    outcomes.push(...(await executeScenarioBatch(parallel, options)));
+  }
+  if (isolated.length > 0 && !(options.failFast && outcomes.some(item => item.status === 'fail'))) {
+    outcomes.push(...(await executeScenarioBatch(isolated, { ...options, concurrency: 1 })));
+  }
+  return outcomes;
 }
 
 function throwIfFailed(outcomes: readonly ScenarioOutcome[], asSetup = false): void {
@@ -266,8 +275,58 @@ export async function differential(options: OracleCliOptions, deps: OracleDeps =
   const failFast = Boolean(options['fail-fast']);
 
   const audit = deps.skipAudit ? undefined : await auditCandidateWorkspace(target, exec, env);
-  const candidateBinaries = deps.candidateBinaries ?? (await resolveCandidateBinaries(target, env, profile));
   const ref = await resolveReference(options, exec, env, deps.referenceBinaries);
+
+  const isFiltered = Boolean(options.case || options.unit || options.category || env.RAA_ORACLE_FILTER);
+  const shouldBuildRelease =
+    !options['skip-release'] &&
+    profile !== 'debug' &&
+    (Boolean(options['verify-release']) || (!isFiltered && profile !== 'release' && !deps.candidateBinaries));
+
+  let isRelease = profile === 'release' || shouldBuildRelease || Boolean(deps.releaseBinaries && !deps.candidateBinaries);
+  let releaseBuildElapsedMs = 0;
+  let candidateBinaries: CandidateBinarySet;
+  if (deps.releaseBinaries && shouldBuildRelease) {
+    candidateBinaries = deps.releaseBinaries;
+    isRelease = true;
+  } else if (shouldBuildRelease && !deps.candidateBinaries) {
+    const buildStart = Date.now();
+    log('Building --release binaries for production differential verification...');
+    const buildRes = exec(
+      'cargo',
+      ['build', '--workspace', '--bins', '--all-features', '--locked', '--offline', '--release'],
+      { cwd: target, env, timeoutMs: 1_800_000 },
+    );
+    releaseBuildElapsedMs = Date.now() - buildStart;
+    if (buildRes.status !== 0) {
+      const errorMsg = `Release build failed (exit ${buildRes.status}): ${asUtf8(buildRes.stderr).slice(0, 800)}`;
+      await writeReportIfConfigured(env, {
+        mode: 'differential',
+        reference: buildReportHeader(null),
+        selected: 0,
+        passed: 0,
+        failed: 1,
+        audit,
+        releaseVerification: { status: 'failed', reason: 'cargo-build-release', buildElapsedMs: releaseBuildElapsedMs },
+        outcomes: [
+          {
+            id: 'release-build-gate',
+            category: 'storage-durability-and-pgdata',
+            unit: 'release',
+            status: 'fail',
+            elapsedMs: releaseBuildElapsedMs,
+            error: errorMsg,
+            phaseId: 'cargo-build-release',
+          },
+        ],
+      });
+      throw new MismatchError(errorMsg, { caseId: 'release-build-gate', phaseId: 'cargo-build-release' });
+    }
+    candidateBinaries = await resolveCandidateBinaries(target, env, 'release');
+    isRelease = true;
+  } else {
+    candidateBinaries = deps.candidateBinaries ?? (await resolveCandidateBinaries(target, env, profile));
+  }
 
   const work = await realpath(await mkdtemp(join(tmpdir(), 'postgres-oracle-diff-')));
   try {
@@ -279,6 +338,7 @@ export async function differential(options: OracleCliOptions, deps: OracleDeps =
       filter: env.RAA_ORACLE_FILTER,
     });
 
+    const verifyStart = Date.now();
     const outcomes = await executeScenarios(selected, {
       concurrency,
       failFast,
@@ -296,111 +356,44 @@ export async function differential(options: OracleCliOptions, deps: OracleDeps =
           exec,
           queryTimeoutMs,
           suiteTimeoutMs,
-          isRelease: profile === 'release',
+          isRelease,
         });
       },
     });
+    const verifyElapsedMs = Date.now() - verifyStart;
 
     const passed = outcomes.filter(item => item.status === 'pass').length;
     const failed = outcomes.length - passed;
-    if (failed > 0) {
-      await writeReportIfConfigured(env, {
-        mode: 'differential',
-        reference: buildReportHeader(runtimeDetails),
-        selected: selected.length,
-        passed,
-        failed,
-        audit,
-        releaseVerification: { status: 'skipped', reason: 'primary-scenarios-failed' },
-        outcomes,
-      });
-      throwIfFailed(outcomes);
-    }
-
-    const isFiltered = Boolean(options.case || options.unit || options.category || env.RAA_ORACLE_FILTER);
-    const shouldVerifyRelease =
-      !options['skip-release'] &&
-      profile !== 'release' &&
-      (Boolean(options['verify-release']) ||
-        (!isFiltered && profile !== 'debug' && (!deps.candidateBinaries || Boolean(deps.releaseBinaries))));
-
-    let releaseVerification: ReleaseVerificationReport;
-    if (!shouldVerifyRelease) {
-      const reason = options['skip-release']
-        ? 'skip-release-flag'
-        : profile === 'release'
-          ? 'already-release-profile'
-          : profile === 'debug'
-            ? 'debug-profile-requested'
-            : isFiltered
-              ? 'filtered-run'
-              : 'injected-candidate-binaries';
-      releaseVerification = { status: 'skipped', reason };
-    } else {
-      const buildStart = Date.now();
-      let releaseBins = deps.releaseBinaries;
-      if (!releaseBins) {
-        log('All primary scenarios passed; building --release binaries for production gate...');
-        const buildRes = exec(
-          'cargo',
-          ['build', '--workspace', '--bins', '--all-features', '--locked', '--offline', '--release'],
-          { cwd: target, env, timeoutMs: 1_800_000 },
-        );
-        if (buildRes.status !== 0) {
-          throw new MismatchError(
-            `Release build failed (exit ${buildRes.status}): ${asUtf8(buildRes.stderr).slice(0, 800)}`,
-            { caseId: 'release-build-gate', phaseId: 'cargo-build-release' },
-          );
+    const releaseVerification: ReleaseVerificationReport = isRelease
+      ? {
+          status: failed === 0 ? 'passed' : 'failed',
+          buildElapsedMs: releaseBuildElapsedMs,
+          verifyElapsedMs,
+          scenarios: selected.map(item => item.id),
         }
-        releaseBins = await resolveCandidateBinaries(target, env, 'release');
-      }
-      const buildElapsedMs = Date.now() - buildStart;
-      const releaseSet = new Set(RELEASE_VERIFICATION_SCENARIO_IDS);
-      const releaseScenarios = selected.filter(item => releaseSet.has(item.id));
-      const scenariosToVerify = releaseScenarios.length > 0 ? releaseScenarios : selected;
-      const verifyStart = Date.now();
-      const releaseOutcomes = await executeScenarios(scenariosToVerify, {
-        concurrency,
-        failFast,
-        idPrefix: 'release:',
-        log,
-        logError,
-        runOne: async scenario => {
-          const relWork = join(work, `release-${scenario.id}`);
-          await mkdir(relWork, { recursive: true });
-          return scenario.run({
-            reference: ref.binaries,
-            candidate: releaseBins,
-            sourceDir: ref.sourceDir,
-            assetsDir,
-            workDir: relWork,
-            exec,
-            queryTimeoutMs,
-            suiteTimeoutMs,
-            isRelease: true,
-          });
-        },
-      });
-      throwIfFailed(releaseOutcomes);
-      releaseVerification = {
-        status: 'passed',
-        buildElapsedMs,
-        verifyElapsedMs: Date.now() - verifyStart,
-        scenarios: scenariosToVerify.map(item => item.id),
-      };
-    }
+      : {
+          status: 'skipped',
+          reason: options['skip-release']
+            ? 'skip-release-flag'
+            : profile === 'debug'
+              ? 'debug-profile-requested'
+              : isFiltered
+                ? 'filtered-run'
+                : 'injected-candidate-binaries',
+        };
 
     const report: DifferentialReport = {
       mode: 'differential',
       reference: buildReportHeader(runtimeDetails),
       selected: selected.length,
       passed,
-      failed: 0,
+      failed,
       audit,
       releaseVerification,
       outcomes,
     };
     await writeReportIfConfigured(env, report);
+    if (failed > 0) throwIfFailed(outcomes);
     log(
       `\nOracle summary: ${passed} passed, 0 failed (of ${selected.length} selected); release gate: ${releaseVerification.status}`,
     );

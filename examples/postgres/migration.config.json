@@ -26,10 +26,25 @@
       "build",
       "tmp_install",
       "src/backend/jit/llvm",
+      "src/include/jit/llvmjit*",
       "src/backend/libpq/be-secure-gssapi.c",
       "src/backend/libpq/be-gssapi-common.c",
+      "src/include/libpq/be-gssapi-common.h",
+      "src/backend/utils/mb/conversion_procs",
+      "src/fe_utils/psqlscan*",
+      "src/fe_utils/print.c",
+      "src/fe_utils/mbprint.c",
+      "src/fe_utils/parallel_slot.c",
+      "src/fe_utils/query_utils.c",
       "src/port/win32*",
-      "src/backend/port/win32*"
+      "src/backend/port/win32*",
+      "src/include/port/win32*",
+      "src/include/port/cygwin.h",
+      "src/include/port/aix.h",
+      "src/include/port/solaris.h",
+      "src/include/port/freebsd.h",
+      "src/include/port/netbsd.h",
+      "src/include/port/openbsd.h"
     ],
     "entryPoints": [
       "src/backend/main/main.c",
@@ -76,10 +91,6 @@
         "role": "reference"
       },
       {
-        "path": "src/pl/plpgsql/src/plpgsql--1.0.sql",
-        "role": "reference"
-      },
-      {
         "path": "src/backend/utils/adt/jsonpath_gram.y",
         "role": "reference"
       },
@@ -116,59 +127,7 @@
         "role": "reference"
       },
       {
-        "path": "src/backend/utils/misc/guc_parameters.dat",
-        "role": "reference"
-      },
-      {
-        "path": "src/backend/utils/errcodes.txt",
-        "role": "reference"
-      },
-      {
-        "path": "src/backend/utils/activity/wait_event_names.txt",
-        "role": "reference"
-      },
-      {
-        "path": "src/backend/catalog/system_views.sql",
-        "role": "reference"
-      },
-      {
-        "path": "src/backend/catalog/information_schema.sql",
-        "role": "reference"
-      },
-      {
-        "path": "src/backend/catalog/system_functions.sql",
-        "role": "reference"
-      },
-      {
-        "path": "src/backend/catalog/sql_features.txt",
-        "role": "reference"
-      },
-      {
-        "path": "src/backend/catalog/sql_feature_packages.txt",
-        "role": "reference"
-      },
-      {
-        "path": "src/include/catalog/pg_*.dat",
-        "role": "reference"
-      },
-      {
-        "path": "src/backend/utils/misc/postgresql.conf.sample",
-        "role": "reference"
-      },
-      {
-        "path": "src/backend/libpq/pg_*.conf.sample",
-        "role": "reference"
-      },
-      {
         "path": "src/backend/snowball/snowball_create.pl",
-        "role": "reference"
-      },
-      {
-        "path": "src/backend/snowball/stopwords/*.stop",
-        "role": "reference"
-      },
-      {
-        "path": "src/timezone/data/tzdata.zi",
         "role": "reference"
       },
       {
@@ -178,6 +137,76 @@
       {
         "path": "src/test/isolation/isolation_schedule",
         "role": "reference"
+      },
+      {
+        "path": "src/pl/plpgsql/src/plpgsql--1.0.sql",
+        "targetPath": "assets/postgres/plpgsql--1.0.sql",
+        "role": "deliverable"
+      },
+      {
+        "path": "src/backend/utils/misc/guc_parameters.dat",
+        "targetPath": "assets/postgres/guc_parameters.dat",
+        "role": "deliverable"
+      },
+      {
+        "path": "src/backend/utils/errcodes.txt",
+        "targetPath": "assets/postgres/errcodes.txt",
+        "role": "deliverable"
+      },
+      {
+        "path": "src/backend/utils/activity/wait_event_names.txt",
+        "targetPath": "assets/postgres/wait_event_names.txt",
+        "role": "deliverable"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "targetPath": "assets/postgres/system_views.sql",
+        "role": "deliverable"
+      },
+      {
+        "path": "src/backend/catalog/information_schema.sql",
+        "targetPath": "assets/postgres/information_schema.sql",
+        "role": "deliverable"
+      },
+      {
+        "path": "src/backend/catalog/system_functions.sql",
+        "targetPath": "assets/postgres/system_functions.sql",
+        "role": "deliverable"
+      },
+      {
+        "path": "src/backend/catalog/sql_features.txt",
+        "targetPath": "assets/postgres/sql_features.txt",
+        "role": "deliverable"
+      },
+      {
+        "path": "src/backend/catalog/sql_feature_packages.txt",
+        "targetPath": "assets/postgres/sql_feature_packages.txt",
+        "role": "deliverable"
+      },
+      {
+        "path": "src/include/catalog/pg_*.dat",
+        "targetPath": "assets/postgres/catalog",
+        "role": "deliverable"
+      },
+      {
+        "path": "src/backend/utils/misc/postgresql.conf.sample",
+        "targetPath": "assets/postgres/conf/postgresql.conf.sample",
+        "role": "deliverable"
+      },
+      {
+        "path": "src/backend/libpq/pg_*.conf.sample",
+        "targetPath": "assets/postgres/conf",
+        "role": "deliverable"
+      },
+      {
+        "path": "src/backend/snowball/stopwords/*.stop",
+        "targetPath": "assets/postgres/stopwords",
+        "role": "deliverable"
+      },
+      {
+        "path": "src/timezone/data/tzdata.zi",
+        "targetPath": "assets/postgres/tzdata.zi",
+        "role": "deliverable"
       }
     ]
   },
@@ -213,11 +242,11 @@
     }
   },
   "guidance": [
-    "Replace PostgreSQL 19.0 (REL_19_0, commit 5c839a2a08b9b87a349be97371fac6c5a2873b10) server, PL/pgSQL, and 6 core cluster binaries (postgres, initdb, pg_ctl, pg_controldata, pg_resetwal, pg_checksums, pg_waldump) in Rust with strictly contained unsafe. Keep Cargo.lock committed, run cargo check or cargo test after any Cargo.toml edit, and ensure `cargo build --release` compiles cleanly (the oracle verifies target/release/ after debug parity passes).",
+    "Replace PostgreSQL 19.0 (REL_19_0, commit 5c839a2a08b9b87a349be97371fac6c5a2873b10) server, PL/pgSQL, and 6 core cluster binaries (postgres, initdb, pg_ctl, pg_controldata, pg_resetwal, pg_checksums, pg_waldump) in Rust with strictly contained unsafe. Runtime bootstrap, catalog, SQL view, GUC, errcode, config sample, stopword, and timezone data files are pre-copied verbatim under assets/postgres/ as deliverable assets: embed or parse them directly via include_str!/include_bytes! instead of transcribing them by hand. Keep Cargo.lock committed, run cargo check or cargo test after any Cargo.toml edit, and ensure `cargo build --release` compiles cleanly (unfiltered oracle runs build and verify target/release/).",
     "Every crate root (lib.rs, main.rs, src/bin/*.rs) EXCEPT an isolated OS/IO crate `pg-sys-io` MUST declare `#![forbid(unsafe_code)]` with zero `unsafe` or `extern` declarations. Prefer safe Rust crates (`std::os::unix::fs::FileExt`, `rustix`, `nix`, `signal-hook`) so first-party `unsafe` is avoided wherever possible; any remaining OS primitives (such as `setsid`/signal callbacks or subprocess execution for COPY PROGRAM, archive_command, restore_command, and ssl_passphrase_command) must stay isolated inside `pg-sys-io` with `#![deny(unsafe_code)]`, narrow item-level `#[allow(unsafe_code)]`, `// SAFETY:` comments, and zero `extern { ... }` FFI blocks (enforced by clippy `-D clippy::undocumented_unsafe_blocks` and oracle `audit.ts`). Only `pg_ctl`, `initdb`, and `pg-sys-io` may use `std::process::Command`; `build.rs` and custom `Cargo.toml` build scripts are forbidden. Sensible non-database dependencies are permitted (`rustls` + `aws-lc-rs`, `rustix`, `nix`, `signal-hook`, `icu4x`, `flate2` with `miniz_oxide`, `lz4_flex`, `zstd`/`zstd-sys`, `roxmltree`/`quick-xml`, `crc32c`); third-party SQL/database/Postgres/wire-protocol crates, OpenSSL, libpq, mmap, io_uring, and native C/JVM bridge crates are forbidden transitively in `Cargo.lock`.",
-    "Preserve exact PostgreSQL 19.0 external contracts while using a Rust-native execution model (no fork-per-connection, no mmap shared memory, no sigsetjmp): wire protocol v3 over loopback TCP (-h/-p) and Unix domain sockets (-k), StartupMessage, SSLRequest (TLS 1.2 and 1.3 with `rustls` matching SSL GUCs, `pg_stat_ssl`, `cert` auth, `pg_ident.conf`, and `SCRAM-SHA-256-PLUS` channel binding), GSSENCRequest, CancelRequest, trust/password/md5/scram-sha-256/peer/cert auth with strict `pg_hba.conf` evaluation, Simple and Extended Query (Parse/Bind/Describe/Execute with portal suspension and resumption, Close, Sync, ParseComplete/BindComplete/CloseComplete/NoData/ParameterDescription), COPY IN/OUT/BOTH and CopyFail, LISTEN/NOTIFY, ParameterStatus, ReadyForQuery (I/T/E), exact 5-char SQLSTATE errors, and full text/binary OID codecs so unmodified libpq, psql, pg_dump, pg_restore, pg_basebackup, and pgbench interoperate cleanly.",
-    "Maintain bidirectional binary on-disk PGDATA, WAL, and 8 KiB page compatibility with C PostgreSQL 19.0: PG_VERSION = 19, PG_CONTROL_VERSION = 1905, CATALOG_VERSION_NO = 202610061, PG_PAGE_LAYOUT_VERSION = 4, XLOG_PAGE_MAGIC = 0xD122, CRC32C WAL and pg_control checksums, WAL compression (pglz/lz4/zstd), heap/TOAST/B-tree/Hash/GiST/GIN/SP-GiST/BRIN pages, pg_xact, pg_multixact, pg_twophase, FSM, VM, and FNV-1a data page checksums. Clusters created or SIGKILL-crashed by C Postgres 19.0 must boot and recover on Rust Postgres, and clusters created or SIGKILL-crashed by Rust Postgres must pass C pg_controldata, pg_checksums --check, pg_waldump, amcheck (verify_heapam on heap and TOAST, bt_index_check), and query verification.",
-    "Cover full PostgreSQL 19 SQL, SQL/XML (`xml`, `xpath`, `xmltable`), PL/pgSQL, `pg_catalog`/`information_schema`, planner/optimizer (including `enable_*` plan toggles and genuine index/hash/merge/nested-loop execution), executor, MVCC, Serializable Snapshot Isolation (SSI), deadlock detection (`40P01`), 2PC (`PREPARE TRANSACTION`), transactional DDL, savepoints, triggers, event triggers, rules, CTEs, window functions, partitioning, JSON/JSONB/SQL-JSON, arrays, ranges, multiranges, ICU collations, full-text search, streaming and logical replication (`START_REPLICATION`, `BASE_BACKUP`, `pgoutput`, publications/subscriptions, slots), VACUUM, autovacuum, REPACK, checkpoints, live `SIGHUP` GUC reload, WAL-before-data crash recovery (`synchronous_commit=on`), strict GUC (`-c`/`-C`, including `jit*` GUCs) validation, bounded buffer-pool memory under eviction pressure, concurrent non-global-lock execution, and safe handling of malformed frames or corrupt pages without panicking. C shared-library extensions (`LANGUAGE C` / `.so` loading) and LLVM JIT are out of scope."
+    "Preserve exact PostgreSQL 19.0 external contracts while using a Rust-native execution model (no fork-per-connection, no mmap shared memory, no sigsetjmp): assign each session a unique positive i32 backend PID exposed consistently across BackendKeyData, pg_backend_pid(), pg_stat_activity, pg_locks, pg_stat_ssl, LISTEN/NOTIFY, and CancelRequest; implement PostgreSQL signal semantics (SIGTERM smart, SIGINT fast, SIGQUIT immediate, SIGHUP reload), the 8-line postmaster.pid format, and PGDATA advisory locking; build an internal wire-protocol client crate for physical walreceiver and logical SUBSCRIPTION apply workers. Support wire protocol v3 over loopback TCP (-h/-p) and Unix domain sockets (-k), StartupMessage, SSLRequest (TLS 1.2 and 1.3 with `rustls` matching SSL GUCs, `pg_stat_ssl`, `cert` mTLS auth, `pg_ident.conf`, and `SCRAM-SHA-256-PLUS` `tls-server-end-point` channel binding), GSSENCRequest, CancelRequest, trust/password/md5/scram-sha-256/peer/cert auth with strict `pg_hba.conf` evaluation, Simple and Extended Query (Parse/Bind/Describe Statement & Portal/Execute with portal suspension and resumption, Close, Sync, ParseComplete/BindComplete/CloseComplete/NoData/ParameterDescription), COPY IN/OUT/BOTH and CopyFail, LISTEN/NOTIFY, ParameterStatus, ReadyForQuery (I/T/E), exact 5-char SQLSTATE errors, and full text/binary OID codecs so unmodified libpq, psql, pg_dump, pg_restore, pg_basebackup, and pgbench interoperate cleanly.",
+    "Maintain bidirectional binary on-disk PGDATA, WAL, and 8 KiB page compatibility with C PostgreSQL 19.0 (MAXALIGN=8, host endianness, 8 KiB block size, 16 MiB WAL segments, parent-directory fsync on create/rename, and atomic fsynced pg_control updates): PG_VERSION = 19, PG_CONTROL_VERSION = 1905, CATALOG_VERSION_NO = 202610061, PG_PAGE_LAYOUT_VERSION = 4, XLOG_PAGE_MAGIC = 0xD122, CRC32C WAL and pg_control checksums, WAL compression (pglz/lz4/zstd), heap/TOAST/B-tree/Hash/GiST/GIN/SP-GiST/BRIN pages, pg_xact, pg_multixact, pg_twophase, FSM, VM, and FNV-1a data page checksums. Clusters created or SIGKILL-crashed by C Postgres 19.0 must boot and recover on Rust Postgres, and clusters created or SIGKILL-crashed by Rust Postgres must pass C pg_controldata, pg_checksums --check, pg_waldump, amcheck (verify_heapam on heap and TOAST, bt_index_check), and query verification.",
+    "Cover full PostgreSQL 19 SQL, SQL/XML (`xml`, `xpath`, `xmltable`), PL/pgSQL, `pg_catalog`/`information_schema`, planner/optimizer (including `enable_*` plan toggles that genuinely alter chosen plan nodes and index/hash/merge/nested-loop execution), executor, MVCC, Serializable Snapshot Isolation (SSI), deadlock detection (`40P01`), 2PC (`PREPARE TRANSACTION`), transactional DDL, savepoints, triggers, event triggers, rules, CTEs, window functions, partitioning, JSON/JSONB/SQL-JSON, arrays, ranges, multiranges, ICU collations, full-text search, streaming and logical replication (`START_REPLICATION`, `BASE_BACKUP`, `pgoutput`, publications/subscriptions, slots interoperable with C Postgres 19.0), VACUUM, autovacuum, REPACK, checkpoints, live `SIGHUP` GUC reload, WAL-before-data crash recovery (`synchronous_commit=on`), strict GUC (`-c`/`-C`, including `jit*` GUCs) validation, bounded buffer-pool memory under eviction pressure, concurrent non-global-lock execution, and safe handling of malformed frames or corrupt data pages (returning SQLSTATE `XX001` without panicking). C shared-library extensions (`LANGUAGE C` / `.so` loading) and LLVM JIT are out of scope."
   ],
   "policy": {
     "prohibitedDependencies": [
@@ -250,19 +279,27 @@
       "native-tls",
       "openssl",
       "openssl-sys",
+      "pg-embed",
+      "pg-parse",
       "pg-query",
       "pg-query-sys",
+      "pgrx",
       "pgwire",
       "polars",
       "postgres",
       "postgres-protocol",
       "postgres-types",
+      "postgresql-commands",
+      "postgresql-embedded",
       "pq-sys",
       "redb",
       "rocksdb",
       "rusqlite",
+      "sea-query",
       "sled",
       "sqlparser",
+      "sqlx",
+      "sqlx-core",
       "sqlx-postgres",
       "tokio-postgres",
       "tokio-uring",

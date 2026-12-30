@@ -1,4 +1,5 @@
 import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { userInfo } from 'node:os';
 import { join } from 'node:path';
 import { MismatchError, SetupError } from '../errors.ts';
 import {
@@ -12,7 +13,7 @@ import {
   probeRawRequest,
 } from '../pgwire.ts';
 import { ManagedPgServer } from '../server.ts';
-import type { Scenario } from '../types.ts';
+import type { ExecFn, Scenario } from '../types.ts';
 import { asUtf8, delay, sha256 } from '../util.ts';
 import { assertDiffQuery, withPairedServers } from './helpers.ts';
 
@@ -27,14 +28,31 @@ const MALFORMED_PROBES: ReadonlyArray<readonly [string, string]> = [
   ['malformed-startup-truncated', '00000040000300007573657200'],
 ];
 
-const PLAN_TOGGLES: ReadonlyArray<readonly [string, string]> = [
-  ['no-seqscan', 'SET LOCAL enable_seqscan = off'],
-  ['no-indexscan', 'SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = off'],
-  ['no-hashjoin', 'SET LOCAL enable_hashjoin = off'],
-  ['no-mergejoin', 'SET LOCAL enable_mergejoin = off'],
-  ['no-nestloop', 'SET LOCAL enable_nestloop = off'],
-  ['no-hashagg', 'SET LOCAL enable_hashagg = off'],
+const PLAN_TOGGLES: ReadonlyArray<readonly [string, string, readonly string[]]> = [
+  ['no-seqscan', 'SET LOCAL enable_seqscan = off', []],
+  ['no-indexscan', 'SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = off', ['Index Scan', 'Index Only Scan', 'Bitmap Index Scan']],
+  ['no-hashjoin', 'SET LOCAL enable_hashjoin = off', ['Hash Join']],
+  ['no-mergejoin', 'SET LOCAL enable_mergejoin = off', ['Merge Join']],
+  ['no-nestloop', 'SET LOCAL enable_nestloop = off', ['Nested Loop']],
+  ['no-hashagg', 'SET LOCAL enable_hashagg = off', ['HashAggregate']],
 ];
+
+function collectPlanNodeTypes(node: unknown, out: Set<string>): void {
+  if (!node || typeof node !== 'object') return;
+  if (Array.isArray(node)) {
+    for (const item of node) collectPlanNodeTypes(item, out);
+    return;
+  }
+  const obj = node as Record<string, unknown>;
+  if (typeof obj['Node Type'] === 'string') out.add(obj['Node Type']);
+  if (obj.Plan) collectPlanNodeTypes(obj.Plan, out);
+  if (Array.isArray(obj.Plans)) collectPlanNodeTypes(obj.Plans, out);
+}
+
+function runOpenssl(exec: ExecFn, args: string[], label: string): void {
+  const res = exec('openssl', args, { isSetup: true, timeoutMs: 30_000 });
+  if (res.status !== 0) throw new SetupError(`Failed to ${label} via openssl: ${asUtf8(res.stderr)}`);
+}
 
 function bufOf(size: number, write: (b: Buffer) => void): Buffer {
   const b = Buffer.allocUnsafe(size);
@@ -188,6 +206,7 @@ export const WIRE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>([
               portalName: 'portal_bind',
               paramOids: [23, 23, 25],
               params: ['19', '23', 'pg19'],
+              describeStatement: true,
               closeAfter: true,
             };
             const extRes = compareOutcomes(await refClient.extendedQuery(extBind), await candClient.extendedQuery(extBind), {
@@ -195,6 +214,28 @@ export const WIRE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>([
               checkProtocolEvents: true,
             });
             if (extRes) throw new MismatchError(`Extended query mismatch: ${extRes}`, { caseId: CASE_WIRE, phaseId: 'extended' });
+
+            await assertDiffQuery(refClient, candClient, 'CREATE TEMP TABLE wire_nodata (id INT)', CASE_WIRE, 'nodata-setup');
+            const noDataOpts = {
+              sql: 'INSERT INTO wire_nodata VALUES ($1::int)',
+              stmtName: 'stmt_nodata',
+              portalName: 'portal_nodata',
+              paramOids: [23],
+              params: ['7'],
+              describeStatement: true,
+              closeAfter: true,
+            };
+            const [refNoData, candNoData] = [
+              await refClient.extendedQuery(noDataOpts),
+              await candClient.extendedQuery(noDataOpts),
+            ];
+            const noDataDiff = compareOutcomes(refNoData, candNoData, { ordered: true, checkProtocolEvents: true });
+            if (noDataDiff || !candNoData.protocolEvents?.includes('NoData')) {
+              throw new MismatchError(`Extended NoData/ParameterDescription mismatch: ${noDataDiff ?? 'missing NoData'}`, {
+                caseId: CASE_WIRE,
+                phaseId: 'extended-nodata',
+              });
+            }
 
             const portalOpts = {
               sql: 'SELECT g AS n FROM generate_series(1, 5) AS g ORDER BY g',
@@ -313,7 +354,7 @@ export const WIRE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>([
             const joinSql =
               'SELECT a.grp, count(*)::int AS c, sum(a.val + b.w)::int AS s FROM plan_a a LEFT JOIN plan_b b ON a.id = b.a_id GROUP BY a.grp ORDER BY a.grp';
             const basePlanOut = await assertDiffQuery(refClient, candClient, joinSql, CASE_WIRE, 'plan-toggle-base');
-            for (const [toggleName, toggleSql] of PLAN_TOGGLES) {
+            for (const [toggleName, toggleSql, forbiddenNodes] of PLAN_TOGGLES) {
               await candClient.query('BEGIN');
               try {
                 await candClient.query(toggleSql);
@@ -325,11 +366,44 @@ export const WIRE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>([
                     phaseId: `plan-toggle-${toggleName}`,
                   });
                 }
+                if (forbiddenNodes.length > 0) {
+                  const exp = await candClient.query(`EXPLAIN (FORMAT JSON) ${joinSql}`);
+                  const nodeTypes = new Set<string>();
+                  const expJson = exp.results[0]?.rows[0]?.[0] ?? '';
+                  if (exp.ok && expJson) {
+                    try {
+                      collectPlanNodeTypes(JSON.parse(expJson), nodeTypes);
+                    } catch {
+                      nodeTypes.clear();
+                    }
+                  }
+                  const hit = forbiddenNodes.find(n => nodeTypes.has(n));
+                  if (!exp.ok || hit) {
+                    throw new MismatchError(
+                      `Plan-toggle ${toggleName} did not disable ${hit ?? forbiddenNodes.join('/')} in EXPLAIN: ${expJson.slice(0, 300)}`,
+                      { caseId: CASE_WIRE, phaseId: `plan-toggle-${toggleName}-explain` },
+                    );
+                  }
+                }
               } finally {
                 await candClient.query('ROLLBACK');
               }
             }
-            trace.push('cancel+timeout+plan-toggles:ok');
+
+            const fuzzClient = await candServer.openClient();
+            try {
+              const malformed = await fuzzClient.sendMalformedFrame(Buffer.from('517fffffff00', 'hex'), 3000);
+              if (!malformed.rejected) {
+                throw new MismatchError('Oversized mid-session wire frame was not rejected', {
+                  caseId: CASE_WIRE,
+                  phaseId: 'malformed-session-frame',
+                });
+              }
+            } finally {
+              fuzzClient.close();
+            }
+            await assertDiffQuery(refClient, candClient, 'SELECT 1 AS still_alive', CASE_WIRE, 'post-malformed-alive');
+            trace.push('cancel+timeout+plan-toggles+malformed-frame:ok');
 
             return {
               detail: 'differential wire v3, Unix socket, simple/extended/resume, 11 binary codecs, COPY/CopyFail, LISTEN/NOTIFY, CancelRequest, statement_timeout, SQL/XML, and 6 plan toggles matched',
@@ -350,54 +424,123 @@ export const WIRE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>([
     id: CASE_AUTH,
     category: 'wire-protocol-and-auth',
     unit: 'auth',
-    description: 'Strict SCRAM-SHA-256, MD5, and password authentication with 28P01 rejection parity',
+    description: 'Differential SCRAM-SHA-256, MD5, password, and Unix peer authentication with strict SQLSTATE rejection parity',
     async run(ctx) {
       const secret = 'raa-pg19-auth-secret';
       const trace: string[] = [];
       for (const method of ['scram-sha-256', 'md5', 'password'] as const) {
         const pwfile = join(ctx.workDir, `auth-${method}.pw`);
         await writeFile(pwfile, `${secret}\n`, { mode: 0o600 });
-        const server = new ManagedPgServer({
+        const initArgs = ['--username=postgres', `--auth=${method}`, '--encoding=UTF8', '--locale=C', `--pwfile=${pwfile}`];
+        const refServer = new ManagedPgServer({
+          role: 'reference',
+          postgresBin: ctx.reference.postgres,
+          initdbBin: ctx.reference.initdb,
+          pgdata: join(ctx.workDir, `ref-auth-${method}-data`),
+          exec: ctx.exec,
+          password: secret,
+          timeoutMs: ctx.queryTimeoutMs,
+        });
+        const candServer = new ManagedPgServer({
           role: 'candidate',
           postgresBin: ctx.candidate.postgres,
           initdbBin: ctx.candidate.initdb,
-          pgdata: join(ctx.workDir, `auth-${method}-data`),
+          pgdata: join(ctx.workDir, `cand-auth-${method}-data`),
           exec: ctx.exec,
           password: secret,
           timeoutMs: ctx.queryTimeoutMs,
         });
         try {
-          server.initCluster(['--username=postgres', `--auth=${method}`, '--encoding=UTF8', '--locale=C', `--pwfile=${pwfile}`]);
-          await server.start();
-          const okClient = await server.openClient({ password: secret });
+          refServer.initCluster(initArgs);
+          candServer.initCluster(initArgs);
+          await Promise.all([refServer.start(), candServer.start()]);
+          const [refOk, candOk] = await Promise.all([
+            refServer.openClient({ password: secret }),
+            candServer.openClient({ password: secret }),
+          ]);
           try {
-            const res = await okClient.query('SELECT 1 AS auth_ok');
-            if (!res.ok || res.results[0]?.rows[0]?.[0] !== '1') {
-              throw new MismatchError(`${method} authenticated query failed`, { caseId: CASE_AUTH, phaseId: `${method}-accept` });
-            }
+            await assertDiffQuery(refOk, candOk, 'SELECT 1 AS auth_ok', CASE_AUTH, `${method}-accept`);
           } finally {
-            okClient.close();
+            refOk.close();
+            candOk.close();
           }
-          let got28P01 = false;
+          let refSqlstate = '';
+          let candSqlstate = '';
           try {
-            const bad = await server.openClient({ password: `${secret}-wrong` });
-            bad.close();
+            const badRef = await refServer.openClient({ password: `${secret}-wrong` });
+            badRef.close();
           } catch (err) {
-            got28P01 = err instanceof PgStartupError && err.pgError.sqlstate === '28P01';
+            if (err instanceof PgStartupError) refSqlstate = err.pgError.sqlstate;
           }
-          if (!got28P01) {
-            throw new MismatchError(`${method} did not reject invalid password with 28P01`, {
+          try {
+            const badCand = await candServer.openClient({ password: `${secret}-wrong` });
+            badCand.close();
+          } catch (err) {
+            if (err instanceof PgStartupError) candSqlstate = err.pgError.sqlstate;
+          }
+          if (refSqlstate !== '28P01' || candSqlstate !== '28P01') {
+            throw new MismatchError(`${method} wrong-password SQLSTATE mismatch: ref="${refSqlstate}" vs cand="${candSqlstate}"`, {
               caseId: CASE_AUTH,
               phaseId: `${method}-reject`,
             });
           }
           trace.push(`${method}:ok:28P01`);
         } finally {
-          await server.stop();
+          await candServer.stop();
+          await refServer.stop();
         }
       }
+
+      const peerSockDir = join(ctx.workDir, 'up');
+      const enablePeer = process.platform !== 'win32' && join(peerSockDir, '.s.PGSQL.65535').length < 100;
+      if (enablePeer) {
+        const osUser = userInfo().username;
+        await mkdir(peerSockDir, { recursive: true, mode: 0o700 });
+        const peerServer = new ManagedPgServer({
+          role: 'candidate',
+          postgresBin: ctx.candidate.postgres,
+          initdbBin: ctx.candidate.initdb,
+          pgdata: join(ctx.workDir, 'cand-auth-peer-data'),
+          socketDir: peerSockDir,
+          exec: ctx.exec,
+          timeoutMs: ctx.queryTimeoutMs,
+        });
+        try {
+          peerServer.initCluster([`--username=${osUser}`, '--auth-local=peer', '--auth-host=trust', '--encoding=UTF8', '--locale=C']);
+          await peerServer.start();
+          const peerOk = await peerServer.openClient({ useUnixSocket: true, user: osUser, database: 'postgres' });
+          try {
+            const res = await peerOk.query('SELECT current_user::text');
+            if (!res.ok || res.results[0]?.rows[0]?.[0] !== osUser) {
+              throw new MismatchError(`peer auth returned unexpected user: ${JSON.stringify(res.results[0]?.rows)}`, {
+                caseId: CASE_AUTH,
+                phaseId: 'peer-accept',
+              });
+            }
+          } finally {
+            peerOk.close();
+          }
+          let peerRejected = false;
+          try {
+            const badPeer = await peerServer.openClient({ useUnixSocket: true, user: 'wrong_peer_user', database: 'postgres' });
+            badPeer.close();
+          } catch (err) {
+            peerRejected = err instanceof PgStartupError && err.pgError.sqlstate === '28000';
+          }
+          if (!peerRejected) {
+            throw new MismatchError('peer auth did not reject mismatched username with SQLSTATE 28000', {
+              caseId: CASE_AUTH,
+              phaseId: 'peer-reject',
+            });
+          }
+          trace.push('peer:ok:28000');
+        } finally {
+          await peerServer.stop();
+        }
+      }
+
       return {
-        detail: 'SCRAM-SHA-256, MD5, and cleartext password auth accepted valid secret and rejected wrong secret with 28P01',
+        detail: `differential SCRAM-SHA-256, MD5, password${enablePeer ? ', and Unix peer' : ''} auth matched`,
         digest: sha256(trace.join('\n')),
       };
     },
@@ -406,29 +549,64 @@ export const WIRE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>([
     id: CASE_TLS,
     category: 'wire-protocol-and-auth',
     unit: 'tls',
-    description: 'Differential SSLRequest upgrade, CA-verified TLS 1.2 & TLS 1.3 handshakes, pg_stat_ssl, and hostnossl enforcement',
+    description: 'Differential SSLRequest, CA-verified TLS 1.2 & TLS 1.3 with SCRAM-SHA-256-PLUS channel binding, mTLS cert auth + pg_ident.conf, pg_stat_ssl, and hostnossl enforcement',
     async run(ctx) {
-      const keyPath = join(ctx.workDir, 'server.key');
-      const certPath = join(ctx.workDir, 'server.crt');
-      const gen = ctx.exec(
-        'openssl',
-        ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', keyPath, '-out', certPath, '-days', '1', '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1'],
-        { isSetup: true, timeoutMs: 30_000 },
+      const caKey = join(ctx.workDir, 'ca.key');
+      const caCert = join(ctx.workDir, 'ca.crt');
+      const srvKey = join(ctx.workDir, 'server.key');
+      const srvCsr = join(ctx.workDir, 'server.csr');
+      const srvCert = join(ctx.workDir, 'server.crt');
+      const srvExt = join(ctx.workDir, 'server.ext');
+      const cliKey = join(ctx.workDir, 'client.key');
+      const cliCsr = join(ctx.workDir, 'client.csr');
+      const cliCert = join(ctx.workDir, 'client.crt');
+
+      runOpenssl(
+        ctx.exec,
+        ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', caKey, '-out', caCert, '-days', '1', '-subj', '/CN=raa-pg19-ca'],
+        'generate CA cert',
       );
-      if (gen.status !== 0) throw new SetupError(`Failed to generate TLS cert via openssl: ${asUtf8(gen.stderr)}`);
-      await Promise.all([chmod(keyPath, 0o600), chmod(certPath, 0o644)]);
-      const certPem = await readFile(certPath, 'utf8');
+      await writeFile(srvExt, 'subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n', 'utf8');
+      runOpenssl(ctx.exec, ['req', '-newkey', 'rsa:2048', '-nodes', '-keyout', srvKey, '-out', srvCsr, '-subj', '/CN=127.0.0.1'], 'generate server CSR');
+      runOpenssl(
+        ctx.exec,
+        ['x509', '-req', '-in', srvCsr, '-CA', caCert, '-CAkey', caKey, '-CAcreateserial', '-out', srvCert, '-days', '1', '-extfile', srvExt],
+        'sign server cert',
+      );
+      runOpenssl(ctx.exec, ['req', '-newkey', 'rsa:2048', '-nodes', '-keyout', cliKey, '-out', cliCsr, '-subj', '/CN=pg_mtls_client'], 'generate client CSR');
+      runOpenssl(
+        ctx.exec,
+        ['x509', '-req', '-in', cliCsr, '-CA', caCert, '-CAkey', caKey, '-CAcreateserial', '-out', cliCert, '-days', '1'],
+        'sign client cert',
+      );
+      await Promise.all([
+        chmod(srvKey, 0o600),
+        chmod(cliKey, 0o600),
+        chmod(caCert, 0o644),
+        chmod(srvCert, 0o644),
+        chmod(cliCert, 0o644),
+      ]);
+      const [caPem, cliKeyPem, cliCertPem] = await Promise.all([
+        readFile(caCert, 'utf8'),
+        readFile(cliKey, 'utf8'),
+        readFile(cliCert, 'utf8'),
+      ]);
       const secret = 'raa-pg19-tls-secret';
       const pwfile = join(ctx.workDir, 'tls.pw');
       await writeFile(pwfile, `${secret}\n`, { mode: 0o600 });
-      const hba = 'hostnossl all all 127.0.0.1/32 reject\nhostssl all all 127.0.0.1/32 scram-sha-256\n';
-      const extraArgs = ['-c', 'ssl=on', '-c', `ssl_cert_file=${certPath}`, '-c', `ssl_key_file=${keyPath}`];
+      const hba = [
+        'hostnossl all all 127.0.0.1/32 reject',
+        'hostssl all cert_user 127.0.0.1/32 cert map=raa_map',
+        'hostssl all all 127.0.0.1/32 scram-sha-256',
+      ].join('\n') + '\n';
+      const ident = 'raa_map pg_mtls_client cert_user\n';
+      const extraArgs = ['-c', 'ssl=on', '-c', `ssl_ca_file=${caCert}`, '-c', `ssl_cert_file=${srvCert}`, '-c', `ssl_key_file=${srvKey}`];
       const initArgs = ['--username=postgres', '--auth=scram-sha-256', '--encoding=UTF8', '--locale=C', `--pwfile=${pwfile}`];
       const common = {
         exec: ctx.exec,
         password: secret,
         readySsl: true,
-        readyTlsOptions: { ca: certPem, rejectUnauthorized: true },
+        readyTlsOptions: { ca: caPem, rejectUnauthorized: true },
         extraArgs,
         timeoutMs: ctx.queryTimeoutMs,
       };
@@ -452,6 +630,8 @@ export const WIRE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>([
         await Promise.all([
           writeFile(join(refServer.pgdata, 'pg_hba.conf'), hba, 'utf8'),
           writeFile(join(candServer.pgdata, 'pg_hba.conf'), hba, 'utf8'),
+          writeFile(join(refServer.pgdata, 'pg_ident.conf'), ident, 'utf8'),
+          writeFile(join(candServer.pgdata, 'pg_ident.conf'), ident, 'utf8'),
         ]);
         await Promise.all([refServer.start(), candServer.start()]);
 
@@ -478,12 +658,15 @@ export const WIRE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>([
 
         const trace: string[] = ['ssl-request:S', 'hostnossl:28000'];
         for (const version of ['TLSv1.2', 'TLSv1.3'] as const) {
-          const tlsOptions = { ca: certPem, rejectUnauthorized: true, minVersion: version, maxVersion: version };
+          const tlsOptions = { ca: caPem, rejectUnauthorized: true, minVersion: version, maxVersion: version };
           const [rc, cc] = await Promise.all([
-            refServer.openClient({ ssl: true, tlsOptions }),
-            candServer.openClient({ ssl: true, tlsOptions }),
+            refServer.openClient({ ssl: true, channelBinding: 'require', tlsOptions }),
+            candServer.openClient({ ssl: true, channelBinding: 'require', tlsOptions }),
           ]);
           try {
+            if (version === 'TLSv1.2') {
+              await assertDiffQuery(rc, cc, 'CREATE ROLE cert_user LOGIN', CASE_TLS, 'create-cert-role');
+            }
             const out = await assertDiffQuery(
               rc,
               cc,
@@ -491,14 +674,48 @@ export const WIRE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>([
               CASE_TLS,
               `tls-query-${version}`,
             );
-            trace.push(`${version}:${JSON.stringify(canonicalizeOutcome(out, { ordered: true }))}`);
+            trace.push(`${version}+scram-plus:${JSON.stringify(canonicalizeOutcome(out, { ordered: true }))}`);
           } finally {
             rc.close();
             cc.close();
           }
         }
+
+        const mtlsOptions = { ca: caPem, key: cliKeyPem, cert: cliCertPem, rejectUnauthorized: true };
+        const [refMtls, candMtls] = await Promise.all([
+          refServer.openClient({ user: 'cert_user', ssl: true, tlsOptions: mtlsOptions }),
+          candServer.openClient({ user: 'cert_user', ssl: true, tlsOptions: mtlsOptions }),
+        ]);
+        try {
+          const certOut = await assertDiffQuery(
+            refMtls,
+            candMtls,
+            'SELECT current_user::text AS usr, ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()',
+            CASE_TLS,
+            'mtls-cert-ident',
+          );
+          trace.push(`mtls-cert-ident:${JSON.stringify(canonicalizeOutcome(certOut, { ordered: true }))}`);
+        } finally {
+          refMtls.close();
+          candMtls.close();
+        }
+        let noClientCertRejected = false;
+        try {
+          const badMtls = await candServer.openClient({ user: 'cert_user', ssl: true, tlsOptions: { ca: caPem, rejectUnauthorized: true } });
+          badMtls.close();
+        } catch (err) {
+          noClientCertRejected = err instanceof PgStartupError && err.pgError.sqlstate === '28000';
+        }
+        if (!noClientCertRejected) {
+          throw new MismatchError('cert auth without client certificate did not return SQLSTATE 28000', {
+            caseId: CASE_TLS,
+            phaseId: 'mtls-cert-reject',
+          });
+        }
+        trace.push('mtls-cert-reject:28000');
+
         return {
-          detail: 'differential SSLRequest, hostnossl reject (28000), and CA-verified TLS 1.2 & TLS 1.3 queries matched',
+          detail: 'differential SSLRequest, hostnossl reject (28000), TLS 1.2 & 1.3 + SCRAM-SHA-256-PLUS channel binding, and mTLS cert auth + pg_ident.conf matched',
           digest: sha256(trace.join('\n')),
         };
       } finally {

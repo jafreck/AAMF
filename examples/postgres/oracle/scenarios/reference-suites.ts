@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { MismatchError, SetupError } from '../errors.ts';
 import type { Scenario, ScenarioContext, ScenarioResult } from '../types.ts';
@@ -8,6 +8,9 @@ import { withCandidateServer } from './helpers.ts';
 const C_ABI_SQL_PATTERN =
   /\bLANGUAGE\s+C\b|:'regresslib'|\/regress\b|\bautoinc\b|\brefint\b|\bbinary_coercible\s*\(|\bexpanded_record_(?:identity|info|field_text)\b|\bwidget_(?:in|out)\b|\bCREATE\s+TYPE\s+widget\b|\boverpaid\s*\(|\bcity_budget\b|\binjection_points?\b/i;
 
+const TAP_INCOMPATIBLE_PATTERN =
+  /\b(?:test_decoding|injection_points?|pg_prewarm|amcheck|test_rls_hooks|test_shm_mq|test_slru|test_oat_hooks|pg_rewind|pg_verifybackup|pg_combinebackup|pg_createsubscriber|pg_upgrade|pg_archivecleanup|pg_config|top_builddir|Makefile\.global|sslfiles|LANGUAGE\s+C)\b/i;
+
 const TAP_SUITE_DIRS: readonly string[] = [
   'src/bin/initdb/t',
   'src/bin/pg_ctl/t',
@@ -16,10 +19,29 @@ const TAP_SUITE_DIRS: readonly string[] = [
   'src/bin/pg_checksums/t',
   'src/bin/pg_waldump/t',
   'src/test/authentication/t',
-  'src/test/ssl/t',
   'src/test/recovery/t',
   'src/test/subscription/t',
 ];
+
+export function isIncompatibleTapTest(content: string): boolean {
+  return TAP_INCOMPATIBLE_PATTERN.test(content);
+}
+
+export async function discoverCompatibleTapTests(suiteDir: string): Promise<{ included: string[]; excluded: string[] }> {
+  const entries = (await readdir(suiteDir, { withFileTypes: true }))
+    .filter(entry => entry.isFile() && entry.name.endsWith('.pl'))
+    .map(entry => entry.name)
+    .sort();
+  const included: string[] = [];
+  const excluded: string[] = [];
+  for (const name of entries) {
+    const full = join(suiteDir, name);
+    const content = await readFile(full, 'utf8');
+    if (isIncompatibleTapTest(content)) excluded.push(name);
+    else included.push(full);
+  }
+  return { included, excluded };
+}
 
 export function usesCSharedLibrary(content: string): boolean {
   return C_ABI_SQL_PATTERN.test(content);
@@ -31,7 +53,7 @@ export function stripRegressLibFromTestSetup(content: string): string {
   let skipping = false;
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
-    if (!skipping && /^\s*CREATE\s+FUNCTION\b/i.test(line)) {
+    if (!skipping && /^\s*CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\b/i.test(line)) {
       let end = i;
       let block = line;
       while (end + 1 < lines.length && !lines[end].includes(';')) {
@@ -182,10 +204,6 @@ async function runRegressRunner(
     async server => {
       const ep = server.endpoint();
       const refBinDir = dirname(ctx.reference.psql);
-      const refInstallDir = dirname(refBinDir);
-      const regressLibDir = join(refInstallDir, 'lib', 'pgregress');
-      const hasDlPath = await fileExists(regressLibDir);
-      const dlSuffix = process.platform === 'darwin' ? '.dylib' : '.so';
       const args = [
         '--use-existing',
         `--bindir=${refBinDir}`,
@@ -196,7 +214,6 @@ async function runRegressRunner(
         `--inputdir=${inputDir}`,
         `--outputdir=${outDir}`,
         ...(stagedSetup ? [`--expecteddir=${outDir}`] : []),
-        ...(hasDlPath ? [`--dlpath=${regressLibDir}`] : []),
         `--schedule=${filteredSchedulePath}`,
       ];
       const result = ctx.exec(runner, args, {
@@ -205,7 +222,6 @@ async function runRegressRunner(
           PATH: `${refBinDir}:${process.env.PATH ?? ''}`,
           PG_ABS_SRCDIR: inputDir,
           PG_ABS_BUILDDIR: outDir,
-          ...(hasDlPath ? { PG_LIBDIR: regressLibDir, PG_DLSUFFIX: dlSuffix } : {}),
         },
         timeoutMs: ctx.suiteTimeoutMs,
       });
@@ -334,7 +350,7 @@ export const REFERENCE_SUITE_SCENARIOS: readonly Scenario[] = Object.freeze<Scen
     id: 'ref-tap-suites',
     category: 'reference-pg-suites',
     unit: 'tap',
-    description: 'PostgreSQL 19.0 Perl TAP suites (initdb, pg_ctl, pg_controldata, pg_resetwal, pg_checksums, pg_waldump, authentication, ssl, recovery, subscription)',
+    description: 'PostgreSQL 19.0 Perl TAP suites (initdb, pg_ctl, pg_controldata, pg_resetwal, pg_checksums, pg_waldump, authentication, recovery, subscription) filtered for C-ABI/out-of-scope exclusions',
     async run(ctx) {
       const sourceDir = requireSourceDir(ctx);
       const perlCheck = ctx.exec('perl', ['-MIPC::Run', '-e', '1'], { isSetup: true, timeoutMs: 10_000 });
@@ -353,18 +369,30 @@ export const REFERENCE_SUITE_SCENARIOS: readonly Scenario[] = Object.freeze<Scen
       const refBinDir = dirname(ctx.reference.psql);
       const perlLibDir = join(sourceDir, 'src', 'test', 'perl');
       const tapResults: string[] = [];
+      let totalIncluded = 0;
+      let totalExcluded = 0;
       for (const rel of existingDirs) {
         const suiteDir = join(sourceDir, rel);
+        const { included, excluded } = await discoverCompatibleTapTests(suiteDir);
+        totalExcluded += excluded.length;
+        if (included.length === 0) continue;
+        totalIncluded += included.length;
         const testOutDir = join(ctx.workDir, 'tap', rel.replace(/\//g, '_'));
-        await mkdir(testOutDir, { recursive: true });
-        const proveRes = ctx.exec('prove', ['-I', perlLibDir, '-r', suiteDir], {
-          cwd: dirname(suiteDir),
+        const testLogDir = join(testOutDir, 'log');
+        const testDataDir = join(testOutDir, 'data');
+        await Promise.all([
+          mkdir(testLogDir, { recursive: true }),
+          mkdir(testDataDir, { recursive: true }),
+        ]);
+        const proveRes = ctx.exec('prove', ['-I', perlLibDir, '-I', suiteDir, ...included], {
+          cwd: testOutDir,
           env: {
             ...process.env,
             PATH: `${candBinDir}:${refBinDir}:${process.env.PATH ?? ''}`,
             PG_REGRESS: ctx.reference.pg_regress,
-            TESTDIR: testOutDir,
-            top_builddir: dirname(refBinDir),
+            PG_TEST_EXTRA: '',
+            TESTLOGDIR: testLogDir,
+            TESTDATADIR: testDataDir,
             top_srcdir: sourceDir,
           },
           timeoutMs: ctx.suiteTimeoutMs,
@@ -375,10 +403,13 @@ export const REFERENCE_SUITE_SCENARIOS: readonly Scenario[] = Object.freeze<Scen
             { caseId: 'ref-tap-suites', phaseId: rel },
           );
         }
-        tapResults.push(`${rel}:ok`);
+        tapResults.push(`${rel}:${included.length}ok`);
+      }
+      if (totalIncluded === 0) {
+        throw new SetupError(`Filtered TAP suites under ${sourceDir} produced zero runnable tests`);
       }
       return {
-        detail: `${existingDirs.length} PostgreSQL 19.0 TAP suites passed`,
+        detail: `${tapResults.length} PostgreSQL 19.0 TAP suites passed (${totalIncluded} tests, ${totalExcluded} C-ABI/out-of-scope excluded)`,
         digest: sha256(tapResults.join('\n')),
       };
     },

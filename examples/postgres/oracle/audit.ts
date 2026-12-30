@@ -7,7 +7,8 @@ import { asUtf8, defaultExec, fileExists } from './util.ts';
 const IGNORED_DIRS = new Set(['.git', '.raa', '.aamf', '.cargo', 'node_modules', 'target']);
 
 export const CONTAINED_UNSAFE_CRATE = 'pg-sys-io';
-const PROCESS_LAUNCHER_CRATES = new Set(['pg-ctl', 'initdb', CONTAINED_UNSAFE_CRATE]);
+const PROCESS_LAUNCHER_CRATES = new Set(['pg-ctl', 'initdb', 'pg-initdb', CONTAINED_UNSAFE_CRATE]);
+const PROCESS_LAUNCHER_BINS = new Set(['pg_ctl', 'initdb']);
 
 const ALLOWED_SYS_CRATES = new Set([
   'windows-sys',
@@ -50,19 +51,27 @@ export const TRANSITIVE_PROHIBITED_CRATES: readonly string[] = Object.freeze([
   'native-tls',
   'openssl',
   'openssl-sys',
+  'pg-embed',
+  'pg-parse',
   'pg-query',
   'pg-query-sys',
+  'pgrx',
   'pgwire',
   'polars',
   'postgres',
   'postgres-protocol',
   'postgres-types',
+  'postgresql-commands',
+  'postgresql-embedded',
   'pq-sys',
   'redb',
   'rocksdb',
   'rusqlite',
+  'sea-query',
   'sled',
   'sqlparser',
+  'sqlx',
+  'sqlx-core',
   'sqlx-postgres',
   'tokio-postgres',
   'tokio-uring',
@@ -74,7 +83,7 @@ interface CargoMetadataPackage {
   name: string;
   manifest_path: string;
   dependencies?: Array<{ name: string; path?: string | null }>;
-  targets?: Array<{ kind: string[]; src_path: string }>;
+  targets?: Array<{ name?: string; kind: string[]; src_path: string }>;
 }
 
 interface CargoMetadata {
@@ -182,18 +191,23 @@ export async function auditCandidateWorkspace(
   const memberIds = new Set(metadata.workspace_members ?? []);
   const prohibitedSet = new Set(TRANSITIVE_PROHIBITED_CRATES.map(normalizeCrateName));
   const crateRoots = new Set<string>();
+  const launcherBinRoots = new Set<string>();
+  const launcherCrateNames = new Set<string>(PROCESS_LAUNCHER_CRATES);
   const crateDirs: Array<{ dir: string; name: string }> = [];
   let containedUnsafeCrates = 0;
 
   for (const pkg of metadata.packages ?? []) {
     const normalized = normalizeCrateName(pkg.name);
-    if (prohibitedSet.has(normalized)) {
-      failPolicy(`Dependency graph contains prohibited crate ${pkg.name}`, 'prohibited-lockfile-crate');
+    const isMember = memberIds.has(pkg.id);
+    if (!isMember) {
+      if (prohibitedSet.has(normalized)) {
+        failPolicy(`Dependency graph contains prohibited crate ${pkg.name}`, 'prohibited-lockfile-crate');
+      }
+      if (normalized.endsWith('-sys') && !ALLOWED_SYS_CRATES.has(normalized)) {
+        failPolicy(`Dependency graph contains prohibited native -sys crate ${pkg.name}`, 'prohibited-sys-crate');
+      }
+      continue;
     }
-    if (normalized.endsWith('-sys') && !ALLOWED_SYS_CRATES.has(normalized)) {
-      failPolicy(`Dependency graph contains prohibited native -sys crate ${pkg.name}`, 'prohibited-sys-crate');
-    }
-    if (!memberIds.has(pkg.id)) continue;
 
     const pkgDir = resolve(dirname(pkg.manifest_path));
     const relDir = relative(resolvedTarget, pkgDir).replace(/\\/g, '/');
@@ -214,13 +228,25 @@ export async function auditCandidateWorkspace(
         failPolicy(`Package ${pkg.name} references external path dependency ${dep.path}`, 'no-external-path-dep');
       }
     }
+    let hasLauncherBin = false;
+    let hasOtherTargets = false;
     for (const tgt of pkg.targets ?? []) {
       if (tgt.kind.includes('custom-build')) {
         failPolicy(`First-party package ${pkg.name} declares forbidden custom build script ${tgt.src_path}`, 'no-build-rs');
       }
       if (tgt.kind.some(k => k === 'lib' || k === 'bin' || k === 'proc-macro' || k === 'rlib')) {
-        crateRoots.add(relative(resolvedTarget, resolve(tgt.src_path)).replace(/\\/g, '/'));
+        const relSrc = relative(resolvedTarget, resolve(tgt.src_path)).replace(/\\/g, '/');
+        crateRoots.add(relSrc);
+        if (tgt.kind.includes('bin') && tgt.name && PROCESS_LAUNCHER_BINS.has(tgt.name)) {
+          launcherBinRoots.add(relSrc);
+          hasLauncherBin = true;
+        } else {
+          hasOtherTargets = true;
+        }
       }
+    }
+    if (hasLauncherBin && !hasOtherTargets) {
+      launcherCrateNames.add(normalized);
     }
   }
   if (containedUnsafeCrates > 1) {
@@ -272,7 +298,8 @@ export async function auditCandidateWorkspace(
     if (!isProd) continue;
     const prodMasked = stripCfgTestBlocks(masked);
     const canLaunch =
-      (owner !== null && PROCESS_LAUNCHER_CRATES.has(owner)) ||
+      (owner !== null && launcherCrateNames.has(owner)) ||
+      launcherBinRoots.has(rel) ||
       /(?:^|\/)src\/bin\/(?:pg[_-]?ctl|initdb)(?:\.rs|\/main\.rs)$/i.test(rel);
     if (
       !canLaunch &&

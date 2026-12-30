@@ -137,6 +137,7 @@ export interface Scenario {
   category: CoverageCategory;
   unit: string;
   description: string;
+  isolated?: boolean;
   run: (ctx: ScenarioContext) => Promise<ScenarioResult>;
 }
 
@@ -154,7 +155,7 @@ export interface ScenarioOutcome {
 }
 
 export interface ReleaseVerificationReport {
-  status: 'passed' | 'skipped';
+  status: 'passed' | 'failed' | 'skipped';
   reason?: string;
   buildElapsedMs?: number;
   verifyElapsedMs?: number;

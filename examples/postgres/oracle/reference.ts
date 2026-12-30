@@ -62,7 +62,7 @@ export async function buildReferenceBinaries(
   if (!(await fileExists(join(resolvedSource, 'meson.build')))) {
     throw new SetupError(`Missing PostgreSQL meson.build under ${resolvedSource}`);
   }
-  const cacheKey = sha256(`${await computeSourceFingerprint(resolvedSource, exec)}\0pg19-meson-v4`).slice(0, 16);
+  const cacheKey = sha256(`${await computeSourceFingerprint(resolvedSource, exec)}\0pg19-meson-v5`).slice(0, 16);
   const env = options.env ?? process.env;
   const cacheBase = options.cacheDir ?? env.RAA_POSTGRES_REF_CACHE;
   const cacheDir = cacheBase ? join(resolve(cacheBase), cacheKey) : join(here, '.ref-build', cacheKey);
@@ -83,7 +83,6 @@ export async function buildReferenceBinaries(
   const buildDir = join(cacheDir, 'build');
   const installDir = join(cacheDir, 'install');
   const binDir = join(installDir, 'bin');
-  const regressLibDir = join(installDir, 'lib', 'pgregress');
   await mkdir(buildDir, { recursive: true });
 
   const setupOpts = { isSetup: true, timeoutMs: 1_800_000, env };
@@ -115,26 +114,12 @@ export async function buildReferenceBinaries(
     );
   }
 
-  const compiled = exec('ninja', ['-C', buildDir, 'install'], setupOpts);
+  const compiled = exec('ninja', ['-C', buildDir, 'install', 'testprep'], setupOpts);
   if (compiled.status !== 0) {
     await rm(cacheDir, { recursive: true, force: true });
     throw new SetupError(
       `Ninja build/install failed for reference PostgreSQL 19.0:\n${asUtf8(compiled.stderr)}\n${asUtf8(compiled.stdout)}`,
     );
-  }
-
-  await mkdir(regressLibDir, { recursive: true });
-  const shlibSuffix = process.platform === 'darwin' ? '.dylib' : '.so';
-  for (const shlib of [
-    join(buildDir, 'src', 'test', 'regress', `regress${shlibSuffix}`),
-    join(buildDir, 'contrib', 'spi', `autoinc${shlibSuffix}`),
-    join(buildDir, 'contrib', 'spi', `refint${shlibSuffix}`),
-  ]) {
-    if (await fileExists(shlib)) {
-      const dest = join(regressLibDir, shlib.split('/').pop()!);
-      await copyFile(shlib, dest);
-      await chmod(dest, 0o755);
-    }
   }
 
   for (const [name, builtPath] of [

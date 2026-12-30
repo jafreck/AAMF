@@ -126,6 +126,10 @@ export class ManagedPgServer {
     };
   }
 
+  pid(): number | null {
+    return this.child?.pid ?? null;
+  }
+
   async start(): Promise<void> {
     const maxAttempts = 3;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
@@ -223,6 +227,7 @@ export class ManagedPgServer {
       password: options.password ?? this.password,
       timeoutMs: options.timeoutMs ?? this.timeoutMs,
       ssl: options.ssl ?? false,
+      channelBinding: options.channelBinding,
       tlsOptions: options.tlsOptions ?? {},
     });
     await client.connect(options.startupParams ?? {});

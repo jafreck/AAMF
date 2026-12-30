@@ -1,6 +1,6 @@
 import { createHash, createHmac, pbkdf2Sync, randomBytes } from 'node:crypto';
 import { type Socket, connect as netConnect } from 'node:net';
-import { type ConnectionOptions, connect as tlsConnect } from 'node:tls';
+import { type ConnectionOptions, type TLSSocket, connect as tlsConnect } from 'node:tls';
 import type {
   PgColumnDescription,
   PgEndpoint,
@@ -166,7 +166,24 @@ function parseScramAttrs(text: string): Record<string, string> {
   );
 }
 
-function scramClientFinal(password: string, clientFirstBare: string, serverFirst: string) {
+export function parseSaslMechanisms(payload: Buffer): string[] {
+  const mechs: string[] = [];
+  let offset = 4;
+  while (offset < payload.length && payload[offset] !== 0) {
+    const { text, next } = readCString(payload, offset);
+    if (text) mechs.push(text);
+    offset = next;
+  }
+  return mechs;
+}
+
+function scramClientFinal(
+  password: string,
+  clientFirstBare: string,
+  serverFirst: string,
+  gs2Header: string,
+  channelBindingData?: Buffer,
+) {
   const attrs = parseScramAttrs(serverFirst);
   const iterations = Number(attrs.i ?? 0);
   if (!attrs.r || !attrs.s || !Number.isInteger(iterations) || iterations < 1) {
@@ -175,7 +192,10 @@ function scramClientFinal(password: string, clientFirstBare: string, serverFirst
   const salted = pbkdf2Sync(password, Buffer.from(attrs.s, 'base64'), iterations, 32, 'sha256');
   const clientKey = createHmac('sha256', salted).update('Client Key').digest();
   const storedKey = createHash('sha256').update(clientKey).digest();
-  const withoutProof = `c=biws,r=${attrs.r}`;
+  const cbBuf = channelBindingData
+    ? Buffer.concat([Buffer.from(gs2Header, 'utf8'), channelBindingData])
+    : Buffer.from(gs2Header, 'utf8');
+  const withoutProof = `c=${cbBuf.toString('base64')},r=${attrs.r}`;
   const authMsg = `${clientFirstBare},${serverFirst},${withoutProof}`;
   const clientSig = createHmac('sha256', storedKey).update(authMsg).digest();
   const proof = Buffer.from(clientKey.map((b, idx) => b ^ clientSig[idx])).toString('base64');
@@ -288,6 +308,7 @@ export interface PgClientOptions {
   password?: string;
   timeoutMs?: number;
   ssl?: boolean;
+  channelBinding?: 'prefer' | 'require' | 'disable';
   tlsOptions?: ConnectionOptions;
 }
 
@@ -301,6 +322,7 @@ export interface ExtendedQueryOptions {
   resultFormats?: readonly number[];
   maxRows?: number;
   describe?: boolean;
+  describeStatement?: boolean;
   closeAfter?: boolean;
   timeoutMs?: number;
 }
@@ -320,7 +342,9 @@ export class PgWireClient {
   private readonly password: string;
   private readonly timeoutMs: number;
   private readonly ssl: boolean;
+  private readonly channelBinding: 'prefer' | 'require' | 'disable';
   private readonly tlsOptions: ConnectionOptions;
+  private tlsPeerCertDer: Buffer | null = null;
   private socket: Socket | null = null;
   private reader: WireBufferReader | null = null;
   readonly parameters: Record<string, string> = {};
@@ -339,6 +363,7 @@ export class PgWireClient {
     this.password = options.password ?? '';
     this.timeoutMs = options.timeoutMs ?? 30_000;
     this.ssl = options.ssl ?? false;
+    this.channelBinding = options.channelBinding ?? 'disable';
     this.tlsOptions = options.tlsOptions ?? {};
   }
 
@@ -372,13 +397,15 @@ export class PgWireClient {
       this.reader.detach();
       const base = this.socket;
       this.socket = await new Promise<Socket>((res, rej) => {
-        const wrapped = tlsConnect({ socket: base, ...this.tlsOptions });
+        const wrapped: TLSSocket = tlsConnect({ socket: base, ...this.tlsOptions });
         const timer = setTimeout(() => {
           wrapped.destroy();
           rej(new Error('TLS handshake timed out'));
         }, this.timeoutMs);
         wrapped.once('secureConnect', () => {
           clearTimeout(timer);
+          const peer = wrapped.getPeerCertificate(false);
+          this.tlsPeerCertDer = peer?.raw ? Buffer.from(peer.raw) : null;
           res(wrapped);
         });
         wrapped.once('error', err => {
@@ -398,7 +425,7 @@ export class PgWireClient {
         ...startupParams,
       }),
     );
-    let scram: { bare: string; expectedSig: string | null } | null = null;
+    let scram: { bare: string; gs2Header: string; cbData?: Buffer; expectedSig: string | null } | null = null;
     while (true) {
       const msg = await this.reader.readMessage(this.timeoutMs);
       if (msg.type === 'R') {
@@ -411,12 +438,30 @@ export class PgWireClient {
           const hash = `md5${md5Hex(Buffer.concat([Buffer.from(inner, 'utf8'), msg.payload.subarray(4, 8)]))}`;
           this.socket.write(encodeFrontendMessage('p', cstr(hash)));
         } else if (authType === 10) {
+          const mechanisms = parseSaslMechanisms(msg.payload);
+          const canPlus = this.ssl && this.tlsPeerCertDer !== null && mechanisms.includes('SCRAM-SHA-256-PLUS');
+          const usePlus = this.channelBinding !== 'disable' && canPlus;
+          if (this.channelBinding === 'require' && !usePlus) {
+            throw new Error(`Server did not advertise SCRAM-SHA-256-PLUS (offered: ${mechanisms.join(', ')})`);
+          }
+          if (!usePlus && !mechanisms.includes('SCRAM-SHA-256')) {
+            throw new Error(`Server did not advertise SCRAM-SHA-256 (offered: ${mechanisms.join(', ')})`);
+          }
+          const mech = usePlus ? 'SCRAM-SHA-256-PLUS' : 'SCRAM-SHA-256';
+          const gs2Header = usePlus ? 'p=tls-server-end-point,,' : 'n,,';
+          const cbData = usePlus ? createHash('sha256').update(this.tlsPeerCertDer!).digest() : undefined;
           const bare = `n=,r=${randomBytes(18).toString('base64')}`;
-          const first = Buffer.from(`n,,${bare}`, 'utf8');
-          scram = { bare, expectedSig: null };
-          this.socket.write(encodeFrontendMessage('p', Buffer.concat([cstr('SCRAM-SHA-256'), i32(first.length), first])));
+          const first = Buffer.from(`${gs2Header}${bare}`, 'utf8');
+          scram = { bare, gs2Header, cbData, expectedSig: null };
+          this.socket.write(encodeFrontendMessage('p', Buffer.concat([cstr(mech), i32(first.length), first])));
         } else if (authType === 11 && scram) {
-          const next = scramClientFinal(this.password, scram.bare, msg.payload.subarray(4).toString('utf8'));
+          const next = scramClientFinal(
+            this.password,
+            scram.bare,
+            msg.payload.subarray(4).toString('utf8'),
+            scram.gs2Header,
+            scram.cbData,
+          );
           scram.expectedSig = next.expectedServerSig;
           this.socket.write(encodeFrontendMessage('p', Buffer.from(next.message, 'utf8')));
         } else if (authType === 12 && scram) {
@@ -464,6 +509,7 @@ export class PgWireClient {
     const portal = opts.portalName ?? '';
     const frames = [
       encodeParse(stmt, opts.sql, opts.paramOids ?? []),
+      ...(opts.describeStatement ? [encodeDescribe('S', stmt)] : []),
       encodeBind(portal, stmt, opts.params ?? [], opts.paramFormats ?? [], opts.resultFormats ?? []),
       ...(opts.describe !== false ? [encodeDescribe('P', portal)] : []),
       encodeExecute(portal, opts.maxRows ?? 0),
@@ -573,18 +619,30 @@ export class PgWireClient {
     }
   }
 
+  async sendMalformedFrame(bytes: Buffer, timeoutMs = 3000): Promise<{ rejected: boolean; sqlstate?: string }> {
+    if (!this.socket || !this.reader) throw new Error('Client is not connected');
+    this.socket.write(bytes);
+    try {
+      const msg = await this.reader.readMessage(timeoutMs);
+      if (msg.type === 'E') {
+        return { rejected: true, sqlstate: parseErrorFields(msg.payload).sqlstate };
+      }
+      return { rejected: false };
+    } catch {
+      return { rejected: true };
+    }
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;
     if (this.socket && !this.socket.destroyed) {
       try {
-        this.socket.write(encodeFrontendMessage('X'));
+        this.socket.end(encodeFrontendMessage('X'));
+        this.socket.unref();
       } catch {
         this.socket.destroy();
-        return;
       }
-      this.socket.end();
-      this.socket.destroy();
     }
   }
 }

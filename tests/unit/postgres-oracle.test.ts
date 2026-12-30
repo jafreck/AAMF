@@ -17,15 +17,20 @@ import {
   parseErrorFields,
   parseParameterDescription,
   parseRowDescription,
+  parseSaslMechanisms,
 } from '../../examples/postgres/oracle/pgwire.ts';
 import { PINNED_REFERENCE, verifyReferenceIdentity } from '../../examples/postgres/oracle/reference.ts';
 import {
   discoverCAbiExclusions,
+  discoverCompatibleTapTests,
+  isIncompatibleTapTest,
   stripRegressLibFromTestSetup,
   usesCSharedLibrary,
 } from '../../examples/postgres/oracle/scenarios/reference-suites.ts';
+import { parseWalDumpRecords } from '../../examples/postgres/oracle/scenarios/storage.ts';
 import { COVERAGE_CATEGORIES, type ExecFn, type QueryOutcome } from '../../examples/postgres/oracle/types.ts';
 import { load } from '../../src/config.ts';
+import { deliverables } from '../../src/knowledge/assets.ts';
 import { checkCapabilities } from '../../src/languages/index.ts';
 
 async function makeTempDir(prefix: string): Promise<string> {
@@ -36,29 +41,36 @@ async function makeTempDir(prefix: string): Promise<string> {
 
 function fakeCargoMetadata(
   root: string,
-  extraPackages: Array<{ id: string; name: string; manifest_path: string; targets?: Array<{ kind: string[]; src_path: string }>; dependencies?: Array<{ name: string; path?: string | null }> }> = [],
-  extraTargets: Array<{ kind: string[]; src_path: string }> = [],
+  extraPackages: Array<{ id: string; name: string; manifest_path: string; targets?: Array<{ name?: string; kind: string[]; src_path: string }>; dependencies?: Array<{ name: string; path?: string | null }> }> = [],
+  extraTargets: Array<{ name?: string; kind: string[]; src_path: string }> = [],
 ): ExecFn {
   const packages = [
     {
-      id: 'pg-core 0.1.0',
-      name: 'pg-core',
-      manifest_path: join(root, 'crates', 'pg-core', 'Cargo.toml'),
-      targets: [{ kind: ['lib'], src_path: join(root, 'crates', 'pg-core', 'src', 'lib.rs') }, ...extraTargets],
+      id: 'postgres 0.1.0',
+      name: 'postgres',
+      manifest_path: join(root, 'crates', 'postgres', 'Cargo.toml'),
+      targets: [{ name: 'postgres', kind: ['lib'], src_path: join(root, 'crates', 'postgres', 'src', 'lib.rs') }, ...extraTargets],
       dependencies: [],
     },
     {
       id: `${CONTAINED_UNSAFE_CRATE} 0.1.0`,
       name: CONTAINED_UNSAFE_CRATE,
       manifest_path: join(root, 'crates', 'pg-sys-io', 'Cargo.toml'),
-      targets: [{ kind: ['lib'], src_path: join(root, 'crates', 'pg-sys-io', 'src', 'lib.rs') }],
+      targets: [{ name: CONTAINED_UNSAFE_CRATE, kind: ['lib'], src_path: join(root, 'crates', 'pg-sys-io', 'src', 'lib.rs') }],
       dependencies: [],
     },
     {
       id: 'pg-ctl 0.1.0',
       name: 'pg-ctl',
       manifest_path: join(root, 'crates', 'pg-ctl', 'Cargo.toml'),
-      targets: [{ kind: ['bin'], src_path: join(root, 'crates', 'pg-ctl', 'src', 'main.rs') }],
+      targets: [{ name: 'pg_ctl', kind: ['bin'], src_path: join(root, 'crates', 'pg-ctl', 'src', 'main.rs') }],
+      dependencies: [],
+    },
+    {
+      id: 'pg-initdb 0.1.0',
+      name: 'pg-initdb',
+      manifest_path: join(root, 'crates', 'pg-initdb', 'Cargo.toml'),
+      targets: [{ name: 'initdb', kind: ['bin'], src_path: join(root, 'crates', 'pg-initdb', 'src', 'main.rs') }],
       dependencies: [],
     },
     { id: 'aws-lc-sys 0.25.0', name: 'aws-lc-sys', manifest_path: '/cargo/aws-lc-sys/Cargo.toml', targets: [], dependencies: [] },
@@ -69,19 +81,20 @@ function fakeCargoMetadata(
   ];
   const payload = JSON.stringify({
     packages,
-    workspace_members: ['pg-core 0.1.0', `${CONTAINED_UNSAFE_CRATE} 0.1.0`, 'pg-ctl 0.1.0'],
+    workspace_members: ['postgres 0.1.0', `${CONTAINED_UNSAFE_CRATE} 0.1.0`, 'pg-ctl 0.1.0', 'pg-initdb 0.1.0'],
   });
   return () => ({ status: 0, signal: null, stdout: payload, stderr: '' });
 }
 
 async function createValidWorkspace(root: string): Promise<void> {
-  await mkdir(join(root, 'crates', 'pg-core', 'src'), { recursive: true });
+  await mkdir(join(root, 'crates', 'postgres', 'src'), { recursive: true });
   await mkdir(join(root, 'crates', 'pg-sys-io', 'src'), { recursive: true });
   await mkdir(join(root, 'crates', 'pg-ctl', 'src'), { recursive: true });
-  await writeFile(join(root, 'Cargo.toml'), '[workspace]\nmembers = ["crates/pg-core", "crates/pg-sys-io", "crates/pg-ctl"]\n');
+  await mkdir(join(root, 'crates', 'pg-initdb', 'src'), { recursive: true });
+  await writeFile(join(root, 'Cargo.toml'), '[workspace]\nmembers = ["crates/postgres", "crates/pg-sys-io", "crates/pg-ctl", "crates/pg-initdb"]\n');
   await writeFile(join(root, 'Cargo.lock'), 'version = 4\n');
   await writeFile(
-    join(root, 'crates', 'pg-core', 'src', 'lib.rs'),
+    join(root, 'crates', 'postgres', 'src', 'lib.rs'),
     [
       '#![forbid(unsafe_code)]',
       'pub fn version() -> u32 { 19 }',
@@ -110,6 +123,10 @@ async function createValidWorkspace(root: string): Promise<void> {
     join(root, 'crates', 'pg-ctl', 'src', 'main.rs'),
     '#![forbid(unsafe_code)]\nuse std::process::Command;\nfn main() { let _ = Command::new("postgres"); }\n',
   );
+  await writeFile(
+    join(root, 'crates', 'pg-initdb', 'src', 'main.rs'),
+    '#![forbid(unsafe_code)]\nuse std::process::Command;\nfn main() { let _ = Command::new("postgres"); }\n',
+  );
 }
 
 describe('postgres example config and oracle', () => {
@@ -131,6 +148,29 @@ describe('postgres example config and oracle', () => {
     expect(assetPaths.has('src/include/catalog/pg_*.dat')).toBe(true);
     expect(assetPaths.has('src/backend/snowball/stopwords/*.stop')).toBe(true);
     expect(assetPaths.has('src/timezone/data/tzdata.zi')).toBe(true);
+    const expandedDeliverables = deliverables(spec, [
+      'src/include/catalog/pg_proc.dat',
+      'src/backend/libpq/pg_hba.conf.sample',
+      'src/backend/snowball/stopwords/english.stop',
+    ]);
+    expect(expandedDeliverables).toContainEqual({
+      source: 'src/include/catalog/pg_proc.dat',
+      target: 'assets/postgres/catalog/pg_proc.dat',
+    });
+    expect(expandedDeliverables).toContainEqual({
+      source: 'src/backend/utils/misc/postgresql.conf.sample',
+      target: 'assets/postgres/conf/postgresql.conf.sample',
+    });
+    expect(expandedDeliverables).toContainEqual({
+      source: 'src/backend/libpq/pg_hba.conf.sample',
+      target: 'assets/postgres/conf/pg_hba.conf.sample',
+    });
+    expect(expandedDeliverables).toContainEqual({
+      source: 'src/backend/snowball/stopwords/english.stop',
+      target: 'assets/postgres/stopwords/english.stop',
+    });
+    expect(spec.source.exclude).toContain('src/include/port/win32*');
+    expect(spec.source.exclude).toContain('src/backend/utils/mb/conversion_procs');
     const indexerCmd = spec.source.indexing.indexers.c?.args?.join(' ') ?? '';
     expect(indexerCmd).toContain('-Dssl=openssl');
     expect(indexerCmd).toContain('-Dlibxml=enabled');
@@ -153,15 +193,15 @@ describe('postgres example config and oracle', () => {
     const root = await makeTempDir('pg-audit-ok-');
     await createValidWorkspace(root);
     const summary = await auditCandidateWorkspace(root, fakeCargoMetadata(root));
-    expect(summary.rustFiles).toBe(3);
-    expect(summary.crateRoots).toBe(3);
+    expect(summary.rustFiles).toBe(4);
+    expect(summary.crateRoots).toBe(4);
     expect(summary.containedUnsafeFiles).toBe(1);
 
-    await writeFile(join(root, 'crates', 'pg-core', 'src', 'lib.rs'), '#![forbid(unsafe_code)]\npub fn bad() { unsafe {} }\n');
+    await writeFile(join(root, 'crates', 'postgres', 'src', 'lib.rs'), '#![forbid(unsafe_code)]\npub fn bad() { unsafe {} }\n');
     await expect(auditCandidateWorkspace(root, fakeCargoMetadata(root))).rejects.toThrow(MismatchError);
 
     await createValidWorkspace(root);
-    await writeFile(join(root, 'crates', 'pg-core', 'src', 'lib.rs'), '#![forbid(unsafe_code)]\npub extern "C" fn bad() {}\n');
+    await writeFile(join(root, 'crates', 'postgres', 'src', 'lib.rs'), '#![forbid(unsafe_code)]\npub extern "C" fn bad() {}\n');
     await expect(auditCandidateWorkspace(root, fakeCargoMetadata(root))).rejects.toThrow(MismatchError);
 
     await createValidWorkspace(root);
@@ -174,7 +214,7 @@ describe('postgres example config and oracle', () => {
 
     await createValidWorkspace(root);
     await writeFile(
-      join(root, 'crates', 'pg-core', 'src', 'lib.rs'),
+      join(root, 'crates', 'postgres', 'src', 'lib.rs'),
       '#![forbid(unsafe_code)]\nuse std::process::Command;\npub fn bad() { let _ = Command::new("sh"); }\n',
     );
     await expect(auditCandidateWorkspace(root, fakeCargoMetadata(root))).rejects.toThrow(MismatchError);
@@ -183,7 +223,7 @@ describe('postgres example config and oracle', () => {
     await expect(
       auditCandidateWorkspace(
         root,
-        fakeCargoMetadata(root, [], [{ kind: ['custom-build'], src_path: join(root, 'crates', 'pg-core', 'build.rs') }]),
+        fakeCargoMetadata(root, [], [{ kind: ['custom-build'], src_path: join(root, 'crates', 'postgres', 'build.rs') }]),
       ),
     ).rejects.toThrow(MismatchError);
 
@@ -205,7 +245,7 @@ describe('postgres example config and oracle', () => {
   it('strips regresslib C functions from test_setup and dynamically detects C-ABI tests', async () => {
     const sampleSetup = [
       'CREATE TABLE INT4_TBL(f1 int4);',
-      'CREATE FUNCTION binary_coercible(oid, oid)',
+      'CREATE OR REPLACE FUNCTION binary_coercible(oid, oid)',
       '    RETURNS bool',
       "    AS :'regresslib', 'binary_coercible'",
       '    LANGUAGE C STRICT STABLE PARALLEL SAFE;',
@@ -221,14 +261,23 @@ describe('postgres example config and oracle', () => {
 
     expect(usesCSharedLibrary("CREATE FUNCTION f() RETURNS int AS :'regresslib', 'f' LANGUAGE C;")).toBe(true);
     expect(usesCSharedLibrary("SELECT xpath('/a', xmlparse(document '<a/>'));")).toBe(false);
+    expect(isIncompatibleTapTest("CREATE EXTENSION injection_points;\n")).toBe(true);
+    expect(isIncompatibleTapTest("command_ok(['initdb', '-D', $dir]);\n")).toBe(false);
 
     const dir = await makeTempDir('pg-regress-scan-');
     await mkdir(join(dir, 'sql'), { recursive: true });
+    await mkdir(join(dir, 't'), { recursive: true });
     await writeFile(join(dir, 'sql', 'xml.sql'), "SELECT xmlparse(document '<a/>');\n");
     await writeFile(join(dir, 'sql', 'indexing.sql'), 'CREATE INDEX i ON t (a);\n');
     await writeFile(join(dir, 'sql', 'create_function_c.sql'), "LOAD :'regresslib';\n");
     const excluded = await discoverCAbiExclusions(dir, 'test: test_setup xml indexing create_function_c\n', 'regress');
     expect([...excluded]).toEqual(['create_function_c']);
+
+    await writeFile(join(dir, 't', '001_basic.pl'), "command_ok(['initdb', '-D', $d]);\n");
+    await writeFile(join(dir, 't', '002_inject.pl'), "CREATE EXTENSION injection_points;\n");
+    const tapFiltered = await discoverCompatibleTapTests(join(dir, 't'));
+    expect(tapFiltered.included).toEqual([join(dir, 't', '001_basic.pl')]);
+    expect(tapFiltered.excluded).toEqual(['002_inject.pl']);
   });
 
   it('parses wire protocol frames and compares protocol completeness events', () => {
@@ -246,6 +295,15 @@ describe('postgres example config and oracle', () => {
     paramDesc.writeUInt32BE(23, 2);
     paramDesc.writeUInt32BE(25, 6);
     expect(parseParameterDescription(paramDesc)).toEqual([23, 25]);
+
+    const saslPayload = Buffer.concat([Buffer.from([0, 0, 0, 10]), Buffer.from('SCRAM-SHA-256\0SCRAM-SHA-256-PLUS\0\0', 'utf8')]);
+    expect(parseSaslMechanisms(saslPayload)).toEqual(['SCRAM-SHA-256', 'SCRAM-SHA-256-PLUS']);
+
+    expect(
+      parseWalDumpRecords(
+        'rmgr: XLOG        len (rec/tot):    114/   114, tx:          0, lsn: 0/01000028, prev 0/00000000, desc: CHECKPOINT_SHUTDOWN\n',
+      ),
+    ).toEqual(['XLOG|0/01000028|114/   114']);
 
     const name = Buffer.from('col1\0', 'utf8');
     const meta = Buffer.alloc(18);
