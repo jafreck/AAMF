@@ -9,6 +9,7 @@ import { parseConfig } from '../../../src/config.ts';
 import { canonical } from '../../../src/contracts.ts';
 import {
   cleanupOrphans,
+  indexSource,
   readBoundFile,
   releaseSource,
   reuseSource,
@@ -16,6 +17,7 @@ import {
   sourceRetrieval,
 } from '../../../src/knowledge/index.ts';
 import { projectInputs } from '../../../src/knowledge/project.ts';
+import { containsPath } from '../../../src/platform.ts';
 
 const sha256 = (value: Buffer | string) => createHash('sha256').update(value).digest('hex');
 
@@ -301,6 +303,53 @@ describe('knowledge source management', () => {
         ]);
       } finally {
         lore.close();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('stages the SCIP indexing project mirror outside stateDir and cleans it up immediately', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-index-mirror-'));
+    try {
+      const enclosing = join(root, 'enclosing-worktree');
+      const sourceDir = join(enclosing, 'source');
+      const stateDir = join(enclosing, 'state');
+      await mkdir(sourceDir, { recursive: true });
+      await writeFile(join(enclosing, '.git'), 'gitdir: /nonexistent/worktree\n', 'utf8');
+      await writeFile(join(sourceDir, 'index.ts'), 'export function answer(): number { return 42; }\n', 'utf8');
+      await writeFile(
+        join(sourceDir, 'tsconfig.json'),
+        JSON.stringify({ compilerOptions: { target: 'es2022', module: 'esnext', strict: true } }),
+        'utf8',
+      );
+      await writeFile(join(sourceDir, 'package.json'), JSON.stringify({ name: 'mirror-test', type: 'module' }), 'utf8');
+
+      const spec = parseConfig({
+        name: 'index-mirror-isolation',
+        stateDir,
+        source: {
+          path: sourceDir,
+          languages: ['typescript'],
+          entryPoints: ['index.ts'],
+        },
+        target: { path: join(root, 'target'), language: 'javascript' },
+      }, root);
+
+      const source = await indexSource(spec, new AbortController().signal);
+      try {
+        const canonicalState = await realpath(stateDir);
+        const lore = openLore(join(canonicalState, 'lore.db'));
+        try {
+          const indexedRoot = lore.status().rootDir!;
+          expect(containsPath(canonicalState, indexedRoot)).toBe(false);
+          expect(containsPath(await realpath(enclosing), indexedRoot)).toBe(false);
+          expect(existsSync(indexedRoot)).toBe(false);
+        } finally {
+          lore.close();
+        }
+      } finally {
+        await releaseSource(source);
       }
     } finally {
       await rm(root, { recursive: true, force: true });

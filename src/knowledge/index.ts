@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { dirname as posixDirname, matchesGlob } from 'node:path/posix';
 import { fileURLToPath } from 'node:url';
@@ -705,7 +706,6 @@ export async function indexSource(spec: Spec, signal: AbortSignal, expectedFinge
   const { rootDir: sourceRootDir, files, languages } = selected;
   const run = join(state, `source-${randomUUID()}`);
   const root = join(run, 'snapshot');
-  const rootDir = join(run, 'project');
   const staging = join(run, 'lore.db');
   const dbPath = join(state, 'lore.db');
   const dirs = new Set([root]);
@@ -720,29 +720,36 @@ export async function indexSource(spec: Spec, signal: AbortSignal, expectedFinge
     await mkdir(root, { recursive: true, mode: 0o700 });
     const { lines, digests, executable } = await capture(spec, selected, root, dirs, signal);
     const indexer = indexerConfiguration(spec);
-    await projectInputs(
-      spec,
-      sourceRootDir,
-      files,
-      languages,
-      signal,
-      { root: rootDir, snapshot: root },
-      selected.projectExclude,
-      { indexerArgs: selected.indexerArgs, explicitIndexing: selected.explicitIndexing },
-    );
-    await indexCodebase({
-      rootDir,
-      dbPath: staging,
-      runIndexers: true,
-      strict: true,
-      include: spec.source.include,
-      exclude: selected.excludeGlobs,
-      languages,
-      indexers: indexer.overrides.length ? indexer.overrides : undefined,
-      respectGitignore: false,
-      ...(indexer.timeoutMs !== undefined ? { timeoutMs: indexer.timeoutMs } : {}),
-      signal,
-    });
+    const indexRoot = await mkdtemp(join(await realpath(tmpdir()), 'raa-index-'));
+    const rootDir = join(indexRoot, 'project');
+    try {
+      await projectInputs(
+        spec,
+        sourceRootDir,
+        files,
+        languages,
+        signal,
+        { root: rootDir, snapshot: root },
+        selected.projectExclude,
+        { indexerArgs: selected.indexerArgs, explicitIndexing: selected.explicitIndexing },
+      );
+      await indexCodebase({
+        rootDir,
+        dbPath: staging,
+        runIndexers: true,
+        strict: true,
+        include: spec.source.include,
+        exclude: selected.excludeGlobs,
+        languages,
+        indexers: indexer.overrides.length ? indexer.overrides : undefined,
+        respectGitignore: false,
+        ...(indexer.timeoutMs !== undefined ? { timeoutMs: indexer.timeoutMs } : {}),
+        signal,
+      });
+    } finally {
+      await makeWritableRecursive(indexRoot);
+      await rm(indexRoot, { recursive: true, force: true });
+    }
     signal.throwIfAborted();
     const lore = openLore(staging);
     let graph: ReturnType<typeof extractLoreGraph>;
