@@ -16,7 +16,7 @@ import {
 } from '../../../src/observability/client/graph-model.ts';
 import { layoutGraph, orthogonalPath } from '../../../src/observability/client/layout.ts';
 import { buildLoreModel } from '../../../src/observability/client/lore-model.ts';
-import type { SourceOverview } from '../../../src/contracts.ts';
+import type { ClusterGraph } from '../../../src/contracts.ts';
 import type {
   DashboardFinalization,
   DashboardSetup,
@@ -30,6 +30,9 @@ function makeUnit(overrides: Partial<DashboardUnit> & { readonly id: string }): 
     root: `crates/${overrides.id}`,
     packageName: overrides.id,
     contract: '',
+    sourceCount: 1,
+    sourceLines: 10,
+    sourcePrefixes: ['src'],
     status: 'done',
     dependsOn: [],
     baseCommit: null,
@@ -337,7 +340,7 @@ describe('observability graph model', () => {
     const setupDone = makeSetup({ status: 'done' });
     const finPending = makeFinalization({ status: 'pending', attemptIds: [] });
     const finVerifying = makeFinalization({ status: 'verifying', attemptIds: [1] });
-    const runA = { id: 'run-a', name: 'a', status: 'running', headCommit: null, architecture: null, skippedSources: [], error: null, createdAt: 0, updatedAt: 0 };
+    const runA = { id: 'run-a', name: 'a', status: 'running', headCommit: null, architecture: null, skippedSources: [], dependencyBreaks: [], error: null, createdAt: 0, updatedAt: 0 };
     const runB = { ...runA, id: 'run-b' };
 
     const initial = createContainerExpansionState({
@@ -409,14 +412,20 @@ describe('observability graph model', () => {
   });
 
   it('preserves mapped units when searching source files in Lore mapping mode', () => {
-    const lore: SourceOverview = {
-      files: { 'src/parser/lexer.ts': 20, 'src/common.ts': 15, 'src/unused.ts': 10 },
+    const lore: ClusterGraph = {
+      prefix: '',
+      totalFiles: 3,
+      totalLines: 45,
+      totalSymbols: 3,
       entryPoints: [],
-      declarations: {},
-      modules: [],
+      clusters: [
+        { id: 'src/parser/lexer.ts', prefix: 'src/parser/lexer.ts', fileCount: 1, totalLines: 20, hasEntryPoint: false, canDrillDown: false },
+        { id: 'src/common.ts', prefix: 'src/common.ts', fileCount: 1, totalLines: 15, hasEntryPoint: false, canDrillDown: false },
+        { id: 'src/unused.ts', prefix: 'src/unused.ts', fileCount: 1, totalLines: 10, hasEntryPoint: false, canDrillDown: false },
+      ],
+      edges: [],
       cycles: [],
-      seams: [],
-      unresolved: [],
+      unresolvedCount: 0,
     };
     const units = [
       makeUnit({ id: 'lexer', root: 'out/lexer', taskTotal: 1 }),
@@ -440,14 +449,13 @@ describe('observability graph model', () => {
     const sharedSrc = unitSearch.items.find(item => item.id === 'src:src/common.ts');
     expect(sharedSrc?.unitId).toBe('parser');
 
-    const loreWithModules: SourceOverview = {
+    const loreWithModules: ClusterGraph = {
       ...lore,
-      modules: [
-        { id: 2, files: ['src/parser/lexer.ts'], symbolCount: 3, symbols: ['lex'], totalLines: 20, dependsOn: [], dependedOnBy: [] },
+      clusters: [
+        { id: 'src/parser', prefix: 'src/parser', fileCount: 1, totalLines: 20, hasEntryPoint: false, canDrillDown: false },
       ],
     };
-    expect(buildLoreModel(loreWithModules, { units, tasks }, 'modules', 'module 2').items.map(i => i.id)).toEqual(['mod:2']);
-    expect(buildLoreModel(loreWithModules, { units, tasks }, 'modules', 'module-2').items.map(i => i.id)).toEqual(['mod:2']);
+    expect(buildLoreModel(loreWithModules, { units, tasks }, 'modules', 'src/parser').items.map(i => i.id)).toEqual(['cluster:src/parser']);
 
     const pkgUnit = makeUnit({ id: 'lexer', root: 'out/lexer', packageName: '@demo/lexer-pkg', taskTotal: 1 });
     const pkgTask = makeTask({ id: 't-pkg', unitId: 'lexer', sources: ['src/origin.ts'], paths: ['out/lexer/index.js'] });

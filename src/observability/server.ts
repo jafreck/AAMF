@@ -1,8 +1,8 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { z } from 'zod';
-import { DomainError, id as idSchema, type DomainErrorCode } from '../contracts.ts';
-import { lorePathForRun, readLoreOverview } from '../knowledge/index.ts';
+import { DomainError, id as idSchema, path, type DomainErrorCode } from '../contracts.ts';
+import { lorePathForRun, readLoreClusterGraph } from '../knowledge/index.ts';
 import type {
   ConfigDocument,
   ConfigSummary,
@@ -97,11 +97,24 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   }
 }
 
-function safeLore(lorePath: string, entryPoints?: readonly string[]) {
+function parseLorePrefix(rawPrefix: string | null): { readonly ok: true; readonly prefix?: string } | { readonly ok: false } {
+  if (rawPrefix === null || rawPrefix === '' || rawPrefix === '.') {
+    return { ok: true, prefix: undefined };
+  }
+  if (rawPrefix.trim() !== rawPrefix || rawPrefix.startsWith('/')) {
+    return { ok: false };
+  }
+  const normalized = rawPrefix.replace(/\/+$/, '');
+  const parsed = path.safeParse(normalized);
+  if (!parsed.success) return { ok: false };
+  return { ok: true, prefix: parsed.data };
+}
+
+function safeLore(lorePath: string, entryPoints?: readonly string[], prefix?: string) {
   try {
-    return readLoreOverview(lorePath, entryPoints);
+    return readLoreClusterGraph(lorePath, { entryPoints, prefix });
   } catch (error) {
-    process.emitWarning(`Failed to read Lore overview: ${String(error)}`, { code: 'RAA_LORE_OVERVIEW' });
+    process.emitWarning(`Failed to read Lore cluster graph: ${String(error)}`, { code: 'RAA_LORE_CLUSTER_GRAPH' });
     return null;
   }
 }
@@ -251,7 +264,12 @@ export async function serve(
         return;
       }
       if (pathname === '/api/lore') {
-        sendJson(res, 200, safeLore(lorePath, options.entryPoints));
+        const parsedPrefix = parseLorePrefix(url.searchParams.get('prefix'));
+        if (!parsedPrefix.ok) {
+          sendJson(res, 400, { error: 'Invalid Lore prefix' });
+          return;
+        }
+        sendJson(res, 200, safeLore(lorePath, options.entryPoints, parsedPrefix.prefix));
         return;
       }
       if (pathname === '/api/control') {

@@ -1,12 +1,18 @@
+import { dirname as posixDirname } from 'node:path/posix';
 import {
   blockingFinding,
+  compareText,
+  inScope,
   type CheckResult,
   type Issue,
   type Plan,
   type Revision,
+  type Source,
+  type SourceRange,
   type Task,
   type Unit,
 } from '../contracts.ts';
+import { computeUnitSourceLines } from '../knowledge/plan.ts';
 import {
   activeGuidanceFor,
   finishAttempt,
@@ -18,7 +24,7 @@ import {
   updateUnit,
   type AttemptScope,
 } from '../state/store.ts';
-import { dispatchAttempt, toTaskRef, toUnitRef, upstreamContractsFor } from './dispatch.ts';
+import { dependencyBreaksFor, dispatchAttempt, toTaskRef, toUnitRef, upstreamContractsFor } from './dispatch.ts';
 import { MigrationPausedError, type Services } from './services.ts';
 
 function formatCheckDiagnostics(checks: readonly CheckResult[]): string {
@@ -29,6 +35,83 @@ function formatCheckDiagnostics(checks: readonly CheckResult[]): string {
       return `[${item.name} (${item.severity}, exit ${item.exitCode ?? 'n/a'})]\n${logLine}${item.output}`;
     })
     .join('\n\n');
+}
+
+const MAX_INLINE_CONTEXT_FILES = 20;
+const MAX_INLINE_CONTEXT_LINES = 2_000;
+const MAX_INLINE_DIFF_FILES = 50;
+const DIFF_SUMMARY_SAMPLE_FILES = 100;
+const DIFF_SUMMARY_TOP_DIRS = 30;
+
+async function unitSourceContext(source: Source, unit: Unit): Promise<string | undefined> {
+  const files = unit.tasks.length > 0
+    ? [...new Set(unit.tasks.flatMap(task => task.sources))].sort(compareText)
+    : [...unit.sources];
+  if (!files.length) return undefined;
+  let ranges: SourceRange[] | undefined;
+  if (unit.tasks.length > 0) {
+    const taskRanges: SourceRange[] = [];
+    let hasExplicitRanges = false;
+    for (const file of files) {
+      const explicit: SourceRange[] = [];
+      let hasWholeTask = false;
+      for (const task of unit.tasks) {
+        if (!task.sources.includes(file)) continue;
+        const matched = (task.ranges ?? []).filter(r => r.path === file);
+        if (matched.length) {
+          hasExplicitRanges = true;
+          for (const r of matched) explicit.push(r);
+        } else {
+          hasWholeTask = true;
+        }
+      }
+      if (hasWholeTask) {
+        const count = source.lines.get(file) ?? 0;
+        if (count > 0) taskRanges.push({ path: file, start: 1, end: count });
+      } else {
+        for (const r of explicit) taskRanges.push(r);
+      }
+    }
+    if (hasExplicitRanges) ranges = taskRanges;
+  }
+  const totalLines = computeUnitSourceLines(files, source.lines);
+  if (files.length > MAX_INLINE_CONTEXT_FILES || totalLines > MAX_INLINE_CONTEXT_LINES) {
+    return JSON.stringify(await source.unitGraph(files));
+  }
+  if (!ranges?.length) return source.context(files);
+  return source.context(files, ranges);
+}
+
+async function boundedTargetDiff(
+  s: Services,
+  base: Revision,
+  head: Revision,
+  paths?: readonly string[],
+): Promise<string> {
+  if (base.tree === head.tree) return '';
+  const allChanged = await s.git.changed(base, head);
+  const scopedChanged = paths?.length
+    ? allChanged.filter(file => inScope(paths, file))
+    : allChanged;
+  if (!scopedChanged.length) return '';
+  if (scopedChanged.length <= MAX_INLINE_DIFF_FILES) {
+    return s.git.diff(base, head, paths);
+  }
+  const byDir = new Map<string, number>();
+  for (const file of scopedChanged) {
+    const dir = posixDirname(file);
+    byDir.set(dir, (byDir.get(dir) ?? 0) + 1);
+  }
+  const dirs = [...byDir.entries()]
+    .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+    .slice(0, DIFF_SUMMARY_TOP_DIRS)
+    .map(([dir, count]) => `${dir}: ${count} file(s)`);
+  const sample = scopedChanged.slice(0, DIFF_SUMMARY_SAMPLE_FILES);
+  return [
+    `Diff omitted (${scopedChanged.length} changed files exceed inline diff threshold ${MAX_INLINE_DIFF_FILES}; inspect files directly in target checkout).`,
+    `Changed directories: ${dirs.join(', ')}`,
+    `Sample changed files:\n${sample.join('\n')}`,
+  ].join('\n');
 }
 
 export async function formatAndReconcile(
@@ -199,11 +282,9 @@ export async function runCheckAndRepair(
     }
 
     const guidance = activeGuidanceFor(s.writer.db, params.unit?.id);
-    const diff = await s.git.diff(params.base, current, params.unit ? [params.unit.root] : undefined);
-    const sourceFiles = params.unit
-      ? [...new Set(params.unit.tasks.flatMap(t => t.sources))]
-      : [];
-    const sourceContext = sourceFiles.length ? await s.source.context(sourceFiles) : undefined;
+    const diff = await boundedTargetDiff(s, params.base, current, params.unit ? [params.unit.root] : undefined);
+    const sourceContext = params.unit ? await unitSourceContext(s.source, params.unit) : undefined;
+    const relevantBreaks = params.unit ? dependencyBreaksFor(params.plan, params.unit.id) : [];
     const oracleLogDirs = [...new Set(checks.filter(item => !item.passed && item.logDir).map(item => item.logDir!))];
     const oracleLogDir = oracleLogDirs.at(-1);
 
@@ -221,14 +302,17 @@ export async function runCheckAndRepair(
             includeOracle: params.includeOracle,
           })
         : undefined;
-      const details: Record<string, unknown> = verifyMcp
-        ? {
-            verifyMcp: true,
-            ...(oracleLogDirs.length ? { oracleLogDirs } : {}),
-          }
-        : oracleLogDir
-          ? { oracleLogDir, oracleLogDirs }
-          : {};
+      const details: Record<string, unknown> = {
+        ...(verifyMcp
+          ? {
+              verifyMcp: true,
+              ...(oracleLogDirs.length ? { oracleLogDirs } : {}),
+            }
+          : oracleLogDir
+            ? { oracleLogDir, oracleLogDirs }
+            : {}),
+        ...(relevantBreaks.length ? { dependencyBreaks: relevantBreaks } : {}),
+      };
       try {
         const { attemptId } = await dispatchAttempt(s, {
           kind: 'repair',
@@ -306,19 +390,17 @@ export async function runReviewLoop(
       : params.unit
         ? [params.unit.root]
         : undefined;
-    const diff = await s.git.diff(params.base, current, diffPaths);
+    const diff = await boundedTargetDiff(s, params.base, current, diffPaths);
     const sourceContext = params.task
       ? await s.source.context(params.task.sources, params.task.ranges)
       : params.unit
-        ? await (async () => {
-            const files = [...new Set(params.unit!.tasks.flatMap(t => t.sources))];
-            return files.length ? s.source.context(files) : s.source.overview;
-          })()
-        : s.source.overview;
+        ? (await unitSourceContext(s.source, params.unit)) ?? JSON.stringify(await s.source.clusterGraph())
+        : JSON.stringify(await s.source.clusterGraph());
     const guidance = activeGuidanceFor(s.writer.db, params.unit?.id, params.task?.id);
     const unitRef = params.unit ? toUnitRef(params.unit) : undefined;
     const taskRef = params.task ? toTaskRef(params.task) : undefined;
     const upstreamContracts = params.unit ? upstreamContractsFor(params.plan, params.unit) : undefined;
+    const relevantBreaks = params.unit ? dependencyBreaksFor(params.plan, params.unit.id) : [];
 
     if (params.scope === 'workspace') {
       s.onPhase?.('finalizing', `Reviewing workspace (round ${round + 1})`);
@@ -345,6 +427,7 @@ export async function runReviewLoop(
         guidance,
         sourceContext,
         targetDiff: diff,
+        ...(relevantBreaks.length ? { details: { dependencyBreaks: relevantBreaks } } : {}),
       },
     }));
 
@@ -427,6 +510,7 @@ export async function runReviewLoop(
           sourceContext,
           targetDiff: diff,
           findings: actionable,
+          ...(relevantBreaks.length ? { details: { dependencyBreaks: relevantBreaks } } : {}),
         },
       });
       const { revision } = await s.git.commitWorktree(cwd, current, commitMessage, {

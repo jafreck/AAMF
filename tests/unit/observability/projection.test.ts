@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { invalidationKey } from '../../../src/observability/model.ts';
+import type { ClusterGraph } from '../../../src/contracts.ts';
+import { formatAttemptKind } from '../../../src/observability/client/format.ts';
+import { invalidationKey, matchClusterToUnits, type DashboardUnit } from '../../../src/observability/model.ts';
 import { renderDashboardPage } from '../../../src/observability/page.ts';
 import { projectFacts } from '../../../src/observability/projection.ts';
 import { ReportGenerator } from '../../../src/reporting/index.ts';
@@ -516,5 +518,141 @@ describe('observability projection and reporting', () => {
     expect(retrySnap.finalization.status).toBe('pending');
     expect(retrySnap.finalization.oracleStatus).toBe('pending');
     expect(retrySnap.finalization.steps.find(s => s.id === 'fin:check:1')?.diagnostics).toBe('runner crashed after advisory lint');
+  });
+
+  it('projects planState, source counts, dependencyBreaks, ClusterGraph embedding, and hierarchical attempt labels', () => {
+    const spec = makeSpec('/tmp/obs-cluster');
+    using db = open(':memory:');
+    const writer = claim(db, spec);
+    savePlan(writer, {
+      architecture: 'JIT architecture',
+      skippedSources: [],
+      skippedSymbols: [],
+      dependencyBreaks: [{ fromUnit: 'core', toUnit: 'app', reason: 'Trait inversion' }],
+      units: [
+        {
+          id: 'core',
+          root: 'src/core',
+          contract: 'Core',
+          dependsOn: [],
+          sources: ['src/core/a.ts', 'src/core/b.ts'],
+          sourceLines: 120,
+          tasks: [],
+        },
+        {
+          id: 'app',
+          root: 'src/app',
+          contract: 'App',
+          dependsOn: ['core'],
+          sources: ['src/app/main.ts'],
+          sourceLines: 45,
+          tasks: [],
+        },
+      ],
+    });
+    finish(writer, 'planned');
+
+    const snapshot = projectFacts(readFacts(db)!, { active: false, status: null });
+    expect(snapshot.run?.dependencyBreaks).toEqual([
+      { fromUnit: 'core', toUnit: 'app', reason: 'Trait inversion' },
+    ]);
+    const core = snapshot.units.find(u => u.id === 'core')!;
+    expect(core.taskTotal).toBe(0);
+    expect(core.sourceCount).toBe(2);
+    expect(core.sourceLines).toBe(120);
+    expect(core.sourcePrefixes).toEqual(['src/core']);
+
+    const clusterGraph: ClusterGraph = {
+      prefix: '',
+      totalFiles: 3,
+      totalLines: 165,
+      totalSymbols: 4,
+      entryPoints: ['src/app/main.ts'],
+      clusters: [{
+        id: 'src/core',
+        prefix: 'src/core',
+        fileCount: 2,
+        totalLines: 120,
+        hasEntryPoint: false,
+        canDrillDown: true,
+      }],
+      edges: [],
+      cycles: [],
+      unresolvedCount: 0,
+    };
+    expect(formatAttemptKind('split-unit')).toBe('Split Unit');
+    expect(formatAttemptKind('plan-unit')).toBe('Plan Unit');
+    const html = renderDashboardPage(snapshot, clusterGraph);
+    expect(html).toContain('id="lore"');
+    expect(html).toContain('"canDrillDown":true');
+  });
+
+  it('attributes split-unit attempts to Setup, labels JIT plan meta, and keeps batched scaffold running until complete', () => {
+    const spec = makeSpec('/tmp/obs-setup-batch');
+    using db = open(':memory:');
+    const writer = claim(db, spec);
+    const rev = { commit: 'a'.repeat(40), tree: 'b'.repeat(40) };
+    recordCheckpoint(writer, { name: 'init', stage: 0, revision: rev });
+    const planAttempt = startAttempt(writer, { scope: 'setup', kind: 'plan', role: 'planner' });
+    finishAttempt(writer, planAttempt, { status: 'passed', usage: { cost: 0.05 } });
+    const splitAttempt = startAttempt(writer, { scope: 'setup', kind: 'split-unit', role: 'planner' });
+    finishAttempt(writer, splitAttempt, { status: 'passed', usage: { cost: 0.03 } });
+    savePlan(writer, {
+      architecture: 'JIT units',
+      skippedSources: [],
+      skippedSymbols: [],
+      dependencyBreaks: [],
+      units: [
+        { id: 'u1', root: 'out/u1', contract: 'U1', dependsOn: [], sources: ['a.ts'], sourceLines: 10, tasks: [] },
+      ],
+    });
+    recordCheckpoint(writer, { name: 'plan', stage: 1, revision: rev });
+    const rootScaffold = startAttempt(writer, { scope: 'setup', kind: 'scaffold', role: 'worker' });
+    finishAttempt(writer, rootScaffold, { status: 'passed', usage: { cost: 0.02 } });
+    startAttempt(writer, { scope: 'setup', kind: 'scaffold', role: 'worker' });
+
+    const midScaffold = projectFacts(readFacts(db)!, { active: true, status: { runId: writer.runId, session: writer.session, pid: process.pid, phase: 'scaffolding', detail: 'Batch 1', started: 1, updated: 2 } });
+    expect(midScaffold.setup.attemptIds).toContain(splitAttempt);
+    expect(midScaffold.setup.steps.find(s => s.id === 'setup:plan')?.cost).toBeCloseTo(0.08);
+    expect(midScaffold.setup.steps.find(s => s.id === 'setup:plan')?.meta).toBe('1 units · JIT tasks');
+    expect(midScaffold.setup.steps.find(s => s.id === 'setup:scaffold')?.status).toBe('running');
+  });
+
+  it('excludes drilled-in (other) overflow clusters from fanning out to all units under that prefix', () => {
+    const unplanned: DashboardUnit[] = [{
+      id: 'big-a',
+      root: 'out/big-a',
+      packageName: null,
+      contract: 'Big A',
+      sourceCount: 3,
+      sourceLines: 100,
+      sourcePrefixes: ['src/big/a'],
+      status: 'pending',
+      dependsOn: [],
+      baseCommit: null,
+      branchCommit: null,
+      mergedCommit: null,
+      needsReverify: false,
+      repairAttempts: 0,
+      reviewRounds: 0,
+      taskTotal: 0,
+      taskDone: 0,
+      attemptCount: 0,
+      cost: 0,
+    }];
+    const exactFileToUnits = new Map<string, ReadonlySet<string>>([
+      ['src/big/b/one.ts', new Set(['big-b'])],
+    ]);
+    const prefixToPlannedUnits = new Map<string, ReadonlySet<string>>([
+      ['src/big', new Set(['big-b'])],
+      ['src/big/b', new Set(['big-b'])],
+    ]);
+
+    expect(
+      matchClusterToUnits('src/big/(other)', 'src/big', 10, 4, unplanned, exactFileToUnits, prefixToPlannedUnits),
+    ).toEqual([]);
+    expect(
+      matchClusterToUnits('src/big/b', 'src/big/b', 2, 4, unplanned, exactFileToUnits, prefixToPlannedUnits),
+    ).toEqual(['big-b']);
   });
 });

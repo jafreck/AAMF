@@ -1,4 +1,5 @@
 INSERT INTO units(
-  id, root, package_name, contract, status, base_commit, branch_commit, branch_tree, merged_commit,
+  id, root, package_name, contract, sources_json, source_lines,
+  status, base_commit, branch_commit, branch_tree, merged_commit,
   needs_reverify, repair_attempts, review_rounds, order_index, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)

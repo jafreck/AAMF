@@ -1,7 +1,7 @@
 import { chmod, mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Spec } from '../../src/config.ts';
-import type { Plan, PlanPatch } from '../../src/contracts.ts';
+import type { ArchitecturePlan, Plan, PlanPatch, UnitSplit, UnitTaskPlan } from '../../src/contracts.ts';
 import { preservesPosixMode } from '../../src/platform.ts';
 
 export type FakeCliRuntime = Exclude<Spec['agents']['runtime'], 'replay'>;
@@ -29,7 +29,10 @@ export interface FakeCliStep {
 }
 
 export interface FakeCliScenario {
-  readonly plan: Plan;
+  readonly plan?: Plan;
+  readonly architecturePlan?: ArchitecturePlan;
+  readonly unitSplits?: Readonly<Record<string, UnitSplit>>;
+  readonly unitTaskPlans?: Readonly<Record<string, UnitTaskPlan>>;
   readonly planStep?: Partial<FakeCliStep>;
   readonly replan?: PlanPatch;
   readonly scaffold: FakeCliStep;
@@ -235,9 +238,42 @@ const SCRIPT_SOURCE = [
   "const correction = section(prompt, 'Response Correction Required');",
   'const loreServer = resolveLoreMcpServer(runtime);',
   '',
+  'function toArchitecturePlan(plan) {',
+  '  return {',
+  '    architecture: plan.architecture,',
+  '    units: plan.units.map(u => {',
+  '      const sources = u.sources?.length ? u.sources : [...new Set((u.tasks ?? []).flatMap(t => t.sources))].sort();',
+  '      return {',
+  '        id: u.id,',
+  '        root: u.root,',
+  '        ...(u.packageName ? { packageName: u.packageName } : {}),',
+  '        contract: u.contract,',
+  '        dependsOn: u.dependsOn ?? [],',
+  '        sourceScopes: [{ include: sources, exclude: [] }],',
+  '        ...(u.atomicReason ? { atomicReason: u.atomicReason } : {}),',
+  '        ...(u.tasks?.length ? { tasks: u.tasks } : {}),',
+  '      };',
+  '    }),',
+  '    skippedScopes: (plan.skippedSources ?? []).map(s => ({ pattern: s.path, reason: s.reason })),',
+  '    skippedSymbols: plan.skippedSymbols ?? [],',
+  '    dependencyBreaks: plan.dependencyBreaks ?? [],',
+  '  };',
+  '}',
+  '',
   'function selectStep() {',
-  "  if (job === 'plan') {",
-  "    return { ...(scenario.planStep ?? {}), result: { status: 'pass', summary: 'Planned migration', findings: [], plan: scenario.plan } };",
+  "  if (job === 'plan-architecture') {",
+  '    const arch = scenario.architecturePlan ?? (scenario.plan ? toArchitecturePlan(scenario.plan) : undefined);',
+  "    return { ...(scenario.planStep ?? {}), result: { status: 'pass', summary: 'Planned migration', findings: [], architecturePlan: arch } };",
+  '  }',
+  "  if (job === 'split-unit') {",
+  '    const split = unit && scenario.unitSplits?.[unit.id];',
+  '    if (!split) throw new Error(`No fake CLI unitSplit for ${unit?.id}`);',
+  "    return { result: { status: 'pass', summary: `Split ${unit.id}`, findings: [], unitSplit: split } };",
+  '  }',
+  "  if (job === 'plan-unit') {",
+  '    const taskPlan = unit && scenario.unitTaskPlans?.[unit.id];',
+  '    if (!taskPlan) throw new Error(`No fake CLI unitTaskPlan for ${unit?.id}`);',
+  "    return { result: { status: 'pass', summary: `Planned tasks for ${unit.id}`, findings: [], unitTaskPlan: taskPlan } };",
   '  }',
   "  if (job === 'replan') return { result: { status: 'pass', summary: 'Replanned unit', findings: [], planPatch: scenario.replan } };",
   "  if (job === 'scaffold') return scenario.scaffold;",

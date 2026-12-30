@@ -157,6 +157,18 @@ function RunOverviewInspector({
           <p className="prose">{snapshot.run.architecture}</p>
         </>
       ) : null}
+      {snapshot.run?.dependencyBreaks.length ? (
+        <>
+          <h4>Dependency Breaks ({snapshot.run.dependencyBreaks.length})</h4>
+          <ul className="compact-list">
+            {snapshot.run.dependencyBreaks.map((brk, idx) => (
+              <li key={`${brk.fromUnit}->${brk.toUnit}-${idx}`}>
+                <code>{brk.fromUnit}</code> → <code>{brk.toUnit}</code>: {brk.reason}
+              </li>
+            ))}
+          </ul>
+        </>
+      ) : null}
       {snapshot.checkpoints.length ? (
         <>
           <div className="section-head-row">
@@ -401,6 +413,8 @@ function UnitInspector({
       ) : null}
       <div className="kv tabular-nums">
         <span>Status</span><strong>{unit.status}</strong>
+        <span>Tasks</span><strong>{unit.taskTotal > 0 ? `${unit.taskDone}/${unit.taskTotal}` : 'JIT pending'}</strong>
+        <span>Sources</span><span>{unit.sourceCount} files · {unit.sourceLines} LOC</span>
         {unit.needsReverify ? (
           <>
             <span>Reverify</span>
@@ -417,7 +431,21 @@ function UnitInspector({
       </div>
       <h4>Contract</h4>
       <p className="prose">{unit.contract}</p>
-      <h4>Tasks ({unit.taskDone}/{unit.taskTotal})</h4>
+      {(snapshot.run?.dependencyBreaks ?? []).some(b => b.fromUnit === unit.id || b.toUnit === unit.id) ? (
+        <>
+          <h4>Dependency Breaks</h4>
+          <ul className="compact-list">
+            {(snapshot.run?.dependencyBreaks ?? [])
+              .filter(b => b.fromUnit === unit.id || b.toUnit === unit.id)
+              .map((brk, idx) => (
+                <li key={`${brk.fromUnit}->${brk.toUnit}-${idx}`}>
+                  <code>{brk.fromUnit}</code> → <code>{brk.toUnit}</code>: {brk.reason}
+                </li>
+              ))}
+          </ul>
+        </>
+      ) : null}
+      <h4>Tasks ({unit.taskTotal > 0 ? `${unit.taskDone}/${unit.taskTotal}` : 'JIT pending'})</h4>
       <ul className="compact-list">
         {tasks.map(task => (
           <li key={task.id}>

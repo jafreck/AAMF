@@ -2,11 +2,16 @@ import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import {
   checkResultSchema,
+  deduplicateSkippedSymbols,
+  dependencyBreakSchema,
   DomainError,
   issue,
+  mergeSkippedSources,
   skippedSourceSchema,
+  skippedSymbolSchema,
   sourceRange,
   type CheckResult,
+  type DependencyBreak,
   type GuidanceOrigin,
   type GuidanceRecord,
   type GuidanceScope,
@@ -15,6 +20,7 @@ import {
   type Revision,
   type Role,
   type SkippedSource,
+  type SkippedSymbol,
   type SourceRange,
   type Task,
   type Unit,
@@ -28,8 +34,10 @@ type UnitStatus = 'pending' | 'running' | 'verifying' | 'reviewing' | 'done' | '
 type TaskStatus = 'pending' | 'running' | 'done' | 'paused' | 'failed';
 export type AttemptScope = 'setup' | 'unit' | 'finalization';
 export type ReviewMode = 'none' | 'unit' | 'task';
-type AttemptKind =
+export type AttemptKind =
   | 'plan'
+  | 'split-unit'
+  | 'plan-unit'
   | 'replan'
   | 'scaffold'
   | 'task'
@@ -54,6 +62,8 @@ export interface RunRecord {
   readonly sourceManifest: string | null;
   readonly architecture: string | null;
   readonly skippedSources: readonly SkippedSource[];
+  readonly skippedSymbols: readonly SkippedSymbol[];
+  readonly dependencyBreaks: readonly DependencyBreak[];
   readonly error: string | null;
   readonly createdAt: number;
   readonly updatedAt: number;
@@ -64,6 +74,8 @@ export interface UnitRecord {
   readonly root: string;
   readonly packageName: string | null;
   readonly contract: string;
+  readonly sources: readonly string[];
+  readonly sourceLines: number;
   readonly status: UnitStatus;
   readonly baseCommit: string | null;
   readonly branchCommit: string | null;
@@ -155,6 +167,8 @@ const runRowSchema = z.object({
   source_manifest: z.string().nullable(),
   architecture: z.string().nullable(),
   skipped_sources_json: z.string(),
+  skipped_symbols_json: z.string(),
+  dependency_breaks_json: z.string(),
   error: z.string().nullable(),
   created_at: z.number(),
   updated_at: z.number(),
@@ -165,6 +179,8 @@ const unitRowSchema = z.object({
   root: z.string(),
   package_name: z.string().nullable(),
   contract: z.string(),
+  sources_json: z.string(),
+  source_lines: z.number(),
   status: z.enum(['pending', 'running', 'verifying', 'reviewing', 'done', 'paused', 'failed']),
   base_commit: z.string().nullable(),
   branch_commit: z.string().nullable(),
@@ -209,7 +225,19 @@ const attemptRowSchema = z.object({
   unit_id: z.string().nullable(),
   task_id: z.string().nullable(),
   scope: z.enum(['setup', 'unit', 'finalization']),
-  kind: z.enum(['plan', 'replan', 'scaffold', 'task', 'check', 'repair', 'review', 'conflict', 'merge']),
+  kind: z.enum([
+    'plan',
+    'split-unit',
+    'plan-unit',
+    'replan',
+    'scaffold',
+    'task',
+    'check',
+    'repair',
+    'review',
+    'conflict',
+    'merge',
+  ]),
   role: z.enum(['planner', 'worker', 'reviewer']).nullable(),
   model: z.string().nullable(),
   prompt_hash: z.string().nullable(),
@@ -272,6 +300,8 @@ export function mapRun(raw: unknown): RunRecord {
     sourceManifest: row.source_manifest,
     architecture: row.architecture,
     skippedSources: z.array(skippedSourceSchema).parse(JSON.parse(row.skipped_sources_json)),
+    skippedSymbols: z.array(skippedSymbolSchema).parse(JSON.parse(row.skipped_symbols_json)),
+    dependencyBreaks: z.array(dependencyBreakSchema).parse(JSON.parse(row.dependency_breaks_json)),
     error: row.error,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -285,6 +315,8 @@ export function mapUnit(raw: unknown, depsByUnit: ReadonlyMap<string, readonly s
     root: row.root,
     packageName: row.package_name,
     contract: row.contract,
+    sources: z.array(z.string()).parse(JSON.parse(row.sources_json)),
+    sourceLines: row.source_lines,
     status: row.status,
     baseCommit: row.base_commit,
     branchCommit: row.branch_commit,
@@ -420,6 +452,13 @@ export function setRunHead(writer: Writer, rev: Revision, status?: RunStatus): v
   });
 }
 
+export function setRunStatus(writer: Writer, status: RunStatus): void {
+  write(writer, db => {
+    db.prepare('UPDATE runs SET status = ?, updated_at = ? WHERE id = ?')
+      .run(status, Date.now(), writer.runId);
+  });
+}
+
 export function readUnitDepsMap(db: Statements): Map<string, string[]> {
   const map = new Map<string, string[]>();
   for (const raw of db.prepare(sql.READ_UNIT_DEPS).all()) {
@@ -497,15 +536,78 @@ export function loadPlan(db: Statements): Plan | undefined {
   return {
     architecture: run.architecture,
     skippedSources: [...run.skippedSources],
+    skippedSymbols: [...run.skippedSymbols],
+    dependencyBreaks: [...run.dependencyBreaks],
     units: units.map((unit): Unit => ({
       id: unit.id,
       root: unit.root,
       contract: unit.contract,
       dependsOn: [...unit.dependsOn],
       ...(unit.packageName ? { packageName: unit.packageName } : {}),
+      sources: [...unit.sources],
+      sourceLines: unit.sourceLines,
       tasks: byUnit.get(unit.id) ?? [],
     })),
   };
+}
+
+function insertUnitRow(
+  insertUnit: ReturnType<Statements['prepare']>,
+  unit: Unit,
+  orderIndex: number,
+  now: number,
+  prior?: UnitRecord,
+): void {
+  insertUnit.run(
+    unit.id,
+    unit.root,
+    unit.packageName ?? null,
+    unit.contract,
+    JSON.stringify(unit.sources),
+    unit.sourceLines,
+    prior?.status ?? 'pending',
+    prior?.baseCommit ?? null,
+    prior?.branchCommit ?? null,
+    prior?.branchTree ?? null,
+    prior?.mergedCommit ?? null,
+    prior?.needsReverify ? 1 : 0,
+    prior?.repairAttempts ?? 0,
+    prior?.reviewRounds ?? 0,
+    orderIndex,
+    now,
+  );
+}
+
+function insertUnitTasks(
+  db: Statements,
+  unitId: string,
+  tasks: readonly Task[],
+  now: number,
+  preservedTasks?: ReadonlyMap<string, TaskRecord>,
+): void {
+  const insertTask = db.prepare(sql.INSERT_TASK);
+  const insertTaskDep = db.prepare('INSERT INTO task_deps(task_id, depends_on) VALUES(?, ?)');
+  tasks.forEach((task, taskIndex) => {
+    const prior = preservedTasks?.get(task.id);
+    insertTask.run(
+      task.id,
+      unitId,
+      task.description,
+      JSON.stringify(task.sources),
+      JSON.stringify(task.paths),
+      task.ranges ? JSON.stringify(task.ranges) : null,
+      task.estimatedLines ?? null,
+      prior?.status ?? 'pending',
+      prior?.baseCommit ?? null,
+      prior?.commitSha ?? null,
+      prior?.attempts ?? 0,
+      taskIndex,
+      now,
+    );
+  });
+  for (const task of tasks) {
+    for (const dep of task.dependsOn) insertTaskDep.run(task.id, dep);
+  }
 }
 
 function writePlan(
@@ -519,51 +621,24 @@ function writePlan(
     const existingUnits = preserved?.size ? new Map(listUnits(db).map(u => [u.id, u])) : undefined;
     const existingTasks = preserved?.size ? new Map(listTasks(db).map(t => [t.id, t])) : undefined;
     db.prepare('DELETE FROM units').run();
-    if (options.status) {
-      db.prepare('UPDATE runs SET architecture = ?, skipped_sources_json = ?, status = ?, updated_at = ? WHERE id = ?')
-        .run(plan.architecture, JSON.stringify(plan.skippedSources), options.status, now, writer.runId);
-    } else {
-      db.prepare('UPDATE runs SET architecture = ?, skipped_sources_json = ?, updated_at = ? WHERE id = ?')
-        .run(plan.architecture, JSON.stringify(plan.skippedSources), now, writer.runId);
-    }
+    db.prepare(sql.UPDATE_RUN_PLAN).run(
+      plan.architecture,
+      JSON.stringify(plan.skippedSources),
+      JSON.stringify(plan.skippedSymbols),
+      JSON.stringify(plan.dependencyBreaks),
+      options.status ?? null,
+      now,
+      writer.runId,
+    );
     const insertUnit = db.prepare(sql.INSERT_UNIT);
     const insertUnitDep = db.prepare('INSERT INTO unit_deps(unit_id, depends_on) VALUES(?, ?)');
-    const insertTask = db.prepare(sql.INSERT_TASK);
-    const insertTaskDep = db.prepare('INSERT INTO task_deps(task_id, depends_on) VALUES(?, ?)');
     plan.units.forEach((unit, unitIndex) => {
       const prior = preserved?.has(unit.id) ? existingUnits?.get(unit.id) : undefined;
-      insertUnit.run(
-        unit.id, unit.root, unit.packageName ?? null, unit.contract,
-        prior?.status ?? 'pending',
-        prior?.baseCommit ?? null,
-        prior?.branchCommit ?? null,
-        prior?.branchTree ?? null,
-        prior?.mergedCommit ?? null,
-        prior?.needsReverify ? 1 : 0,
-        prior?.repairAttempts ?? 0,
-        prior?.reviewRounds ?? 0,
-        unitIndex,
-        now,
-      );
+      insertUnitRow(insertUnit, unit, unitIndex, now, prior);
     });
     for (const unit of plan.units) {
       for (const dep of unit.dependsOn) insertUnitDep.run(unit.id, dep);
-      unit.tasks.forEach((task, taskIndex) => {
-        const prior = preserved?.has(unit.id) ? existingTasks?.get(task.id) : undefined;
-        insertTask.run(
-          task.id, unit.id, task.description, JSON.stringify(task.sources), JSON.stringify(task.paths),
-          task.ranges ? JSON.stringify(task.ranges) : null, task.estimatedLines ?? null,
-          prior?.status ?? 'pending',
-          prior?.baseCommit ?? null,
-          prior?.commitSha ?? null,
-          prior?.attempts ?? 0,
-          taskIndex,
-          now,
-        );
-      });
-      for (const task of unit.tasks) {
-        for (const dep of task.dependsOn) insertTaskDep.run(task.id, dep);
-      }
+      insertUnitTasks(db, unit.id, unit.tasks, now, preserved?.has(unit.id) ? existingTasks : undefined);
     }
     db.prepare("DELETE FROM guidance WHERE scope = 'unit' AND target_id NOT IN (SELECT id FROM units)").run();
     db.prepare("DELETE FROM guidance WHERE scope = 'task' AND target_id NOT IN (SELECT id FROM tasks)").run();
@@ -572,6 +647,45 @@ function writePlan(
 
 export function savePlan(writer: Writer, plan: Plan): void {
   writePlan(writer, plan, { status: 'planned' });
+}
+
+export function saveUnitTasks(
+  writer: Writer,
+  input: {
+    readonly unitId: string;
+    readonly tasks: readonly Task[];
+    readonly skippedSources: readonly SkippedSource[];
+    readonly skippedSymbols: readonly SkippedSymbol[];
+    readonly sourceLines?: number;
+  },
+): void {
+  write(writer, db => {
+    const current = getUnit(db, input.unitId);
+    if (!current) throw new Error(`Unknown unit: ${input.unitId}`);
+    const run = getRun(db);
+    if (!run) throw new Error('Missing run row');
+    const now = Date.now();
+    db.prepare('DELETE FROM tasks WHERE unit_id = ?').run(input.unitId);
+    insertUnitTasks(db, input.unitId, input.tasks, now);
+
+    if (input.skippedSources.length) {
+      const skippedSet = new Set(input.skippedSources.map(item => item.path));
+      const nextSources = current.sources.filter(file => !skippedSet.has(file));
+      const nextLines = input.sourceLines ?? current.sourceLines;
+      db.prepare('UPDATE units SET sources_json = ?, source_lines = ?, updated_at = ? WHERE id = ?')
+        .run(JSON.stringify(nextSources), nextLines, now, input.unitId);
+    } else {
+      db.prepare('UPDATE units SET updated_at = ? WHERE id = ?').run(now, input.unitId);
+    }
+
+    if (input.skippedSources.length || input.skippedSymbols.length) {
+      const nextSkippedSources = mergeSkippedSources(run.skippedSources, input.skippedSources);
+      const nextSkippedSymbols = deduplicateSkippedSymbols([...run.skippedSymbols, ...input.skippedSymbols]);
+      db.prepare('UPDATE runs SET skipped_sources_json = ?, skipped_symbols_json = ?, updated_at = ? WHERE id = ?')
+        .run(JSON.stringify(nextSkippedSources), JSON.stringify(nextSkippedSymbols), now, writer.runId);
+    }
+    db.prepare("DELETE FROM guidance WHERE scope = 'task' AND target_id NOT IN (SELECT id FROM tasks)").run();
+  });
 }
 
 export function applyPlanUpdate(writer: Writer, nextPlan: Plan, preservedUnitIds: ReadonlySet<string>): void {
@@ -596,11 +710,7 @@ export function updateUnit(
     if (!current) throw new Error(`Unknown unit: ${unitId}`);
     const branchCommit = patch.branch === undefined ? current.branchCommit : patch.branch?.commit ?? null;
     const branchTree = patch.branch === undefined ? current.branchTree : patch.branch?.tree ?? null;
-    db.prepare(
-      `UPDATE units SET status = ?, base_commit = ?, branch_commit = ?, branch_tree = ?,
-       merged_commit = ?, needs_reverify = ?, repair_attempts = ?, review_rounds = ?, updated_at = ?
-       WHERE id = ?`,
-    ).run(
+    db.prepare(sql.UPDATE_UNIT).run(
       patch.status ?? current.status,
       patch.baseCommit === undefined ? current.baseCommit : patch.baseCommit,
       branchCommit,
@@ -733,7 +843,7 @@ export function startAttempt(
   const scope: AttemptScope = input.scope
     ?? (input.unitId
       ? 'unit'
-      : input.kind === 'plan' || input.kind === 'scaffold'
+      : input.kind === 'plan' || input.kind === 'split-unit' || input.kind === 'scaffold'
         ? 'setup'
         : 'finalization');
   return write(writer, db => Number(

@@ -2,6 +2,7 @@ import type {
   CheckName,
   CheckResult,
   CodeFileContent,
+  DependencyBreak,
   GuidanceRecord,
   GuidanceScope,
   Issue,
@@ -89,6 +90,9 @@ export interface DashboardUnit {
   readonly root: string;
   readonly packageName: string | null;
   readonly contract: string;
+  readonly sourceCount: number;
+  readonly sourceLines: number;
+  readonly sourcePrefixes: readonly string[];
   readonly status: NodeState;
   readonly dependsOn: readonly string[];
   readonly baseCommit: string | null;
@@ -126,6 +130,7 @@ export interface DashboardSnapshot {
     readonly headCommit: string | null;
     readonly architecture: string | null;
     readonly skippedSources: readonly SkippedSource[];
+    readonly dependencyBreaks: readonly DependencyBreak[];
     readonly error: string | null;
     readonly createdAt: number;
     readonly updatedAt: number;
@@ -167,6 +172,40 @@ export function invalidationKey(inv: RunInvalidation): string {
     inv.liveDetail,
     inv.liveCheck,
   ]);
+}
+
+function prefixOverlaps(a: string, b: string): boolean {
+  if (a === '.' || b === '.' || a === '' || b === '') return true;
+  return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+
+export function matchClusterToUnits(
+  clusterId: string,
+  clusterPrefix: string,
+  fileCount: number,
+  totalClusters: number,
+  unplannedUnits: readonly DashboardUnit[],
+  exactFileToUnits: ReadonlyMap<string, ReadonlySet<string>>,
+  prefixToPlannedUnits: ReadonlyMap<string, ReadonlySet<string>>,
+): string[] {
+  const isOverflow = clusterId === '(other)' || clusterId.endsWith('/(other)');
+  if (isOverflow && totalClusters > 1) return [];
+  const matched = new Set<string>();
+  if (fileCount === 1) {
+    for (const owner of exactFileToUnits.get(clusterPrefix) ?? []) matched.add(owner);
+  } else if (clusterPrefix === '.' || clusterPrefix === '') {
+    for (const owners of exactFileToUnits.values()) {
+      for (const owner of owners) matched.add(owner);
+    }
+  } else {
+    for (const owner of prefixToPlannedUnits.get(clusterPrefix) ?? []) matched.add(owner);
+  }
+  for (const unit of unplannedUnits) {
+    if (unit.sourcePrefixes.some(prefix => prefixOverlaps(prefix, clusterPrefix))) {
+      matched.add(unit.id);
+    }
+  }
+  return [...matched].sort();
 }
 
 export function isBlockingFinding(finding: Pick<Issue, 'severity'>): boolean {

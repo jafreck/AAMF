@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { GuidanceScope, SourceOverview, Stop } from '../../contracts.ts';
+import type { ClusterGraph, GuidanceScope, Stop } from '../../contracts.ts';
 import type { ControlBootstrap, ControlStateResponse, DashboardSnapshot, RetryPreview } from '../model.ts';
 import { createControlClient } from './api.ts';
 import {
@@ -35,7 +35,7 @@ type View = 'graph' | 'lore' | 'timeline' | 'ledger';
 
 export interface AppProps {
   readonly initialRun: DashboardSnapshot;
-  readonly initialLore: SourceOverview | null;
+  readonly initialLore: ClusterGraph | null;
   readonly initialControl: ControlBootstrap;
 }
 
@@ -106,14 +106,15 @@ function countGraphStatuses(snapshot: DashboardSnapshot): ReadonlyMap<string, nu
 
 export function App({ initialRun, initialLore, initialControl }: AppProps) {
   const [snapshot, setSnapshot] = useState<DashboardSnapshot>(initialRun);
-  const [lore, setLore] = useState<SourceOverview | null>(initialLore);
+  const [lore, setLore] = useState<ClusterGraph | null>(initialLore);
   const [control, setControl] = useState<ControlStateResponse>({
     config: initialControl.config,
     status: initialControl.status,
   });
   const client = useMemo(() => createControlClient(initialControl.token), [initialControl.token]);
   const loreRunIdRef = useRef<string | null>(initialLore ? (initialRun.run?.id ?? '') : null);
-  const loreLoadingRef = useRef(false);
+  const lorePrefixRef = useRef(initialLore?.prefix ?? '');
+  const loreSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const refreshSeqRef = useRef(0);
   const retryPreviewSeqRef = useRef(0);
@@ -141,6 +142,37 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
   const applyControlState = useCallback((next: ControlStateResponse) => {
     setControl(next);
     setBannerErrors(prev => setControlBannerError(prev, next.status.lastError));
+  }, []);
+
+  const loadLoreForPrefix = useCallback(async (prefix: string, runId?: string | null) => {
+    const seq = ++loreSeqRef.current;
+    lorePrefixRef.current = prefix;
+    try {
+      const url = prefix ? `/api/lore?prefix=${encodeURIComponent(prefix)}` : '/api/lore';
+      const res = await fetch(url);
+      if (!mountedRef.current || seq !== loreSeqRef.current) return;
+      if (!res.ok) {
+        setBannerErrors(prev => setLoreBannerError(prev, `Failed to load Lore cluster graph (HTTP ${res.status})`));
+        return;
+      }
+      const parsed: ClusterGraph | null = await res.json();
+      if (!mountedRef.current || seq !== loreSeqRef.current) return;
+      if (parsed === null) {
+        setLore(null);
+        setBannerErrors(prev => setLoreBannerError(prev, null));
+        return;
+      }
+      if (runId !== undefined) loreRunIdRef.current = runId ?? '';
+      setLore(parsed);
+      setBannerErrors(prev => setLoreBannerError(prev, null));
+    } catch (error) {
+      if (mountedRef.current && seq === loreSeqRef.current) {
+        setBannerErrors(prev => setLoreBannerError(
+          prev,
+          `Failed to load Lore cluster graph: ${error instanceof Error ? error.message : String(error)}`,
+        ));
+      }
+    }
   }, []);
 
   const refreshSnapshot = useCallback(async (): Promise<string | null> => {
@@ -188,38 +220,9 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
         }
       }
     };
-    const loadLore = async (runId: string | null) => {
-      if (loreLoadingRef.current) return;
-      loreLoadingRef.current = true;
-      try {
-        const res = await fetch('/api/lore');
-        if (cancelled) return;
-        if (!res.ok) {
-          setBannerErrors(prev => setLoreBannerError(prev, `Failed to load Lore overview (HTTP ${res.status})`));
-          return;
-        }
-        const parsed: SourceOverview | null = await res.json();
-        if (cancelled) return;
-        if (parsed === null) {
-          setLore(null);
-          setBannerErrors(prev => setLoreBannerError(prev, null));
-          return;
-        }
-        loreRunIdRef.current = runId ?? '';
-        setLore(parsed);
-        setBannerErrors(prev => setLoreBannerError(prev, null));
-      } catch (error) {
-        if (!cancelled) {
-          setBannerErrors(prev => setLoreBannerError(
-            prev,
-            `Failed to load Lore overview: ${error instanceof Error ? error.message : String(error)}`,
-          ));
-        }
-      } finally {
-        loreLoadingRef.current = false;
-      }
-    };
-    if (loreRunIdRef.current === null) void loadLore(initialRun.run?.id ?? null);
+    if (loreRunIdRef.current === null) {
+      void loadLoreForPrefix(lorePrefixRef.current, initialRun.run?.id ?? null);
+    }
     const events = new EventSource('/api/events');
     events.onopen = () => {
       if (cancelled) return;
@@ -239,9 +242,9 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
         if (cancelled) return;
         if (nextRunId !== null && loreRunIdRef.current !== nextRunId) {
           loreRunIdRef.current = null;
-          void loadLore(nextRunId);
+          void loadLoreForPrefix('', nextRunId);
         } else if (loreRunIdRef.current === null) {
-          void loadLore(nextRunId);
+          void loadLoreForPrefix(lorePrefixRef.current, nextRunId);
         }
       });
     });
@@ -262,7 +265,7 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
       cancelled = true;
       events.close();
     };
-  }, [applyControlState, initialRun.run?.id, refreshSnapshot]);
+  }, [applyControlState, initialRun.run?.id, loadLoreForPrefix, refreshSnapshot]);
 
   const workers = useMemo(() => activeWorkers(snapshot), [snapshot]);
   const hasActiveCheck = snapshot.live.active && snapshot.live.check !== null;
@@ -305,6 +308,10 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
   const handleGraphSelect = useCallback((next: GraphSelection) => {
     setSelection(next);
   }, []);
+
+  const handleDrillDown = useCallback((prefix: string) => {
+    void loadLoreForPrefix(prefix);
+  }, [loadLoreForPrefix]);
 
   const handleCloseRetry = useCallback(() => {
     retryPreviewSeqRef.current++;
@@ -624,7 +631,13 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
 
       {hasRun && snapshot.run?.status === 'planned' && canResume ? (
         <div className="plan-banner">
-          <span>Plan complete ({snapshot.units.length} units, {snapshot.tasks.length} tasks). Inspect the DAG or Index mapping, then continue.</span>
+          <span>
+            Plan complete ({snapshot.units.length} units,{' '}
+            {snapshot.tasks.length > 0 || !snapshot.units.some(u => u.taskTotal === 0)
+              ? `${snapshot.tasks.length} tasks`
+              : 'tasks planned JIT'}
+            ). Inspect the DAG or Index mapping, then continue.
+          </span>
           <div className="plan-banner-actions">
             <button
               type="button"
@@ -757,6 +770,8 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
                     mode={loreMode}
                     search={search}
                     selectedUnitId={selection?.kind === 'unit' ? selection.id : null}
+                    canDrillDown
+                    onDrillDown={handleDrillDown}
                     onSelectUnit={id => setSelection({ kind: 'unit', id })}
                   />
                 ) : null}

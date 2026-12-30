@@ -1,3 +1,4 @@
+import { dirname as posixDirname } from 'node:path/posix';
 import type { LiveObservation } from '../state/live.ts';
 import type { RunAvailability, RunFacts } from '../state/read-model.ts';
 import type {
@@ -7,6 +8,15 @@ import type {
   DashboardUnit,
 } from './model.ts';
 import { buildFinalization, buildSetup, emptyFinalization, emptySetup } from './stage-projection.ts';
+
+function computeSourcePrefixes(sources: readonly string[]): string[] {
+  const prefixes = new Set<string>();
+  for (const file of sources) {
+    const dir = posixDirname(file);
+    prefixes.add(dir === '.' ? file : dir);
+  }
+  return [...prefixes].sort();
+}
 
 export function emptySnapshot(
   availability: RunAvailability,
@@ -69,11 +79,17 @@ export function projectFacts(
   const units: DashboardUnit[] = facts.units.map(u => {
     const unitTasks = tasksByUnit.get(u.id) ?? [];
     const stats = attemptsByUnit.get(u.id) ?? { count: 0, cost: 0, priced: false };
+    const effectiveSources = u.sources.length
+      ? u.sources
+      : [...new Set(unitTasks.flatMap(t => t.sources))];
     return {
       id: u.id,
       root: u.root,
       packageName: u.packageName,
       contract: u.contract,
+      sourceCount: effectiveSources.length,
+      sourceLines: u.sourceLines,
+      sourcePrefixes: computeSourcePrefixes(effectiveSources),
       status: u.status,
       dependsOn: u.dependsOn,
       baseCommit: u.baseCommit,
@@ -102,6 +118,7 @@ export function projectFacts(
       headCommit: facts.run.headCommit,
       architecture: facts.run.architecture,
       skippedSources: facts.run.skippedSources,
+      dependencyBreaks: facts.run.dependencyBreaks,
       error: facts.run.error,
       createdAt: facts.run.createdAt,
       updatedAt: facts.run.updatedAt,

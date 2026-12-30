@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
-import { canonical, SemanticCorrection, type Plan, type PlanPatch, type Revision, type UndoPreview } from '../contracts.ts';
+import { canonical, inScope, SemanticCorrection, type Plan, type PlanPatch, type Revision, type UndoPreview } from '../contracts.ts';
 import { validatePlan } from '../knowledge/index.ts';
-import { mergePlanPatch } from '../knowledge/plan.ts';
+import { isOversizedUnit, mergePlanPatch } from '../knowledge/plan.ts';
 import { write } from '../state/schema.ts';
 import {
   activeGuidanceFor,
@@ -26,7 +26,14 @@ import {
   type UnitRecord,
 } from '../state/store.ts';
 import type { CommitRecord, Git, ReplayConflictContext, ReplayOutcome } from '../workspace/index.ts';
-import { dispatchAttempt, resolveMergeConflict, retrySemanticPlan, toUnitRef } from './dispatch.ts';
+import {
+  dependencyBreaksFor,
+  dispatchAttempt,
+  resolveMergeConflict,
+  retrySemanticPlan,
+  toUnitRef,
+} from './dispatch.ts';
+import { splitOversizedUnits } from './planning.ts';
 import { ReplanBudgetExhaustedError, type RecoverySession, type Services, type UndoServices } from './services.ts';
 
 function archiveName(runPrefix: string, label: string): string {
@@ -588,7 +595,9 @@ export async function rewindTarget(
       tx.prepare('DELETE FROM unit_deps').run();
       tx.prepare('DELETE FROM units').run();
       tx.prepare("DELETE FROM guidance WHERE scope IN ('unit', 'task')").run();
-      tx.prepare("UPDATE runs SET architecture = NULL, skipped_sources_json = '[]' WHERE id = ?").run(s.writer.runId);
+      tx.prepare(
+        "UPDATE runs SET architecture = NULL, skipped_sources_json = '[]', skipped_symbols_json = '[]', dependency_breaks_json = '[]' WHERE id = ?",
+      ).run(s.writer.runId);
     }
   });
 
@@ -677,13 +686,20 @@ export async function replanUnit(
     }
   }
 
-  const files = await s.git.listFiles(headRev);
-  const unitStates = listUnits(db).map(u => ({
+  const allFiles = await s.git.listFiles(headRev);
+  const scopedTargetFiles = allFiles.filter(file => inScope([triggerUnit.root], file));
+  const statusByUnit = new Map(listUnits(db).map(item => [item.id, item.status]));
+  const unitSummaries = currentPlan.units.map(u => ({
     id: u.id,
     root: u.root,
-    status: u.status,
+    status: statusByUnit.get(u.id) ?? 'pending',
+    planned: u.tasks.length > 0,
     dependsOn: u.dependsOn,
+    sourceCount: u.sources.length,
+    sourceLines: u.sourceLines,
   }));
+  const unitGraph = await s.source.unitGraph(triggerUnit.sources);
+  const relevantBreaks = dependencyBreaksFor(currentPlan, unitId);
   const guidance = activeGuidanceFor(db, unitId);
   const recentAttempts = listAttempts(db, { unitId }).slice(-5).map(a => ({
     kind: a.kind,
@@ -692,9 +708,12 @@ export async function replanUnit(
     diagnostics: a.diagnostics,
   }));
   const validator = s.validatePlan ?? validatePlan;
-  const applyAndValidate = (patch: PlanPatch): Plan => {
-    const merged = mergePlanPatch(currentPlan, patch);
-    const validated = validator(s.spec, s.source, merged);
+  const applyAndValidate = async (patch: PlanPatch): Promise<Plan> => {
+    const merged = mergePlanPatch(currentPlan, patch, {
+      allFiles: s.source.files,
+      fileLines: s.source.lines,
+    });
+    const validated = await validator(s.spec, s.source, merged);
     assertDoneUnitsPreserved(currentPlan, validated, doneUnits);
     return validated;
   };
@@ -714,23 +733,23 @@ export async function replanUnit(
         attempt,
         architecture: currentPlan.architecture,
         unit: toUnitRef(triggerUnit),
-        scope: [],
+        scope: [triggerUnit.root],
         guidance,
-        sourceContext: s.source.overview,
+        sourceContext: JSON.stringify(unitGraph),
         details: {
-          triggerUnit: unitId,
+          triggerUnit,
           reason,
-          currentPlan,
-          unitStates,
-          targetFiles: files,
+          unitSummaries,
+          ...(relevantBreaks.length ? { dependencyBreaks: relevantBreaks } : {}),
+          targetFiles: scopedTargetFiles,
           recentAttempts,
         },
         previousError,
       },
-      validate: candidate => {
+      validate: async candidate => {
         if (candidate.status !== 'pass' || !candidate.planPatch) return;
         try {
-          applyAndValidate(candidate.planPatch);
+          await applyAndValidate(candidate.planPatch);
         } catch (error) {
           throw new SemanticCorrection(error instanceof Error ? error.message : String(error), candidate);
         }
@@ -741,7 +760,11 @@ export async function replanUnit(
       return { ok: false, error: output.summary || 'Replan returned failed status without planPatch' };
     }
 
-    const nextPlan = applyAndValidate(output.planPatch);
+    let nextPlan = await applyAndValidate(output.planPatch);
+    const atomicIds = new Set(output.planPatch.units.filter(u => u.atomicReason).map(u => u.id));
+    if (nextPlan.units.some(u => !u.tasks.length && isOversizedUnit(s.spec.budgets, u, atomicIds))) {
+      nextPlan = await splitOversizedUnits(s, nextPlan, headRev, signal, atomicIds);
+    }
     const prevById = new Map(currentPlan.units.map(u => [u.id, u]));
     const directlyChanged: string[] = [];
     for (const next of nextPlan.units) {

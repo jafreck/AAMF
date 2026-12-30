@@ -216,8 +216,8 @@ export function buildSetup(
   const liveActive = live?.active === true;
   const livePhase = live?.status?.phase ?? null;
 
-  const planAttempts = setupAttempts.filter(a => a.kind === 'plan');
-  const scaffoldAttempts = setupAttempts.filter(a => a.kind === 'scaffold');
+  const planAttempts = setupAttempts.filter(a => a.kind === 'plan' || a.kind === 'split-unit');
+  const scaffoldAttempts = setupAttempts.filter(a => a.kind === 'scaffold' || a.kind === 'conflict');
   const verifyAttempts = setupAttempts.filter(a => a.kind === 'check' || a.kind === 'repair');
 
   const initRunning = !initCp && liveActive && livePhase === 'indexing';
@@ -242,12 +242,21 @@ export function buildSetup(
       : latestPlan
         ? mapAttemptStatus(latestPlan.status)
         : 'pending';
+  const plannedUnitIds = new Set(facts.tasks.map(t => t.unitId));
+  const hasJitUnits = facts.units.some(u => !plannedUnitIds.has(u.id));
+  const planMeta = planCp
+    ? (facts.tasks.length > 0 || !hasJitUnits
+      ? `${facts.units.length} units · ${facts.tasks.length} tasks`
+      : `${facts.units.length} units · JIT tasks`)
+    : planStatus === 'running'
+      ? 'planning…'
+      : latestPlan?.status ?? 'pending';
   const planStep = makeStep(
     'setup',
     'plan',
     'setup:plan',
     'Plan',
-    planCp ? `${facts.units.length} units · ${facts.tasks.length} tasks` : planStatus === 'running' ? 'planning…' : latestPlan?.status ?? 'pending',
+    planMeta,
     planStatus,
     {
       attemptId: latestPlan?.id ?? null,
@@ -260,9 +269,10 @@ export function buildSetup(
   );
 
   const latestScaffold = scaffoldAttempts.at(-1);
-  const scaffoldStatus: StageStepStatus = skeletonCp || latestScaffold?.status === 'passed'
+  const anyScaffoldRunning = scaffoldAttempts.some(a => a.status === 'running');
+  const scaffoldStatus: StageStepStatus = skeletonCp || (verifyAttempts.length > 0 && !anyScaffoldRunning)
     ? 'done'
-    : latestScaffold?.status === 'running' || (liveActive && livePhase === 'scaffolding' && verifyAttempts.length === 0)
+    : anyScaffoldRunning || (liveActive && livePhase === 'scaffolding' && latestScaffold?.status !== 'passed')
       ? 'running'
       : latestScaffold
         ? mapAttemptStatus(latestScaffold.status)
