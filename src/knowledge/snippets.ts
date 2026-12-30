@@ -1,5 +1,22 @@
 import { sourceRange, type SourceRange } from '../contracts.ts';
 
+export function completeSourceRanges(
+  files: readonly string[],
+  ranges: readonly SourceRange[] | undefined,
+  lines: ReadonlyMap<string, number>,
+): readonly SourceRange[] | undefined {
+  if (!ranges?.length) return undefined;
+  const covered = new Set(ranges.map(range => range.path));
+  const completed: SourceRange[] = [...ranges];
+  for (const file of files) {
+    if (covered.has(file)) continue;
+    covered.add(file);
+    const count = lines.get(file) ?? 0;
+    if (count > 0) completed.push({ path: file, start: 1, end: count });
+  }
+  return completed;
+}
+
 export async function assignedSnippets(
   requested: readonly string[],
   ranges: readonly SourceRange[] | undefined,

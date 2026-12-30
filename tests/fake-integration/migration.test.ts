@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import type { CheckResult, CommunityResolution, Dispatch } from '../../src/contracts.ts';
+import type { CheckResult, CommunityResolution, Dispatch, Source } from '../../src/contracts.ts';
 import { validatePlan } from '../../src/knowledge/index.ts';
 import { checkDependencyPolicy, language } from '../../src/languages/index.ts';
 import { MigrationPausedError, TokenBudgetExceededError } from '../../src/migration/services.ts';
@@ -2986,6 +2986,182 @@ describe('end-to-end vNext migration engine', () => {
       expect(updated.units.find(u => u.id === 'alpha')?.sourceLines).toBe(2);
       expect(updated.units.find(u => u.id === 'empty-u')?.sourceLines).toBe(0);
       expect(updated.units.find(u => u.id === 'beta')?.tasks[0]?.id).toBe('beta-t2');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('scopes unit repair, review, and mixed whole+split tasks to owned ranges, excludes unit-skipped files, and avoids raw context on oversized units', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-verify-scaling-'));
+    try {
+      const spec = makeSpec(root, {
+        checks: { review: 'unit' },
+        budgets: { maxRepairAttempts: 2, maxReviewRounds: 1, onExhausted: 'pause' },
+      });
+      const godLines = Array.from({ length: 20 }, (_, i) => `export const g${i + 1} = ${i + 1};`).join('\n') + '\n';
+      const bigLines = `${'export const big = 1;\n'.repeat(4_100)}`;
+      const baseSource = makeSource(root, {
+        'src/god.ts': godLines,
+        'src/helper.ts': 'export const helper = 42;\n',
+        'src/dead.ts': 'export const dead = 0;\n',
+        'src/big.ts': bigLines,
+      });
+      const contextCalls: Array<{ files: readonly string[]; ranges?: readonly unknown[] }> = [];
+      const source: Source = {
+        ...baseSource,
+        async context(files, ranges) {
+          contextCalls.push({ files, ranges });
+          return baseSource.context(files, ranges);
+        },
+      };
+      const git = new FakeGit('verify-scaling-run');
+
+      let mixedTaskContext = '';
+      let sliceRepairContext = '';
+      let sliceReviewContext = '';
+      let bigReviewContext = '';
+      let sliceCheckCalls = 0;
+
+      const dispatch: Dispatch = async (assignment, env) => {
+        if (assignment.job === 'plan') {
+          const result = {
+            status: 'pass' as const,
+            summary: 'Plan mixed whole+split unit (JIT with dead file) + large unit',
+            findings: [],
+            plan: {
+              architecture: 'Split slice + helper + big unit',
+              skippedSources: [],
+              units: [
+                {
+                  id: 'slice-a',
+                  root: 'out/slice-a',
+                  contract: 'Slice A + whole helper + optional dead file',
+                  dependsOn: [],
+                  sources: ['src/god.ts', 'src/helper.ts', 'src/dead.ts'],
+                  ranges: [{ path: 'src/god.ts', start: 1, end: 10 }],
+                  tasks: [],
+                },
+                {
+                  id: 'slice-b',
+                  root: 'out/slice-b',
+                  contract: 'Slice B',
+                  dependsOn: [],
+                  sources: ['src/god.ts'],
+                  ranges: [{ path: 'src/god.ts', start: 11, end: 20 }],
+                  tasks: [{
+                    id: 'slice-b-t1',
+                    description: 'Port slice B',
+                    sources: ['src/god.ts'],
+                    paths: ['out/slice-b/b.js'],
+                    dependsOn: [],
+                    ranges: [{ path: 'src/god.ts', start: 11, end: 20 }],
+                  }],
+                },
+                {
+                  id: 'big-u',
+                  root: 'out/big',
+                  contract: 'Big unit',
+                  dependsOn: [],
+                  sources: ['src/big.ts'],
+                  tasks: [{
+                    id: 'big-t1',
+                    description: 'Port big',
+                    sources: ['src/big.ts'],
+                    paths: ['out/big/big.js'],
+                    dependsOn: [],
+                  }],
+                },
+              ],
+            },
+          };
+          await env.validateResponse?.(result);
+          return result;
+        }
+        if (assignment.job === 'plan-unit' && assignment.unit?.id === 'slice-a') {
+          const result = {
+            status: 'pass' as const,
+            summary: 'Skip dead file and port whole helper + split slice A in one task',
+            findings: [],
+            tasks: [{
+              id: 'slice-a-t1',
+              description: 'Port slice A and helper',
+              sources: ['src/god.ts', 'src/helper.ts'],
+              paths: ['out/slice-a/a.js'],
+              dependsOn: [],
+              ranges: [{ path: 'src/god.ts', start: 1, end: 10 }],
+            }],
+            skippedSources: [{ path: 'src/dead.ts', reason: 'Unused legacy file' }],
+          };
+          await env.validateResponse?.(result);
+          return result;
+        }
+        if (assignment.job === 'scaffold') {
+          await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
+          return { status: 'pass', summary: 'Scaffolded', findings: [] };
+        }
+        if (assignment.job === 'task') {
+          if (assignment.task?.id === 'slice-a-t1') mixedTaskContext = assignment.sourceContext ?? '';
+          for (const file of assignment.scope) {
+            await writeTargetFile(env.cwd, file, `export const id = "${assignment.task!.id}";\n`);
+          }
+          return { status: 'pass', summary: 'Implemented', findings: [] };
+        }
+        if (assignment.job === 'repair' && assignment.unit?.id === 'slice-a') {
+          sliceRepairContext = assignment.sourceContext ?? '';
+          await writeTargetFile(env.cwd, 'out/slice-a/a.js', 'export const repaired = true;\n');
+          return { status: 'pass', summary: 'Repaired slice A', findings: [] };
+        }
+        if (assignment.job === 'review') {
+          if (assignment.unit?.id === 'slice-a') sliceReviewContext = assignment.sourceContext ?? '';
+          if (assignment.unit?.id === 'big-u') bigReviewContext = assignment.sourceContext ?? '';
+          return { status: 'pass', summary: 'Reviewed OK', findings: [] };
+        }
+        return { status: 'pass', summary: 'OK', findings: [] };
+      };
+
+      const check = async (params: { scope: string; unit?: { id: string } }): Promise<CheckResult[]> => {
+        if (params.scope === 'unit' && params.unit?.id === 'slice-a') {
+          sliceCheckCalls++;
+          if (sliceCheckCalls === 1) {
+            return [{ name: 'build', passed: false, severity: 'hard', exitCode: 1, durationMs: 5, output: 'Fix slice-a' }];
+          }
+        }
+        return [{ name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' }];
+      };
+
+      const cp = await migrate(spec, 'run', 'final', new AbortController().signal, {
+        index: async () => source,
+        dispatch,
+        check,
+        git,
+      });
+      expect(cp.name).toBe('final');
+
+      const expectedMixedContext = [
+        expect.objectContaining({
+          file: 'src/god.ts',
+          ranges: [{ path: 'src/god.ts', start: 1, end: 10 }],
+          text: expect.stringContaining('g1 = 1'),
+        }),
+        expect.objectContaining({
+          file: 'src/helper.ts',
+          ranges: [{ path: 'src/helper.ts', start: 1, end: 1 }],
+          text: 'export const helper = 42;\n',
+        }),
+      ];
+      expect(JSON.parse(mixedTaskContext)).toEqual(expectedMixedContext);
+      expect(mixedTaskContext).not.toContain('g11 = 11');
+      expect(JSON.parse(sliceRepairContext)).toEqual(expectedMixedContext);
+      expect(sliceRepairContext).not.toContain('g11 = 11');
+      expect(sliceRepairContext).not.toContain('src/dead.ts');
+      expect(JSON.parse(sliceReviewContext)).toEqual(expectedMixedContext);
+      expect(sliceReviewContext).not.toContain('g11 = 11');
+
+      expect(JSON.parse(bigReviewContext)).toMatchObject({
+        files: [{ file: 'src/big.ts', lines: 4_100 }],
+      });
+      const bigRawContextCalls = contextCalls.filter(call => call.files.includes('src/big.ts'));
+      expect(bigRawContextCalls).toHaveLength(1);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

@@ -4,9 +4,12 @@ import {
   type Issue,
   type Plan,
   type Revision,
+  type Source,
+  type SourceRange,
   type Task,
   type Unit,
 } from '../contracts.ts';
+import { completeSourceRanges } from '../knowledge/snippets.ts';
 import {
   activeGuidanceFor,
   finishAttempt,
@@ -20,6 +23,89 @@ import {
 } from '../state/store.ts';
 import { dispatchAttempt, toTaskRef, toUnitRef, upstreamContractsFor } from './dispatch.ts';
 import { MigrationPausedError, type Services } from './services.ts';
+
+export const UNIT_RAW_CONTEXT_MAX_FILES = 20;
+export const UNIT_RAW_CONTEXT_MAX_LINES = 4_000;
+
+function mergeFileRanges(ranges: readonly SourceRange[]): SourceRange[] {
+  const byFile = new Map<string, SourceRange[]>();
+  for (const range of ranges) {
+    const list = byFile.get(range.path) ?? [];
+    list.push(range);
+    byFile.set(range.path, list);
+  }
+  const merged: SourceRange[] = [];
+  for (const [path, list] of [...byFile.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    const ordered = [...list].sort((a, b) => a.start - b.start || a.end - b.end);
+    for (const item of ordered) {
+      const prev = merged.at(-1);
+      if (prev && prev.path === path && item.start <= prev.end + 1) {
+        merged[merged.length - 1] = { path, start: prev.start, end: Math.max(prev.end, item.end) };
+      } else {
+        merged.push({ path, start: item.start, end: item.end });
+      }
+    }
+  }
+  return merged;
+}
+
+function resolveUnitPartialRanges(unit: Unit, activeFiles: ReadonlySet<string>): SourceRange[] {
+  if (unit.sources?.length || unit.ranges?.length) {
+    return mergeFileRanges((unit.ranges ?? []).filter(range => activeFiles.has(range.path)));
+  }
+  const taskRanges: SourceRange[] = [];
+  const wholeFiles = new Set<string>();
+  for (const task of unit.tasks) {
+    const rangedPaths = new Set((task.ranges ?? []).map(range => range.path));
+    for (const file of task.sources) {
+      if (activeFiles.has(file) && !rangedPaths.has(file)) wholeFiles.add(file);
+    }
+    for (const range of task.ranges ?? []) {
+      if (activeFiles.has(range.path)) taskRanges.push(range);
+    }
+  }
+  return mergeFileRanges(taskRanges.filter(range => !wholeFiles.has(range.path)));
+}
+
+export async function loadUnitSourceContext(
+  source: Source,
+  plan: Plan,
+  unit: Unit,
+  fallbackToCommunityGraph = false,
+): Promise<string | undefined> {
+  const skipped = new Set(plan.skippedSources.map(item => item.path));
+  const candidateFiles = unit.tasks.length
+    ? [...new Set(unit.tasks.flatMap(task => task.sources))]
+    : (unit.sources ?? []);
+  const files = candidateFiles.filter(file => !skipped.has(file));
+  if (!files.length) {
+    return fallbackToCommunityGraph
+      ? JSON.stringify(source.communityGraph())
+      : undefined;
+  }
+
+  const activeSet = new Set(files);
+  const partialRanges = resolveUnitPartialRanges(unit, activeSet);
+  const partialLinesByFile = new Map<string, number>();
+  for (const range of partialRanges) {
+    partialLinesByFile.set(
+      range.path,
+      (partialLinesByFile.get(range.path) ?? 0) + (range.end - range.start + 1),
+    );
+  }
+
+  let ownedLines = 0;
+  for (const file of files) {
+    ownedLines += partialLinesByFile.get(file) ?? (source.lines.get(file) ?? 0);
+  }
+
+  if (files.length > UNIT_RAW_CONTEXT_MAX_FILES || ownedLines > UNIT_RAW_CONTEXT_MAX_LINES) {
+    return JSON.stringify(source.unitGraph(files, partialRanges.length ? partialRanges : undefined));
+  }
+
+  const contextRanges = completeSourceRanges(files, partialRanges, source.lines);
+  return source.context(files, contextRanges);
+}
 
 function formatCheckDiagnostics(checks: readonly CheckResult[]): string {
   return checks
@@ -200,10 +286,9 @@ export async function runCheckAndRepair(
 
     const guidance = activeGuidanceFor(s.writer.db, params.unit?.id);
     const diff = await s.git.diff(params.base, current, params.unit ? [params.unit.root] : undefined);
-    const sourceFiles = params.unit
-      ? [...new Set(params.unit.tasks.flatMap(t => t.sources))]
-      : [];
-    const sourceContext = sourceFiles.length ? await s.source.context(sourceFiles) : undefined;
+    const sourceContext = params.unit
+      ? await loadUnitSourceContext(s.source, params.plan, params.unit)
+      : undefined;
     const oracleLogDirs = [...new Set(checks.filter(item => !item.passed && item.logDir).map(item => item.logDir!))];
     const oracleLogDir = oracleLogDirs.at(-1);
 
@@ -308,14 +393,12 @@ export async function runReviewLoop(
         : undefined;
     const diff = await s.git.diff(params.base, current, diffPaths);
     const sourceContext = params.task
-      ? await s.source.context(params.task.sources, params.task.ranges)
+      ? await s.source.context(
+          params.task.sources,
+          completeSourceRanges(params.task.sources, params.task.ranges, s.source.lines),
+        )
       : params.unit
-        ? await (async () => {
-            const files = [...new Set(params.unit!.tasks.flatMap(t => t.sources))];
-            return files.length
-              ? s.source.context(files)
-              : JSON.stringify(s.source.communityGraph());
-          })()
+        ? await loadUnitSourceContext(s.source, params.plan, params.unit, true)
         : JSON.stringify(s.source.communityGraph());
     const guidance = activeGuidanceFor(s.writer.db, params.unit?.id, params.task?.id);
     const unitRef = params.unit ? toUnitRef(params.unit) : undefined;
