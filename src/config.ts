@@ -268,6 +268,8 @@ export const schema = z.strictObject({
     maxRepairAttempts: nonNegInt.default(3),
     maxReviewRounds: nonNegInt.default(2),
     maxReplans: nonNegInt.default(5),
+    maxUnitFiles: positive.default(100),
+    maxUnitLines: positive.default(25_000),
     onExhausted: z.enum(['pause', 'continue']).default('pause'),
     tokenBudget: positive.optional(),
   }).prefault({}),

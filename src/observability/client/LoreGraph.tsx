@@ -101,7 +101,11 @@ export function LoreGraph({
         data: {
           title: item.title,
           subtitle: freshUnit ? `target: ${freshUnit.root}` : item.subtitle,
-          detail: freshUnit ? `${freshUnit.taskDone}/${freshUnit.taskTotal} tasks · ${freshUnit.status}` : item.detail,
+          detail: freshUnit
+            ? (freshUnit.jitPending
+              ? `JIT pending · ${freshUnit.status}`
+              : `${freshUnit.taskDone}/${freshUnit.taskTotal} tasks · ${freshUnit.status}`)
+            : item.detail,
           status,
           surface,
           unitId: item.unitId,

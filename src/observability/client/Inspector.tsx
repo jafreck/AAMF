@@ -409,6 +409,11 @@ function UnitInspector({
         ) : null}
         <span>Root</span><code>{unit.root}</code>
         <span>Package</span><code>{unit.packageName ?? '-'}</code>
+        {unit.sources?.length ? (
+          <>
+            <span>Sources</span><span>{unit.sources.length} files · {unit.sourceLines ?? 0} lines</span>
+          </>
+        ) : null}
         <span>Merged Commit</span><code>{shortCommit(unit.mergedCommit, 12)}</code>
         <span>Branch Commit</span><code>{shortCommit(unit.branchCommit, 12)}</code>
         <span>Repairs / Reviews</span><span>{unit.repairAttempts} / {unit.reviewRounds}</span>
@@ -417,7 +422,7 @@ function UnitInspector({
       </div>
       <h4>Contract</h4>
       <p className="prose">{unit.contract}</p>
-      <h4>Tasks ({unit.taskDone}/{unit.taskTotal})</h4>
+      <h4>Tasks ({unit.jitPending ? 'JIT pending' : `${unit.taskDone}/${unit.taskTotal}`})</h4>
       <ul className="compact-list">
         {tasks.map(task => (
           <li key={task.id}>

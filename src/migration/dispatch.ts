@@ -33,6 +33,9 @@ export function toUnitRef(unit: Unit): NonNullable<AgentAssignment['unit']> {
     contract: unit.contract,
     packageName: unit.packageName,
     dependsOn: unit.dependsOn,
+    ...(unit.sources?.length ? { sources: unit.sources } : {}),
+    ...(unit.ranges?.length ? { ranges: unit.ranges } : {}),
+    ...(unit.sourceLines !== undefined ? { sourceLines: unit.sourceLines } : {}),
   };
 }
 

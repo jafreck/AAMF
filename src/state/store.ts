@@ -30,6 +30,7 @@ export type AttemptScope = 'setup' | 'unit' | 'finalization';
 export type ReviewMode = 'none' | 'unit' | 'task';
 type AttemptKind =
   | 'plan'
+  | 'plan-unit'
   | 'replan'
   | 'scaffold'
   | 'task'
@@ -38,6 +39,15 @@ type AttemptKind =
   | 'review'
   | 'conflict'
   | 'merge';
+
+export class TaskIdCollisionError extends Error {
+  readonly collisions: readonly string[];
+  constructor(collisions: readonly string[]) {
+    super(`Task ID collision with existing work items: ${collisions.join(', ')}`);
+    this.name = 'TaskIdCollisionError';
+    this.collisions = collisions;
+  }
+}
 type AttemptStatus = 'running' | 'passed' | 'failed' | 'paused' | 'cancelled' | 'interrupted';
 type EventKind = 'session' | 'checkpoint' | 'undo' | 'rewind' | 'retry' | 'replan' | 'guidance' | 'export';
 
@@ -64,6 +74,9 @@ export interface UnitRecord {
   readonly root: string;
   readonly packageName: string | null;
   readonly contract: string;
+  readonly sources: readonly string[];
+  readonly ranges?: readonly SourceRange[];
+  readonly sourceLines: number;
   readonly status: UnitStatus;
   readonly baseCommit: string | null;
   readonly branchCommit: string | null;
@@ -165,6 +178,9 @@ const unitRowSchema = z.object({
   root: z.string(),
   package_name: z.string().nullable(),
   contract: z.string(),
+  sources_json: z.string(),
+  ranges_json: z.string().nullable(),
+  source_lines: z.number(),
   status: z.enum(['pending', 'running', 'verifying', 'reviewing', 'done', 'paused', 'failed']),
   base_commit: z.string().nullable(),
   branch_commit: z.string().nullable(),
@@ -209,7 +225,7 @@ const attemptRowSchema = z.object({
   unit_id: z.string().nullable(),
   task_id: z.string().nullable(),
   scope: z.enum(['setup', 'unit', 'finalization']),
-  kind: z.enum(['plan', 'replan', 'scaffold', 'task', 'check', 'repair', 'review', 'conflict', 'merge']),
+  kind: z.enum(['plan', 'plan-unit', 'replan', 'scaffold', 'task', 'check', 'repair', 'review', 'conflict', 'merge']),
   role: z.enum(['planner', 'worker', 'reviewer']).nullable(),
   model: z.string().nullable(),
   prompt_hash: z.string().nullable(),
@@ -285,6 +301,9 @@ export function mapUnit(raw: unknown, depsByUnit: ReadonlyMap<string, readonly s
     root: row.root,
     packageName: row.package_name,
     contract: row.contract,
+    sources: z.array(z.string()).parse(JSON.parse(row.sources_json)),
+    ranges: row.ranges_json ? z.array(sourceRange).parse(JSON.parse(row.ranges_json)) : undefined,
+    sourceLines: row.source_lines,
     status: row.status,
     baseCommit: row.base_commit,
     branchCommit: row.branch_commit,
@@ -502,6 +521,9 @@ export function loadPlan(db: Statements): Plan | undefined {
       root: unit.root,
       contract: unit.contract,
       dependsOn: [...unit.dependsOn],
+      ...(unit.sources.length ? { sources: [...unit.sources] } : {}),
+      ...(unit.ranges?.length ? { ranges: [...unit.ranges] } : {}),
+      sourceLines: unit.sourceLines,
       ...(unit.packageName ? { packageName: unit.packageName } : {}),
       tasks: byUnit.get(unit.id) ?? [],
     })),
@@ -532,8 +554,16 @@ function writePlan(
     const insertTaskDep = db.prepare('INSERT INTO task_deps(task_id, depends_on) VALUES(?, ?)');
     plan.units.forEach((unit, unitIndex) => {
       const prior = preserved?.has(unit.id) ? existingUnits?.get(unit.id) : undefined;
+      const unitSources = unit.sources?.length
+        ? [...new Set(unit.sources)].sort()
+        : [...new Set(unit.tasks.flatMap(t => t.sources))].sort();
+      const unitRanges = unit.ranges?.length ? JSON.stringify(unit.ranges) : null;
+      const sourceLines = unit.sourceLines ?? 0;
       insertUnit.run(
         unit.id, unit.root, unit.packageName ?? null, unit.contract,
+        JSON.stringify(unitSources),
+        unitRanges,
+        sourceLines,
         prior?.status ?? 'pending',
         prior?.baseCommit ?? null,
         prior?.branchCommit ?? null,
@@ -576,6 +606,67 @@ export function savePlan(writer: Writer, plan: Plan): void {
 
 export function applyPlanUpdate(writer: Writer, nextPlan: Plan, preservedUnitIds: ReadonlySet<string>): void {
   writePlan(writer, nextPlan, { preservedUnitIds });
+}
+
+export function saveUnitTasks(
+  writer: Writer,
+  unitId: string,
+  tasks: readonly Task[],
+  skippedSources: readonly SkippedSource[] = [],
+  remainingSourceLines?: number,
+): void {
+  write(writer, db => {
+    const unit = getUnit(db, unitId);
+    if (!unit) throw new Error(`Unknown unit: ${unitId}`);
+    const existingIds = new Set<string>();
+    for (const u of listUnits(db)) existingIds.add(u.id);
+    for (const t of listTasks(db)) {
+      if (t.unitId !== unitId) existingIds.add(t.id);
+    }
+    const collisions = tasks.map(t => t.id).filter(id => existingIds.has(id));
+    if (collisions.length) throw new TaskIdCollisionError(collisions);
+
+    const now = Date.now();
+    db.prepare('DELETE FROM tasks WHERE unit_id = ?').run(unitId);
+    const insertTask = db.prepare(sql.INSERT_TASK);
+    const insertTaskDep = db.prepare('INSERT INTO task_deps(task_id, depends_on) VALUES(?, ?)');
+    tasks.forEach((task, index) => {
+      insertTask.run(
+        task.id, unitId, task.description, JSON.stringify(task.sources), JSON.stringify(task.paths),
+        task.ranges ? JSON.stringify(task.ranges) : null, task.estimatedLines ?? null,
+        'pending', null, null, 0, index, now,
+      );
+    });
+    for (const task of tasks) {
+      for (const dep of task.dependsOn) insertTaskDep.run(task.id, dep);
+    }
+
+    if (skippedSources.length) {
+      const run = getRun(db);
+      if (run) {
+        const merged = new Map(run.skippedSources.map(item => [item.path, item]));
+        const newlySkipped = new Set<string>();
+        for (const item of skippedSources) {
+          merged.set(item.path, item);
+          newlySkipped.add(item.path);
+        }
+        const sortedSkipped = [...merged.values()].sort((a, b) => a.path.localeCompare(b.path));
+        db.prepare('UPDATE runs SET skipped_sources_json = ?, updated_at = ? WHERE id = ?')
+          .run(JSON.stringify(sortedSkipped), now, writer.runId);
+        const remainingSources = unit.sources.filter(file => !newlySkipped.has(file));
+        const remainingRanges = unit.ranges?.filter(range => !newlySkipped.has(range.path));
+        const nextSourceLines = remainingSourceLines ?? unit.sourceLines;
+        db.prepare('UPDATE units SET sources_json = ?, ranges_json = ?, source_lines = ?, updated_at = ? WHERE id = ?')
+          .run(
+            JSON.stringify(remainingSources),
+            remainingRanges?.length ? JSON.stringify(remainingRanges) : null,
+            nextSourceLines,
+            now,
+            unitId,
+          );
+      }
+    }
+  });
 }
 
 export function updateUnit(

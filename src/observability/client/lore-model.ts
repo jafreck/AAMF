@@ -102,12 +102,13 @@ export function buildLoreModel(
   for (const unit of snapshot.units) {
     if (!visibleUnitIds.has(unit.id)) continue;
     includedUnitIds.add(unit.id);
+    const isJitPending = unit.jitPending;
     items.push({
       id: `unit:${unit.id}`,
       kind: 'unit',
       title: unit.id,
       subtitle: `target: ${unit.root}`,
-      detail: `${unit.taskDone}/${unit.taskTotal} tasks · ${unit.status}`,
+      detail: isJitPending ? `JIT pending · ${unit.status}` : `${unit.taskDone}/${unit.taskTotal} tasks · ${unit.status}`,
       status: unit.status,
       unitId: unit.id,
       communityId: null,

@@ -40,6 +40,7 @@ function makeUnit(overrides: Partial<DashboardUnit> & { readonly id: string }): 
     reviewRounds: 0,
     taskTotal: 0,
     taskDone: 0,
+    jitPending: false,
     attemptCount: 0,
     cost: 0,
     ...overrides,

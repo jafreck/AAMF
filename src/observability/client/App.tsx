@@ -106,11 +106,12 @@ function countGraphStatuses(snapshot: DashboardSnapshot): ReadonlyMap<string, nu
 
 function loreScopeMembershipKey(snapshot: DashboardSnapshot): string {
   const runId = snapshot.run?.id ?? '';
-  const unitKey = snapshot.units.map(u => `${u.id}:${u.root}`).join(',');
-  const mappedFlag = snapshot.tasks.length > 0 ? '1' : '0';
+  const unitKey = snapshot.units
+    .map(u => `${u.id}:${u.root}:${u.sources?.length ?? 0}:${u.sourceLines ?? 0}`)
+    .join(',');
   const passedReplans = snapshot.attempts.filter(a => a.kind === 'replan' && a.status === 'passed').length;
   const skippedCount = snapshot.run?.skippedSources.length ?? 0;
-  return `${runId}|${unitKey}|${mappedFlag}|r${passedReplans}|s${skippedCount}`;
+  return `${runId}|${unitKey}|r${passedReplans}|s${skippedCount}`;
 }
 
 export function App({ initialRun, initialLore, initialControl }: AppProps) {

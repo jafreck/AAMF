@@ -36,6 +36,12 @@ export const path = z.string().min(1).refine(
     && value.split('/').every(part => part && part !== '.' && part !== '..' && part.toLowerCase() !== '.git'),
   'Expected a relative POSIX path',
 );
+export const globPath = z.string().min(1).refine(
+  value => !value.startsWith('/')
+    && !/[\0\\:\r\n]/.test(value)
+    && value.split('/').every(part => part && part !== '.' && part !== '..' && part.toLowerCase() !== '.git'),
+  'Expected a relative POSIX path or glob',
+);
 export const scope = z.union([path, z.literal('.')]);
 const line = z.int().positive();
 
@@ -133,13 +139,18 @@ export const unitSchema = z.strictObject({
   root: scope,
   contract: z.string().min(1),
   dependsOn: z.array(id).default([]),
-  tasks: z.array(taskSchema).min(1),
+  tasks: z.array(taskSchema).default([]),
+  clusters: z.array(id).optional(),
+  sources: z.array(globPath).optional(),
+  excludeSources: z.array(globPath).optional(),
+  ranges: z.array(sourceRange).optional(),
+  sourceLines: z.int().nonnegative().optional(),
   packageName: packageName.optional(),
 });
 export type Unit = z.infer<typeof unitSchema>;
 
 export const skippedSourceSchema = z.strictObject({
-  path,
+  path: globPath,
   reason: z.string().trim().min(1),
 });
 export type SkippedSource = z.infer<typeof skippedSourceSchema>;
@@ -156,7 +167,7 @@ export const planPatchSchema = z.strictObject({
   units: z.array(unitSchema).default([]),
   removeUnits: z.array(id).default([]),
   skippedSources: z.array(skippedSourceSchema).default([]),
-  removeSkippedSources: z.array(path).default([]),
+  removeSkippedSources: z.array(globPath).default([]),
 });
 export type PlanPatch = z.infer<typeof planPatchSchema>;
 
@@ -165,6 +176,7 @@ export type Role = z.infer<typeof roleSchema>;
 
 export const agentJobSchema = z.enum([
   'plan',
+  'plan-unit',
   'replan',
   'scaffold',
   'task',
@@ -180,6 +192,8 @@ export const agentResultSchema = z.strictObject({
   findings: z.array(issue).default([]),
   plan: planSchema.optional(),
   planPatch: planPatchSchema.optional(),
+  tasks: z.array(taskSchema).optional(),
+  skippedSources: z.array(skippedSourceSchema).optional(),
   replanReason: z.string().trim().min(1).optional(),
 });
 export type AgentResult = z.infer<typeof agentResultSchema>;
@@ -351,6 +365,9 @@ export interface AgentAssignment {
     readonly contract: string;
     readonly packageName?: string;
     readonly dependsOn: readonly string[];
+    readonly sources?: readonly string[];
+    readonly ranges?: readonly SourceRange[];
+    readonly sourceLines?: number;
   };
   readonly upstreamContracts?: readonly { readonly id: string; readonly root: string; readonly contract: string }[];
   readonly task?: {

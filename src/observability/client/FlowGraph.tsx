@@ -376,13 +376,18 @@ export function FlowGraph({
             ? 'impact'
             : null
         : null;
+      const isJitPending = unit.jitPending;
       computedNodes.push(buildContainerNode(box, {
         selection: { kind: 'unit', id: unit.id },
         containerId: unit.id,
         title: unit.id,
         subtitle: unit.root,
         status: unit.status,
-        metaRight: entry.expanded ? `${unit.taskDone}/${unit.taskTotal}` : `${unit.taskDone}/${unit.taskTotal} tasks`,
+        metaRight: isJitPending
+          ? 'JIT pending'
+          : entry.expanded
+            ? `${unit.taskDone}/${unit.taskTotal}`
+            : `${unit.taskDone}/${unit.taskTotal} tasks`,
         flags: stageFlags(unit.repairAttempts, unit.reviewRounds, unit.needsReverify),
         toggleable: entry.toggleable,
         expanded: entry.expanded,

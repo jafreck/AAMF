@@ -89,6 +89,9 @@ export interface DashboardUnit {
   readonly root: string;
   readonly packageName: string | null;
   readonly contract: string;
+  readonly sources?: readonly string[];
+  readonly sourceLines?: number;
+  readonly jitPending: boolean;
   readonly status: NodeState;
   readonly dependsOn: readonly string[];
   readonly baseCommit: string | null;
