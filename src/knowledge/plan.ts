@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { planDag } from '@cadre-dev/framework/graph';
 import type { Spec } from '../config.ts';
 import {
@@ -15,25 +14,6 @@ import { isIgnoredPath, language } from '../languages/index.ts';
 
 export interface Evidence {
   readonly lines: ReadonlyMap<string, number>;
-}
-
-export function symbolId(
-  file: string,
-  symbol: { readonly kind: string; readonly name: string; readonly signature: string | null; readonly startLine: number },
-): string {
-  return createHash('sha256')
-    .update(JSON.stringify([file, symbol.kind, symbol.name, symbol.signature ?? '', symbol.startLine]))
-    .digest('hex')
-    .slice(0, 12);
-}
-
-export function seamId(
-  edge: { readonly from: string; readonly to: string | null; readonly kind: string; readonly name: string },
-): string {
-  return createHash('sha256')
-    .update(JSON.stringify([edge.from, edge.to, edge.kind, edge.name]))
-    .digest('hex')
-    .slice(0, 12);
 }
 
 function assertUnique(values: readonly string[], label: string, problems: string[]): Set<string> {

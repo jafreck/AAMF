@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
-import type { GuidanceScope, Stop } from '../../contracts.ts';
+import type { DashboardLoreGraph, GuidanceScope, Stop } from '../../contracts.ts';
 import type { ConfigSummary, DashboardSnapshot, DashboardStageStep, RetryPreview } from '../model.ts';
+import { CommunityInspector } from './CommunityInspector.tsx';
 import {
   attemptDurationMs,
   formatAttemptKind,
@@ -67,9 +68,12 @@ export interface InspectorProps {
   readonly snapshot: DashboardSnapshot;
   readonly selection: Selection;
   readonly config?: ConfigSummary | null;
+  readonly lore?: DashboardLoreGraph | null;
+  readonly loreRefreshKey?: string;
   readonly nowMs?: number;
   readonly actions?: InspectorActions;
   readonly onSelect: (selection: Selection) => void;
+  readonly onDrillDownCommunity?: (parentId: string | null) => void;
 }
 
 function RunOverviewInspector({
@@ -653,7 +657,17 @@ function AttemptInspector({
   );
 }
 
-function InspectorContent({ snapshot, selection, config, nowMs, actions, onSelect }: InspectorProps) {
+function InspectorContent({
+  snapshot,
+  selection,
+  config,
+  lore,
+  loreRefreshKey,
+  nowMs,
+  actions,
+  onSelect,
+  onDrillDownCommunity,
+}: InspectorProps) {
   if (!selection) {
     return <RunOverviewInspector snapshot={snapshot} config={config} actions={actions} onSelect={onSelect} />;
   }
@@ -682,6 +696,18 @@ function InspectorContent({ snapshot, selection, config, nowMs, actions, onSelec
       return <TaskInspector key={selection.id} snapshot={snapshot} taskId={selection.id} actions={actions} onSelect={onSelect} />;
     case 'attempt':
       return <AttemptInspector snapshot={snapshot} attemptId={selection.id} nowMs={nowMs} onSelect={onSelect} />;
+    case 'community':
+      return (
+        <CommunityInspector
+          key={selection.id}
+          snapshot={snapshot}
+          lore={lore}
+          communityId={selection.id}
+          refreshKey={loreRefreshKey}
+          onSelect={onSelect}
+          onDrillDown={onDrillDownCommunity}
+        />
+      );
   }
 }
 

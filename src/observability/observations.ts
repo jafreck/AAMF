@@ -1,5 +1,15 @@
 import { ReportGenerator, type ReportJson } from '../reporting/index.ts';
-import { queryRun, readAttemptById, readFacts, readHeadMarker, readLiveObservation, runAvailability, type RunFacts } from '../state/read-model.ts';
+import {
+  readAttemptById,
+  readFacts,
+  readLiveObservation,
+  readLoreRunState,
+  readReadyRun,
+  readUnitSourceOwnership,
+  type CachedLoreRunState,
+  type LoreRunState,
+  type RunFacts,
+} from '../state/read-model.ts';
 import type { AttemptRecord } from '../state/store.ts';
 import type { DashboardCapabilities, DashboardSnapshot, RunInvalidation } from './model.ts';
 import { emptySnapshot, projectFacts } from './projection.ts';
@@ -34,6 +44,7 @@ export class RunObservations {
   readonly dbPath: string;
   private readonly capabilities?: DashboardCapabilities;
   private readonly reporter = new ReportGenerator();
+  private cachedLoreState: CachedLoreRunState | null = null;
 
   constructor(dbPath: string, capabilities?: DashboardCapabilities) {
     this.dbPath = dbPath;
@@ -41,27 +52,54 @@ export class RunObservations {
   }
 
   private read(): RunFacts {
-    const availability = runAvailability(this.dbPath);
-    if (availability !== 'ready') throw new Error(`Run ledger is ${availability}: ${this.dbPath}`);
-    const facts = queryRun(this.dbPath, readFacts);
-    if (!facts) throw new Error(`Run ledger is empty: ${this.dbPath}`);
-    return facts;
+    const res = readReadyRun(this.dbPath, db => readFacts(db));
+    if (res.availability !== 'ready') throw new Error(`Run ledger is ${res.availability}: ${this.dbPath}`);
+    if (!res.value) throw new Error(`Run ledger is empty: ${this.dbPath}`);
+    return res.value;
   }
 
   snapshot(): DashboardSnapshot {
-    const availability = runAvailability(this.dbPath);
-    if (availability !== 'ready') return emptySnapshot(availability, this.capabilities);
-    const facts = queryRun(this.dbPath, readFacts);
-    if (!facts) return emptySnapshot('uninitialized', this.capabilities);
+    const res = readReadyRun(this.dbPath, db => readFacts(db));
+    if (res.availability !== 'ready') return emptySnapshot(res.availability, this.capabilities);
+    if (!res.value) return emptySnapshot('uninitialized', this.capabilities);
+    const live = readLiveObservation(this.dbPath, { runId: res.value.run.id, owner: res.value.run.owner });
+    return projectFacts(res.value, live, this.capabilities);
+  }
+
+  snapshotWithLoreState(): { readonly snapshot: DashboardSnapshot; readonly loreState: LoreRunState } {
+    const res = readReadyRun(this.dbPath, db => {
+      const facts = readFacts(db);
+      if (!facts) return null;
+      const state: LoreRunState = {
+        ownership: readUnitSourceOwnership(db),
+        skippedPaths: facts.run.skippedSources.map(item => item.path),
+      };
+      return { facts, state };
+    });
+    if (res.availability !== 'ready') {
+      this.cachedLoreState = null;
+      return { snapshot: emptySnapshot(res.availability, this.capabilities), loreState: { ownership: [], skippedPaths: [] } };
+    }
+    if (!res.value) {
+      this.cachedLoreState = null;
+      return { snapshot: emptySnapshot('uninitialized', this.capabilities), loreState: { ownership: [], skippedPaths: [] } };
+    }
+    const { facts, state } = res.value;
+    this.cachedLoreState = { marker: facts.marker, state };
     const live = readLiveObservation(this.dbPath, { runId: facts.run.id, owner: facts.run.owner });
-    return projectFacts(facts, live, this.capabilities);
+    return { snapshot: projectFacts(facts, live, this.capabilities), loreState: state };
+  }
+
+  loreRunState(): LoreRunState {
+    const result = readLoreRunState(this.dbPath, this.cachedLoreState);
+    this.cachedLoreState = result.marker ? { marker: result.marker, state: result.state } : null;
+    return result.state;
   }
 
   invalidation(): RunInvalidation {
-    const availability = runAvailability(this.dbPath);
-    if (availability !== 'ready') return inactiveInvalidation(availability);
-    const marker = queryRun(this.dbPath, readHeadMarker);
-    if (!marker) return inactiveInvalidation('uninitialized');
+    const res = readReadyRun(this.dbPath, (_db, marker) => marker);
+    if (res.availability !== 'ready') return inactiveInvalidation(res.availability);
+    const marker = res.value;
     const live = readLiveObservation(this.dbPath, { runId: marker.runId, owner: marker.owner });
     return {
       revision: marker.revision,
@@ -75,9 +113,8 @@ export class RunObservations {
   }
 
   attempt(id: number): AttemptRecord | undefined {
-    const availability = runAvailability(this.dbPath);
-    if (availability !== 'ready') return undefined;
-    return queryRun(this.dbPath, db => readAttemptById(db, id));
+    const res = readReadyRun(this.dbPath, db => readAttemptById(db, id));
+    return res.availability === 'ready' ? res.value : undefined;
   }
 
   inspect(view: InspectView): unknown {

@@ -2,7 +2,8 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { z } from 'zod';
 import { DomainError, id as idSchema, type DomainErrorCode } from '../contracts.ts';
-import { lorePathForRun, readLoreOverview } from '../knowledge/index.ts';
+import { lorePathForRun, readLoreCommunityDetail, readLoreCommunityGraph } from '../knowledge/index.ts';
+import type { LoreRunState } from '../state/read-model.ts';
 import type {
   ConfigDocument,
   ConfigSummary,
@@ -97,13 +98,52 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   }
 }
 
-function safeLore(lorePath: string, entryPoints?: readonly string[]) {
+function safeLoreRead<T>(label: string, fn: () => T | null): T | null {
   try {
-    return readLoreOverview(lorePath, entryPoints);
+    return fn();
   } catch (error) {
-    process.emitWarning(`Failed to read Lore overview: ${String(error)}`, { code: 'RAA_LORE_OVERVIEW' });
+    if (error instanceof DomainError) throw error;
+    process.emitWarning(`Failed to read Lore ${label}: ${String(error)}`, { code: 'RAA_LORE_OVERVIEW' });
     return null;
   }
+}
+
+function loadLoreRunState(readState: () => LoreRunState): LoreRunState {
+  try {
+    return readState();
+  } catch (error) {
+    process.emitWarning(`Failed to read unit source ownership: ${String(error)}`, { code: 'RAA_UNIT_OWNERSHIP' });
+    return { ownership: [], skippedPaths: [] };
+  }
+}
+
+function safeLore(
+  lorePath: string,
+  state: LoreRunState,
+  options: { readonly parentId?: string; readonly entryPoints?: readonly string[] } = {},
+) {
+  return safeLoreRead('community graph', () =>
+    readLoreCommunityGraph(lorePath, {
+      parentId: options.parentId,
+      entryPoints: options.entryPoints,
+      ownership: state.ownership,
+      skippedPaths: state.skippedPaths,
+    }),
+  );
+}
+
+function safeLoreCommunityDetail(
+  lorePath: string,
+  state: LoreRunState,
+  communityId: string,
+  entryPoints?: readonly string[],
+) {
+  return safeLoreRead('community detail', () =>
+    readLoreCommunityDetail(lorePath, communityId, {
+      ownership: state.ownership,
+      entryPoints,
+    }),
+  );
 }
 
 function tokensMatch(expected: string, actual: string | undefined): boolean {
@@ -237,8 +277,8 @@ export async function serve(
 
     if (method === 'GET') {
       if (pathname === '/') {
-        const snapshot = observations.snapshot();
-        const lore = safeLore(lorePath, options.entryPoints);
+        const { snapshot, loreState } = observations.snapshotWithLoreState();
+        const lore = safeLore(lorePath, loreState, { entryPoints: options.entryPoints });
         res.writeHead(200, {
           'content-type': 'text/html; charset=utf-8',
           'cache-control': 'no-store',
@@ -251,7 +291,28 @@ export async function serve(
         return;
       }
       if (pathname === '/api/lore') {
-        sendJson(res, 200, safeLore(lorePath, options.entryPoints));
+        const rawParent = url.searchParams.get('parent');
+        if (rawParent !== null && !idSchema.safeParse(rawParent).success) {
+          sendJson(res, 400, { error: 'Invalid parent community id' });
+          return;
+        }
+        sendJson(res, 200, safeLore(lorePath, loadLoreRunState(() => observations.loreRunState()), {
+          parentId: rawParent ?? undefined,
+          entryPoints: options.entryPoints,
+        }));
+        return;
+      }
+      if (pathname === '/api/lore/community') {
+        const rawId = url.searchParams.get('id');
+        if (!rawId || !idSchema.safeParse(rawId).success) {
+          sendJson(res, 400, { error: 'Invalid community id' });
+          return;
+        }
+        sendJson(
+          res,
+          200,
+          safeLoreCommunityDetail(lorePath, loadLoreRunState(() => observations.loreRunState()), rawId, options.entryPoints),
+        );
         return;
       }
       if (pathname === '/api/control') {
