@@ -185,7 +185,7 @@ describe('unified LanguageAdapter registry', () => {
         name: 'rust-ws',
         source: { path: root, languages: ['c'] },
         target: { path: root, language: 'rust' },
-        policy: { allowExternalDependencies: false },
+        policy: { allowExternalDependencies: false, prohibitedDependencies: ['core'] },
       }, root);
       const rustPolicy = await checkDependencyPolicy(
         rustSpec,
@@ -194,6 +194,81 @@ describe('unified LanguageAdapter registry', () => {
         ['Cargo.toml', 'crates/core/Cargo.toml', 'crates/app/Cargo.toml'],
       );
       expect(rustPolicy.ok, rustPolicy.output).toBe(true);
+
+      await writeFile(
+        join(root, 'Cargo.toml'),
+        '[workspace]\nmembers = ["crates/core", "crates/app"]\n[workspace.dependencies]\ncore = { path = "crates/core/" }\n',
+      );
+      const trailingSlashPolicy = await checkDependencyPolicy(
+        rustSpec,
+        language(rustSpec, 'rust'),
+        root,
+        ['Cargo.toml', 'crates/core/Cargo.toml', 'crates/app/Cargo.toml'],
+      );
+      expect(trailingSlashPolicy.ok, trailingSlashPolicy.output).toBe(true);
+
+      await writeFile(
+        join(root, 'crates/app/Cargo.toml'),
+        '[package]\nname = "app"\nversion = "0.1.0"\n[dependencies]\ncore = "0.1.0"\n',
+      );
+      const externalProhibited = await checkDependencyPolicy(
+        rustSpec,
+        language(rustSpec, 'rust'),
+        root,
+        ['Cargo.toml', 'crates/core/Cargo.toml', 'crates/app/Cargo.toml'],
+      );
+      expect(externalProhibited.ok).toBe(false);
+      expect(externalProhibited.output).toContain('prohibited dependency core');
+
+      await writeFile(
+        join(root, 'Cargo.toml'),
+        '[workspace]\nmembers = ["crates/core", "crates/app"]\n[workspace.dependencies]\ncore = "0.1.0"\n',
+      );
+      await writeFile(
+        join(root, 'crates/app/Cargo.toml'),
+        '[package]\nname = "app"\nversion = "0.1.0"\n[dependencies]\ncore = { workspace = true }\n',
+      );
+      const externalWorkspaceDep = await checkDependencyPolicy(
+        rustSpec,
+        language(rustSpec, 'rust'),
+        root,
+        ['Cargo.toml', 'crates/core/Cargo.toml', 'crates/app/Cargo.toml'],
+      );
+      expect(externalWorkspaceDep.ok).toBe(false);
+      expect(externalWorkspaceDep.output).toContain('Cargo.toml: prohibited dependency core');
+      expect(externalWorkspaceDep.output).toContain('crates/app/Cargo.toml: prohibited dependency core');
+
+      await mkdir(join(root, 'crates/other'), { recursive: true });
+      await writeFile(join(root, 'crates/other/Cargo.toml'), '[package]\nname = "other"\nversion = "0.1.0"\n');
+      await writeFile(
+        join(root, 'Cargo.toml'),
+        '[workspace]\nmembers = ["crates/core", "crates/app", "crates/other"]\n',
+      );
+      await writeFile(
+        join(root, 'crates/app/Cargo.toml'),
+        '[package]\nname = "app"\nversion = "0.1.0"\n[dependencies]\ncore = { path = "../other" }\n',
+      );
+      const mismatchedLocalPath = await checkDependencyPolicy(
+        rustSpec,
+        language(rustSpec, 'rust'),
+        root,
+        ['Cargo.toml', 'crates/core/Cargo.toml', 'crates/app/Cargo.toml', 'crates/other/Cargo.toml'],
+      );
+      expect(mismatchedLocalPath.ok).toBe(false);
+      expect(mismatchedLocalPath.output).toContain('crates/app/Cargo.toml: prohibited dependency core');
+
+      await writeFile(
+        join(root, 'crates/app/Cargo.toml'),
+        '[package]\nname = "app"\nversion = "0.1.0"\n[dependencies]\ncore = { path = "../.." }\n',
+      );
+      const virtualWorkspacePath = await checkDependencyPolicy(
+        rustSpec,
+        language(rustSpec, 'rust'),
+        root,
+        ['Cargo.toml', 'crates/core/Cargo.toml', 'crates/app/Cargo.toml'],
+      );
+      expect(virtualWorkspacePath.ok).toBe(false);
+      expect(virtualWorkspacePath.output).toContain('crates/app/Cargo.toml: prohibited dependency core');
 
       await writeFile(
         join(root, 'requirements.txt'),
