@@ -32,10 +32,22 @@
 
 | Project | Source | Target | Repository |
 |---------|--------|--------|------------|
+| [Apache Celeborn Worker](https://celeborn.apache.org/) 0.7.0 | Java / Scala | Rust (100% safe) | - |
 | [GEOS](https://libgeos.org/) 3.15.1 | C++ | Rust (100% safe) | [jafreck/geos-rs](https://github.com/jafreck/geos-rs) |
 | [SQLite](https://www.sqlite.org/) 3.55.0 | C | Rust | [jafreck/sqlite-rs](https://github.com/jafreck/sqlite-rs) |
 | [zstd](https://github.com/facebook/zstd) 1.5.7 | C | Rust (100% safe) | [jafreck/zstdr](https://github.com/jafreck/zstdr) |
 | [lz4](https://github.com/lz4/lz4) 1.10.0 | C | Rust | [jafreck/lz4r](https://github.com/jafreck/lz4r) |
+
+<details>
+<summary>Apache Celeborn Worker (celeborn-worker-rs) migration details</summary>
+
+- **Model:** `gemini-4-neon-high` (effort `high`, Antigravity runtime, concurrency 8)
+- **Tokens spent:** 558.4M total (552.0M input [519.7M cached, 32.4M uncached] / 6.4M output across 114 agent calls)
+- **Migration time:** 14h 22m 46s active (9 units, 48 tasks, 3 passing finalization repairs)
+- **Scale &amp; safety:** 362 Java/Scala files (61.4k lines) ported to 9 crates and 64 Rust files (~170.1k lines) of 100% safe Rust (`unsafe_code = "forbid"`).
+- **Verification:** 334 Rust unit tests and 53/53 live interoperability oracle scenarios against Apache Celeborn 0.7.0 JVM Master/Worker/ShuffleClient, Hadoop HDFS, and Garage S3 (including TLS, SASL, Ratis HA, bidirectional JVM↔Rust replication, and `SIGKILL` `redb` crash recovery). [Example config &amp; oracle](examples/celeborn-worker)
+
+</details>
 
 <details>
 <summary>GEOS (geos-rs) migration details</summary>
