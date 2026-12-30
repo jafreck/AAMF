@@ -230,20 +230,72 @@ async function walkSelectedFiles(
   return results;
 }
 
+const ASSET_GLOB = /[*?[{]/;
+
+async function resolveAssetFiles(
+  rootDir: string,
+  assets: Spec['source']['assets'],
+  skipGlobs: readonly string[],
+): Promise<string[]> {
+  if (!assets.length) return [];
+  const resolved = new Set<string>();
+  const globAssets: string[] = [];
+  for (const asset of assets) {
+    if (ASSET_GLOB.test(asset.path)) {
+      globAssets.push(asset.path);
+    } else {
+      await regular(rootDir, asset.path);
+      resolved.add(asset.path);
+    }
+  }
+  if (globAssets.length) {
+    const candidates: string[] = [];
+    async function walk(dir: string) {
+      const entries = await readdir(join(rootDir, dir), { withFileTypes: true });
+      for (const entry of entries) {
+        const rel = dir ? `${dir}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) {
+          if (ignoredSourceDirs.has(entry.name)) continue;
+          if (skipGlobs.some(pattern => matchesGlob(rel, pattern))) continue;
+          await walk(rel);
+          continue;
+        }
+        if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+        if (skipGlobs.some(pattern => matchesGlob(rel, pattern))) continue;
+        candidates.push(rel);
+      }
+    }
+    await walk('');
+    candidates.sort();
+    for (const pattern of globAssets) {
+      const matched = candidates.filter(file => matchesGlob(file, pattern));
+      if (!matched.length) throw new Error(`Asset glob matched no files: ${pattern}`);
+      for (const file of matched) {
+        await regular(rootDir, file);
+        resolved.add(file);
+      }
+    }
+  }
+  return [...resolved].sort();
+}
+
 async function selection(spec: Spec, skipIndex: boolean) {
   const { source } = spec;
   const rootDir = await realpath(source.path);
   const excludeGlobs = [...source.exclude, ...source.indexing.exclude];
   const mirrorExclude = [...source.indexing.exclude];
+  const nestedSkips: string[] = [];
   for (const dir of [spec.stateDir, spec.target.path]) {
     const resolvedDir = absolute(process.cwd(), dir);
     const nested = relative(rootDir, resolvedDir).split(sep).join('/');
     if (path.safeParse(nested).success) {
       excludeGlobs.push(nested, `${nested}/**`);
       mirrorExclude.push(nested, `${nested}/**`);
+      nestedSkips.push(nested, `${nested}/**`);
     }
   }
-  for (const asset of source.assets) excludeGlobs.push(asset.path.replace(/[\\*?[\]{}()!+@]/g, '\\$&'));
+  const assetFiles = await resolveAssetFiles(rootDir, source.assets, nestedSkips);
+  for (const file of assetFiles) excludeGlobs.push(file.replace(/[\\*?[\]{}()!+@]/g, '\\$&'));
   const adapters = sourceAdapters(spec);
   const extToLang = new Map<string, string>();
   for (const adapter of adapters) {
@@ -260,7 +312,6 @@ async function selection(spec: Spec, skipIndex: boolean) {
   for (const file of source.entryPoints) {
     if (!files.includes(file)) throw new Error(`Entry point not selected for indexing: ${file}`);
   }
-  for (const asset of source.assets) await regular(rootDir, asset.path);
   const languages = [...new Set(entries.map(entry => entry.language))].sort();
   const commands = new Set<string>();
   for (const lang of languages) {
@@ -279,6 +330,7 @@ async function selection(spec: Spec, skipIndex: boolean) {
     rootDir,
     excludeGlobs,
     files,
+    assetFiles,
     languages,
     indexers: [...commands],
     mirrorExclude,
@@ -295,18 +347,17 @@ export async function probeSource(spec: Spec, skipIndex = false) {
 }
 
 async function capture(
-  spec: Spec,
   selected: Awaited<ReturnType<typeof selection>>,
   root: string,
   dirs: Set<string>,
   signal: AbortSignal,
 ) {
-  const { rootDir, files } = selected;
+  const { rootDir, files, assetFiles } = selected;
   const digests = new Map<string, string>();
   const lines = new Map<string, number>();
   const executable: string[] = [];
   const code = new Set(files);
-  const inputs = new Set([...files, ...spec.source.assets.map(asset => asset.path)]);
+  const inputs = new Set([...files, ...assetFiles]);
   for (const file of [...inputs].sort()) {
     signal.throwIfAborted();
     const original = await regular(rootDir, file);
@@ -689,7 +740,7 @@ export async function reuseSource(
   }
   try {
     await mkdir(root, { recursive: true, mode: 0o700 });
-    const { lines, digests, executable } = await capture(spec, selected, root, dirs, signal);
+    const { lines, digests, executable } = await capture(selected, root, dirs, signal);
     if (canonical(Object.fromEntries(digests)) !== canonical(parsedManifest.inputs)) {
       await release();
       return null;
@@ -734,7 +785,7 @@ export async function indexSource(spec: Spec, signal: AbortSignal, expectedFinge
 
   try {
     await mkdir(root, { recursive: true, mode: 0o700 });
-    const { lines, digests, executable } = await capture(spec, selected, root, dirs, signal);
+    const { lines, digests, executable } = await capture(selected, root, dirs, signal);
     const indexer = indexerConfiguration(spec);
     const indexRoot = await mkdtemp(join(await realpath(tmpdir()), 'raa-index-'));
     const rootDir = join(indexRoot, 'project');

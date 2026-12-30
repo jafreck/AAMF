@@ -11,6 +11,7 @@ import {
   cleanupOrphans,
   indexSource,
   loreStructuralDigest,
+  probeSource,
   readBoundFile,
   readLoreCommunityGraph,
   releaseSource,
@@ -658,6 +659,105 @@ describe('knowledge source management', () => {
       } finally {
         await releaseSource(source);
       }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('expands reference asset globs into snapshot inputs, excludes matched files from code selection, and rejects unmatched globs', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-asset-globs-'));
+    try {
+      const sourceDir = join(root, 'source');
+      const stateDir = join(root, 'state');
+      await mkdir(join(sourceDir, 'catalog'), { recursive: true });
+      await mkdir(join(sourceDir, 'stopwords', 'extra'), { recursive: true });
+      await mkdir(stateDir, { recursive: true });
+
+      const codeBytes = Buffer.from('export const ok = 1;\n', 'utf8');
+      const typeDat = Buffer.from('[ { oid => 23 } ]\n', 'utf8');
+      const procDat = Buffer.from('[ { oid => 42 } ]\n', 'utf8');
+      const stopEn = Buffer.from('the\nand\n', 'utf8');
+      const skippedCodeAsset = Buffer.from('export const ignored = 0;\n', 'utf8');
+
+      await writeFile(join(sourceDir, 'index.ts'), codeBytes);
+      await writeFile(join(sourceDir, 'catalog', 'pg_type.dat'), typeDat);
+      await writeFile(join(sourceDir, 'catalog', 'pg_proc.dat'), procDat);
+      await writeFile(join(sourceDir, 'stopwords', 'extra', 'en.stop'), stopEn);
+      await writeFile(join(sourceDir, 'catalog', 'generated.ts'), skippedCodeAsset);
+
+      const spec = parseConfig({
+        name: 'asset-globs-test',
+        stateDir,
+        source: {
+          path: sourceDir,
+          languages: ['typescript'],
+          entryPoints: ['index.ts'],
+          assets: [
+            { path: 'catalog/pg_*.dat', role: 'reference' },
+            { path: 'stopwords/**/*.stop', role: 'reference' },
+            { path: 'catalog/*.ts', role: 'reference' },
+          ],
+        },
+        target: { path: join(root, 'target'), language: 'javascript' },
+      }, root);
+
+      const probed = await probeSource(spec, true);
+      expect(probed.files).toEqual(['index.ts']);
+
+      const dbPath = join(stateDir, 'lore.db');
+      const canonicalSource = await realpath(sourceDir);
+      await indexCodebase({
+        rootDir: canonicalSource,
+        dbPath,
+        exclude: ['catalog/pg_type.dat', 'catalog/pg_proc.dat', 'stopwords/extra/en.stop', 'catalog/generated.ts'],
+        respectGitignore: false,
+        runIndexers: false,
+      });
+      const lore = openLore(dbPath);
+      const { structure } = loreStructuralDigest(lore, ['index.ts'], new Map([['index.ts', sha256(codeBytes)]]));
+      lore.close();
+
+      const manifest = canonical({
+        files: ['index.ts'],
+        inputs: {
+          'catalog/generated.ts': sha256(skippedCodeAsset),
+          'catalog/pg_proc.dat': sha256(procDat),
+          'catalog/pg_type.dat': sha256(typeDat),
+          'index.ts': sha256(codeBytes),
+          'stopwords/extra/en.stop': sha256(stopEn),
+        },
+        lines: { 'index.ts': 1 },
+        executable: [],
+        structure,
+      });
+      const binding = { fingerprint: sha256(manifest), manifest };
+      const signal = new AbortController().signal;
+
+      const source = await reuseSource(spec, binding, signal);
+      expect(source).not.toBeNull();
+      try {
+        expect((await readBoundFile(source!, 'catalog/pg_type.dat', signal)).bytes.toString('utf8')).toBe(typeDat.toString('utf8'));
+        expect((await readBoundFile(source!, 'catalog/pg_proc.dat', signal)).bytes.toString('utf8')).toBe(procDat.toString('utf8'));
+        expect((await readBoundFile(source!, 'stopwords/extra/en.stop', signal)).bytes.toString('utf8')).toBe(stopEn.toString('utf8'));
+      } finally {
+        await releaseSource(source!);
+      }
+
+      await writeFile(join(sourceDir, 'catalog', 'pg_class.dat'), Buffer.from('new\n', 'utf8'));
+      expect(await reuseSource(spec, binding, signal)).toBeNull();
+
+      const missingGlobSpec = parseConfig({
+        name: 'asset-globs-missing',
+        stateDir,
+        source: {
+          path: sourceDir,
+          languages: ['typescript'],
+          entryPoints: ['index.ts'],
+          assets: [{ path: 'nonexistent/*.dat', role: 'reference' }],
+        },
+        target: { path: join(root, 'target'), language: 'javascript' },
+      }, root);
+      await expect(probeSource(missingGlobSpec, true)).rejects.toThrow(/Asset glob matched no files/);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
