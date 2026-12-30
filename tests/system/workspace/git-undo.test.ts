@@ -1,11 +1,12 @@
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { parseConfig } from '../../../src/config.ts';
-import { nullDevice } from '../../../src/platform.ts';
+import { makeWritableRecursive, nullDevice, preservesPosixMode } from '../../../src/platform.ts';
 import { lock, openGit } from '../../../src/workspace/index.ts';
+import { targetLockDirectory } from '../../../src/workspace/lock.ts';
 
 const gitEnv = {
   ...process.env,
@@ -187,17 +188,19 @@ describe('real Git state store and selective replay undo', () => {
       const releaseA = await lock(uninitSpecA);
       try {
         await expect(lock(uninitSpecB)).rejects.toThrow(/Workspace locked:/);
+        await mkdir(join(targetDir, 'dist'), { recursive: true });
+        await writeFile(join(targetDir, 'dist/tracked.js'), 'original-tracked\n', 'utf8');
+        await writeFile(join(targetDir, 'app.js'), 'v1\n', 'utf8');
+
+        execFileSync('git', ['init', '-q', '--initial-branch=main'], { cwd: targetDir, env: gitEnv });
+        execFileSync('git', ['add', '-f', 'dist/tracked.js', 'app.js'], { cwd: targetDir, env: gitEnv });
+        execFileSync('git', ['commit', '-q', '-m', 'initial'], { cwd: targetDir, env: gitEnv });
+
+        await expect(lock(uninitSpecB)).rejects.toThrow(/Workspace locked:/);
       } finally {
         await releaseA();
       }
-
-      await mkdir(join(targetDir, 'dist'), { recursive: true });
-      await writeFile(join(targetDir, 'dist/tracked.js'), 'original-tracked\n', 'utf8');
-      await writeFile(join(targetDir, 'app.js'), 'v1\n', 'utf8');
-
-      execFileSync('git', ['init', '-q', '--initial-branch=main'], { cwd: targetDir, env: gitEnv });
-      execFileSync('git', ['add', '-f', 'dist/tracked.js', 'app.js'], { cwd: targetDir, env: gitEnv });
-      execFileSync('git', ['commit', '-q', '-m', 'initial'], { cwd: targetDir, env: gitEnv });
+      expect((await readdir(root)).some(name => name.startsWith('.raa-'))).toBe(false);
 
       const spec = parseConfig({
         name: 'git-tracked-ignored',
@@ -275,6 +278,65 @@ describe('real Git state store and selective replay undo', () => {
       });
       expect(await git.listFiles(committed.revision)).toEqual(['base.js', 'extra.js', 'feature.js']);
     } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('anchors target lock directory to user home independent of TMPDIR and enforces private permissions', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-lock-dir-'));
+    const roHome = join(root, 'ro-home');
+    try {
+      const homeDir = join(root, 'home');
+      const localAppData = join(root, 'appdata');
+      const tmpA = join(root, 'tmp-a');
+      const tmpB = join(root, 'tmp-b');
+      await Promise.all([
+        mkdir(homeDir, { recursive: true }),
+        mkdir(localAppData, { recursive: true }),
+        mkdir(tmpA, { recursive: true }),
+        mkdir(tmpB, { recursive: true }),
+      ]);
+
+      const dirA = await targetLockDirectory({ homeDir, localAppData, tempDir: tmpA });
+      const dirB = await targetLockDirectory({ homeDir, localAppData, tempDir: tmpB });
+      expect(dirA).toBe(dirB);
+      expect(dirA).not.toContain('tmp-a');
+      expect(dirA).not.toContain('tmp-b');
+
+      const fileHome = join(root, 'file-home');
+      await mkdir(join(fileHome, '.raa'), { recursive: true });
+      await writeFile(join(fileHome, '.raa', 'locks'), 'not-a-dir\n', 'utf8');
+      await expect(
+        targetLockDirectory({ homeDir: fileHome, localAppData: '', tempDir: tmpA }),
+      ).rejects.toThrow(/Invalid workspace lock directory/);
+
+      if (preservesPosixMode()) {
+        const looseHome = join(root, 'loose-home');
+        const looseLocks = join(looseHome, '.raa', 'locks');
+        await mkdir(looseLocks, { recursive: true });
+        await chmod(looseLocks, 0o755);
+        await expect(
+          targetLockDirectory({ homeDir: looseHome, tempDir: tmpA }),
+        ).rejects.toThrow(/Invalid workspace lock directory/);
+
+        const symlinkHome = join(root, 'symlink-home');
+        const targetDir = join(root, 'decoy');
+        await mkdir(join(symlinkHome, '.raa'), { recursive: true });
+        await mkdir(targetDir, { recursive: true, mode: 0o700 });
+        await symlink(targetDir, join(symlinkHome, '.raa', 'locks'));
+        await expect(
+          targetLockDirectory({ homeDir: symlinkHome, tempDir: tmpA }),
+        ).rejects.toThrow(/Invalid workspace lock directory/);
+
+        if (process.getuid?.() !== 0) {
+          await mkdir(roHome, { recursive: true });
+          await chmod(roHome, 0o500);
+          const fallback = await targetLockDirectory({ homeDir: roHome, tempDir: tmpA });
+          expect(fallback).toBe(join(await realpath(tmpA), `raa-locks-${process.getuid!()}`));
+        }
+      }
+    } finally {
+      await makeWritableRecursive(roHome);
       await rm(root, { recursive: true, force: true });
     }
   });
