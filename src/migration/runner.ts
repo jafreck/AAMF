@@ -8,7 +8,7 @@ import {
   type Unit,
 } from '../contracts.ts';
 import { copyAssets, deliverables } from '../knowledge/assets.ts';
-import { sourceManifest } from '../knowledge/index.ts';
+import { readBoundFile, sourceAssetFiles, sourceManifest } from '../knowledge/index.ts';
 import {
   activeGuidanceFor,
   finishAttempt,
@@ -533,10 +533,10 @@ export async function scaffold(s: Services, signal: AbortSignal): Promise<void> 
   if (!planCp) throw new Error('Scaffolding requires plan checkpoint');
   let base: Revision = { commit: planCp.commit, tree: planCp.tree };
 
-  const assets = deliverables(s.spec);
+  const assets = deliverables(s.spec, sourceAssetFiles(s.source));
   if (assets.length) {
     base = await s.git.checkout(base, async cwd => {
-      await copyAssets(s.source, assets, cwd, signal);
+      await copyAssets((file, sig) => readBoundFile(s.source, file, sig), assets, cwd, signal);
       const { revision } = await s.git.commitWorktree(cwd, base, 'scaffold:deliverables', { kind: 'scaffold' });
       return revision;
     });

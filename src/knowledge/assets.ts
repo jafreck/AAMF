@@ -1,34 +1,73 @@
 import { lstat, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { matchesGlob } from 'node:path/posix';
 import type { Spec } from '../config.ts';
-import { path, pathsOverlap, type Source } from '../contracts.ts';
+import { isGlobPath, path, pathsOverlap } from '../contracts.ts';
 import { preservesPosixMode } from '../platform.ts';
-import { readBoundFile } from './index.ts';
 
-export function deliverables(spec: Spec) {
+export interface DeliverableAsset {
+  readonly source: string;
+  readonly target: string;
+}
+
+export type BoundFileReader = (
+  file: string,
+  signal: AbortSignal,
+) => Promise<{ readonly bytes: Buffer; readonly executable: boolean }>;
+
+function expandGlobDeliverable(
+  pattern: string,
+  targetPath: string,
+  assetFiles: readonly string[] | undefined,
+): DeliverableAsset[] {
+  if (!assetFiles) {
+    throw new Error(`Deliverable asset glob requires resolved source files: ${pattern}`);
+  }
+  const matched = assetFiles.filter(file => matchesGlob(file, pattern)).sort();
+  if (!matched.length) {
+    throw new Error(`Asset glob matched no files: ${pattern}`);
+  }
+  const segments = pattern.split('/');
+  const firstGlob = segments.findIndex(isGlobPath);
+  const prefix = firstGlob > 0 ? `${segments.slice(0, firstGlob).join('/')}/` : '';
+  const base = path.parse(targetPath);
+  return matched.map(source => ({
+    source,
+    target: path.parse(`${base}/${prefix && source.startsWith(prefix) ? source.slice(prefix.length) : source}`),
+  }));
+}
+
+export function deliverables(
+  spec: Pick<Spec, 'source'>,
+  assetFiles?: readonly string[],
+): DeliverableAsset[] {
   const targets: string[] = [];
-  const result: { source: string; target: string }[] = [];
+  const result: DeliverableAsset[] = [];
   for (const asset of spec.source.assets) {
     if (asset.role !== 'deliverable' || !asset.targetPath) continue;
-    const target = path.parse(asset.targetPath);
-    if (targets.some(other => pathsOverlap(target, other))) {
-      throw new Error(`Asset conflicts with generated path: ${target}`);
+    const entries = isGlobPath(asset.path)
+      ? expandGlobDeliverable(asset.path, asset.targetPath, assetFiles)
+      : [{ source: asset.path, target: path.parse(asset.targetPath) }];
+    for (const entry of entries) {
+      if (targets.some(other => pathsOverlap(entry.target, other))) {
+        throw new Error(`Asset conflicts with generated path: ${entry.target}`);
+      }
+      targets.push(entry.target);
+      result.push(entry);
     }
-    targets.push(target);
-    result.push({ source: asset.path, target });
   }
   return result;
 }
 
 export async function copyAssets(
-  source: Source,
-  assets: ReturnType<typeof deliverables>,
+  readSourceFile: BoundFileReader,
+  assets: readonly DeliverableAsset[],
   cwd: string,
   signal: AbortSignal,
 ): Promise<void> {
   nextAsset: for (const asset of assets) {
     signal.throwIfAborted();
-    const { bytes, executable } = await readBoundFile(source, asset.source, signal);
+    const { bytes, executable } = await readSourceFile(asset.source, signal);
     const dest = join(cwd, asset.target);
     let file = cwd;
     for (const part of asset.target.split('/')) {

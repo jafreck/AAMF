@@ -1,7 +1,7 @@
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { z } from 'zod';
-import { digest, globPath, id, immutable, path, scope } from './contracts.ts';
+import { digest, globPath, id, immutable, isGlobPath, path, scope } from './contracts.ts';
 import { containsPath } from './platform.ts';
 
 const positive = z.int().positive();
@@ -56,8 +56,6 @@ const customLanguageSchema = z.strictObject({
   cacheEnv: z.record(z.string().regex(/^[A-Z_][A-Z_0-9]*$/i), path).optional(),
 });
 
-const GLOB_CHARS = /[*?[{]/;
-
 const assetSchema = z.strictObject({
   path: globPath,
   targetPath: path.optional(),
@@ -69,9 +67,6 @@ const assetSchema = z.strictObject({
 })).superRefine((item, ctx) => {
   if (item.role === 'deliverable' && !item.targetPath) {
     ctx.addIssue({ code: 'custom', path: ['targetPath'], message: 'Deliverable assets require targetPath' });
-  }
-  if (item.role === 'deliverable' && GLOB_CHARS.test(item.path)) {
-    ctx.addIssue({ code: 'custom', path: ['path'], message: 'Deliverable asset path cannot be a glob' });
   }
 });
 
@@ -96,7 +91,7 @@ function excludeGlobsSchema(defaultPatterns: readonly string[] = []) {
     const entries = new Set<string>();
     for (const pattern of patterns) {
       const value = pattern.replace(/^\.\//, '').replace(/\/+$/, '');
-      if (GLOB_CHARS.test(value)) entries.add(value);
+      if (isGlobPath(value)) entries.add(value);
       else {
         const directory = value.includes('/') ? value : `**/${value}`;
         entries.add(directory);

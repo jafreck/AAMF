@@ -7,6 +7,7 @@ import {
   countScopedLines,
   deriveUnitScopeFromTasks,
   inScope,
+  isGlobPath,
   lineRangeCoveredBy,
   lineRangesOverlap,
   mergeLineRanges,
@@ -44,12 +45,6 @@ interface ResolvedUnitScope {
   readonly sourceLines: number;
 }
 
-const GLOB_CHARS = /[*?[{]/;
-
-function isGlobPattern(value: string): boolean {
-  return GLOB_CHARS.test(value);
-}
-
 function expandPattern(
   pattern: string,
   allFiles: readonly string[],
@@ -58,7 +53,7 @@ function expandPattern(
   problems: string[],
 ): string[] {
   if (knownFiles.has(pattern)) return [pattern];
-  if (!isGlobPattern(pattern)) {
+  if (!isGlobPath(pattern)) {
     problems.push(`Unknown ${label}: ${pattern}`);
     return [];
   }
@@ -79,7 +74,7 @@ function expandSkippedSources(
   const exactEntries: SkippedSource[] = [];
   const globEntries: SkippedSource[] = [];
   for (const entry of entries) {
-    if (knownFiles.has(entry.path) || !isGlobPattern(entry.path)) exactEntries.push(entry);
+    if (knownFiles.has(entry.path) || !isGlobPath(entry.path)) exactEntries.push(entry);
     else globEntries.push(entry);
   }
   for (const entry of exactEntries) {

@@ -60,7 +60,7 @@ export function buildPrompt(
   const system = [
     'Target checkout is the current working directory. Original source files are read-only in $RAA_SOURCE_PATH.',
     ...(spec.source.assets.length
-      ? ['Project assets list paths relative to $RAA_SOURCE_PATH; deliverable assets are pre-copied to targetPath in the target checkout.']
+      ? ['Project assets list paths relative to $RAA_SOURCE_PATH; deliverable assets are pre-copied to targetPath (or under targetPath when path is a glob) in the target checkout.']
       : []),
     ...(assignment.details?.verifyMcp === true
       ? ['Use raa-verify MCP tools (verify_workspace, list_oracle_logs, read_oracle_log) to re-run host-managed verification and search stored untruncated oracle logs without leaving the sandbox.']
