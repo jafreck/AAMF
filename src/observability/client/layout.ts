@@ -22,6 +22,7 @@ export interface LayoutEdgeInput {
   readonly id: string;
   readonly source: string;
   readonly target: string;
+  readonly label?: string;
 }
 
 export interface GraphLayoutOptions {

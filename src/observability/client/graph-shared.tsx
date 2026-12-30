@@ -43,6 +43,14 @@ export function isActiveNodeStatus(status: string): boolean {
 export function miniMapNodeColor(node: Node): string {
   if (node.data.searchRole === 'match') return '#f2cc60';
   if (node.data.searchRole === 'dim') return '#21262d';
+  if (node.type === 'communityCard') {
+    if (node.data.inCycle === true) return miniMapColors.failed!;
+    if (node.data.hasSplitFile === true) return miniMapColors.reviewing!;
+    if (node.data.hasEntryPoint === true) return miniMapColors.running!;
+    if (node.data.coverage === 'mapped') return miniMapColors.done!;
+    if (node.data.coverage === 'unmapped') return miniMapColors.paused!;
+    return miniMapColors.pending!;
+  }
   const status = node.data.status;
   if (node.type === 'containerGroup') {
     return typeof status === 'string' ? `${miniMapColors[status] ?? '#444c56'}55` : '#21262d';
@@ -58,6 +66,10 @@ export interface EdgeStyleConfig {
   readonly dash?: string;
 }
 
+const EDGE_LABEL_STYLE = { fill: '#c9d1d9', fontSize: 10, fontWeight: 600 } as const;
+const EDGE_LABEL_BG_STYLE = { fill: '#161b22', fillOpacity: 0.92, stroke: '#30363d', strokeWidth: 1 } as const;
+const EDGE_LABEL_BG_PADDING: [number, number] = [4, 2];
+
 export function buildOrthogonalEdges(
   edges: readonly LayoutEdgeInput[],
   routes: ReadonlyMap<string, readonly Point[]>,
@@ -68,6 +80,7 @@ export function buildOrthogonalEdges(
     source: edge.source,
     target: edge.target,
     type: 'orthogonal',
+    ...(edge.label ? { label: edge.label } : {}),
     data: { points: routes.get(edge.id) },
     ...(cfg.zIndex !== undefined ? { zIndex: cfg.zIndex } : {}),
     markerEnd: { type: MarkerType.ArrowClosed, color: cfg.marker, width: 14, height: 14 },
@@ -79,20 +92,67 @@ export function buildOrthogonalEdges(
   }));
 }
 
+function polylineMidpoint(points: readonly Point[]): Point {
+  let total = 0;
+  for (let i = 1; i < points.length; i++) {
+    total += Math.hypot(points[i]!.x - points[i - 1]!.x, points[i]!.y - points[i - 1]!.y);
+  }
+  const half = total / 2;
+  let walked = 0;
+  for (let i = 1; i < points.length; i++) {
+    const a = points[i - 1]!;
+    const b = points[i]!;
+    const seg = Math.hypot(b.x - a.x, b.y - a.y);
+    if (walked + seg >= half && seg > 0) {
+      const t = (half - walked) / seg;
+      return { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t };
+    }
+    walked += seg;
+  }
+  return points[Math.floor(points.length / 2)]!;
+}
+
 function OrthogonalEdge(props: EdgeProps<Edge<{ readonly points?: readonly Point[] }>>) {
   const points = props.data?.points;
-  const path = points && points.length >= 2
-    ? orthogonalPath(points)
-    : getSmoothStepPath({
-        sourceX: props.sourceX,
-        sourceY: props.sourceY,
-        targetX: props.targetX,
-        targetY: props.targetY,
-        sourcePosition: props.sourcePosition,
-        targetPosition: props.targetPosition,
-        borderRadius: 6,
-      })[0];
-  return <BaseEdge id={props.id} path={path} markerEnd={props.markerEnd} style={props.style} />;
+  let path: string;
+  let labelX: number | undefined;
+  let labelY: number | undefined;
+  if (points && points.length >= 2) {
+    path = orthogonalPath(points);
+    if (props.label) {
+      const mid = polylineMidpoint(points);
+      labelX = mid.x;
+      labelY = mid.y;
+    }
+  } else {
+    const [smoothPath, smoothX, smoothY] = getSmoothStepPath({
+      sourceX: props.sourceX,
+      sourceY: props.sourceY,
+      targetX: props.targetX,
+      targetY: props.targetY,
+      sourcePosition: props.sourcePosition,
+      targetPosition: props.targetPosition,
+      borderRadius: 6,
+    });
+    path = smoothPath;
+    labelX = smoothX;
+    labelY = smoothY;
+  }
+  return (
+    <BaseEdge
+      id={props.id}
+      path={path}
+      markerEnd={props.markerEnd}
+      style={props.style}
+      label={props.label}
+      labelX={labelX}
+      labelY={labelY}
+      labelStyle={EDGE_LABEL_STYLE}
+      labelBgStyle={EDGE_LABEL_BG_STYLE}
+      labelBgPadding={EDGE_LABEL_BG_PADDING}
+      labelBgBorderRadius={4}
+    />
+  );
 }
 
 const edgeTypes = { orthogonal: OrthogonalEdge };

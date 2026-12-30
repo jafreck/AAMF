@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { isSqliteBusyError, sqliteErrorCode } from '../advisory-lock.ts';
-import type { GuidanceRecord } from '../contracts.ts';
+import { sourceRange, type FileUnitOwnership, type GuidanceRecord, type SourceRange } from '../contracts.ts';
 import { readLiveObservation, type LiveObservation } from './live.ts';
 import { reopen, SCHEMA_VERSION, snapshot } from './schema.ts';
 import * as sql from './sql.generated.ts';
@@ -67,28 +67,7 @@ export function readHeadMarker(db: Statements): (RunMarker & { readonly owner: s
 }
 
 export function runAvailability(file: string, busyTimeoutMs = 5000): RunAvailability {
-  if (!existsSync(file)) return 'absent';
-  try {
-    using db = new DatabaseSync(file, { readOnly: true });
-    db.exec(`PRAGMA busy_timeout=${Math.max(0, Math.trunc(busyTimeoutMs))}`);
-    const version = versionRow.parse(db.prepare(sql.READ_VERSION).get()).user_version;
-    if (version === 0) {
-      const present = db.prepare(sql.READ_SCHEMA_PRESENT).get();
-      return present ? 'unsupported' : 'uninitialized';
-    }
-    if (version !== SCHEMA_VERSION) return 'unsupported';
-    return readHeadMarker(db) ? 'ready' : 'uninitialized';
-  } catch (error) {
-    if (isSqliteBusyError(error)) throw error;
-    const code = sqliteErrorCode(error);
-    if (code !== undefined && (code & 0xff) === 14 && !existsSync(file)) {
-      return 'absent';
-    }
-    if (error instanceof z.ZodError || (code !== undefined && unreadableSqliteCodes.has(code & 0xff))) {
-      return 'unreadable';
-    }
-    throw error;
-  }
+  return readReadyRun(file, () => undefined, busyTimeoutMs).availability;
 }
 
 function summarizeCost(attempts: readonly AttemptRecord[]): CostTotals {
@@ -178,6 +157,103 @@ export function readTaskContext(db: Statements, taskId: string): TaskContext | n
       commitSha: task.commitSha,
     },
   };
+}
+
+const unitSourceRow = z.object({
+  unit_id: z.string(),
+  sources_json: z.string(),
+  ranges_json: z.string().nullable(),
+});
+const stringArraySchema = z.array(z.string());
+const sourceRangeArraySchema = z.array(sourceRange);
+
+export function readUnitSourceOwnership(db: Statements): FileUnitOwnership[] {
+  const ownership: FileUnitOwnership[] = [];
+  for (const raw of db.prepare(sql.READ_UNIT_SOURCES).all()) {
+    const row = unitSourceRow.parse(raw);
+    const sources = stringArraySchema.parse(JSON.parse(row.sources_json));
+    const ranges: SourceRange[] = row.ranges_json
+      ? sourceRangeArraySchema.parse(JSON.parse(row.ranges_json))
+      : [];
+    const rangesByFile = ranges.length ? Map.groupBy(ranges, range => range.path) : undefined;
+    for (const file of sources) {
+      const fileRanges = rangesByFile?.get(file);
+      ownership.push({
+        unitId: row.unit_id,
+        file,
+        ranges: fileRanges?.length ? fileRanges.map(r => ({ start: r.start, end: r.end })) : null,
+      });
+    }
+  }
+  return ownership;
+}
+
+export interface LoreRunState {
+  readonly ownership: readonly FileUnitOwnership[];
+  readonly skippedPaths: readonly string[];
+}
+
+export interface CachedLoreRunState {
+  readonly marker: RunMarker;
+  readonly state: LoreRunState;
+}
+
+const EMPTY_LORE_RUN_STATE: LoreRunState = { ownership: [], skippedPaths: [] };
+
+export function readReadyRun<T>(
+  file: string,
+  body: (db: DatabaseSync, marker: RunMarker & { readonly owner: string | null }) => T,
+  busyTimeoutMs = 5000,
+): { readonly availability: 'ready'; readonly value: T } | { readonly availability: Exclude<RunAvailability, 'ready'> } {
+  if (!existsSync(file)) return { availability: 'absent' };
+  try {
+    using db = new DatabaseSync(file, { readOnly: true });
+    db.exec(`PRAGMA busy_timeout=${Math.max(0, Math.trunc(busyTimeoutMs))}`);
+    const version = versionRow.parse(db.prepare(sql.READ_VERSION).get()).user_version;
+    if (version === 0) {
+      const present = db.prepare(sql.READ_SCHEMA_PRESENT).get();
+      return { availability: present ? 'unsupported' : 'uninitialized' };
+    }
+    if (version !== SCHEMA_VERSION) return { availability: 'unsupported' };
+    return snapshot(db, tx => {
+      const marker = readHeadMarker(tx);
+      if (!marker) return { availability: 'uninitialized' as const };
+      return { availability: 'ready' as const, value: body(tx, marker) };
+    });
+  } catch (error) {
+    if (isSqliteBusyError(error)) throw error;
+    const code = sqliteErrorCode(error);
+    if (code !== undefined && (code & 0xff) === 14 && !existsSync(file)) {
+      return { availability: 'absent' };
+    }
+    if (error instanceof z.ZodError || (code !== undefined && unreadableSqliteCodes.has(code & 0xff))) {
+      return { availability: 'unreadable' };
+    }
+    throw error;
+  }
+}
+
+export function readLoreRunState(
+  file: string,
+  cached?: CachedLoreRunState | null,
+  busyTimeoutMs = 5000,
+): { readonly marker: RunMarker | null; readonly state: LoreRunState } {
+  const res = readReadyRun(
+    file,
+    (tx, marker) => {
+      if (cached && cached.marker.runId === marker.runId && cached.marker.revision === marker.revision) {
+        return { marker: cached.marker, state: cached.state };
+      }
+      const rawRun = tx.prepare(sql.READ_RUN).get();
+      const skippedPaths = rawRun ? mapRun(rawRun).skippedSources.map(item => item.path) : [];
+      return {
+        marker: { runId: marker.runId, revision: marker.revision },
+        state: { ownership: readUnitSourceOwnership(tx), skippedPaths },
+      };
+    },
+    busyTimeoutMs,
+  );
+  return res.availability === 'ready' ? res.value : { marker: null, state: EMPTY_LORE_RUN_STATE };
 }
 
 export function queryRun<T>(file: string, body: (db: DatabaseSync) => T): T {

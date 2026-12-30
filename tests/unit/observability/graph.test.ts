@@ -15,8 +15,12 @@ import {
   unitNodeId,
 } from '../../../src/observability/client/graph-model.ts';
 import { layoutGraph, orthogonalPath } from '../../../src/observability/client/layout.ts';
-import { buildLoreModel } from '../../../src/observability/client/lore-model.ts';
-import type { SourceOverview } from '../../../src/contracts.ts';
+import {
+  buildArchitectureModel,
+  buildCoverageModel,
+  disambiguateCommunityLabels,
+} from '../../../src/observability/client/lore-model.ts';
+import type { DashboardLoreGraph } from '../../../src/contracts.ts';
 import type {
   DashboardFinalization,
   DashboardSetup,
@@ -30,6 +34,9 @@ function makeUnit(overrides: Partial<DashboardUnit> & { readonly id: string }): 
     root: `crates/${overrides.id}`,
     packageName: overrides.id,
     contract: '',
+    sources: [],
+    sourceLines: 0,
+    jitPending: false,
     status: 'done',
     dependsOn: [],
     baseCommit: null,
@@ -408,46 +415,123 @@ describe('observability graph model', () => {
     expect(afterUnitsArrive.expanded.has(SETUP_NODE_ID)).toBe(false);
   });
 
-  it('preserves mapped units when searching source files in Lore mapping mode', () => {
-    const lore: SourceOverview = {
-      files: { 'src/parser/lexer.ts': 20, 'src/common.ts': 15, 'src/unused.ts': 10 },
-      entryPoints: [],
-      declarations: {},
-      modules: [],
+  it('disambiguates duplicate sibling community labels and builds architecture and coverage models', () => {
+    const lore: DashboardLoreGraph = {
+      parentId: null,
+      level: 1,
+      scope: [],
+      nodes: [
+        {
+          id: 'c-111111111111',
+          parentId: null,
+          label: 'src',
+          kind: 'community',
+          level: 1,
+          fileCount: 2,
+          symbolCount: 5,
+          totalLines: 40,
+          hubSymbols: ['lex'],
+          sampleFiles: ['src/parser/lexer.ts', 'src/parser/ast.ts'],
+          canDrillDown: true,
+          hasEntryPoint: true,
+          hasSplitFile: false,
+          skipped: false,
+          unitIds: ['parser'],
+        },
+        {
+          id: 'c-222222222222',
+          parentId: null,
+          label: 'src',
+          kind: 'community',
+          level: 1,
+          fileCount: 2,
+          symbolCount: 4,
+          totalLines: 30,
+          hubSymbols: ['shared'],
+          sampleFiles: ['src/common/util.ts', 'src/legacy.ts'],
+          canDrillDown: false,
+          hasEntryPoint: false,
+          hasSplitFile: true,
+          skipped: false,
+          unitIds: ['lexer', 'parser'],
+        },
+        {
+          id: 'c-333333333333',
+          parentId: null,
+          label: 'src/unused.ts',
+          kind: 'file',
+          level: 1,
+          fileCount: 1,
+          symbolCount: 0,
+          totalLines: 10,
+          hubSymbols: [],
+          sampleFiles: ['src/unused.ts'],
+          canDrillDown: false,
+          hasEntryPoint: false,
+          hasSplitFile: false,
+          skipped: true,
+          unitIds: [],
+        },
+        {
+          id: 'c-444444444444',
+          parentId: null,
+          label: 'src/orphan.ts',
+          kind: 'file',
+          level: 1,
+          fileCount: 1,
+          symbolCount: 1,
+          totalLines: 8,
+          hubSymbols: ['orphanFn'],
+          sampleFiles: ['src/orphan.ts'],
+          canDrillDown: false,
+          hasEntryPoint: false,
+          hasSplitFile: false,
+          skipped: false,
+          unitIds: [],
+        },
+      ],
+      edges: [{ from: 'c-111111111111', to: 'c-222222222222', weight: 3 }],
       cycles: [],
-      seams: [],
-      unresolved: [],
+      totals: { nodes: 4, edges: 1, files: 6, symbols: 10, lines: 88 },
+      truncatedNodes: false,
+      truncatedEdges: false,
     };
     const units = [
       makeUnit({ id: 'lexer', root: 'out/lexer', taskTotal: 1 }),
       makeUnit({ id: 'parser', root: 'out/parser', taskTotal: 1 }),
-    ];
-    const tasks = [
-      makeTask({ id: 't-shared-lexer', unitId: 'lexer', sources: ['src/common.ts'] }),
-      makeTask({ id: 't-lexer', unitId: 'parser', sources: ['src/parser/lexer.ts', 'src/common.ts'] }),
+      makeUnit({ id: 'other', root: 'out/other', taskTotal: 1 }),
     ];
 
-    const searched = buildLoreModel(lore, { units, tasks }, 'mapping', 'lexer.ts');
-    const srcNode = searched.items.find(item => item.id === 'src:src/parser/lexer.ts');
-    const unitNode = searched.items.find(item => item.id === 'unit:parser');
-    expect(srcNode?.detail).toBe('→ parser');
-    expect(unitNode?.id).toBe('unit:parser');
-    expect(searched.links).toEqual([
-      { id: 'src:src/parser/lexer.ts->unit:parser', source: 'src:src/parser/lexer.ts', target: 'unit:parser' },
+    const labels = disambiguateCommunityLabels(lore.nodes);
+    expect(labels.get('c-111111111111')).toBe('src · parser');
+    expect(labels.get('c-222222222222')).toBe('src · common');
+    expect(labels.get('c-333333333333')).toBe('src/unused.ts');
+
+    const archView = buildArchitectureModel(lore, 'lex');
+    expect(archView.items.map(i => i.node.id)).toEqual(['c-111111111111', 'c-222222222222']);
+    expect(archView.items[0]?.displayLabel).toBe('src · parser');
+    expect(archView.items[0]?.node.hasEntryPoint).toBe(true);
+    expect(archView.items[1]?.node.hasSplitFile).toBe(true);
+    expect(archView.links).toEqual([
+      { id: 'comm:c-111111111111->comm:c-222222222222', source: 'comm:c-111111111111', target: 'comm:c-222222222222', label: '3' },
     ]);
 
-    const unitSearch = buildLoreModel(lore, { units, tasks }, 'mapping', 'parser');
-    const sharedSrc = unitSearch.items.find(item => item.id === 'src:src/common.ts');
-    expect(sharedSrc?.unitId).toBe('parser');
+    const coverageAll = buildCoverageModel(lore, units, 'all', '');
+    expect(coverageAll.summary).toEqual({ total: 4, mapped: 2, split: 1, skipped: 1, unmapped: 1 });
+    expect(coverageAll.units.map(u => u.unit.id)).toEqual(['lexer', 'parser', 'other']);
+    expect(coverageAll.units.find(u => u.unit.id === 'parser')?.communityIds).toEqual([
+      'c-111111111111',
+      'c-222222222222',
+    ]);
+    expect(coverageAll.units.find(u => u.unit.id === 'other')?.communityIds).toEqual([]);
 
-    const loreWithModules: SourceOverview = {
-      ...lore,
-      modules: [
-        { id: 2, files: ['src/parser/lexer.ts'], symbolCount: 3, symbols: ['lex'], totalLines: 20, dependsOn: [], dependedOnBy: [] },
-      ],
-    };
-    expect(buildLoreModel(loreWithModules, { units, tasks }, 'modules', 'module 2').items.map(i => i.id)).toEqual(['mod:2']);
-    expect(buildLoreModel(loreWithModules, { units, tasks }, 'modules', 'module-2').items.map(i => i.id)).toEqual(['mod:2']);
+    expect(buildCoverageModel(lore, units, 'split', '').communities.map(c => c.node.id)).toEqual(['c-222222222222']);
+    expect(buildCoverageModel(lore, units, 'skipped', '').communities.map(c => c.node.id)).toEqual(['c-333333333333']);
+    expect(buildCoverageModel(lore, units, 'unmapped', '').communities.map(c => c.node.id)).toEqual(['c-444444444444']);
+
+    const coverageSearched = buildCoverageModel(lore, units, 'all', 'lexer.ts');
+    expect(coverageSearched.communities.map(c => c.node.id)).toEqual(['c-111111111111']);
+    expect(coverageSearched.units.map(u => u.unit.id)).toEqual(['parser']);
 
     const pkgUnit = makeUnit({ id: 'lexer', root: 'out/lexer', packageName: '@demo/lexer-pkg', taskTotal: 1 });
     const pkgTask = makeTask({ id: 't-pkg', unitId: 'lexer', sources: ['src/origin.ts'], paths: ['out/lexer/index.js'] });

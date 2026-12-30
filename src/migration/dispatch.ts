@@ -33,6 +33,9 @@ export function toUnitRef(unit: Unit): NonNullable<AgentAssignment['unit']> {
     contract: unit.contract,
     packageName: unit.packageName,
     dependsOn: unit.dependsOn,
+    ...(unit.sources?.length ? { sources: unit.sources } : {}),
+    ...(unit.ranges?.length ? { ranges: unit.ranges } : {}),
+    ...(unit.sourceLines !== undefined ? { sourceLines: unit.sourceLines } : {}),
   };
 }
 
@@ -154,6 +157,41 @@ export async function dispatchAttempt(
   return { attemptId, output };
 }
 
+export function createSingleValidator<T>(
+  validate: (candidate: AgentResult) => T | undefined,
+): {
+  readonly validate: (candidate: AgentResult) => void;
+  readonly resolve: (output: AgentResult) => T | undefined;
+} {
+  let cached: { readonly candidate: AgentResult; readonly value: T | undefined } | undefined;
+  return {
+    validate(candidate) {
+      try {
+        cached = { candidate, value: validate(candidate) };
+      } catch (error) {
+        throw new SemanticCorrection(error instanceof Error ? error.message : String(error), candidate);
+      }
+    },
+    resolve(output) {
+      if (cached && cached.candidate === output) return cached.value;
+      try {
+        return validate(output);
+      } catch (error) {
+        throw new SemanticCorrection(error instanceof Error ? error.message : String(error), output);
+      }
+    },
+  };
+}
+
+export class SemanticPlanExhaustedError extends Error {
+  readonly detail: string;
+  constructor(prefix: string, detail: string) {
+    super(`${prefix}: ${detail}`);
+    this.name = 'SemanticPlanExhaustedError';
+    this.detail = detail;
+  }
+}
+
 export async function retrySemanticPlan<T>(
   maxAttempts: number,
   failurePrefix: string,
@@ -178,7 +216,7 @@ export async function retrySemanticPlan<T>(
       throw error;
     }
   }
-  throw new Error(`${failurePrefix}: ${lastError ?? 'exhausted attempts'}`);
+  throw new SemanticPlanExhaustedError(failurePrefix, lastError ?? 'exhausted attempts');
 }
 
 function isEnoent(error: unknown): boolean {

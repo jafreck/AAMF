@@ -7,6 +7,7 @@ import {
   formatDuration,
   isBlockingFinding,
   isHardCheckFailure,
+  isUnitJitPending,
   shortCommit,
   type DashboardCapabilities,
   type DashboardFinalization,
@@ -242,12 +243,21 @@ export function buildSetup(
       : latestPlan
         ? mapAttemptStatus(latestPlan.status)
         : 'pending';
+  const unitsWithTasks = new Set(facts.tasks.map(t => t.unitId));
+  const jitPendingUnits = facts.units.filter(u => isUnitJitPending(unitsWithTasks.has(u.id), u.status)).length;
+  const planMeta = planCp
+    ? jitPendingUnits > 0
+      ? `${facts.units.length} units · ${facts.tasks.length} tasks · ${jitPendingUnits} JIT pending`
+      : `${facts.units.length} units · ${facts.tasks.length} tasks`
+    : planStatus === 'running'
+      ? 'planning…'
+      : latestPlan?.status ?? 'pending';
   const planStep = makeStep(
     'setup',
     'plan',
     'setup:plan',
     'Plan',
-    planCp ? `${facts.units.length} units · ${facts.tasks.length} tasks` : planStatus === 'running' ? 'planning…' : latestPlan?.status ?? 'pending',
+    planMeta,
     planStatus,
     {
       attemptId: latestPlan?.id ?? null,

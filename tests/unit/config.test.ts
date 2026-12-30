@@ -269,4 +269,46 @@ describe('config schema', () => {
       }, '/workspace/project')).toThrow(ConfigurationError);
     }
   });
+
+  it('supports globs in reference source.assets while rejecting globs in deliverable assets', () => {
+    const spec = parseConfig({
+      name: 'demo',
+      source: {
+        path: './src',
+        languages: ['c'],
+        assets: [
+          { path: 'catalog/pg_*.dat', role: 'reference' },
+          { path: 'stopwords/**/*.stop' },
+          { path: 'schema.sql', targetPath: 'db/schema.sql', role: 'deliverable' },
+        ],
+      },
+      target: { path: './out', language: 'rust' },
+    }, '/workspace');
+
+    expect(spec.source.assets).toEqual([
+      { path: 'catalog/pg_*.dat', role: 'reference' },
+      { path: 'stopwords/**/*.stop', role: 'reference' },
+      { path: 'schema.sql', targetPath: 'db/schema.sql', role: 'deliverable' },
+    ]);
+
+    expect(() => parseConfig({
+      name: 'demo',
+      source: {
+        path: './src',
+        languages: ['c'],
+        assets: [{ path: 'schemas/*.sql', targetPath: 'db/schema.sql', role: 'deliverable' }],
+      },
+      target: { path: './out', language: 'rust' },
+    }, '/workspace')).toThrow(ConfigurationError);
+
+    expect(() => parseConfig({
+      name: 'demo',
+      source: {
+        path: './src',
+        languages: ['c'],
+        assets: [{ path: 'schemas/*.sql', targetPath: 'db/schema.sql' }],
+      },
+      target: { path: './out', language: 'rust' },
+    }, '/workspace')).toThrow(ConfigurationError);
+  });
 });

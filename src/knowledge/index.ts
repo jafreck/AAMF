@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, extname, join, relative, resolve, sep } from 'node:path';
-import { dirname as posixDirname, matchesGlob } from 'node:path/posix';
+import { matchesGlob } from 'node:path/posix';
 import { fileURLToPath } from 'node:url';
 import {
   FileNotFoundError,
@@ -13,26 +13,33 @@ import {
   resolveExecutable,
   type EdgeKind,
   type LoreIndex,
+  type SymbolRecord,
 } from '@jafreck/lore';
 import { z } from 'zod';
 import { absolute, type Spec } from '../config.ts';
 import {
   canonical,
   path,
-  sourceOverview as sourceOverviewSchema,
   type Plan,
+  type SkippedSource,
   type Source,
-  type SourceOverview,
-  type SourceOverviewDeclaration,
-  type SourceOverviewModule,
+  type SourceFileGraphEdge,
   type SourceRetrieval,
+  type SourceSymbolEdge,
+  type Task,
+  type Unit,
+  type UnitDeclaration,
+  type UnitGraphFile,
+  type UnitGraphResult,
 } from '../contracts.ts';
 import { sourceAdapters } from '../languages/index.ts';
 import { makeWritableRecursive, preservesPosixMode } from '../platform.ts';
 import { indexerConfiguration } from './indexers.ts';
-import { seamId, symbolId, validate, type Evidence } from './plan.ts';
+import { validate, validateUnitTasks, type Evidence, type ValidateOptions } from './plan.ts';
 import { nativeDatabase, projectInputs } from './project.ts';
 import { assignedSnippets } from './snippets.ts';
+
+export { computeCommunityCycles, readLoreCommunityDetail, readLoreCommunityGraph } from './lore-dashboard.ts';
 
 interface Snapshot extends Evidence {
   readonly manifest: string;
@@ -42,12 +49,8 @@ interface Snapshot extends Evidence {
   release(): Promise<void>;
 }
 
-interface LoreEdge {
-  readonly from: string;
-  readonly to: string | null;
-  readonly kind: string;
-  readonly name: string;
-  readonly line: number;
+function compareText(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
 }
 
 class LoreSnapshotMismatchError extends Error {
@@ -79,6 +82,8 @@ const ignoredSourceDirs = new Set([
   'coverage',
 ]);
 const relationKinds: readonly EdgeKind[] = ['call', 'type_ref', 'implements', 'extends', 'overrides', 'reference'];
+const UNIT_DECLARATION_BYTE_BUDGET = 32 * 1024;
+const MAX_UNIT_BOUNDARY_EDGES = 200;
 
 const sha256 = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex');
 const loreCli = join(dirname(fileURLToPath(import.meta.resolve('@jafreck/lore'))), 'cli.js');
@@ -127,244 +132,47 @@ function local(root: string, file: string): string {
   return path.parse(relative(root, file).split(sep).join('/'));
 }
 
-function dependencyOverview(edges: readonly LoreEdge[]) {
-  const seams = new Map<string, { id: string; from: string; to: string; kind: string; name: string; lines: number[] }>();
-  for (const edge of edges) {
-    if (!edge.to) continue;
-    const id = seamId(edge);
-    let seam = seams.get(id);
-    if (!seam) {
-      seam = { id, from: edge.from, to: edge.to, kind: edge.kind, name: edge.name, lines: [] };
-      seams.set(id, seam);
-    }
-    if (!seam.lines.includes(edge.line)) seam.lines.push(edge.line);
-  }
-  for (const seam of seams.values()) seam.lines.sort((a, b) => a - b);
-  const unresolved = Map.groupBy(edges.filter(edge => !edge.to), edge => edge.from);
-  const order = (seam: { from: string; to: string; kind: string; name: string; id: string }) =>
-    `${seam.from}\0${seam.to}\0${seam.kind}\0${seam.name}\0${seam.id}`;
-  return {
-    seams: [...seams.values()].sort((a, b) => (order(a) < order(b) ? -1 : order(a) > order(b) ? 1 : 0)),
-    unresolved: [...unresolved].map(([file, refs]) => [file, refs.length] as [string, number]),
-  };
-}
-
-function findStronglyConnectedCycles(adjacency: readonly (readonly number[])[]): number[][] {
-  let nextIndex = 0;
-  const indices = Array.from({ length: adjacency.length }, () => -1);
-  const lowlink = Array.from({ length: adjacency.length }, () => 0);
-  const onStack = Array.from({ length: adjacency.length }, () => false);
-  const stack: number[] = [];
-  const cycles: number[][] = [];
-
-  function visit(node: number) {
-    indices[node] = nextIndex;
-    lowlink[node] = nextIndex;
-    nextIndex++;
-    stack.push(node);
-    onStack[node] = true;
-    for (const dep of adjacency[node]!) {
-      if (indices[dep] === -1) {
-        visit(dep);
-        lowlink[node] = Math.min(lowlink[node]!, lowlink[dep]!);
-      } else if (onStack[dep]) {
-        lowlink[node] = Math.min(lowlink[node]!, indices[dep]!);
-      }
-    }
-    if (lowlink[node] === indices[node]) {
-      const component: number[] = [];
-      for (;;) {
-        const member = stack.pop()!;
-        onStack[member] = false;
-        component.push(member);
-        if (member === node) break;
-      }
-      if (component.length > 1) {
-        component.sort((a, b) => a - b);
-        cycles.push(component);
-      }
-    }
-  }
-
-  for (let i = 0; i < adjacency.length; i++) {
-    if (indices[i] === -1) visit(i);
-  }
-  cycles.sort((a, b) => a[0]! - b[0]!);
-  return cycles;
-}
-
-export function buildModuleGraph(
-  fileList: readonly string[],
-  files: Readonly<Record<string, number>>,
-  declarations: Readonly<Record<string, readonly SourceOverviewDeclaration[]>>,
-  edges: readonly LoreEdge[],
-): { readonly modules: SourceOverviewModule[]; readonly cycles: number[][] } {
-  const dirs = new Set(fileList.map(file => posixDirname(file)));
-  const groupByDir = dirs.size > 1;
-  const buckets = new Map<string, string[]>();
-  for (const file of fileList) {
-    const key = groupByDir ? posixDirname(file) : file;
-    const list = buckets.get(key) ?? [];
-    list.push(file);
-    buckets.set(key, list);
-  }
-  const orderedKeys = [...buckets.keys()].sort();
-  const fileToModule = new Map<string, number>();
-  const dependsSets = orderedKeys.map(() => new Set<number>());
-  const dependedSets = orderedKeys.map(() => new Set<number>());
-
-  for (let id = 0; id < orderedKeys.length; id++) {
-    for (const file of buckets.get(orderedKeys[id]!)!) {
-      fileToModule.set(file, id);
-    }
-  }
-  for (const edge of edges) {
-    if (!edge.to) continue;
-    const fromMod = fileToModule.get(edge.from);
-    const toMod = fileToModule.get(edge.to);
-    if (fromMod === undefined || toMod === undefined || fromMod === toMod) continue;
-    dependsSets[fromMod]!.add(toMod);
-    dependedSets[toMod]!.add(fromMod);
-  }
-
-  const modules: SourceOverviewModule[] = orderedKeys.map((key, id) => {
-    const memberFiles = buckets.get(key)!.toSorted();
-    let totalLines = 0;
-    let symbolCount = 0;
-    const symbolNames = new Set<string>();
-    for (const file of memberFiles) {
-      totalLines += files[file] ?? 0;
-      const decls = declarations[file] ?? [];
-      symbolCount += decls.length;
-      for (const decl of decls) symbolNames.add(decl.name);
-    }
-    return {
-      id,
-      files: memberFiles,
-      symbolCount,
-      symbols: [...symbolNames].sort(),
-      totalLines,
-      dependsOn: [...dependsSets[id]!].sort((a, b) => a - b),
-      dependedOnBy: [...dependedSets[id]!].sort((a, b) => a - b),
-    };
-  });
-  const cycles = findStronglyConnectedCycles(modules.map(module => module.dependsOn));
-  return { modules, cycles };
-}
-
-function extractLoreGraph(
+export function loreStructuralDigest(
   lore: LoreIndex,
-  options: {
-    readonly files?: readonly string[];
-    readonly digests?: ReadonlyMap<string, string>;
-    readonly entryPoints: readonly string[];
-    readonly lines: ReadonlyMap<string, number> | null;
-  },
-): {
-  readonly overview: SourceOverview;
-  readonly structure: string;
-  readonly totalSymbols: number;
-} {
-  const rootDir = lore.status().rootDir;
-  const targetFiles = options.files ? [...options.files] : lore.listFiles().map(file => file.path);
-  const targetFileSet = new Set(targetFiles);
-  const files: Record<string, number> = {};
-  const declarations: Record<string, SourceOverviewDeclaration[]> = {};
-  const edges: LoreEdge[] = [];
-  const structure = createHash('sha256');
-  let totalSymbols = 0;
-
-  for (const file of targetFiles) {
-    let inspection: ReturnType<LoreIndex['inspectFile']>;
-    try {
-      inspection = lore.inspectFile(file);
-    } catch (error) {
-      if (error instanceof FileNotFoundError) {
-        if (options.digests) throw new LoreSnapshotMismatchError(file);
-        continue;
-      }
-      throw error;
-    }
-    if (options.digests && inspection.file.hash !== options.digests.get(file)) {
+  files: readonly string[],
+  digests: ReadonlyMap<string, string>,
+): { readonly structure: string; readonly totalSymbols: number } {
+  const indexedFiles = new Map(lore.listFiles().map(file => [file.path, file]));
+  const hash = createHash('sha256');
+  for (const file of files) {
+    const row = indexedFiles.get(file);
+    if (!row || row.hash !== digests.get(file)) {
       throw new LoreSnapshotMismatchError(file);
     }
-
-    const symbols = inspection.symbols
-      .map(s => ({
-        ...s,
-        signature: s.signature?.replaceAll(`${rootDir}${sep}`, '').replaceAll(`${rootDir}/`, '') ?? null,
-      }))
-      .sort((a, b) => a.startLine - b.startLine || b.endLine - a.endLine || a.name.localeCompare(b.name));
-    totalSymbols += symbols.length;
-
-    files[file] = options.lines?.get(file) ?? inspection.file.lineCount;
-    declarations[file] = symbols.filter(s => !s.parentId).map(s => {
-      const startLine = Math.max(1, s.startLine);
-      const endLine = Math.max(startLine, s.endLine);
-      return {
-        id: symbolId(file, { kind: s.kind, name: s.name, signature: s.signature, startLine }),
-        name: s.name,
-        kind: s.kind,
-        signature: s.signature,
-        startLine,
-        endLine,
-      };
-    });
-
-    const rawEdges = lore.relations({
-      file,
-      direction: 'outgoing',
-      kinds: relationKinds,
-      depth: 1,
-      includeExternal: true,
-      limit: null,
-    }).edges;
-    const mappedEdges = rawEdges.map(edge => ({
-      kind: edge.kind,
-      line: edge.line !== null && edge.line >= 1 ? edge.line : 1,
-      caller: edge.sourceName,
-      name: edge.targetName,
-      to: edge.targetFile && targetFileSet.has(edge.targetFile) ? edge.targetFile : null,
-    }));
-    structure.update(JSON.stringify([
-      file,
-      symbols.map(s => [s.startLine, s.endLine, s.kind, s.name]),
-      mappedEdges,
-    ]));
-    for (const edge of mappedEdges) {
-      if (edge.to !== file) edges.push({ from: file, ...edge });
-    }
+    hash.update(JSON.stringify([file, row.hash, row.lineCount]));
   }
-
-  const orderedFiles = Object.keys(files).sort();
-  const { modules, cycles } = buildModuleGraph(orderedFiles, files, declarations, edges);
-  const overview = sourceOverviewSchema.parse({
-    files,
-    entryPoints: [...options.entryPoints],
-    declarations,
-    modules,
-    cycles,
-    ...dependencyOverview(edges),
-  });
-  return { overview, structure: structure.digest('hex'), totalSymbols };
+  const graph = lore.fileGraph();
+  hash.update(JSON.stringify(graph.edges));
+  hash.update(String(graph.externalEdgeCount));
+  const communities = lore.communityGraph({ maxNodes: 1000, maxEdges: 0 });
+  hash.update(JSON.stringify([communities.nodes.map(node => node.id), communities.totals]));
+  const status = lore.status();
+  return { structure: hash.digest('hex'), totalSymbols: status.symbols };
 }
 
-export function readLoreOverview(dbPath: string, entryPoints: readonly string[] = []): SourceOverview | null {
-  if (!existsSync(dbPath)) return null;
-  const lore = openLore(dbPath);
-  try {
-    if (!lore.status().rootDir) {
-      throw new Error(`Lore database missing recorded root_dir: ${dbPath}`);
-    }
-    return extractLoreGraph(lore, { entryPoints, lines: null }).overview;
-  } finally {
-    lore.close();
-  }
-}
-
-export function validatePlan(spec: Spec, source: Source, plan: Plan): Plan {
+export function validatePlan(spec: Spec, source: Source, plan: Plan, options?: ValidateOptions): Plan {
   if (released.has(source)) throw new Error('Source snapshot released');
-  return validate(spec, source, plan, snapshots.get(source));
+  return validate(spec, source, plan, snapshots.get(source), options);
+}
+
+export function validateUnitTaskPlan(
+  spec: Spec,
+  source: Source,
+  plan: Plan,
+  unit: Unit,
+  input: {
+    readonly tasks: readonly Task[];
+    readonly skippedSources?: readonly SkippedSource[];
+  },
+  existingIds: ReadonlySet<string>,
+) {
+  if (released.has(source)) throw new Error('Source snapshot released');
+  return validateUnitTasks(spec, source, plan, unit, input, existingIds, snapshots.get(source));
 }
 
 export function sourceManifest(source: Source): string | undefined {
@@ -422,20 +230,72 @@ async function walkSelectedFiles(
   return results;
 }
 
+const ASSET_GLOB = /[*?[{]/;
+
+async function resolveAssetFiles(
+  rootDir: string,
+  assets: Spec['source']['assets'],
+  skipGlobs: readonly string[],
+): Promise<string[]> {
+  if (!assets.length) return [];
+  const resolved = new Set<string>();
+  const globAssets: string[] = [];
+  for (const asset of assets) {
+    if (ASSET_GLOB.test(asset.path)) {
+      globAssets.push(asset.path);
+    } else {
+      await regular(rootDir, asset.path);
+      resolved.add(asset.path);
+    }
+  }
+  if (globAssets.length) {
+    const candidates: string[] = [];
+    async function walk(dir: string) {
+      const entries = await readdir(join(rootDir, dir), { withFileTypes: true });
+      for (const entry of entries) {
+        const rel = dir ? `${dir}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) {
+          if (ignoredSourceDirs.has(entry.name)) continue;
+          if (skipGlobs.some(pattern => matchesGlob(rel, pattern))) continue;
+          await walk(rel);
+          continue;
+        }
+        if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+        if (skipGlobs.some(pattern => matchesGlob(rel, pattern))) continue;
+        candidates.push(rel);
+      }
+    }
+    await walk('');
+    candidates.sort();
+    for (const pattern of globAssets) {
+      const matched = candidates.filter(file => matchesGlob(file, pattern));
+      if (!matched.length) throw new Error(`Asset glob matched no files: ${pattern}`);
+      for (const file of matched) {
+        await regular(rootDir, file);
+        resolved.add(file);
+      }
+    }
+  }
+  return [...resolved].sort();
+}
+
 async function selection(spec: Spec, skipIndex: boolean) {
   const { source } = spec;
   const rootDir = await realpath(source.path);
   const excludeGlobs = [...source.exclude, ...source.indexing.exclude];
   const mirrorExclude = [...source.indexing.exclude];
+  const nestedSkips: string[] = [];
   for (const dir of [spec.stateDir, spec.target.path]) {
     const resolvedDir = absolute(process.cwd(), dir);
     const nested = relative(rootDir, resolvedDir).split(sep).join('/');
     if (path.safeParse(nested).success) {
       excludeGlobs.push(nested, `${nested}/**`);
       mirrorExclude.push(nested, `${nested}/**`);
+      nestedSkips.push(nested, `${nested}/**`);
     }
   }
-  for (const asset of source.assets) excludeGlobs.push(asset.path.replace(/[\\*?[\]{}()!+@]/g, '\\$&'));
+  const assetFiles = await resolveAssetFiles(rootDir, source.assets, nestedSkips);
+  for (const file of assetFiles) excludeGlobs.push(file.replace(/[\\*?[\]{}()!+@]/g, '\\$&'));
   const adapters = sourceAdapters(spec);
   const extToLang = new Map<string, string>();
   for (const adapter of adapters) {
@@ -452,7 +312,6 @@ async function selection(spec: Spec, skipIndex: boolean) {
   for (const file of source.entryPoints) {
     if (!files.includes(file)) throw new Error(`Entry point not selected for indexing: ${file}`);
   }
-  for (const asset of source.assets) await regular(rootDir, asset.path);
   const languages = [...new Set(entries.map(entry => entry.language))].sort();
   const commands = new Set<string>();
   for (const lang of languages) {
@@ -471,6 +330,7 @@ async function selection(spec: Spec, skipIndex: boolean) {
     rootDir,
     excludeGlobs,
     files,
+    assetFiles,
     languages,
     indexers: [...commands],
     mirrorExclude,
@@ -487,18 +347,17 @@ export async function probeSource(spec: Spec, skipIndex = false) {
 }
 
 async function capture(
-  spec: Spec,
   selected: Awaited<ReturnType<typeof selection>>,
   root: string,
   dirs: Set<string>,
   signal: AbortSignal,
 ) {
-  const { rootDir, files } = selected;
+  const { rootDir, files, assetFiles } = selected;
   const digests = new Map<string, string>();
   const lines = new Map<string, number>();
   const executable: string[] = [];
   const code = new Set(files);
-  const inputs = new Set([...files, ...spec.source.assets.map(asset => asset.path)]);
+  const inputs = new Set([...files, ...assetFiles]);
   for (const file of [...inputs].sort()) {
     signal.throwIfAborted();
     const original = await regular(rootDir, file);
@@ -557,12 +416,27 @@ export async function cleanupOrphans(stateDir: string): Promise<void> {
   await sweepEntries(join(root, 'oracle-logs'), () => true);
 }
 
+function resolveTopLevelSymbol(
+  symbolId: string,
+  byId: ReadonlyMap<string, SymbolRecord>,
+): SymbolRecord | undefined {
+  let cur = byId.get(symbolId);
+  if (!cur?.parentId) return cur;
+  const seen = new Set<string>();
+  while (cur.parentId && !seen.has(cur.id)) {
+    seen.add(cur.id);
+    const parent = byId.get(cur.parentId);
+    if (!parent) break;
+    cur = parent;
+  }
+  return cur;
+}
+
 function createSourceSnapshot(params: {
   root: string;
   files: string[];
   manifest: string;
   fingerprint: string;
-  overview: string;
   lines: Map<string, number>;
   digests: Map<string, string>;
   executable: string[];
@@ -572,14 +446,209 @@ function createSourceSnapshot(params: {
   signal: AbortSignal;
 }): Source {
   const {
-    root, files, manifest, fingerprint, overview, lines, digests, executable,
+    root, files, manifest, fingerprint, lines, digests, executable,
     dbPath, release, isActive, signal,
   } = params;
+
+  let loreHandle: LoreIndex | null = null;
+  let cachedRootDir: string | null = null;
+  let cachedFileGraph: readonly SourceFileGraphEdge[] | null = null;
+
+  function requireLore(): LoreIndex {
+    if (!isActive()) throw new Error('Source snapshot released');
+    if (!loreHandle) loreHandle = openLore(dbPath);
+    return loreHandle;
+  }
+
+  function loadRootDir(): string {
+    if (cachedRootDir === null) cachedRootDir = requireLore().status().rootDir ?? '';
+    return cachedRootDir;
+  }
+
+  function loadFileGraph(): readonly SourceFileGraphEdge[] {
+    if (!cachedFileGraph) {
+      cachedFileGraph = Object.freeze(requireLore().fileGraph().edges);
+    }
+    return cachedFileGraph;
+  }
+
+  async function releaseAll(): Promise<void> {
+    try {
+      if (loreHandle) {
+        loreHandle.close();
+        loreHandle = null;
+      }
+      cachedRootDir = null;
+      cachedFileGraph = null;
+    } finally {
+      await release();
+    }
+  }
+
   const snapshot: Source = {
     root,
     files: Object.freeze(files),
     fingerprint,
-    overview,
+    lines,
+    communityGraph(options) {
+      return requireLore().communityGraph(options);
+    },
+    resolveCommunity(communityId, options) {
+      return requireLore().resolveCommunity(communityId, options);
+    },
+    fileGraph() {
+      return loadFileGraph();
+    },
+    unitGraph(requestedFiles, ranges, options): UnitGraphResult {
+      const lore = requireLore();
+      const orderedFiles = [...new Set(requestedFiles)].sort();
+      const requestedSet = new Set(orderedFiles);
+      const rangesByFile = Map.groupBy(ranges ?? [], range => range.path);
+
+      const internalEdges: SourceFileGraphEdge[] = [];
+      const boundaryEdges: SourceFileGraphEdge[] = [];
+      if (options?.includeEdges !== false) {
+        for (const edge of loadFileGraph()) {
+          const inSrc = requestedSet.has(edge.sourceFile);
+          const inTgt = requestedSet.has(edge.targetFile);
+          if (inSrc && inTgt) internalEdges.push(edge);
+          else if (inSrc || inTgt) boundaryEdges.push(edge);
+        }
+        boundaryEdges.sort(
+          (a, b) => b.weight - a.weight || compareText(a.sourceFile, b.sourceFile) || compareText(a.targetFile, b.targetFile),
+        );
+      }
+
+      const maxDeclBytes = options?.maxDeclarationBytes ?? UNIT_DECLARATION_BYTE_BUDGET;
+      let declBytes = 0;
+      const rootDir = loadRootDir();
+      const fileNodes: UnitGraphFile[] = [];
+
+      for (const file of orderedFiles) {
+        const rawRanges = rangesByFile.get(file);
+        const fileRanges = rawRanges?.map(r => ({ start: r.start, end: r.end }));
+        const lineCount = lines.get(file) ?? 0;
+        let declarations: UnitDeclaration[] | undefined;
+        if (maxDeclBytes > 0 && (!Number.isFinite(maxDeclBytes) || maxDeclBytes - declBytes >= 2)) {
+          try {
+            const inspected = lore.inspectFile(file);
+            const top: UnitDeclaration[] = [];
+            for (const sym of inspected.symbols) {
+              if (sym.parentId) continue;
+              const startLine = Math.max(1, sym.startLine);
+              const endLine = Math.max(startLine, sym.endLine);
+              if (fileRanges && !fileRanges.some(r => startLine <= r.end && r.start <= endLine)) continue;
+              top.push({
+                id: sym.id,
+                name: sym.name,
+                kind: sym.kind,
+                signature: sym.signature
+                  ? (rootDir ? sym.signature.replaceAll(`${rootDir}${sep}`, '').replaceAll(`${rootDir}/`, '') : sym.signature)
+                  : null,
+                startLine,
+                endLine,
+              });
+            }
+            if (!Number.isFinite(maxDeclBytes)) {
+              declarations = top;
+            } else {
+              const size = Buffer.byteLength(JSON.stringify(top), 'utf8');
+              if (declBytes + size <= maxDeclBytes) {
+                declBytes += size;
+                declarations = top;
+              }
+            }
+          } catch (error) {
+            if (!(error instanceof FileNotFoundError)) throw error;
+          }
+        }
+        fileNodes.push({
+          file,
+          lines: lineCount,
+          ...(fileRanges ? { ranges: fileRanges } : {}),
+          ...(declarations ? { declarations } : {}),
+        });
+      }
+
+      return {
+        files: fileNodes,
+        internalEdges,
+        boundaryEdges: boundaryEdges.slice(0, MAX_UNIT_BOUNDARY_EDGES),
+      };
+    },
+    symbolEdgesFor(requestedFiles): readonly SourceSymbolEdge[] {
+      const lore = requireLore();
+      const ordered = [...new Set(requestedFiles)].sort();
+      const symbolIndexByFile = new Map<string, ReadonlyMap<string, SymbolRecord>>();
+      const loadFileSymbols = (file: string): ReadonlyMap<string, SymbolRecord> => {
+        let map = symbolIndexByFile.get(file);
+        if (!map) {
+          try {
+            const inspected = lore.inspectFile(file);
+            map = new Map(inspected.symbols.map(sym => [sym.id, sym]));
+          } catch (error) {
+            if (!(error instanceof FileNotFoundError)) throw error;
+            map = new Map();
+          }
+          symbolIndexByFile.set(file, map);
+        }
+        return map;
+      };
+
+      const seen = new Set<string>();
+      const edges: SourceSymbolEdge[] = [];
+
+      for (const file of ordered) {
+        let rels: ReturnType<LoreIndex['relations']>;
+        try {
+          rels = lore.relations({
+            file,
+            direction: 'both',
+            kinds: relationKinds,
+            depth: 1,
+            includeExternal: false,
+            limit: null,
+          });
+        } catch (error) {
+          if (error instanceof FileNotFoundError) continue;
+          throw error;
+        }
+        for (const edge of rels.edges) {
+          if (!edge.targetFile || edge.targetIsExternal) continue;
+          const tgtSyms = loadFileSymbols(edge.targetFile);
+          const tgtTop = resolveTopLevelSymbol(edge.targetId, tgtSyms);
+          if (!tgtTop) continue;
+          const srcTop = edge.sourceId
+            ? resolveTopLevelSymbol(edge.sourceId, loadFileSymbols(edge.sourceFile))
+            : undefined;
+          const fromLine = edge.line !== null && edge.line >= 1
+            ? edge.line
+            : Math.max(1, srcTop?.startLine ?? 1);
+          const key = `${edge.sourceFile}\0${fromLine}\0${edge.targetFile}\0${tgtTop.id}\0${edge.kind}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          edges.push({
+            fromFile: edge.sourceFile,
+            fromLine,
+            toFile: edge.targetFile,
+            toSymbolId: tgtTop.id,
+            toStartLine: Math.max(1, tgtTop.startLine),
+            toEndLine: Math.max(Math.max(1, tgtTop.startLine), tgtTop.endLine),
+            kind: edge.kind,
+            name: tgtTop.name,
+          });
+        }
+      }
+
+      edges.sort((a, b) =>
+        compareText(a.fromFile, b.fromFile)
+        || a.fromLine - b.fromLine
+        || compareText(a.toFile, b.toFile)
+        || compareText(a.toSymbolId, b.toSymbolId)
+        || compareText(a.kind, b.kind),
+      );
+      return edges;
+    },
     async context(requested, ranges) {
       if (!isActive()) throw new Error('Source snapshot released');
       return assignedSnippets(requested, ranges, lines, async file => {
@@ -590,7 +659,7 @@ function createSourceSnapshot(params: {
   };
   snapshots.set(snapshot, {
     lines,
-    release,
+    release: releaseAll,
     digests,
     manifest,
     executable: new Set(executable),
@@ -639,18 +708,17 @@ export async function reuseSource(
   const selected = await selection(spec, true);
   if (canonical(selected.files) !== canonical(parsedManifest.files)) return null;
 
-  let graph: ReturnType<typeof extractLoreGraph> | null = null;
+  let verified = false;
   try {
     const lore = openLore(dbPath);
     try {
       if (lore.status().rootDir) {
-        const loaded = extractLoreGraph(lore, {
-          files: selected.files,
-          digests: new Map(Object.entries(parsedManifest.inputs)),
-          entryPoints: spec.source.entryPoints,
-          lines: new Map(Object.entries(parsedManifest.lines)),
-        });
-        if (loaded.structure === parsedManifest.structure) graph = loaded;
+        const digestInfo = loreStructuralDigest(
+          lore,
+          selected.files,
+          new Map(Object.entries(parsedManifest.inputs)),
+        );
+        verified = digestInfo.structure === parsedManifest.structure;
       }
     } finally {
       lore.close();
@@ -659,7 +727,7 @@ export async function reuseSource(
     if (isRecoverableLoreError(error)) return null;
     throw error;
   }
-  if (!graph) return null;
+  if (!verified) return null;
 
   const run = join(state, `source-${randomUUID()}`);
   const root = join(run, 'snapshot');
@@ -672,7 +740,7 @@ export async function reuseSource(
   }
   try {
     await mkdir(root, { recursive: true, mode: 0o700 });
-    const { lines, digests, executable } = await capture(spec, selected, root, dirs, signal);
+    const { lines, digests, executable } = await capture(selected, root, dirs, signal);
     if (canonical(Object.fromEntries(digests)) !== canonical(parsedManifest.inputs)) {
       await release();
       return null;
@@ -683,7 +751,6 @@ export async function reuseSource(
       files: selected.files,
       manifest: binding.manifest,
       fingerprint: binding.fingerprint,
-      overview: JSON.stringify(graph.overview),
       lines,
       digests,
       executable,
@@ -718,7 +785,7 @@ export async function indexSource(spec: Spec, signal: AbortSignal, expectedFinge
 
   try {
     await mkdir(root, { recursive: true, mode: 0o700 });
-    const { lines, digests, executable } = await capture(spec, selected, root, dirs, signal);
+    const { lines, digests, executable } = await capture(selected, root, dirs, signal);
     const indexer = indexerConfiguration(spec);
     const indexRoot = await mkdtemp(join(await realpath(tmpdir()), 'raa-index-'));
     const rootDir = join(indexRoot, 'project');
@@ -752,18 +819,13 @@ export async function indexSource(spec: Spec, signal: AbortSignal, expectedFinge
     }
     signal.throwIfAborted();
     const lore = openLore(staging);
-    let graph: ReturnType<typeof extractLoreGraph>;
+    let digestInfo: { readonly structure: string; readonly totalSymbols: number };
     try {
-      graph = extractLoreGraph(lore, {
-        files,
-        digests,
-        entryPoints: spec.source.entryPoints,
-        lines,
-      });
+      digestInfo = loreStructuralDigest(lore, files, digests);
     } finally {
       lore.close();
     }
-    if (graph.totalSymbols < 1) {
+    if (digestInfo.totalSymbols < 1) {
       throw new Error('Lore SCIP indexing produced zero symbols for selected source files');
     }
     const lineCounts = Object.fromEntries(lines);
@@ -772,7 +834,7 @@ export async function indexSource(spec: Spec, signal: AbortSignal, expectedFinge
       inputs: Object.fromEntries(digests),
       lines: lineCounts,
       executable,
-      structure: graph.structure,
+      structure: digestInfo.structure,
     });
     const fingerprint = sha256(manifest);
     if (expectedFingerprint && fingerprint !== expectedFingerprint) {
@@ -785,7 +847,6 @@ export async function indexSource(spec: Spec, signal: AbortSignal, expectedFinge
       files,
       manifest,
       fingerprint,
-      overview: JSON.stringify(graph.overview),
       lines,
       digests,
       executable,

@@ -68,7 +68,7 @@
   "dependencies": {
     "@cadre-dev/framework": "0.24.0",
     "@cadre-dev/workspace": "0.2.0",
-    "@jafreck/lore": "0.11.0",
+    "@jafreck/lore": "0.12.0",
     "commander": "^15.1.0",
     "saxes": "^6.0.0",
     "smol-toml": "^1.9.1",

@@ -1,10 +1,11 @@
 import type { LiveObservation } from '../state/live.ts';
 import type { RunAvailability, RunFacts } from '../state/read-model.ts';
-import type {
-  DashboardCapabilities,
-  DashboardSnapshot,
-  DashboardTask,
-  DashboardUnit,
+import {
+  isUnitJitPending,
+  type DashboardCapabilities,
+  type DashboardSnapshot,
+  type DashboardTask,
+  type DashboardUnit,
 } from './model.ts';
 import { buildFinalization, buildSetup, emptyFinalization, emptySetup } from './stage-projection.ts';
 
@@ -74,6 +75,9 @@ export function projectFacts(
       root: u.root,
       packageName: u.packageName,
       contract: u.contract,
+      sources: u.sources,
+      sourceLines: u.sourceLines,
+      jitPending: isUnitJitPending(unitTasks.length > 0, u.status),
       status: u.status,
       dependsOn: u.dependsOn,
       baseCommit: u.baseCommit,

@@ -1,5 +1,32 @@
 import { createHash } from 'node:crypto';
+import type {
+  CommunityGraphEdge,
+  CommunityGraphNode,
+  CommunityGraphOptions,
+  CommunityGraphResult,
+  CommunityNodeKind,
+  CommunityResolution,
+  CommunityScopeCrumb,
+  FileGraphEdge,
+  ResolveCommunityOptions,
+  ResolvedCommunityFile,
+  ResolvedCommunitySymbol,
+} from '@jafreck/lore';
 import { z } from 'zod';
+
+export type {
+  CommunityGraphEdge,
+  CommunityGraphNode,
+  CommunityGraphOptions,
+  CommunityGraphResult,
+  CommunityNodeKind,
+  CommunityResolution,
+  CommunityScopeCrumb,
+  FileGraphEdge,
+  ResolveCommunityOptions,
+  ResolvedCommunityFile,
+  ResolvedCommunitySymbol,
+};
 
 export const id = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/);
 export const packageName = z.string().regex(
@@ -7,9 +34,14 @@ export const packageName = z.string().regex(
   'Expected a valid package name without whitespace or shell metacharacters',
 ).refine(value => !value.includes('..'), 'Package name must not contain ".."');
 export const path = z.string().min(1).refine(
-  value => !/[\0\\:\r\n]/.test(value)
+  value => !/[\0\\:\r\n*?]/.test(value)
     && value.split('/').every(part => part && part !== '.' && part !== '..' && part.toLowerCase() !== '.git'),
   'Expected a relative POSIX path',
+);
+export const globPath = z.string().min(1).refine(
+  value => !/[\0\\:\r\n]/.test(value)
+    && value.split('/').every(part => part && part !== '.' && part !== '..' && part.toLowerCase() !== '.git'),
+  'Expected a relative POSIX path or glob',
 );
 export const scope = z.union([path, z.literal('.')]);
 const line = z.int().positive();
@@ -21,47 +53,84 @@ export const sourceRange = z.strictObject({
 }).refine(range => range.end >= range.start, 'Source range ends before its first line');
 export type SourceRange = z.infer<typeof sourceRange>;
 
-export const sourceOverviewDeclaration = z.strictObject({
-  id: z.string(),
-  name: z.string(),
-  kind: z.string(),
-  signature: z.string().nullable(),
-  startLine: line,
-  endLine: line,
-});
-export type SourceOverviewDeclaration = z.infer<typeof sourceOverviewDeclaration>;
+export interface LineRange {
+  readonly start: number;
+  readonly end: number;
+}
 
-export const sourceOverviewModule = z.strictObject({
-  id: z.int().nonnegative(),
-  files: z.array(z.string()),
-  symbolCount: z.int().nonnegative(),
-  symbols: z.array(z.string()),
-  totalLines: z.int().nonnegative(),
-  dependsOn: z.array(z.int().nonnegative()),
-  dependedOnBy: z.array(z.int().nonnegative()),
-});
-export type SourceOverviewModule = z.infer<typeof sourceOverviewModule>;
+export type SourceFileGraphEdge = FileGraphEdge;
 
-export const sourceOverviewSeam = z.strictObject({
-  id: z.string(),
-  from: z.string(),
-  to: z.string(),
-  kind: z.string(),
-  name: z.string(),
-  lines: z.array(line),
-});
-export type SourceOverviewSeam = z.infer<typeof sourceOverviewSeam>;
+export interface SourceSymbolEdge {
+  readonly fromFile: string;
+  readonly fromLine: number;
+  readonly toFile: string;
+  readonly toSymbolId: string;
+  readonly toStartLine: number;
+  readonly toEndLine: number;
+  readonly kind: string;
+  readonly name: string;
+}
 
-export const sourceOverview = z.strictObject({
-  files: z.record(z.string(), z.int().nonnegative()),
-  entryPoints: z.array(z.string()),
-  declarations: z.record(z.string(), z.array(sourceOverviewDeclaration)),
-  modules: z.array(sourceOverviewModule),
-  cycles: z.array(z.array(z.int().nonnegative())),
-  seams: z.array(sourceOverviewSeam),
-  unresolved: z.array(z.tuple([z.string(), z.int().nonnegative()])),
-});
-export type SourceOverview = z.infer<typeof sourceOverview>;
+export interface UnitDeclaration {
+  readonly id: string;
+  readonly name: string;
+  readonly kind: string;
+  readonly signature: string | null;
+  readonly startLine: number;
+  readonly endLine: number;
+}
+
+export interface UnitGraphFile {
+  readonly file: string;
+  readonly lines: number;
+  readonly ranges?: readonly LineRange[];
+  readonly declarations?: readonly UnitDeclaration[];
+}
+
+export interface UnitGraphOptions {
+  readonly maxDeclarationBytes?: number;
+  readonly includeEdges?: boolean;
+}
+
+export interface UnitGraphResult {
+  readonly files: readonly UnitGraphFile[];
+  readonly internalEdges: readonly SourceFileGraphEdge[];
+  readonly boundaryEdges: readonly SourceFileGraphEdge[];
+}
+
+export interface FileUnitOwnership {
+  readonly unitId: string;
+  readonly file: string;
+  readonly ranges: readonly LineRange[] | null;
+}
+
+export interface DashboardLoreNode extends CommunityGraphNode {
+  readonly unitIds: readonly string[];
+  readonly hasEntryPoint: boolean;
+  readonly hasSplitFile: boolean;
+  readonly skipped: boolean;
+}
+
+export interface DashboardLoreGraph extends Omit<CommunityGraphResult, 'nodes'> {
+  readonly nodes: readonly DashboardLoreNode[];
+  readonly cycles: readonly (readonly string[])[];
+}
+
+export interface DashboardLoreCommunityUnitOwnership {
+  readonly unitId: string;
+  readonly wholeFiles: readonly string[];
+  readonly partialFiles: readonly {
+    readonly filePath: string;
+    readonly ranges: readonly LineRange[];
+  }[];
+}
+
+export interface DashboardLoreCommunityDetail extends CommunityResolution {
+  readonly hasEntryPoint: boolean;
+  readonly hasSplitFile: boolean;
+  readonly unitIds: readonly string[];
+  readonly unitOwnership: readonly DashboardLoreCommunityUnitOwnership[];
+}
 
 export const issue = z.strictObject({
   id,
@@ -89,13 +158,18 @@ export const unitSchema = z.strictObject({
   root: scope,
   contract: z.string().min(1),
   dependsOn: z.array(id).default([]),
-  tasks: z.array(taskSchema).min(1),
+  tasks: z.array(taskSchema).default([]),
+  clusters: z.array(id).optional(),
+  sources: z.array(globPath).optional(),
+  excludeSources: z.array(globPath).optional(),
+  ranges: z.array(sourceRange).optional(),
+  sourceLines: z.int().nonnegative().optional(),
   packageName: packageName.optional(),
 });
 export type Unit = z.infer<typeof unitSchema>;
 
 export const skippedSourceSchema = z.strictObject({
-  path,
+  path: globPath,
   reason: z.string().trim().min(1),
 });
 export type SkippedSource = z.infer<typeof skippedSourceSchema>;
@@ -112,7 +186,7 @@ export const planPatchSchema = z.strictObject({
   units: z.array(unitSchema).default([]),
   removeUnits: z.array(id).default([]),
   skippedSources: z.array(skippedSourceSchema).default([]),
-  removeSkippedSources: z.array(path).default([]),
+  removeSkippedSources: z.array(globPath).default([]),
 });
 export type PlanPatch = z.infer<typeof planPatchSchema>;
 
@@ -121,6 +195,7 @@ export type Role = z.infer<typeof roleSchema>;
 
 export const agentJobSchema = z.enum([
   'plan',
+  'plan-unit',
   'replan',
   'scaffold',
   'task',
@@ -136,6 +211,8 @@ export const agentResultSchema = z.strictObject({
   findings: z.array(issue).default([]),
   plan: planSchema.optional(),
   planPatch: planPatchSchema.optional(),
+  tasks: z.array(taskSchema).optional(),
+  skippedSources: z.array(skippedSourceSchema).optional(),
   replanReason: z.string().trim().min(1).optional(),
 });
 export type AgentResult = z.infer<typeof agentResultSchema>;
@@ -218,7 +295,12 @@ export interface Source {
   readonly fingerprint: string;
   readonly root: string;
   readonly files: readonly string[];
-  readonly overview: string;
+  readonly lines: ReadonlyMap<string, number>;
+  communityGraph(options?: CommunityGraphOptions): CommunityGraphResult;
+  resolveCommunity(communityId: string, options?: ResolveCommunityOptions): CommunityResolution;
+  unitGraph(files: readonly string[], ranges?: readonly SourceRange[], options?: UnitGraphOptions): UnitGraphResult;
+  fileGraph(): readonly SourceFileGraphEdge[];
+  symbolEdgesFor(files: readonly string[]): readonly SourceSymbolEdge[];
   context(files: readonly string[], ranges?: readonly SourceRange[]): Promise<string>;
 }
 
@@ -302,6 +384,9 @@ export interface AgentAssignment {
     readonly contract: string;
     readonly packageName?: string;
     readonly dependsOn: readonly string[];
+    readonly sources?: readonly string[];
+    readonly ranges?: readonly SourceRange[];
+    readonly sourceLines?: number;
   };
   readonly upstreamContracts?: readonly { readonly id: string; readonly root: string; readonly contract: string }[];
   readonly task?: {
@@ -372,6 +457,112 @@ export class SemanticCorrection extends ResponseCorrection {
     super(message, response);
     this.name = 'SemanticCorrection';
   }
+}
+
+export function mergeLineRanges(ranges: readonly LineRange[]): LineRange[] {
+  if (!ranges.length) return [];
+  const sorted = [...ranges].sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: { start: number; end: number }[] = [{ start: sorted[0]!.start, end: sorted[0]!.end }];
+  for (let i = 1; i < sorted.length; i++) {
+    const next = sorted[i]!;
+    const prev = merged.at(-1)!;
+    if (next.start <= prev.end + 1) {
+      if (next.end > prev.end) prev.end = next.end;
+    } else {
+      merged.push({ start: next.start, end: next.end });
+    }
+  }
+  return merged;
+}
+
+export function lineRangesOverlap(a: readonly LineRange[], b: readonly LineRange[]): boolean {
+  for (const left of a) {
+    for (const right of b) {
+      if (left.start <= right.end && right.start <= left.end) return true;
+    }
+  }
+  return false;
+}
+
+export function intersectLineRanges(a: readonly LineRange[], b: readonly LineRange[]): LineRange[] {
+  const result: LineRange[] = [];
+  for (const left of a) {
+    for (const right of b) {
+      const start = Math.max(left.start, right.start);
+      const end = Math.min(left.end, right.end);
+      if (start <= end) result.push({ start, end });
+    }
+  }
+  return mergeLineRanges(result);
+}
+
+export function lineRangeCoveredBy(target: LineRange, covering: readonly LineRange[]): boolean {
+  return mergeLineRanges(covering).some(interval => interval.start <= target.start && target.end <= interval.end);
+}
+
+export function sumLineRanges(ranges: readonly LineRange[]): number {
+  return ranges.reduce((sum, interval) => sum + (interval.end - interval.start + 1), 0);
+}
+
+export function mergeSourceRanges(ranges: readonly SourceRange[]): SourceRange[] {
+  const byFile = Map.groupBy(ranges, range => range.path);
+  const merged: SourceRange[] = [];
+  for (const file of [...byFile.keys()].sort()) {
+    for (const interval of mergeLineRanges(byFile.get(file)!)) {
+      merged.push({ path: file, start: interval.start, end: interval.end });
+    }
+  }
+  return merged;
+}
+
+export function countScopedLines(
+  files: readonly string[],
+  ranges: readonly SourceRange[] | undefined,
+  lines: ReadonlyMap<string, number>,
+): number {
+  const byFile = ranges?.length ? Map.groupBy(ranges, range => range.path) : undefined;
+  let total = 0;
+  for (const file of files) {
+    const fileRanges = byFile?.get(file);
+    total += fileRanges?.length ? sumLineRanges(mergeLineRanges(fileRanges)) : (lines.get(file) ?? 0);
+  }
+  return total;
+}
+
+export function deriveUnitScopeFromTasks(
+  tasks: readonly Pick<Task, 'sources' | 'ranges'>[],
+  filter?: ReadonlySet<string>,
+): {
+  readonly wholeFiles: Set<string>;
+  readonly partialRanges: Map<string, LineRange[]>;
+  readonly sources: string[];
+  readonly ranges: SourceRange[];
+} {
+  const wholeFiles = new Set<string>();
+  const partialRanges = new Map<string, LineRange[]>();
+  for (const task of tasks) {
+    const taskRangesByFile = Map.groupBy(task.ranges ?? [], range => range.path);
+    for (const file of task.sources) {
+      if (filter && !filter.has(file)) continue;
+      const explicit = taskRangesByFile.get(file);
+      if (explicit?.length) {
+        if (!wholeFiles.has(file)) {
+          partialRanges.set(file, mergeLineRanges([...(partialRanges.get(file) ?? []), ...explicit]));
+        }
+      } else {
+        wholeFiles.add(file);
+        partialRanges.delete(file);
+      }
+    }
+  }
+  const sources = [...new Set([...wholeFiles, ...partialRanges.keys()])].sort();
+  const ranges: SourceRange[] = [];
+  for (const file of sources) {
+    const partial = partialRanges.get(file);
+    if (!partial) continue;
+    for (const interval of partial) ranges.push({ path: file, start: interval.start, end: interval.end });
+  }
+  return { wholeFiles, partialRanges, sources, ranges };
 }
 
 export function inScope(roots: readonly string[], file: string): boolean {
