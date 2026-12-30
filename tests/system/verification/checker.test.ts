@@ -412,7 +412,7 @@ describe('sandboxed invariant checks', () => {
       expect(observed.cwd).toBe(observed.targetPath);
       expect(observed.built).toBe('fresh-artifact');
       expect(observed).toMatchObject({
-        sourcePath: sourceDir,
+        sourcePath: spec.source.path,
         assetsPath: spec.target.oracle?.assetsPath,
         scope: 'workspace',
         ci: '1',
@@ -945,6 +945,97 @@ describe('sandboxed invariant checks', () => {
         expect(launches[1]).toMatch(/^alpha:\d+$/);
         expect(launches[0]).not.toBe(launches[1]);
       }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('passes read-only spec.source.path to confined oracles even when request.sourceRoot is a filtered snapshot', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-oracle-srcpath-'));
+    try {
+      const sourceDir = join(root, 'source');
+      const snapshotDir = join(root, 'snapshot');
+      const targetDir = join(root, 'target');
+      const assetsDir = join(root, 'assets');
+      await mkdir(sourceDir, { recursive: true });
+      await mkdir(snapshotDir, { recursive: true });
+      await mkdir(join(targetDir, 'src'), { recursive: true });
+      await mkdir(assetsDir, { recursive: true });
+      await writeFile(join(sourceDir, 'pinned-artifact.txt'), 'from-original-source\n', 'utf8');
+      await writeFile(join(targetDir, 'src/index.js'), 'export const ok = true;\n', 'utf8');
+      await writeFile(
+        join(assetsDir, 'oracle.mjs'),
+        [
+          "import fs from 'node:fs';",
+          "import path from 'node:path';",
+          "const src = process.env.RAA_SOURCE_PATH;",
+          "const marker = fs.readFileSync(path.join(src, 'pinned-artifact.txt'), 'utf8').trim();",
+          'let writeBlocked = false;',
+          "try { fs.writeFileSync(path.join(src, 'mutate.txt'), 'nope'); } catch { writeBlocked = true; }",
+          'if (!writeBlocked) { console.error("write-to-source-succeeded"); process.exit(3); }',
+          'console.log(`MARKER=${marker}`);',
+        ].join('\n') + '\n',
+        'utf8',
+      );
+
+      const spec = parseConfig({
+        name: 'oracle-source-path-sys',
+        stateDir: join(root, 'state'),
+        source: { path: sourceDir, languages: ['typescript'] },
+        target: {
+          path: targetDir,
+          language: 'javascript',
+          commands: { build: 'node --check src/index.js', test: 'node --check src/index.js' },
+          oracle: {
+            command: process.platform === 'win32'
+              ? 'node "%RAA_ORACLE_ASSETS%\\oracle.mjs"'
+              : 'node "$RAA_ORACLE_ASSETS/oracle.mjs"',
+            assetsPath: assetsDir,
+          },
+        },
+        checks: { lint: 'off', autoFormat: false },
+      }, root);
+
+      const checker = createChecker(spec);
+      const oracle = (await checker({
+        cwd: targetDir,
+        sourceRoot: snapshotDir,
+        signal: new AbortController().signal,
+        scope: 'workspace',
+        includeOracle: true,
+      })).find(r => r.name === 'oracle');
+      expect(oracle?.passed, oracle?.output).toBe(true);
+      expect(oracle?.output).toContain('MARKER=from-original-source');
+
+      const overlapStateDir = join(root, 'overlap-state');
+      const sourceInStateDir = join(overlapStateDir, 'source');
+      await mkdir(sourceInStateDir, { recursive: true });
+      const overlapSpec = parseConfig({
+        name: 'oracle-source-path-overlap-state',
+        stateDir: overlapStateDir,
+        source: { path: sourceInStateDir, languages: ['typescript'] },
+        target: {
+          path: targetDir,
+          language: 'javascript',
+          commands: { build: 'node --check src/index.js', test: 'node --check src/index.js' },
+          oracle: {
+            command: process.platform === 'win32'
+              ? 'node "%RAA_ORACLE_ASSETS%\\oracle.mjs"'
+              : 'node "$RAA_ORACLE_ASSETS/oracle.mjs"',
+            assetsPath: assetsDir,
+          },
+        },
+        checks: { lint: 'off', autoFormat: false },
+      }, root);
+      await expect(
+        createChecker(overlapSpec)({
+          cwd: targetDir,
+          sourceRoot: snapshotDir,
+          signal: new AbortController().signal,
+          scope: 'workspace',
+          includeOracle: true,
+        }),
+      ).rejects.toThrow('cannot overlap stateDir');
     } finally {
       await rm(root, { recursive: true, force: true });
     }

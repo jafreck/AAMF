@@ -570,12 +570,10 @@ export async function runInSandbox<T>(
         let result: SandboxExecResult;
         try {
           if (options.oracle) {
-            if (spec.target.oracle?.readablePaths?.length) {
-              oracleReadableRoots = await resolveReadablePathRoots(
-                spec.target.oracle.readablePaths,
-                spec.stateDir,
-              );
-            }
+            oracleReadableRoots = await resolveReadablePathRoots(
+              [spec.source.path, ...(spec.target.oracle?.readablePaths ?? [])],
+              spec.stateDir,
+            );
             await mkdir(oracleLogsBase, { recursive: true, mode: 0o700 });
             oracleLogDir = await mkdtemp(join(oracleLogsBase, 'run-'));
             [stdoutLog, stderrLog] = await Promise.all([
@@ -591,7 +589,7 @@ export async function runInSandbox<T>(
                 cwd: ctx.cwd,
                 env: {
                   ...process.env,
-                  RAA_SOURCE_PATH: env.sourceRoot,
+                  RAA_SOURCE_PATH: spec.source.path,
                   RAA_TARGET_PATH: ctx.cwd,
                   RAA_ORACLE_ASSETS: oracleAssets,
                   RAA_ORACLE_LOG_DIR: oracleLogDir,
@@ -607,10 +605,9 @@ export async function runInSandbox<T>(
               ...(oracleLogDir ? [oracleLogDir] : []),
             ],
             readableRoots: [
-              env.sourceRoot,
+              ...(options.oracle ? oracleReadableRoots : [env.sourceRoot]),
               ...(oracleAssets ? [oracleAssets] : []),
               ...(options.oracle ? languageHostPaths.roots : []),
-              ...(options.oracle ? oracleReadableRoots : []),
               ...(oracleLogDir ? [oracleLogDir] : []),
               ...(options.readableRoots ?? []),
             ],
@@ -630,7 +627,7 @@ export async function runInSandbox<T>(
             maxBuffer: oracleLogDir ? ORACLE_SUMMARY_BUFFER_BYTES : undefined,
             vars: {
               ...(options.oracle ? languageHostPaths.env : undefined),
-              RAA_SOURCE_PATH: env.sourceRoot,
+              RAA_SOURCE_PATH: options.oracle ? spec.source.path : env.sourceRoot,
               RAA_TARGET_PATH: ctx.cwd,
               RAA_ORACLE_ASSETS: oracleAssets,
               RAA_ORACLE_SOCKET_DIR: options.oracle ? oracleSocketDir : undefined,
