@@ -5,6 +5,7 @@ import type { Spec } from '../config.ts';
 import { path } from '../contracts.ts';
 import { cacheEnvironment, sharedCacheEnvironment } from './cache.ts';
 import type {
+  DependencyEntry,
   FormatCapability,
   LanguageAdapter,
   ParsedPackageManifest,
@@ -226,6 +227,26 @@ export async function readManifests(
   return result;
 }
 
+function normalizeLocalDir(manifestFile: string, localPath: string): string | undefined {
+  if (localPath.startsWith('/')) return undefined;
+  const joined = normalize(posixJoin(dirname(manifestFile), localPath));
+  return joined.length > 1 ? joined.replace(/\/+$/, '') : joined;
+}
+
+function findEnclosingWorkspaceLocalDeps(
+  manifestFile: string,
+  workspaceLocalDepsByDir: ReadonlyMap<string, ReadonlySet<string>>,
+): ReadonlySet<string> | undefined {
+  let dir = dirname(manifestFile);
+  for (;;) {
+    const found = workspaceLocalDepsByDir.get(dir);
+    if (found) return found;
+    const parent = dirname(dir);
+    if (parent === dir) return undefined;
+    dir = parent;
+  }
+}
+
 export async function checkDependencyPolicy(
   spec: Spec,
   adapter: LanguageAdapter,
@@ -256,25 +277,54 @@ export async function checkDependencyPolicy(
   const normalizeDep = (name: string) => (adapter.dependencies?.normalizeName ? adapter.dependencies.normalizeName(name) : name.toLowerCase());
   const forbidden = new Set(prohibitedDependencies.map(normalizeDep));
   const allowed = new Set(allowedDependencies.map(normalizeDep));
-  const workspacePackages = new Set(
-    [...parsed.values()].flatMap(manifest => (manifest.name ? [normalizeDep(manifest.name)] : [])),
-  );
-  const violations: string[] = [];
+  const packageNamesByDir = new Map<string, Set<string>>();
+  for (const [file, manifest] of parsed) {
+    if (!manifest.name) continue;
+    const dir = dirname(file);
+    let names = packageNamesByDir.get(dir);
+    if (!names) {
+      names = new Set<string>();
+      packageNamesByDir.set(dir, names);
+    }
+    names.add(normalizeDep(manifest.name));
+  }
+  const isVerifiedLocalPath = (manifestFile: string, dep: DependencyEntry): boolean => {
+    if (!dep.local) return false;
+    const targetDir = normalizeLocalDir(manifestFile, dep.local);
+    if (!targetDir) return false;
+    return packageNamesByDir.get(targetDir)?.has(normalizeDep(dep.name)) ?? false;
+  };
+  const workspaceLocalDepsByDir = new Map<string, Set<string>>();
   for (const [manifestFile, manifest] of parsed) {
-    for (const dep of manifest.dependencies) {
-      const localTarget = dep.local && !dep.local.startsWith('/')
-        ? normalize(posixJoin(dirname(manifestFile), dep.local))
-        : undefined;
-      const key = normalizeDep(dep.name);
-      const isLocal = Boolean(
-        (localTarget && [...parsed.keys()].some(file => dirname(file) === localTarget))
-        || (dep.workspace && workspacePackages.has(key)),
-      );
-      if (forbidden.has(key)) {
-        violations.push(`${manifestFile}: prohibited dependency ${dep.name}`);
-      } else if (!isLocal && !allowExternalDependencies && !allowed.has(key)) {
-        violations.push(`${manifestFile}: external dependency not allowed: ${dep.name}`);
+    if (!manifest.workspaceDependencies) continue;
+    const verified = new Set<string>();
+    for (const dep of manifest.workspaceDependencies) {
+      if (isVerifiedLocalPath(manifestFile, dep)) {
+        verified.add(normalizeDep(dep.alias ?? dep.name));
       }
+    }
+    workspaceLocalDepsByDir.set(dirname(manifestFile), verified);
+  }
+  const violations: string[] = [];
+  const checkEntry = (manifestFile: string, dep: DependencyEntry, allowWorkspaceInheritance: boolean): void => {
+    const key = normalizeDep(dep.name);
+    const workspaceLocalDeps = allowWorkspaceInheritance && dep.workspace
+      ? findEnclosingWorkspaceLocalDeps(manifestFile, workspaceLocalDepsByDir)
+      : undefined;
+    const isLocal = isVerifiedLocalPath(manifestFile, dep)
+      || Boolean(workspaceLocalDeps?.has(normalizeDep(dep.alias ?? dep.name)));
+    if (!isLocal && forbidden.has(key)) {
+      violations.push(`${manifestFile}: prohibited dependency ${dep.name}`);
+    } else if (!isLocal && !allowExternalDependencies && !allowed.has(key)) {
+      violations.push(`${manifestFile}: external dependency not allowed: ${dep.name}`);
+    }
+  };
+  for (const [manifestFile, manifest] of parsed) {
+    for (const dep of manifest.workspaceDependencies ?? []) {
+      checkEntry(manifestFile, dep, false);
+    }
+    for (const dep of manifest.dependencies) {
+      checkEntry(manifestFile, dep, true);
     }
   }
   if (violations.length) {

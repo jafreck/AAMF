@@ -30,6 +30,7 @@ export interface DependencyEntry {
 export interface ParsedPackageManifest {
   readonly name?: string;
   readonly dependencies: readonly DependencyEntry[];
+  readonly workspaceDependencies?: readonly DependencyEntry[];
 }
 
 export interface DependencyCapability {
