@@ -265,7 +265,7 @@ describe('config schema', () => {
     }
   });
 
-  it('supports globs in reference and deliverable source.assets while rejecting conflicting targets', () => {
+  it('supports globs in reference and deliverable source.assets while requiring unique targetPath', () => {
     const spec = parseConfig({
       name: 'demo',
       source: {
@@ -277,7 +277,6 @@ describe('config schema', () => {
           { path: 'schema.sql', targetPath: 'db/schema.sql', role: 'deliverable' },
           { path: 'conf/postgresql.conf.sample', targetPath: 'assets/conf/postgresql.conf.sample' },
           { path: 'conf/pg_*.conf.sample', targetPath: 'assets/conf' },
-          { path: 'extra/*.conf.sample', targetPath: 'assets/conf', role: 'deliverable' },
         ],
       },
       target: { path: './out', language: 'rust' },
@@ -289,7 +288,6 @@ describe('config schema', () => {
       { path: 'schema.sql', targetPath: 'db/schema.sql', role: 'deliverable' },
       { path: 'conf/postgresql.conf.sample', targetPath: 'assets/conf/postgresql.conf.sample', role: 'deliverable' },
       { path: 'conf/pg_*.conf.sample', targetPath: 'assets/conf', role: 'deliverable' },
-      { path: 'extra/*.conf.sample', targetPath: 'assets/conf', role: 'deliverable' },
     ]);
 
     expect(() => parseConfig({
@@ -310,19 +308,6 @@ describe('config schema', () => {
         assets: [
           { path: 'a.sql', targetPath: 'assets/conf', role: 'deliverable' },
           { path: 'conf/*.sql', targetPath: 'assets/conf', role: 'deliverable' },
-        ],
-      },
-      target: { path: './out', language: 'rust' },
-    }, '/workspace')).toThrow(ConfigurationError);
-
-    expect(() => parseConfig({
-      name: 'demo',
-      source: {
-        path: './src',
-        languages: ['c'],
-        assets: [
-          { path: 'a.sql', targetPath: 'assets/conf', role: 'deliverable' },
-          { path: 'conf/*.sql', targetPath: 'assets/conf/nested', role: 'deliverable' },
         ],
       },
       target: { path: './out', language: 'rust' },

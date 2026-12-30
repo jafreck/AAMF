@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { deliverables, deliverableTargetPaths } from '../../../src/knowledge/assets.ts';
+import { deliverables } from '../../../src/knowledge/assets.ts';
 import { makeSpec } from '../../shared/fixtures.ts';
 
 describe('deliverable assets', () => {
@@ -46,28 +46,6 @@ describe('deliverable assets', () => {
       { source: 'src/libpq/pg_hba.conf.sample', target: 'assets/conf/pg_hba.conf.sample' },
       { source: 'src/libpq/pg_ident.conf.sample', target: 'assets/conf/pg_ident.conf.sample' },
     ]);
-
-    expect(deliverableTargetPaths(spec, assetFiles)).toEqual([
-      'assets/catalog/pg_class.dat',
-      'assets/catalog/pg_proc.dat',
-      'assets/stopwords/en.stop',
-      'assets/stopwords/extra/fr.stop',
-      'assets/root-sql/root.sql',
-      'assets/braced/a/one.dat',
-      'assets/braced/b/one.dat',
-      'assets/conf/postgresql.conf.sample',
-      'assets/conf/pg_hba.conf.sample',
-      'assets/conf/pg_ident.conf.sample',
-    ]);
-
-    expect(deliverableTargetPaths(spec)).toEqual([
-      'assets/catalog',
-      'assets/stopwords',
-      'assets/root-sql',
-      'assets/braced',
-      'assets/conf/postgresql.conf.sample',
-      'assets/conf',
-    ]);
   });
 
   it('rejects colliding expanded targets and unresolved or unmatched deliverable globs', () => {
@@ -76,14 +54,14 @@ describe('deliverable assets', () => {
         path: '/tmp/assets-collide/src',
         languages: ['c'],
         assets: [
-          { path: 'a/*.dat', targetPath: 'assets/data', role: 'deliverable' },
+          { path: 'a/dup.dat', targetPath: 'assets/data/dup.dat', role: 'deliverable' },
           { path: 'b/*.dat', targetPath: 'assets/data', role: 'deliverable' },
         ],
       },
     });
 
     expect(() => deliverables(colliding)).toThrow(/requires resolved source files/);
-    expect(() => deliverables(colliding, ['a/only.dat'])).toThrow(/Asset glob matched no files: b\/\*\.dat/);
+    expect(() => deliverables(colliding, ['a/dup.dat'])).toThrow(/Asset glob matched no files: b\/\*\.dat/);
     expect(() => deliverables(colliding, ['a/dup.dat', 'b/dup.dat'])).toThrow(
       /Asset conflicts with generated path: assets\/data\/dup\.dat/,
     );

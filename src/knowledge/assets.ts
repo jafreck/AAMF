@@ -15,13 +15,6 @@ export type BoundFileReader = (
   signal: AbortSignal,
 ) => Promise<{ readonly bytes: Buffer; readonly executable: boolean }>;
 
-function globStaticPrefix(pattern: string): string {
-  const segments = pattern.split('/');
-  const firstGlob = segments.findIndex(segment => isGlobPath(segment));
-  if (firstGlob <= 0) return '';
-  return `${segments.slice(0, firstGlob).join('/')}/`;
-}
-
 function expandGlobDeliverable(
   pattern: string,
   targetPath: string,
@@ -34,12 +27,14 @@ function expandGlobDeliverable(
   if (!matched.length) {
     throw new Error(`Asset glob matched no files: ${pattern}`);
   }
-  const prefix = globStaticPrefix(pattern);
+  const segments = pattern.split('/');
+  const firstGlob = segments.findIndex(isGlobPath);
+  const prefix = firstGlob > 0 ? `${segments.slice(0, firstGlob).join('/')}/` : '';
   const base = path.parse(targetPath);
-  return matched.map(source => {
-    const tail = prefix && source.startsWith(prefix) ? source.slice(prefix.length) : source;
-    return { source, target: path.parse(`${base}/${tail}`) };
-  });
+  return matched.map(source => ({
+    source,
+    target: path.parse(`${base}/${prefix && source.startsWith(prefix) ? source.slice(prefix.length) : source}`),
+  }));
 }
 
 export function deliverables(
@@ -59,24 +54,6 @@ export function deliverables(
       }
       targets.push(entry.target);
       result.push(entry);
-    }
-  }
-  return result;
-}
-
-export function deliverableTargetPaths(
-  spec: Pick<Spec, 'source'>,
-  assetFiles?: readonly string[],
-): string[] {
-  const result: string[] = [];
-  for (const asset of spec.source.assets) {
-    if (asset.role !== 'deliverable' || !asset.targetPath) continue;
-    if (isGlobPath(asset.path) && assetFiles) {
-      for (const entry of expandGlobDeliverable(asset.path, asset.targetPath, assetFiles)) {
-        result.push(entry.target);
-      }
-    } else {
-      result.push(path.parse(asset.targetPath));
     }
   }
   return result;

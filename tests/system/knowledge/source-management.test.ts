@@ -886,7 +886,7 @@ describe('knowledge source management', () => {
           languages: ['typescript'],
           entryPoints: ['index.ts'],
           assets: [
-            { path: 'conf/*.conf.sample', targetPath: 'assets/conf', role: 'deliverable' },
+            { path: 'conf/pg_hba.conf.sample', targetPath: 'assets/conf/pg_hba.conf.sample', role: 'deliverable' },
             { path: 'libpq/*.conf.sample', targetPath: 'assets/conf', role: 'deliverable' },
           ],
         },

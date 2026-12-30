@@ -26,11 +26,9 @@ import {
   type Unit,
 } from '../contracts.ts';
 import { isIgnoredPath, language } from '../languages/index.ts';
-import { deliverableTargetPaths } from './assets.ts';
 
 export interface Evidence {
   readonly lines: ReadonlyMap<string, number>;
-  readonly assetFiles?: readonly string[];
 }
 
 export interface ValidateOptions {
@@ -139,7 +137,6 @@ function checkTaskDagAndPaths(
   unitRoot: string,
   tasks: readonly Task[],
   problems: string[],
-  evidence?: Evidence,
 ): void {
   if (!tasks.length) return;
   let dag: ReturnType<typeof planDag>;
@@ -150,7 +147,9 @@ function checkTaskDagAndPaths(
     return;
   }
   const adapter = language(spec, spec.target.language);
-  const deliverablePaths = deliverableTargetPaths(spec, evidence?.assetFiles);
+  const deliverablePaths = spec.source.assets
+    .filter(asset => asset.role === 'deliverable' && asset.targetPath)
+    .map(asset => asset.targetPath!);
   const seenTasks: Task[] = [];
   for (const task of tasks) {
     assertUnique(task.paths, `path in task ${task.id}`, problems);
@@ -547,7 +546,7 @@ export function validate(
     }
     roots.push(unit.root);
     assertUnique(unit.dependsOn, `dependency in unit ${unit.id}`, problems);
-    checkTaskDagAndPaths(spec, unit.id, unit.root, unit.tasks, problems, evidence);
+    checkTaskDagAndPaths(spec, unit.id, unit.root, unit.tasks, problems);
   }
 
   try {
@@ -739,7 +738,7 @@ export function validateUnitTasks(
       problems.push(`Task ID ${task.id} collides with an existing unit or task ID`);
     }
   }
-  checkTaskDagAndPaths(spec, unit.id, unit.root, parsed.tasks, problems, evidence);
+  checkTaskDagAndPaths(spec, unit.id, unit.root, parsed.tasks, problems);
 
   const scope = resolveUnitScope(unit, source, knownFiles, evidence, problems);
   const { expanded: newlySkippedMap, problems: skipProblems } = expandSkippedSources(

@@ -120,23 +120,11 @@ const sourceSchema = z.strictObject({
 }).superRefine((value, ctx) => {
   unique(value.entryPoints, 'entry point', ctx);
   unique(value.assets.map(item => item.path), 'asset path', ctx);
-  const fileTargets: string[] = [];
-  for (const item of value.assets) {
-    if (item.role === 'deliverable' && item.targetPath && !isGlobPath(item.path)) {
-      fileTargets.push(item.targetPath);
-    }
-  }
-  unique(fileTargets, 'asset target', ctx);
-  for (const fileTarget of fileTargets) {
-    const conflict = value.assets.some(item => {
-      if (item.role !== 'deliverable' || !item.targetPath) return false;
-      if (item.targetPath === fileTarget) return isGlobPath(item.path);
-      return item.targetPath.startsWith(`${fileTarget}/`);
-    });
-    if (conflict) {
-      ctx.addIssue({ code: 'custom', path: ['assets'], message: `Conflicting asset target: ${fileTarget}` });
-    }
-  }
+  unique(
+    value.assets.flatMap(item => item.role === 'deliverable' && item.targetPath ? [item.targetPath] : []),
+    'asset target',
+    ctx,
+  );
 });
 
 const oracleNetworkSchema = z.enum(['none', 'loopback', 'unix-socket']);
