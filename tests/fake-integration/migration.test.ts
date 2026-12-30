@@ -2237,4 +2237,95 @@ describe('end-to-end vNext migration engine', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it('persists finalize repair commits to head so resume continues from the repaired revision', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-finalize-persist-'));
+    try {
+      const spec = makeSpec(root, {
+        checks: { review: 'none' },
+        budgets: { maxRepairAttempts: 2, onExhausted: 'pause' },
+      });
+      const source = makeSource(root, { 'main.ts': 'export const v = 3;\n' });
+      const plan = {
+        architecture: 'Single unit finalize resume test',
+        skippedSources: [],
+        units: [{
+          id: 'core',
+          root: 'src',
+          contract: 'Export v = 3',
+          dependsOn: [],
+          tasks: [{
+            id: 'core-main',
+            description: 'Implement main',
+            sources: ['main.ts'],
+            paths: ['src/main.js'],
+            dependsOn: [],
+          }],
+        }],
+      };
+      const git = new FakeGit('finalize-persist');
+      let repairCalls = 0;
+
+      const dispatch: Dispatch = async (assignment, env) => {
+        if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+        if (assignment.job === 'scaffold') {
+          await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
+          return { status: 'pass', summary: 'Scaffolded', findings: [] };
+        }
+        if (assignment.job === 'task') {
+          await writeTargetFile(env.cwd, 'src/main.js', 'export const v = 1;\n');
+          return { status: 'pass', summary: 'Implemented', findings: [] };
+        }
+        if (assignment.job === 'repair') {
+          repairCalls += 1;
+          const currentContent = await readFile(join(env.cwd, 'src/main.js'), 'utf8');
+          if (repairCalls === 1) {
+            expect(currentContent).toContain('v = 1');
+            await writeTargetFile(env.cwd, 'src/main.js', 'export const v = 2;\n');
+            return { status: 'pass', summary: 'First finalize repair', findings: [] };
+          }
+          if (repairCalls === 2) {
+            throw new Error('simulated crash on second finalize repair');
+          }
+          expect(currentContent).toContain('v = 2');
+          await writeTargetFile(env.cwd, 'src/main.js', 'export const v = 3;\n');
+          return { status: 'pass', summary: 'Second finalize repair after resume', findings: [] };
+        }
+        return { status: 'pass', summary: 'OK', findings: [] };
+      };
+
+      const check = async (req: { cwd: string; scope: string; includeOracle?: boolean }): Promise<CheckResult[]> => {
+        if (req.scope === 'workspace' && req.includeOracle) {
+          const content = await readFile(join(req.cwd, 'src/main.js'), 'utf8');
+          return content.includes('v = 3')
+            ? [{ name: 'oracle', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'PASS' }]
+            : [{ name: 'oracle', passed: false, severity: 'hard', exitCode: 1, durationMs: 5, output: `Expected v=3, got ${content.trim()}` }];
+        }
+        return [{ name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' }];
+      };
+
+      await expect(
+        migrate(spec, 'run', 'final', new AbortController().signal, {
+          index: async () => source,
+          dispatch,
+          check,
+          git,
+        }),
+      ).rejects.toThrow(/simulated crash on second finalize repair/);
+
+      const afterCrash = queryRun(database(spec), readFacts)!;
+      expect(git.readFiles(afterCrash.run.headCommit!)['src/main.js']).toContain('v = 2');
+
+      const finalCp = await migrate(spec, 'resume', 'final', new AbortController().signal, {
+        index: async () => source,
+        dispatch,
+        check,
+        git,
+      });
+      expect(finalCp.name).toBe('final');
+      expect(git.readFiles(finalCp.commit)['src/main.js']).toContain('v = 3');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

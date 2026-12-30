@@ -773,6 +773,13 @@ export async function finalize(s: Services, signal: AbortSignal): Promise<void> 
       ? { commit: initCp.commit, tree: initCp.tree }
       : headRev;
 
+  const persistHead = async (rev: Revision) => {
+    if (rev.commit === headRev.commit) return;
+    await s.git.setRef(`${s.git.runPrefix}/head`, rev);
+    setRunHead(s.writer, rev, 'running');
+    headRev = rev;
+  };
+
   const workspaceChecked = await runCheckAndRepair(
     s,
     {
@@ -784,6 +791,7 @@ export async function finalize(s: Services, signal: AbortSignal): Promise<void> 
       includeLint: true,
       includeFormatCheck: true,
       includeOracle: true,
+      onRevision: persistHead,
     },
     signal,
   );
@@ -795,7 +803,14 @@ export async function finalize(s: Services, signal: AbortSignal): Promise<void> 
   if (s.spec.checks.review !== 'none') {
     const reviewed = await runReviewLoop(
       s,
-      { scope: 'workspace', name: 'workspace', base: diffBase, subject: headRev, plan },
+      {
+        scope: 'workspace',
+        name: 'workspace',
+        base: diffBase,
+        subject: headRev,
+        plan,
+        onRevision: persistHead,
+      },
       signal,
     );
     headRev = reviewed.revision;
