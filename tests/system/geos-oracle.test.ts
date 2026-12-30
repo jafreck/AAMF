@@ -246,7 +246,7 @@ describe('GEOS oracle CLI and mutator', () => {
       ].join('\n'),
     );
     const hangRes = runOracle([
-      'verify', '--target', targetDir, '--bundle', bundlePath, '--binary', hangBin, '--case', 'suite-a', '--timeout', '250',
+      'verify', '--target', targetDir, '--bundle', bundlePath, '--binary', hangBin, '--case', 'suite-a', '--timeout', '750',
     ]);
     expect(hangRes.status).toBe(1);
     expect(hangRes.stderr).toContain('last=suite-a:wkt-pt');
