@@ -63,6 +63,7 @@ export async function runCheckAndRepair(
     readonly includeOracle?: boolean;
     readonly priority?: number;
     readonly pauseMode?: 'branch' | 'reverify' | 'post-merge';
+    readonly onRevision?: (revision: Revision) => Promise<void>;
   },
   signal: AbortSignal,
 ): Promise<{ readonly passed: boolean; readonly revision: Revision; readonly checks: readonly CheckResult[] }> {
@@ -93,6 +94,7 @@ export async function runCheckAndRepair(
         formatKind,
       );
       lastFormatted = current;
+      await params.onRevision?.(current);
     }
 
     if (params.scope === 'workspace') {
@@ -265,6 +267,7 @@ export async function runCheckAndRepair(
         await verifyMcp?.close();
       }
     });
+    await params.onRevision?.(current);
   }
   throw new Error(`Unreachable check loop exit for ${params.name}`);
 }
@@ -280,6 +283,7 @@ export async function runReviewLoop(
     readonly unit?: Unit;
     readonly task?: Task;
     readonly priority?: number;
+    readonly onRevision?: (revision: Revision) => Promise<void>;
   },
   signal: AbortSignal,
 ): Promise<{ readonly passed: boolean; readonly revision: Revision; readonly openFindings: readonly Issue[] }> {
@@ -434,6 +438,7 @@ export async function runReviewLoop(
       if (revision.commit !== current.commit) setAttemptCommit(s.writer, attemptId, revision.commit);
       return revision;
     });
+    await params.onRevision?.(current);
 
     if (params.scope !== 'task') {
       const verified = await runCheckAndRepair(
@@ -447,6 +452,7 @@ export async function runReviewLoop(
           unit: params.unit,
           includeFormatCheck: params.scope === 'workspace',
           priority: params.priority,
+          onRevision: params.onRevision,
         },
         signal,
       );
