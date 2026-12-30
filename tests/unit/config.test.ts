@@ -146,23 +146,33 @@ describe('config schema', () => {
     }, '/workspace/project')).toThrow();
   });
 
-  it('rejects removed source.branch key while supporting per-indexer cwd overrides', () => {
+  it('rejects removed source.branch and source.indexers keys while supporting source.indexing settings', () => {
     expect(() => parseConfig({
       name: 'demo',
       source: { path: './src', languages: ['typescript'], branch: 'main' },
       target: { path: './out', language: 'javascript' },
     }, '/workspace')).toThrow(ConfigurationError);
 
-    const withCwd = parseConfig({
+    expect(() => parseConfig({
+      name: 'demo',
+      source: { path: './src', languages: ['typescript'], indexers: { typescript: { cwd: 'sub' } } },
+      target: { path: './out', language: 'javascript' },
+    }, '/workspace')).toThrow(ConfigurationError);
+
+    const withIndexing = parseConfig({
       name: 'demo',
       source: {
         path: './src',
         languages: ['typescript'],
-        indexers: { typescript: { cwd: 'sub' } },
+        indexing: {
+          exclude: ['build', 'out/tmp'],
+          indexers: { typescript: { cwd: 'sub' } },
+        },
       },
       target: { path: './out', language: 'javascript' },
     }, '/workspace');
-    expect(withCwd.source.indexers.typescript?.cwd).toBe('sub');
+    expect(withIndexing.source.indexing.exclude).toEqual(['**/build', '**/build/**', 'out/tmp', 'out/tmp/**']);
+    expect(withIndexing.source.indexing.indexers.typescript?.cwd).toBe('sub');
   });
 
   it('validates target.oracle.services and requires loopback networking when confined', () => {
