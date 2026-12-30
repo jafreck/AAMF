@@ -90,7 +90,7 @@ export async function buildReferenceBinaries(
     throw new SetupError(`Missing PostgreSQL meson.build under ${resolvedSource}`);
   }
   const sourceFingerprint = await computeSourceFingerprint(resolvedSource, exec);
-  const cacheKey = sha256(`${sourceFingerprint}\0pg19-meson-v3`).slice(0, 16);
+  const cacheKey = sha256(`${sourceFingerprint}\0pg19-meson-v4`).slice(0, 16);
   const env = options.env ?? process.env;
   const explicitCacheBase = options.cacheDir ?? env.RAA_POSTGRES_REF_CACHE;
   const defaultRepoCache = join(here, '.ref-build', cacheKey);
@@ -137,8 +137,9 @@ export async function buildReferenceBinaries(
       '-Dcassert=false',
       '-Dnls=disabled',
       '-Dreadline=disabled',
-      '-Dssl=enabled',
+      '-Dssl=openssl',
       '-Dicu=enabled',
+      '-Dlibxml=enabled',
       '-Dzlib=enabled',
       '-Dlz4=enabled',
       '-Dzstd=enabled',

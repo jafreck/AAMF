@@ -7,15 +7,16 @@ CREATE TABLE pgdata_items (
   code TEXT NOT NULL,
   payload TEXT NOT NULL,
   tags TEXT[] NOT NULL,
-  loc POINT NOT NULL
+  loc POINT NOT NULL,
+  loc2 POINT NOT NULL
 );
 CREATE INDEX pgdata_items_code_idx ON pgdata_items (code);
 CREATE INDEX pgdata_items_hash_idx ON pgdata_items USING hash (code);
 CREATE INDEX pgdata_items_tags_gin ON pgdata_items USING gin (tags);
 CREATE INDEX pgdata_items_loc_gist ON pgdata_items USING gist (loc);
-CREATE INDEX pgdata_items_loc_spgist ON pgdata_items USING spgist (loc);
+CREATE INDEX pgdata_items_loc2_spgist ON pgdata_items USING spgist (loc2);
 CREATE INDEX pgdata_items_id_brin ON pgdata_items USING brin (id) WITH (pages_per_range = 1);
-INSERT INTO pgdata_items (id, code, payload, tags, loc)
+INSERT INTO pgdata_items (id, code, payload, tags, loc, loc2)
 SELECT
   g,
   CASE
@@ -32,20 +33,21 @@ SELECT
     WHEN g % 10 = 0 OR g = 1 THEN ARRAY['core', 'toast', 'grp-' || (g % 5)::text]
     ELSE ARRAY['wal', 'durable', 'grp-' || (g % 5)::text]
   END,
-  point((g % 37)::float8, (g % 29)::float8)
+  point((g % 37)::float8, (g % 29)::float8),
+  point(((g + 3) % 37)::float8, ((g + 5) % 29)::float8)
 FROM generate_series(1, 360) AS g;
 BEGIN;
-INSERT INTO pgdata_items (id, code, payload, tags, loc) VALUES
-  (400, 'delta', repeat('D', 5000), ARRAY['subxact', 'toast'], point(7.0, 8.0));
+INSERT INTO pgdata_items (id, code, payload, tags, loc, loc2) VALUES
+  (400, 'delta', repeat('D', 5000), ARRAY['subxact', 'toast'], point(7.0, 8.0), point(7.0, 8.0));
 SAVEPOINT sp_discard;
-INSERT INTO pgdata_items (id, code, payload, tags, loc) VALUES
-  (999, 'rolled-back', 'never-persisted', ARRAY['aborted'], point(9.0, 9.0));
+INSERT INTO pgdata_items (id, code, payload, tags, loc, loc2) VALUES
+  (999, 'rolled-back', 'never-persisted', ARRAY['aborted'], point(9.0, 9.0), point(9.0, 9.0));
 ROLLBACK TO SAVEPOINT sp_discard;
 COMMIT;
 UPDATE pgdata_items SET code = 'beta-v2' WHERE id = 2;
 DELETE FROM pgdata_items WHERE id BETWEEN 351 AND 360;
 VACUUM pgdata_items;
 CHECKPOINT;
-INSERT INTO pgdata_items (id, code, payload, tags, loc) VALUES
-  (401, 'epsilon-post-ckpt', repeat('E', 4500), ARRAY['post-ckpt', 'wal'], point(10.0, 11.0));
+INSERT INTO pgdata_items (id, code, payload, tags, loc, loc2) VALUES
+  (401, 'epsilon-post-ckpt', repeat('E', 4500), ARRAY['post-ckpt', 'wal'], point(10.0, 11.0), point(10.0, 11.0));
 UPDATE pgdata_items SET code = 'gamma-post-ckpt' WHERE id = 3;

@@ -5,6 +5,7 @@ import {
   PG_GSSENC_REQUEST,
   PG_SSL_REQUEST,
   PgStartupError,
+  type PgWireClient,
   canonicalizeOutcome,
   compareOutcomes,
   encodeInt32Request,
@@ -82,6 +83,18 @@ function encodeFloat64BE(value: number): Buffer {
 
 function encodeJsonbBinary(json: string): Buffer {
   return Buffer.concat([Buffer.from([1]), Buffer.from(json, 'utf8')]);
+}
+
+async function waitForActiveSleep(observer: PgWireClient, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const res = await observer.query(
+      "SELECT count(*)::int FROM pg_stat_activity WHERE query LIKE '%pg_sleep%' AND state = 'active'",
+    );
+    const count = Number(res.results[0]?.rows[0]?.[0] ?? '0');
+    if (res.ok && count >= 1) return;
+    await delay(20);
+  }
 }
 
 export const WIRE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>([
@@ -374,7 +387,10 @@ export const WIRE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>([
 
             const refSleep = refClient.query('SELECT pg_sleep(10)');
             const candSleep = candClient.query('SELECT pg_sleep(10)');
-            await delay(150);
+            await Promise.all([
+              waitForActiveSleep(refListener, 5000),
+              waitForActiveSleep(candListener, 5000),
+            ]);
             await Promise.all([refClient.sendCancel(), candClient.sendCancel()]);
             const [refCancelled, candCancelled] = await Promise.all([refSleep, candSleep]);
             const cancelDiff = compareOutcomes(refCancelled, candCancelled, { ordered: true });
@@ -386,8 +402,25 @@ export const WIRE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>([
             }
             trace.push('cancel:57014');
 
+            await refClient.query("SET statement_timeout = '150ms'");
+            await candClient.query("SET statement_timeout = '150ms'");
+            const [refTimeout, candTimeout] = await Promise.all([
+              refClient.query('SELECT pg_sleep(5)'),
+              candClient.query('SELECT pg_sleep(5)'),
+            ]);
+            await refClient.query('RESET statement_timeout');
+            await candClient.query('RESET statement_timeout');
+            const timeoutDiff = compareOutcomes(refTimeout, candTimeout, { ordered: true });
+            if (timeoutDiff || candTimeout.ok || candTimeout.error?.sqlstate !== '57014') {
+              throw new MismatchError(
+                `statement_timeout mismatch: ${timeoutDiff ?? `expected 57014, got ok=${candTimeout.ok} sqlstate=${candTimeout.error?.sqlstate}`}`,
+                { caseId: 'wire-startup-and-protocol-v3', phaseId: 'statement-timeout' },
+              );
+            }
+            trace.push('statement-timeout:57014');
+
             return {
-              detail: 'differential wire v3 probes, GUCs, Unix socket, simple/extended/resume, 11 binary OID codecs, COPY/CopyFail, LISTEN/NOTIFY, CancelRequest matched',
+              detail: 'differential wire v3 probes, GUCs, Unix socket, simple/extended/resume, 11 binary OID codecs, COPY/CopyFail, LISTEN/NOTIFY, CancelRequest, statement_timeout matched',
               digest: sha256(trace.join('\n')),
             };
           } finally {
@@ -592,8 +625,12 @@ export const WIRE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>([
           const refClient = await refServer.openClient({ ssl: true, tlsOptions });
           const candClient = await candServer.openClient({ ssl: true, tlsOptions });
           try {
-            const refRes = await refClient.query(`SELECT 19 AS pg_tls, '${version}'::text AS ver`);
-            const candRes = await candClient.query(`SELECT 19 AS pg_tls, '${version}'::text AS ver`);
+            const refRes = await refClient.query(
+              `SELECT 19 AS pg_tls, '${version}'::text AS ver, ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()`,
+            );
+            const candRes = await candClient.query(
+              `SELECT 19 AS pg_tls, '${version}'::text AS ver, ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()`,
+            );
             const diff = compareOutcomes(refRes, candRes, { ordered: true });
             if (diff) {
               throw new MismatchError(`${version} differential query mismatch: ${diff}`, {

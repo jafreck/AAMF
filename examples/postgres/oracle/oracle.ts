@@ -102,6 +102,8 @@ export const RELEASE_VERIFICATION_SCENARIO_IDS: readonly string[] = Object.freez
   'storage-pgdata-wal-bidirectional',
   'storage-pg-dump-roundtrip',
   'storage-cluster-cli-parity',
+  'storage-replication-parity',
+  'storage-performance-and-eviction',
   'fuzz-differential-tlp-norec',
 ]);
 

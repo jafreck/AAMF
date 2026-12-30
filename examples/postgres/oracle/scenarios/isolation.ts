@@ -56,17 +56,37 @@ async function resolveDeadlockPair(
 }
 
 async function waitForBlockedLocks(
+  role: 'reference' | 'candidate',
   admin: PgWireClient,
   minWaiting: number,
   timeoutMs: number,
+  scheduleId: string,
+  allowEarlySettle: ReadonlyArray<Promise<unknown>> = [],
 ): Promise<void> {
+  let settled = false;
+  for (const promise of allowEarlySettle) {
+    void promise.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+  }
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    if (settled) return;
     const res = await admin.query('SELECT count(*)::int FROM pg_locks WHERE NOT granted');
     const count = Number(res.results[0]?.rows[0]?.[0] ?? '0');
     if (res.ok && count >= minWaiting) return;
     await delay(15);
   }
+  if (settled) return;
+  throw new MismatchError(
+    `Hermitage ${scheduleId} (${role}) timed out waiting for ${minWaiting} blocked lock(s) in pg_locks`,
+    { caseId: 'isolation-hermitage-mvcc-ssi', phaseId: scheduleId },
+  );
 }
 
 export const ISOLATION_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>([
@@ -158,9 +178,11 @@ export const ISOLATION_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]
                   refPending.set(stepId, { session: step.session, promise: refConn.query(step.sql) });
                   candPending.set(stepId, { session: step.session, promise: candConn.query(step.sql) });
                   const expectedWaiting = refPending.size;
+                  const refPromises = [...refPending.values()].map(item => item.promise);
+                  const candPromises = [...candPending.values()].map(item => item.promise);
                   await Promise.all([
-                    waitForBlockedLocks(refAdmin, expectedWaiting, 5000),
-                    waitForBlockedLocks(candAdmin, expectedWaiting, 5000),
+                    waitForBlockedLocks('reference', refAdmin, expectedWaiting, 5000, schedule.id, refPromises),
+                    waitForBlockedLocks('candidate', candAdmin, expectedWaiting, 5000, schedule.id, candPromises),
                   ]);
                 } else {
                   const [refConn, candConn] = await getPair(step.session);

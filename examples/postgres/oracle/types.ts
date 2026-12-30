@@ -18,6 +18,7 @@ export const REQUIRED_REFERENCE_BINARIES = [
   'pg_waldump',
   'pg_dump',
   'pg_restore',
+  'pg_basebackup',
   'psql',
   'pgbench',
   'pg_regress',

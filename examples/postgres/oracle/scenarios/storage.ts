@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process';
-import { cp, open, readFile, readdir, stat } from 'node:fs/promises';
+import { appendFile, cp, open, readFile, readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { MismatchError, SetupError } from '../errors.ts';
-import { canonicalizeOutcome } from '../pgwire.ts';
+import { PgWireClient, canonicalizeOutcome } from '../pgwire.ts';
 import { PINNED_REFERENCE } from '../reference.ts';
 import { ManagedPgServer } from '../server.ts';
 import type { ExecFn, Scenario } from '../types.ts';
@@ -82,6 +82,23 @@ async function verifyClusterState(
         `PGDATA control/catalog version mismatch in ${phaseId}: got ${JSON.stringify(ctrlRows)}, expected [${PINNED_REFERENCE.pgControlVersion}, ${PINNED_REFERENCE.catalogVersionNo}]`,
         { caseId: 'storage-pgdata-wal-bidirectional', phaseId },
       );
+    }
+    const indexChecks: ReadonlyArray<readonly [string, string]> = [
+      ['btree', "EXPLAIN (FORMAT JSON) SELECT count(*)::int FROM pgdata_items WHERE code = 'beta-v2'"],
+      ['gin', "EXPLAIN (FORMAT JSON) SELECT count(*)::int FROM pgdata_items WHERE tags @> ARRAY['toast']"],
+      ['gist', 'EXPLAIN (FORMAT JSON) SELECT count(*)::int FROM pgdata_items WHERE loc <@ box(point(0.0, 0.0), point(12.0, 12.0))'],
+      ['spgist', 'EXPLAIN (FORMAT JSON) SELECT count(*)::int FROM pgdata_items WHERE loc2 <@ box(point(0.0, 0.0), point(12.0, 12.0))'],
+      ['brin', 'EXPLAIN (FORMAT JSON) SELECT count(*)::int FROM pgdata_items WHERE id >= 300'],
+    ];
+    for (const [amName, explainSql] of indexChecks) {
+      const planRes = await client.query(explainSql);
+      const planJson = planRes.results[0]?.rows[0]?.[0] ?? '';
+      if (!planRes.ok || !/Index(?: Only)? Scan|Bitmap Index Scan/.test(planJson)) {
+        throw new MismatchError(
+          `Expected index scan plan for ${amName} under enable_seqscan=off in ${phaseId}, got: ${planJson.slice(0, 400)} ${planRes.error?.message ?? ''}`,
+          { caseId: 'storage-pgdata-wal-bidirectional', phaseId: `${phaseId}-plan-${amName}` },
+        );
+      }
     }
     if (runAmcheck) {
       const ext = await client.query('CREATE EXTENSION IF NOT EXISTS amcheck');
@@ -166,6 +183,20 @@ async function verifyWalDump(
   return lines;
 }
 
+function parseWalDumpRecords(lines: readonly string[]): string[] {
+  return lines.map(line => {
+    const rmgr = /^rmgr:\s*([^\s]+)/.exec(line)?.[1] ?? '';
+    const len = /\blen\s*\(rec\/tot\):\s*([^,]+)/.exec(line)?.[1]?.trim() ?? '';
+    const lsn = /\blsn:\s*([^,]+)/.exec(line)?.[1]?.trim() ?? '';
+    return `${rmgr}|${lsn}|${len}`;
+  });
+}
+
+function parsePgbenchTps(output: string): number {
+  const match = /\btps\s*=\s*([0-9]+(?:\.[0-9]+)?)/.exec(output);
+  return match ? Number(match[1]) : 0;
+}
+
 function parseControlFields(output: string): Record<string, string> {
   const fields: Record<string, string> = {};
   for (const line of output.split('\n')) {
@@ -205,6 +236,7 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
         initdbBin: ctx.candidate.initdb,
         pgdata: join(ctx.workDir, 'crash-data'),
         exec: ctx.exec,
+        extraArgs: ['-c', 'max_prepared_transactions=16'],
         timeoutMs: ctx.queryTimeoutMs,
       });
       try {
@@ -212,6 +244,7 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
         await server.start();
         const writer = await server.openClient();
         const inflight = await server.openClient();
+        const twoPhase = await server.openClient();
         try {
           for (const sql of spec.setup) {
             const res = await writer.query(sql);
@@ -233,6 +266,19 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
               }
             }
           }
+          for (const sql of [
+            'BEGIN',
+            "INSERT INTO crash_ledger VALUES (4, 'prepared-2pc', 400)",
+            "PREPARE TRANSACTION 'crash_2pc'",
+          ]) {
+            const res = await twoPhase.query(sql);
+            if (!res.ok) {
+              throw new MismatchError(`Crash 2PC prepare failed on "${sql}": ${res.error?.message}`, {
+                caseId: 'storage-crash-recovery-sigkill',
+                phaseId: 'prepare-2pc',
+              });
+            }
+          }
           for (const sql of spec.uncommittedStatements) {
             const res = await inflight.query(sql);
             if (!res.ok) {
@@ -252,6 +298,7 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
         } finally {
           writer.close();
           inflight.close();
+          twoPhase.close();
         }
         await server.start();
         const verifier = await server.openClient();
@@ -270,9 +317,32 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
               { caseId: 'storage-crash-recovery-sigkill', phaseId: 'post-crash-verify' },
             );
           }
+          const prepCheck = await verifier.query("SELECT gid FROM pg_prepared_xacts WHERE gid = 'crash_2pc'");
+          if (!prepCheck.ok || prepCheck.results[0]?.rows[0]?.[0] !== 'crash_2pc') {
+            throw new MismatchError(
+              `Prepared transaction crash_2pc was lost across SIGKILL recovery: ${JSON.stringify(prepCheck.results[0]?.rows)}`,
+              { caseId: 'storage-crash-recovery-sigkill', phaseId: 'post-crash-2pc' },
+            );
+          }
+          const commitPrep = await verifier.query("COMMIT PREPARED 'crash_2pc'");
+          if (!commitPrep.ok) {
+            throw new MismatchError(
+              `COMMIT PREPARED crash_2pc failed after SIGKILL: [${commitPrep.error?.sqlstate}] ${commitPrep.error?.message}`,
+              { caseId: 'storage-crash-recovery-sigkill', phaseId: 'post-crash-2pc-commit' },
+            );
+          }
+          const after2pc = await verifier.query(spec.verifySql);
+          const expectedWith2pc = [...spec.expectRows, ['4', 'prepared-2pc', '400']];
+          const actualWith2pc = after2pc.results[0]?.rows ?? [];
+          if (!after2pc.ok || JSON.stringify(actualWith2pc) !== JSON.stringify(expectedWith2pc)) {
+            throw new MismatchError(
+              `Post-2PC commit state mismatch: expected ${JSON.stringify(expectedWith2pc)}, got ${JSON.stringify(actualWith2pc)}`,
+              { caseId: 'storage-crash-recovery-sigkill', phaseId: 'post-crash-2pc-verify' },
+            );
+          }
           return {
-            detail: `SIGKILL crash recovery preserved ${spec.expectRows.length} committed rows and discarded uncommitted writes`,
-            digest: sha256(JSON.stringify(actualRows)),
+            detail: `SIGKILL crash recovery preserved ${spec.expectRows.length} committed rows, 1 prepared 2PC txn, and discarded uncommitted writes`,
+            digest: sha256(JSON.stringify(actualWith2pc)),
           };
         } finally {
           verifier.close();
@@ -322,7 +392,7 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
             try {
               await inflight.query('BEGIN');
               await inflight.query(
-                "INSERT INTO pgdata_items (id, code, payload, tags, loc) VALUES (999, 'aborted', 'discard', ARRAY['bad'], point(0, 0))",
+                "INSERT INTO pgdata_items (id, code, payload, tags, loc, loc2) VALUES (999, 'aborted', 'discard', ARRAY['bad'], point(0, 0), point(0, 0))",
               );
               await cWriter.killHard();
             } finally {
@@ -372,7 +442,7 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
             try {
               await inflight.query('BEGIN');
               await inflight.query(
-                "INSERT INTO pgdata_items (id, code, payload, tags, loc) VALUES (999, 'aborted', 'discard', ARRAY['bad'], point(0, 0))",
+                "INSERT INTO pgdata_items (id, code, payload, tags, loc, loc2) VALUES (999, 'aborted', 'discard', ARRAY['bad'], point(0, 0), point(0, 0))",
               );
               await rWriter.killHard();
             } finally {
@@ -585,12 +655,33 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
             phaseId: 'pg_ctl-status',
           });
         }
+        await appendFile(join(pgdata, 'postgresql.conf'), "\nwork_mem = '8MB'\n", 'utf8');
         const reloadRes = ctx.exec(ctx.candidate.pg_ctl, ['-D', pgdata, 'reload'], { timeoutMs: ctx.queryTimeoutMs });
         if (reloadRes.status !== 0) {
           throw new MismatchError(`Candidate pg_ctl reload failed (exit ${reloadRes.status}): ${asUtf8(reloadRes.stderr)}`, {
             caseId: 'storage-cluster-cli-parity',
             phaseId: 'pg_ctl-reload',
           });
+        }
+        const reloadDeadline = Date.now() + 5000;
+        let reloadedWorkMem = '';
+        while (Date.now() < reloadDeadline) {
+          const checkClient = new PgWireClient({ host: '127.0.0.1', port, timeoutMs: 5000 });
+          try {
+            await checkClient.connect();
+            const showRes = await checkClient.query('SHOW work_mem');
+            reloadedWorkMem = showRes.results[0]?.rows[0]?.[0] ?? '';
+            if (reloadedWorkMem === '8MB') break;
+          } finally {
+            checkClient.close();
+          }
+          await delay(50);
+        }
+        if (reloadedWorkMem !== '8MB') {
+          throw new MismatchError(
+            `Candidate pg_ctl reload (SIGHUP) did not apply updated work_mem='8MB' (observed "${reloadedWorkMem}")`,
+            { caseId: 'storage-cluster-cli-parity', phaseId: 'pg_ctl-reload-effect' },
+          );
         }
         const restartRes = ctx.exec(ctx.candidate.pg_ctl, ['-D', pgdata, '-l', logFile, '-o', pgOpts, 'restart'], {
           timeoutMs: ctx.queryTimeoutMs,
@@ -710,9 +801,11 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
         'storage-cluster-cli-parity',
         'pg_waldump-cand',
       );
-      if (refWalLines.length !== candWalLines.length) {
+      const refWalRecords = parseWalDumpRecords(refWalLines);
+      const candWalRecords = parseWalDumpRecords(candWalLines);
+      if (JSON.stringify(refWalRecords) !== JSON.stringify(candWalRecords)) {
         throw new MismatchError(
-          `pg_waldump record count mismatch: reference ${refWalLines.length} vs candidate ${candWalLines.length}`,
+          `pg_waldump decoded records mismatch: reference ${refWalRecords.length} records vs candidate ${candWalRecords.length} records`,
           { caseId: 'storage-cluster-cli-parity', phaseId: 'pg_waldump-parity' },
         );
       }
@@ -742,7 +835,7 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
         const initBench = ctx.exec(
           ctx.reference.pgbench,
           ['-i', '-s', '1', '-h', ep0.host, '-p', String(ep0.port), '-U', 'postgres', 'postgres'],
-          { timeoutMs: Math.max(ctx.queryTimeoutMs, 120_000) },
+          { timeoutMs: Math.max(ctx.queryTimeoutMs, 300_000) },
         );
         if (initBench.status !== 0) {
           throw new MismatchError(
@@ -754,11 +847,15 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
         const iterationDigests: string[] = [];
         for (let iter = 0; iter < 2; iter += 1) {
           const ep = server.endpoint();
+          let benchStderr = '';
           const benchProc = spawn(
             ctx.reference.pgbench,
             ['-c', '4', '-j', '2', '-T', '15', '-h', ep.host, '-p', String(ep.port), '-U', 'postgres', 'postgres'],
-            { stdio: 'ignore' },
+            { stdio: ['ignore', 'ignore', 'pipe'] },
           );
+          benchProc.stderr?.on('data', (chunk: Buffer) => {
+            benchStderr = `${benchStderr}${chunk.toString('utf8')}`.slice(-8192);
+          });
           const benchDone = new Promise<void>(resolveDone => {
             benchProc.once('exit', () => resolveDone());
             benchProc.once('error', () => resolveDone());
@@ -795,10 +892,13 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
               ].join(' '),
             );
             if (!check.ok) {
-              throw new MismatchError(`Post-crash pgbench invariant query failed (iter ${iter}): ${check.error?.message}`, {
-                caseId: 'storage-pgbench-crash-loop',
-                phaseId: `pgbench-verify-${iter}`,
-              });
+              throw new MismatchError(
+                `Post-crash pgbench invariant query failed (iter ${iter}): ${check.error?.message}${benchStderr ? `\npgbench stderr: ${benchStderr.trim()}` : ''}`,
+                {
+                  caseId: 'storage-pgbench-crash-loop',
+                  phaseId: `pgbench-verify-${iter}`,
+                },
+              );
             }
             const row = check.results[0]?.rows[0];
             const histCount = Number(row?.[1] ?? '0');
@@ -811,7 +911,7 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
               row[4] !== 't'
             ) {
               throw new MismatchError(
-                `pgbench accounting invariant violated after SIGKILL iter ${iter}: acct_cnt=${row?.[0]} hist_cnt=${row?.[1]} (prior=${priorHistory}) acct=${row?.[2]} branch=${row?.[3]} teller=${row?.[4]}`,
+                `pgbench accounting invariant violated after SIGKILL iter ${iter}: acct_cnt=${row?.[0]} hist_cnt=${row?.[1]} (prior=${priorHistory}) acct=${row?.[2]} branch=${row?.[3]} teller=${row?.[4]}${benchStderr ? `\npgbench stderr: ${benchStderr.trim()}` : ''}`,
                 { caseId: 'storage-pgbench-crash-loop', phaseId: `pgbench-invariant-${iter}` },
               );
             }
@@ -826,6 +926,299 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
           digest: sha256(iterationDigests.join('\n')),
         };
       });
+    },
+  },
+  {
+    id: 'storage-replication-parity',
+    category: 'storage-durability-and-pgdata',
+    unit: 'replication',
+    description: 'Physical streaming replication (pg_basebackup + hot standby) and logical replication (PUBLICATION/SUBSCRIPTION via pgoutput)',
+    async run(ctx) {
+      const primaryDir = join(ctx.workDir, 'repl-primary');
+      const standbyDir = join(ctx.workDir, 'repl-standby');
+      const subscriberDir = join(ctx.workDir, 'repl-subscriber');
+      const replArgs = [
+        '-c', 'wal_level=logical',
+        '-c', 'max_wal_senders=6',
+        '-c', 'max_replication_slots=6',
+        '-c', 'max_logical_replication_workers=4',
+      ];
+      const primary = new ManagedPgServer({
+        role: 'candidate',
+        postgresBin: ctx.candidate.postgres,
+        initdbBin: ctx.candidate.initdb,
+        pgdata: primaryDir,
+        exec: ctx.exec,
+        extraArgs: replArgs,
+        timeoutMs: ctx.queryTimeoutMs,
+      });
+      const standby = new ManagedPgServer({
+        role: 'candidate',
+        postgresBin: ctx.candidate.postgres,
+        initdbBin: ctx.candidate.initdb,
+        pgdata: standbyDir,
+        exec: ctx.exec,
+        extraArgs: [...replArgs, '-c', 'hot_standby=on'],
+        timeoutMs: ctx.queryTimeoutMs,
+      });
+      const subscriber = new ManagedPgServer({
+        role: 'candidate',
+        postgresBin: ctx.candidate.postgres,
+        initdbBin: ctx.candidate.initdb,
+        pgdata: subscriberDir,
+        exec: ctx.exec,
+        extraArgs: replArgs,
+        timeoutMs: ctx.queryTimeoutMs,
+      });
+      try {
+        primary.initCluster();
+        await appendFile(
+          join(primaryDir, 'pg_hba.conf'),
+          '\nhost replication all 127.0.0.1/32 trust\n',
+          'utf8',
+        );
+        await primary.start();
+        const primaryEp = primary.endpoint();
+
+        const backupRes = ctx.exec(
+          ctx.reference.pg_basebackup,
+          [
+            '-h', primaryEp.host,
+            '-p', String(primaryEp.port),
+            '-U', 'postgres',
+            '-D', standbyDir,
+            '-R',
+            '-X', 'stream',
+            '-c', 'fast',
+          ],
+          { timeoutMs: Math.max(ctx.queryTimeoutMs, 120_000) },
+        );
+        if (backupRes.status !== 0) {
+          throw new MismatchError(
+            `pg_basebackup from candidate primary failed (exit ${backupRes.status}): ${asUtf8(backupRes.stderr)}`,
+            { caseId: 'storage-replication-parity', phaseId: 'pg_basebackup' },
+          );
+        }
+        await standby.start();
+
+        const pubClient = await primary.openClient();
+        const standbyClient = await standby.openClient();
+        try {
+          for (const sql of [
+            'CREATE TABLE repl_phys (id INT PRIMARY KEY, val TEXT NOT NULL)',
+            "INSERT INTO repl_phys VALUES (1, 'one'), (2, 'two')",
+            "UPDATE repl_phys SET val = 'two-updated' WHERE id = 2",
+          ]) {
+            const res = await pubClient.query(sql);
+            if (!res.ok) {
+              throw new MismatchError(`Primary physical replication write failed: ${res.error?.message}`, {
+                caseId: 'storage-replication-parity',
+                phaseId: 'physical-write',
+              });
+            }
+          }
+          const expectedPhys = [
+            ['1', 'one'],
+            ['2', 'two-updated'],
+          ];
+          const physDeadline = Date.now() + 15_000;
+          let physRows: Array<Array<string | null>> = [];
+          while (Date.now() < physDeadline) {
+            const res = await standbyClient.query('SELECT id, val FROM repl_phys ORDER BY id');
+            if (res.ok) {
+              physRows = res.results[0]?.rows ?? [];
+              if (JSON.stringify(physRows) === JSON.stringify(expectedPhys)) break;
+            }
+            await delay(100);
+          }
+          if (JSON.stringify(physRows) !== JSON.stringify(expectedPhys)) {
+            throw new MismatchError(
+              `Hot standby did not replay expected rows: got ${JSON.stringify(physRows)}, expected ${JSON.stringify(expectedPhys)}`,
+              { caseId: 'storage-replication-parity', phaseId: 'physical-verify' },
+            );
+          }
+
+          subscriber.initCluster();
+          await subscriber.start();
+          const subClient = await subscriber.openClient();
+          try {
+            const schemaSql = 'CREATE TABLE repl_logical (id INT PRIMARY KEY, val TEXT NOT NULL)';
+            const r1 = await pubClient.query(schemaSql);
+            const r2 = await subClient.query(schemaSql);
+            if (!r1.ok || !r2.ok) {
+              throw new MismatchError('Failed to create repl_logical table for logical replication', {
+                caseId: 'storage-replication-parity',
+                phaseId: 'logical-setup',
+              });
+            }
+            const pubRes = await pubClient.query('CREATE PUBLICATION pub_raa FOR TABLE repl_logical');
+            if (!pubRes.ok) {
+              throw new MismatchError(`CREATE PUBLICATION failed: ${pubRes.error?.message}`, {
+                caseId: 'storage-replication-parity',
+                phaseId: 'create-publication',
+              });
+            }
+            const connStr = `host=${primaryEp.host} port=${primaryEp.port} user=postgres dbname=postgres`;
+            const subRes = await subClient.query(
+              `CREATE SUBSCRIPTION sub_raa CONNECTION '${connStr}' PUBLICATION pub_raa`,
+            );
+            if (!subRes.ok) {
+              throw new MismatchError(`CREATE SUBSCRIPTION failed: ${subRes.error?.message}`, {
+                caseId: 'storage-replication-parity',
+                phaseId: 'create-subscription',
+              });
+            }
+            for (const sql of [
+              "INSERT INTO repl_logical VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma')",
+              "UPDATE repl_logical SET val = 'beta-v2' WHERE id = 2",
+              'DELETE FROM repl_logical WHERE id = 3',
+            ]) {
+              const res = await pubClient.query(sql);
+              if (!res.ok) {
+                throw new MismatchError(`Publisher DML failed: ${res.error?.message}`, {
+                  caseId: 'storage-replication-parity',
+                  phaseId: 'logical-dml',
+                });
+              }
+            }
+            const expectedLogical = [
+              ['1', 'alpha'],
+              ['2', 'beta-v2'],
+            ];
+            const logDeadline = Date.now() + 20_000;
+            let logRows: Array<Array<string | null>> = [];
+            while (Date.now() < logDeadline) {
+              const res = await subClient.query('SELECT id, val FROM repl_logical ORDER BY id');
+              if (res.ok) {
+                logRows = res.results[0]?.rows ?? [];
+                if (JSON.stringify(logRows) === JSON.stringify(expectedLogical)) break;
+              }
+              await delay(100);
+            }
+            if (JSON.stringify(logRows) !== JSON.stringify(expectedLogical)) {
+              throw new MismatchError(
+                `Logical subscriber did not converge: got ${JSON.stringify(logRows)}, expected ${JSON.stringify(expectedLogical)}`,
+                { caseId: 'storage-replication-parity', phaseId: 'logical-verify' },
+              );
+            }
+            await subClient.query('DROP SUBSCRIPTION sub_raa');
+            return {
+              detail: 'physical streaming replication (pg_basebackup + hot standby) and logical replication (PUBLICATION/SUBSCRIPTION) verified',
+              digest: sha256(JSON.stringify({ phys: physRows, logical: logRows })),
+            };
+          } finally {
+            subClient.close();
+          }
+        } finally {
+          pubClient.close();
+          standbyClient.close();
+        }
+      } finally {
+        await subscriber.stop();
+        await standby.stop();
+        await primary.stop();
+      }
+    },
+  },
+  {
+    id: 'storage-performance-and-eviction',
+    category: 'storage-durability-and-pgdata',
+    unit: 'performance',
+    description: 'Buffer-pool eviction stress (shared_buffers=4MB, scale=2, 8 clients), index plan check, and --release throughput floor vs C Postgres 19.0',
+    async run(ctx) {
+      return withPairedServers(
+        ctx,
+        'perf',
+        async (refServer, candServer) => {
+          const refEp = refServer.endpoint();
+          const candEp = candServer.endpoint();
+          for (const [role, ep] of [
+            ['reference', refEp],
+            ['candidate', candEp],
+          ] as const) {
+            const initRes = ctx.exec(
+              ctx.reference.pgbench,
+              ['-i', '-s', '2', '-h', ep.host, '-p', String(ep.port), '-U', 'postgres', 'postgres'],
+              { timeoutMs: Math.max(ctx.queryTimeoutMs, 300_000), isSetup: role === 'reference' },
+            );
+            if (initRes.status !== 0) {
+              const msg = `pgbench -i -s 2 failed on ${role}: ${asUtf8(initRes.stderr)}`;
+              if (role === 'reference') throw new SetupError(msg);
+              throw new MismatchError(msg, { caseId: 'storage-performance-and-eviction', phaseId: 'pgbench-init' });
+            }
+          }
+          const candClient = await candServer.openClient();
+          try {
+            const plan = await candClient.query(
+              'EXPLAIN (FORMAT JSON) SELECT abalance FROM pgbench_accounts WHERE aid = 42',
+            );
+            const planText = plan.results[0]?.rows[0]?.[0] ?? '';
+            if (!plan.ok || !/Index(?: Only)? Scan/.test(planText)) {
+              throw new MismatchError(
+                `Expected Index Scan on pgbench_accounts(aid), got: ${planText.slice(0, 400)}`,
+                { caseId: 'storage-performance-and-eviction', phaseId: 'index-plan' },
+              );
+            }
+          } finally {
+            candClient.close();
+          }
+
+          const refRun = ctx.exec(
+            ctx.reference.pgbench,
+            ['-c', '8', '-j', '2', '-T', '5', '-h', refEp.host, '-p', String(refEp.port), '-U', 'postgres', 'postgres'],
+            { timeoutMs: Math.max(ctx.queryTimeoutMs, 120_000), isSetup: true },
+          );
+          if (refRun.status !== 0) {
+            throw new SetupError(`Reference pgbench run failed: ${asUtf8(refRun.stderr)}`);
+          }
+          const candRun = ctx.exec(
+            ctx.reference.pgbench,
+            ['-c', '8', '-j', '2', '-T', '5', '-h', candEp.host, '-p', String(candEp.port), '-U', 'postgres', 'postgres'],
+            { timeoutMs: Math.max(ctx.queryTimeoutMs, 120_000) },
+          );
+          if (candRun.status !== 0) {
+            throw new MismatchError(`Candidate pgbench eviction run failed: ${asUtf8(candRun.stderr)}`, {
+              caseId: 'storage-performance-and-eviction',
+              phaseId: 'pgbench-run',
+            });
+          }
+          const refTps = parsePgbenchTps(asUtf8(refRun.stdout));
+          const candTps = parsePgbenchTps(asUtf8(candRun.stdout));
+          if (ctx.isRelease && refTps > 0 && candTps < refTps * 0.25) {
+            throw new MismatchError(
+              `Candidate --release throughput (${candTps.toFixed(1)} tps) fell below 0.25x reference C Postgres 19.0 (${refTps.toFixed(1)} tps) under shared_buffers=4MB`,
+              { caseId: 'storage-performance-and-eviction', phaseId: 'release-throughput-floor' },
+            );
+          }
+
+          const verifyClient = await candServer.openClient();
+          try {
+            const check = await verifyClient.query(
+              [
+                'SELECT',
+                '(SELECT count(*)::int FROM pgbench_accounts) AS acct_cnt,',
+                '((SELECT sum(abalance) FROM pgbench_accounts) = (SELECT COALESCE(sum(delta), 0) FROM pgbench_history)) AS acct_bal,',
+                '((SELECT sum(bbalance) FROM pgbench_branches) = (SELECT COALESCE(sum(delta), 0) FROM pgbench_history)) AS branch_bal,',
+                '((SELECT sum(tbalance) FROM pgbench_tellers) = (SELECT COALESCE(sum(delta), 0) FROM pgbench_history)) AS teller_bal',
+              ].join(' '),
+            );
+            const row = check.results[0]?.rows[0];
+            if (!check.ok || !row || row[0] !== '200000' || row[1] !== 't' || row[2] !== 't' || row[3] !== 't') {
+              throw new MismatchError(
+                `Buffer-eviction pgbench invariant failed: ${JSON.stringify(row)} ${check.error?.message ?? ''}`,
+                { caseId: 'storage-performance-and-eviction', phaseId: 'eviction-invariants' },
+              );
+            }
+          } finally {
+            verifyClient.close();
+          }
+          return {
+            detail: `shared_buffers=4MB eviction workload (200k accounts, 8 clients, ref=${refTps.toFixed(1)} tps, cand=${candTps.toFixed(1)} tps) passed`,
+            digest: sha256('perf-eviction:acct=200000:bal=t,t,t:index-scan'),
+          };
+        },
+        { extraArgs: ['-c', 'shared_buffers=4MB', '-c', 'max_connections=32'] },
+      );
     },
   },
 ]);

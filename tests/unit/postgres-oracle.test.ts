@@ -20,6 +20,11 @@ import {
   parseRowDescription,
 } from '../../examples/postgres/oracle/pgwire.ts';
 import { PINNED_REFERENCE, verifyReferenceIdentity } from '../../examples/postgres/oracle/reference.ts';
+import {
+  discoverCAbiExclusions,
+  stripRegressLibFromTestSetup,
+  usesCSharedLibrary,
+} from '../../examples/postgres/oracle/scenarios/reference-suites.ts';
 import { formatSltResult, parseSltScript } from '../../examples/postgres/oracle/slt.ts';
 import { COVERAGE_CATEGORIES, type ExecFn, type QueryOutcome } from '../../examples/postgres/oracle/types.ts';
 import { load } from '../../src/config.ts';
@@ -64,6 +69,14 @@ async function createValidWorkspace(root: string): Promise<void> {
       'name = "linux-raw-sys"',
       'version = "0.6.0"',
       '',
+      '[[package]]',
+      'name = "zstd-sys"',
+      'version = "2.0.13"',
+      '',
+      '[[package]]',
+      'name = "core-foundation-sys"',
+      'version = "0.8.7"',
+      '',
     ].join('\n'),
   );
   await writeFile(
@@ -93,6 +106,8 @@ async function createValidWorkspace(root: string): Promise<void> {
       '#![deny(unsafe_code)]',
       'use std::process::Command;',
       '#[allow(unsafe_code)]',
+      'pub extern "C" fn handle_sig(_sig: i32) {}',
+      '#[allow(unsafe_code)]',
       'pub fn sync_marker() -> i32 {',
       '    unsafe { 0 }',
       '}',
@@ -116,15 +131,37 @@ describe('postgres example config and oracle', () => {
     expect(() => checkCapabilities(spec)).not.toThrow();
     expect(spec.name).toBe('postgres-rs');
     expect(spec.source.languages).toEqual(['c']);
-    expect(spec.source.indexing.indexers.c?.args?.join(' ')).toContain('plpgsql');
-    expect(spec.source.indexing.indexers.c?.args?.join(' ')).toContain('-Dssl=enabled');
+    expect(spec.source.include).toContain('src/fe_utils/**');
+    expect(spec.source.exclude).not.toContain('src/backend/utils/adt/xml.c');
+    expect(spec.source.exclude).not.toContain('src/backend/libpq/be-secure-openssl.c');
+    expect(spec.source.exclude).toContain('src/backend/jit/llvm');
+    expect(spec.source.assets.some(asset => asset.path.endsWith('.h'))).toBe(false);
+    const assetPaths = new Set(spec.source.assets.map(asset => asset.path));
+    expect(assetPaths.has('src/pl/plpgsql/src/pl_gram.y')).toBe(true);
+    expect(assetPaths.has('src/backend/catalog/system_views.sql')).toBe(true);
+    expect(assetPaths.has('src/backend/catalog/information_schema.sql')).toBe(true);
+    expect(assetPaths.has('src/backend/utils/misc/guc_parameters.dat')).toBe(true);
+    expect(assetPaths.has('src/timezone/data/tzdata.zi')).toBe(true);
+    const indexerCmd = spec.source.indexing.indexers.c?.args?.join(' ') ?? '';
+    expect(indexerCmd).toContain('-Dssl=openssl');
+    expect(indexerCmd).toContain('-Dlibxml=enabled');
     expect(spec.target.oracle?.network).toBe('loopback');
-    expect(spec.target.oracle?.timeoutMs).toBe(7_200_000);
+    expect(spec.target.oracle?.timeoutMs).toBe(14_400_000);
+    expect(spec.agents.runtime).toBe('antigravity');
+    expect(spec.agents.concurrency).toBe(6);
+    expect(spec.agents.models.planner?.effort).toBe('xhigh');
+    expect(spec.agents.models.escalate?.onAttempt).toBe(3);
+    expect(spec.budgets.maxRepairAttempts).toBe(80);
+    expect(spec.budgets.maxReplans).toBe(35);
+    expect(spec.checks.review).toBe('unit');
     expect(spec.target.commands.lint).toEqual({
       workspace: 'cargo clippy --workspace --all-targets --all-features --locked -- -D warnings -D clippy::undocumented_unsafe_blocks',
       unit: 'cargo clippy -p {unit} --all-targets --all-features --locked -- -D warnings -D clippy::undocumented_unsafe_blocks',
     });
     expect(spec.policy.prohibitedDependencies).toEqual([...TRANSITIVE_PROHIBITED_CRATES].sort());
+    expect(spec.policy.prohibitedDependencies).not.toContain('nix');
+    expect(spec.policy.prohibitedDependencies).not.toContain('zstd-sys');
+    expect(spec.policy.prohibitedDependencies).toContain('sqlx-postgres');
   });
 
   it('audits contained-unsafe policy across workspace crates and Cargo.lock', async () => {
@@ -138,6 +175,13 @@ describe('postgres example config and oracle', () => {
     await writeFile(
       join(root, 'crates', 'pg-core', 'src', 'lib.rs'),
       '#![forbid(unsafe_code)]\npub fn bad() { unsafe {} }\n',
+    );
+    await expect(auditCandidateWorkspace(root)).rejects.toThrow(MismatchError);
+
+    await createValidWorkspace(root);
+    await writeFile(
+      join(root, 'crates', 'pg-core', 'src', 'lib.rs'),
+      '#![forbid(unsafe_code)]\npub extern "C" fn bad() {}\n',
     );
     await expect(auditCandidateWorkspace(root)).rejects.toThrow(MismatchError);
 
@@ -164,10 +208,54 @@ describe('postgres example config and oracle', () => {
 
     await createValidWorkspace(root);
     await writeFile(
+      join(root, 'crates', 'pg-core', 'build.rs'),
+      'fn main() {}\n',
+    );
+    await expect(auditCandidateWorkspace(root)).rejects.toThrow(MismatchError);
+    await rm(join(root, 'crates', 'pg-core', 'build.rs'), { force: true });
+
+    await createValidWorkspace(root);
+    await writeFile(
       join(root, 'Cargo.lock'),
       'version = 4\n\n[[package]]\nname = "datafusion"\nversion = "43.0.0"\n',
     );
     await expect(auditCandidateWorkspace(root)).rejects.toThrow(MismatchError);
+
+    await createValidWorkspace(root);
+    await writeFile(
+      join(root, 'Cargo.lock'),
+      'version = 4\n\n[[package]]\nname = "libxml-sys"\nversion = "0.1.0"\n',
+    );
+    await expect(auditCandidateWorkspace(root)).rejects.toThrow(MismatchError);
+  });
+
+  it('strips regresslib C functions from test_setup and dynamically detects C-ABI tests', async () => {
+    const sampleSetup = [
+      'CREATE TABLE INT4_TBL(f1 int4);',
+      'CREATE FUNCTION binary_coercible(oid, oid)',
+      '    RETURNS bool',
+      "    AS :'regresslib', 'binary_coercible'",
+      '    LANGUAGE C STRICT STABLE PARALLEL SAFE;',
+      'CREATE FUNCTION fipshash(text)',
+      '    RETURNS text',
+      "    RETURN substr(encode(sha256($1::bytea), 'hex'), 1, 32);",
+    ].join('\n');
+    const stripped = stripRegressLibFromTestSetup(sampleSetup);
+    expect(stripped).toContain('CREATE TABLE INT4_TBL(f1 int4);');
+    expect(stripped).toContain('CREATE FUNCTION fipshash(text)');
+    expect(stripped).not.toContain('binary_coercible');
+    expect(stripped).not.toContain('LANGUAGE C');
+
+    expect(usesCSharedLibrary("CREATE FUNCTION f() RETURNS int AS :'regresslib', 'f' LANGUAGE C;")).toBe(true);
+    expect(usesCSharedLibrary('SELECT xpath(\'/a\', xmlparse(document \'<a/>\'));')).toBe(false);
+
+    const dir = await makeTempDir('pg-regress-scan-');
+    await mkdir(join(dir, 'sql'), { recursive: true });
+    await writeFile(join(dir, 'sql', 'xml.sql'), "SELECT xmlparse(document '<a/>');\n");
+    await writeFile(join(dir, 'sql', 'indexing.sql'), 'CREATE INDEX i ON t (a);\n');
+    await writeFile(join(dir, 'sql', 'create_function_c.sql'), "LOAD :'regresslib';\n");
+    const excluded = await discoverCAbiExclusions(dir, 'test: test_setup xml indexing create_function_c\n', 'regress');
+    expect([...excluded]).toEqual(['create_function_c']);
   });
 
   it('parses wire protocol frames and compares protocol completeness events', () => {
@@ -242,7 +330,7 @@ describe('postgres example config and oracle', () => {
     expect(first).toEqual(second);
     expect(new Set(first.queries.map(q => q.kind))).toEqual(new Set(['tlp', 'norec', 'plan-equiv', 'differential']));
 
-    expect(SCENARIO_CATALOG.length).toBe(16);
+    expect(SCENARIO_CATALOG.length).toBe(18);
     const categories = new Set(SCENARIO_CATALOG.map(item => item.category));
     expect(categories).toEqual(new Set(COVERAGE_CATEGORIES));
     expect(selectScenarios({ unitId: 'wire' }).map(item => item.id)).toEqual(['wire-startup-and-protocol-v3']);

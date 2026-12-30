@@ -5,38 +5,8 @@ import type { Scenario, ScenarioContext, ScenarioResult } from '../types.ts';
 import { asUtf8, fileExists, sha256 } from '../util.ts';
 import { withCandidateServer } from './helpers.ts';
 
-const C_ABI_REGRESS_EXCLUSIONS: ReadonlySet<string> = new Set([
-  'create_function_c',
-  'create_type',
-  'create_operator',
-  'create_aggregate',
-  'triggers',
-  'misc',
-  'sanity_check',
-  'spgist',
-  'event_trigger',
-  'event_trigger_login',
-  'fast_default',
-  'amutils',
-  'indexing',
-  'partition_prune',
-  'reloptions',
-  'subscription',
-  'publication',
-  'tablesample',
-  'xml',
-  'xmlmap',
-]);
-
-const C_ABI_ISOLATION_EXCLUSIONS: ReadonlySet<string> = new Set([
-  'detach-partition-concurrently-1',
-  'detach-partition-concurrently-2',
-  'detach-partition-concurrently-3',
-  'detach-partition-concurrently-4',
-  'index-only-scan',
-  'inplace-inval',
-  'vacuum-reltuples',
-]);
+const C_ABI_SQL_PATTERN =
+  /\bLANGUAGE\s+C\b|:'regresslib'|\/regress\b|\bautoinc\b|\brefint\b|\bbinary_coercible\s*\(|\bexpanded_record_(?:identity|info|field_text)\b|\bwidget_(?:in|out)\b|\bCREATE\s+TYPE\s+widget\b|\boverpaid\s*\(|\bcity_budget\b|\binjection_points?\b/i;
 
 const TAP_SUITE_DIRS: readonly string[] = [
   'src/bin/initdb/t',
@@ -46,7 +16,42 @@ const TAP_SUITE_DIRS: readonly string[] = [
   'src/bin/pg_checksums/t',
   'src/bin/pg_waldump/t',
   'src/test/authentication/t',
+  'src/test/ssl/t',
+  'src/test/recovery/t',
+  'src/test/subscription/t',
 ];
+
+export function usesCSharedLibrary(content: string): boolean {
+  return C_ABI_SQL_PATTERN.test(content);
+}
+
+export function stripRegressLibFromTestSetup(content: string): string {
+  const lines = content.split('\n');
+  const out: string[] = [];
+  let skipping = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!skipping && /^\s*CREATE\s+FUNCTION\b/i.test(line)) {
+      let end = i;
+      let block = line;
+      while (end + 1 < lines.length && !lines[end].includes(';')) {
+        end += 1;
+        block += `\n${lines[end]}`;
+      }
+      if (/:'regresslib'/i.test(block) && /\bLANGUAGE\s+C\b/i.test(block)) {
+        skipping = true;
+        if (line.includes(';')) skipping = false;
+        continue;
+      }
+    }
+    if (skipping) {
+      if (line.includes(';')) skipping = false;
+      continue;
+    }
+    out.push(line);
+  }
+  return out.join('\n');
+}
 
 function requireSourceDir(ctx: ScenarioContext): string {
   if (!ctx.sourceDir) {
@@ -55,7 +60,10 @@ function requireSourceDir(ctx: ScenarioContext): string {
   return ctx.sourceDir;
 }
 
-function filterScheduleContent(raw: string, exclusions: ReadonlySet<string>): { content: string; testCount: number } {
+export function filterScheduleContent(
+  raw: string,
+  exclusions: ReadonlySet<string>,
+): { content: string; testCount: number } {
   const outLines: string[] = [];
   let testCount = 0;
   for (const line of raw.split('\n')) {
@@ -82,6 +90,53 @@ function filterScheduleContent(raw: string, exclusions: ReadonlySet<string>): { 
   return { content: `${outLines.join('\n')}\n`, testCount };
 }
 
+function collectScheduleTestNames(raw: string): string[] {
+  const names: string[] = [];
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('test:')) continue;
+    for (const name of trimmed.slice('test:'.length).trim().split(/\s+/)) {
+      if (name) names.push(name);
+    }
+  }
+  return names;
+}
+
+export async function discoverCAbiExclusions(
+  inputDir: string,
+  rawSchedule: string,
+  kind: 'regress' | 'isolation',
+): Promise<Set<string>> {
+  const exclusions = new Set<string>();
+  const subDir = kind === 'regress' ? 'sql' : 'specs';
+  const ext = kind === 'regress' ? '.sql' : '.spec';
+  for (const name of collectScheduleTestNames(rawSchedule)) {
+    if (kind === 'regress' && name === 'test_setup') continue;
+    const filePath = join(inputDir, subDir, `${name}${ext}`);
+    if (!(await fileExists(filePath))) continue;
+    const content = await readFile(filePath, 'utf8');
+    if (usesCSharedLibrary(content)) exclusions.add(name);
+  }
+  return exclusions;
+}
+
+async function stagePureTestSetup(inputDir: string, outDir: string): Promise<boolean> {
+  const sqlSrc = join(inputDir, 'sql', 'test_setup.sql');
+  const expSrc = join(inputDir, 'expected', 'test_setup.out');
+  if (!(await fileExists(sqlSrc)) || !(await fileExists(expSrc))) return false;
+  const sqlContent = stripRegressLibFromTestSetup(await readFile(sqlSrc, 'utf8'));
+  const expContent = stripRegressLibFromTestSetup(await readFile(expSrc, 'utf8'));
+  await Promise.all([
+    mkdir(join(outDir, 'sql'), { recursive: true }),
+    mkdir(join(outDir, 'expected'), { recursive: true }),
+  ]);
+  await Promise.all([
+    writeFile(join(outDir, 'sql', 'test_setup.sql'), sqlContent, 'utf8'),
+    writeFile(join(outDir, 'expected', 'test_setup.out'), expContent, 'utf8'),
+  ]);
+  return true;
+}
+
 function extractPassedTestsDigest(stdout: string): string {
   const names = stdout
     .split('\n')
@@ -98,7 +153,7 @@ async function runRegressRunner(
   toolName: 'pg_regress' | 'pg_isolation_regress',
   subDir: string,
   scheduleName: string,
-  exclusions: ReadonlySet<string>,
+  kind: 'regress' | 'isolation',
   extraServerArgs: readonly string[],
   ctx: ScenarioContext,
 ): Promise<ScenarioResult> {
@@ -110,12 +165,14 @@ async function runRegressRunner(
     throw new SetupError(`Missing PostgreSQL 19.0 schedule file at ${schedulePath}`);
   }
   const rawSchedule = await readFile(schedulePath, 'utf8');
+  const exclusions = await discoverCAbiExclusions(inputDir, rawSchedule, kind);
   const filtered = filterScheduleContent(rawSchedule, exclusions);
   if (filtered.testCount === 0) {
     throw new SetupError(`Filtered schedule ${schedulePath} produced zero tests`);
   }
   const outDir = join(ctx.workDir, `${caseId}-out`);
   await mkdir(join(outDir, 'testtablespace'), { recursive: true });
+  const stagedSetup = kind === 'regress' ? await stagePureTestSetup(inputDir, outDir) : false;
   const filteredSchedulePath = join(outDir, `filtered_${scheduleName}`);
   await writeFile(filteredSchedulePath, filtered.content, 'utf8');
 
@@ -138,6 +195,7 @@ async function runRegressRunner(
         '--dbname=regression',
         `--inputdir=${inputDir}`,
         `--outputdir=${outDir}`,
+        ...(stagedSetup ? [`--expecteddir=${outDir}`] : []),
         ...(hasDlPath ? [`--dlpath=${regressLibDir}`] : []),
         `--schedule=${filteredSchedulePath}`,
       ];
@@ -164,7 +222,7 @@ async function runRegressRunner(
         );
       }
       return {
-        detail: `${toolName} schedule passed (${filtered.testCount} tests)`,
+        detail: `${toolName} schedule passed (${filtered.testCount} tests, ${exclusions.size} C-ABI excluded)`,
         digest: extractPassedTestsDigest(stdout),
       };
     },
@@ -198,7 +256,7 @@ export const REFERENCE_SUITE_SCENARIOS: readonly Scenario[] = Object.freeze<Scen
         'pg_regress',
         'src/test/regress',
         'parallel_schedule',
-        C_ABI_REGRESS_EXCLUSIONS,
+        'regress',
         [],
         ctx,
       );
@@ -215,7 +273,7 @@ export const REFERENCE_SUITE_SCENARIOS: readonly Scenario[] = Object.freeze<Scen
         'pg_isolation_regress',
         'src/test/isolation',
         'isolation_schedule',
-        C_ABI_ISOLATION_EXCLUSIONS,
+        'isolation',
         ['-c', 'max_prepared_transactions=100'],
         ctx,
       );
@@ -276,7 +334,7 @@ export const REFERENCE_SUITE_SCENARIOS: readonly Scenario[] = Object.freeze<Scen
     id: 'ref-tap-suites',
     category: 'reference-pg-suites',
     unit: 'tap',
-    description: 'PostgreSQL 19.0 Perl TAP suites (initdb, pg_ctl, pg_controldata, pg_resetwal, pg_checksums, pg_waldump, authentication)',
+    description: 'PostgreSQL 19.0 Perl TAP suites (initdb, pg_ctl, pg_controldata, pg_resetwal, pg_checksums, pg_waldump, authentication, ssl, recovery, subscription)',
     async run(ctx) {
       const sourceDir = requireSourceDir(ctx);
       const perlCheck = ctx.exec('perl', ['-MIPC::Run', '-e', '1'], { isSetup: true, timeoutMs: 10_000 });

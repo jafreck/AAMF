@@ -55,6 +55,14 @@
       ]
     },
     {
+      "id": "sql-xml-and-xpath",
+      "ordered": true,
+      "statements": [
+        "SELECT xpath('/root/item/@id', xmlparse(document '<root><item id=\"a\">one</item><item id=\"b\">two</item></root>'))::text[] AS ids",
+        "SELECT id, val FROM xmltable('/root/item' PASSING xmlparse(document '<root><item id=\"1\">alpha</item><item id=\"2\">beta</item></root>') COLUMNS id int PATH '@id', val text PATH '.') ORDER BY id"
+      ]
+    },
+    {
       "id": "sqlstate-constraint-and-division-errors",
       "ordered": true,
       "statements": [

@@ -127,38 +127,53 @@ export class ManagedPgServer {
   }
 
   async start(): Promise<void> {
-    this.port = await allocateFreePort();
-    const args = [
-      '-D', this.pgdata,
-      '-h', '127.0.0.1',
-      '-p', String(this.port),
-      '-c', 'listen_addresses=127.0.0.1',
-      ...(this.socketDir ? ['-k', this.socketDir] : ['-c', 'unix_socket_directories=']),
-      '-c', 'fsync=on',
-      '-c', 'synchronous_commit=on',
-      '-c', 'log_min_messages=warning',
-      ...this.extraArgs,
-    ];
-    this.exited = false;
-    this.exit = null;
-    this.child = spawn(this.postgresBin, args, {
-      env: { ...process.env, ...this.extraEnv },
-      detached: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    this.exitPromise = new Promise(resolveExit => {
-      this.child!.once('exit', (code, signal) => {
-        this.exited = true;
-        this.exit = { code, signal };
-        resolveExit(this.exit);
+    const maxAttempts = 3;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      this.port = await allocateFreePort();
+      const args = [
+        '-D', this.pgdata,
+        '-h', '127.0.0.1',
+        '-p', String(this.port),
+        '-c', 'listen_addresses=127.0.0.1',
+        ...(this.socketDir ? ['-k', this.socketDir] : ['-c', 'unix_socket_directories=']),
+        '-c', 'fsync=on',
+        '-c', 'synchronous_commit=on',
+        '-c', 'log_min_messages=warning',
+        ...this.extraArgs,
+      ];
+      this.exited = false;
+      this.exit = null;
+      this.output = '';
+      this.child = spawn(this.postgresBin, args, {
+        env: { ...process.env, ...this.extraEnv },
+        detached: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
       });
-    });
-    const collect = (chunk: Buffer): void => {
-      this.output = `${this.output}${chunk.toString('utf8')}`.slice(-65536);
-    };
-    this.child.stdout?.on('data', collect);
-    this.child.stderr?.on('data', collect);
-    await this.waitUntilReady();
+      this.exitPromise = new Promise(resolveExit => {
+        this.child!.once('exit', (code, signal) => {
+          this.exited = true;
+          this.exit = { code, signal };
+          resolveExit(this.exit);
+        });
+      });
+      const collect = (chunk: Buffer): void => {
+        this.output = `${this.output}${chunk.toString('utf8')}`.slice(-65536);
+      };
+      this.child.stdout?.on('data', collect);
+      this.child.stderr?.on('data', collect);
+      try {
+        await this.waitUntilReady();
+        return;
+      } catch (error) {
+        const isPortConflict =
+          this.exited && /(?:address already in use|could not bind|eaddrinuse)/i.test(this.output);
+        if (isPortConflict && attempt < maxAttempts) {
+          this.child = null;
+          continue;
+        }
+        throw error;
+      }
+    }
   }
 
   private async waitUntilReady(): Promise<void> {

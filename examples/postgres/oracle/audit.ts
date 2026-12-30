@@ -17,6 +17,9 @@ const ALLOWED_SYS_CRATES = new Set([
   'js-sys',
   'aws-lc-sys',
   'aws-lc-fips-sys',
+  'zstd-sys',
+  'core-foundation-sys',
+  'security-framework-sys',
 ]);
 
 export const TRANSITIVE_PROHIBITED_CRATES: readonly string[] = Object.freeze([
@@ -29,6 +32,7 @@ export const TRANSITIVE_PROHIBITED_CRATES: readonly string[] = Object.freeze([
   'fjall',
   'glommio',
   'gluesql',
+  'heed',
   'io-uring',
   'j4rs',
   'jni',
@@ -36,14 +40,16 @@ export const TRANSITIVE_PROHIBITED_CRATES: readonly string[] = Object.freeze([
   'libpg-query-sys',
   'libpq-sys',
   'librocksdb-sys',
+  'libsql',
   'libsqlite3-sys',
   'libz-sys',
+  'limbo',
+  'lmdb',
   'lsm-tree',
   'lz4-sys',
   'memmap',
   'memmap2',
   'native-tls',
-  'nix',
   'openssl',
   'openssl-sys',
   'pg-query',
@@ -59,10 +65,10 @@ export const TRANSITIVE_PROHIBITED_CRATES: readonly string[] = Object.freeze([
   'rusqlite',
   'sled',
   'sqlparser',
+  'sqlx-postgres',
   'tokio-postgres',
   'tokio-uring',
   'turso',
-  'zstd-sys',
 ]);
 
 function normalizeCrateName(name: string): string {
@@ -448,8 +454,14 @@ export async function auditCandidateWorkspace(target: string): Promise<AuditSumm
       }
     }
 
-    if (/\bextern\s+(?:fn\b|\{)/.test(masked)) {
-      throw new MismatchError(`First-party source ${rel} contains forbidden extern FFI declaration`, {
+    if (/\bextern\s*\{/.test(masked)) {
+      throw new MismatchError(`First-party source ${rel} contains forbidden extern FFI block`, {
+        caseId: 'workspace-safety-and-policy',
+        phaseId: 'no-ffi',
+      });
+    }
+    if (!isContainedUnsafeCrate && /\bextern\s+fn\b/.test(masked)) {
+      throw new MismatchError(`First-party source ${rel} contains forbidden extern fn outside ${CONTAINED_UNSAFE_CRATE}`, {
         caseId: 'workspace-safety-and-policy',
         phaseId: 'no-ffi',
       });
