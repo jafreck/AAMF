@@ -21,10 +21,13 @@ import {
   canonical,
   path,
   type Plan,
+  type SkippedSource,
   type Source,
   type SourceFileGraphEdge,
   type SourceRetrieval,
   type SourceSymbolEdge,
+  type Task,
+  type Unit,
   type UnitDeclaration,
   type UnitGraphFile,
   type UnitGraphResult,
@@ -32,7 +35,7 @@ import {
 import { sourceAdapters } from '../languages/index.ts';
 import { makeWritableRecursive, preservesPosixMode } from '../platform.ts';
 import { indexerConfiguration } from './indexers.ts';
-import { validate, type Evidence } from './plan.ts';
+import { validate, validateUnitTasks, type Evidence, type ValidateOptions } from './plan.ts';
 import { nativeDatabase, projectInputs } from './project.ts';
 import { assignedSnippets } from './snippets.ts';
 
@@ -152,9 +155,24 @@ export function loreStructuralDigest(
   return { structure: hash.digest('hex'), totalSymbols: status.symbols };
 }
 
-export function validatePlan(spec: Spec, source: Source, plan: Plan): Plan {
+export function validatePlan(spec: Spec, source: Source, plan: Plan, options?: ValidateOptions): Plan {
   if (released.has(source)) throw new Error('Source snapshot released');
-  return validate(spec, source, plan, snapshots.get(source));
+  return validate(spec, source, plan, snapshots.get(source), options);
+}
+
+export function validateUnitTaskPlan(
+  spec: Spec,
+  source: Source,
+  plan: Plan,
+  unit: Unit,
+  input: {
+    readonly tasks: readonly Task[];
+    readonly skippedSources?: readonly SkippedSource[];
+  },
+  existingIds: ReadonlySet<string>,
+) {
+  if (released.has(source)) throw new Error('Source snapshot released');
+  return validateUnitTasks(spec, source, plan, unit, input, existingIds, snapshots.get(source));
 }
 
 export function sourceManifest(source: Source): string | undefined {

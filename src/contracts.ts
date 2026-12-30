@@ -34,9 +34,14 @@ export const packageName = z.string().regex(
   'Expected a valid package name without whitespace or shell metacharacters',
 ).refine(value => !value.includes('..'), 'Package name must not contain ".."');
 export const path = z.string().min(1).refine(
-  value => !/[\0\\:\r\n]/.test(value)
+  value => !/[\0\\:\r\n*?]/.test(value)
     && value.split('/').every(part => part && part !== '.' && part !== '..' && part.toLowerCase() !== '.git'),
   'Expected a relative POSIX path',
+);
+export const globPath = z.string().min(1).refine(
+  value => !/[\0\\:\r\n]/.test(value)
+    && value.split('/').every(part => part && part !== '.' && part !== '..' && part.toLowerCase() !== '.git'),
+  'Expected a relative POSIX path or glob',
 );
 export const scope = z.union([path, z.literal('.')]);
 const line = z.int().positive();
@@ -153,13 +158,18 @@ export const unitSchema = z.strictObject({
   root: scope,
   contract: z.string().min(1),
   dependsOn: z.array(id).default([]),
-  tasks: z.array(taskSchema).min(1),
+  tasks: z.array(taskSchema).default([]),
+  clusters: z.array(id).optional(),
+  sources: z.array(globPath).optional(),
+  excludeSources: z.array(globPath).optional(),
+  ranges: z.array(sourceRange).optional(),
+  sourceLines: z.int().nonnegative().optional(),
   packageName: packageName.optional(),
 });
 export type Unit = z.infer<typeof unitSchema>;
 
 export const skippedSourceSchema = z.strictObject({
-  path,
+  path: globPath,
   reason: z.string().trim().min(1),
 });
 export type SkippedSource = z.infer<typeof skippedSourceSchema>;
@@ -176,7 +186,7 @@ export const planPatchSchema = z.strictObject({
   units: z.array(unitSchema).default([]),
   removeUnits: z.array(id).default([]),
   skippedSources: z.array(skippedSourceSchema).default([]),
-  removeSkippedSources: z.array(path).default([]),
+  removeSkippedSources: z.array(globPath).default([]),
 });
 export type PlanPatch = z.infer<typeof planPatchSchema>;
 
@@ -185,6 +195,7 @@ export type Role = z.infer<typeof roleSchema>;
 
 export const agentJobSchema = z.enum([
   'plan',
+  'plan-unit',
   'replan',
   'scaffold',
   'task',
@@ -200,6 +211,8 @@ export const agentResultSchema = z.strictObject({
   findings: z.array(issue).default([]),
   plan: planSchema.optional(),
   planPatch: planPatchSchema.optional(),
+  tasks: z.array(taskSchema).optional(),
+  skippedSources: z.array(skippedSourceSchema).optional(),
   replanReason: z.string().trim().min(1).optional(),
 });
 export type AgentResult = z.infer<typeof agentResultSchema>;
@@ -371,6 +384,9 @@ export interface AgentAssignment {
     readonly contract: string;
     readonly packageName?: string;
     readonly dependsOn: readonly string[];
+    readonly sources?: readonly string[];
+    readonly ranges?: readonly SourceRange[];
+    readonly sourceLines?: number;
   };
   readonly upstreamContracts?: readonly { readonly id: string; readonly root: string; readonly contract: string }[];
   readonly task?: {
@@ -478,6 +494,75 @@ export function intersectLineRanges(a: readonly LineRange[], b: readonly LineRan
     }
   }
   return mergeLineRanges(result);
+}
+
+export function lineRangeCoveredBy(target: LineRange, covering: readonly LineRange[]): boolean {
+  return mergeLineRanges(covering).some(interval => interval.start <= target.start && target.end <= interval.end);
+}
+
+export function sumLineRanges(ranges: readonly LineRange[]): number {
+  return ranges.reduce((sum, interval) => sum + (interval.end - interval.start + 1), 0);
+}
+
+export function mergeSourceRanges(ranges: readonly SourceRange[]): SourceRange[] {
+  const byFile = Map.groupBy(ranges, range => range.path);
+  const merged: SourceRange[] = [];
+  for (const file of [...byFile.keys()].sort()) {
+    for (const interval of mergeLineRanges(byFile.get(file)!)) {
+      merged.push({ path: file, start: interval.start, end: interval.end });
+    }
+  }
+  return merged;
+}
+
+export function countScopedLines(
+  files: readonly string[],
+  ranges: readonly SourceRange[] | undefined,
+  lines: ReadonlyMap<string, number>,
+): number {
+  const byFile = ranges?.length ? Map.groupBy(ranges, range => range.path) : undefined;
+  let total = 0;
+  for (const file of files) {
+    const fileRanges = byFile?.get(file);
+    total += fileRanges?.length ? sumLineRanges(mergeLineRanges(fileRanges)) : (lines.get(file) ?? 0);
+  }
+  return total;
+}
+
+export function deriveUnitScopeFromTasks(
+  tasks: readonly Pick<Task, 'sources' | 'ranges'>[],
+  filter?: ReadonlySet<string>,
+): {
+  readonly wholeFiles: Set<string>;
+  readonly partialRanges: Map<string, LineRange[]>;
+  readonly sources: string[];
+  readonly ranges: SourceRange[];
+} {
+  const wholeFiles = new Set<string>();
+  const partialRanges = new Map<string, LineRange[]>();
+  for (const task of tasks) {
+    const taskRangesByFile = Map.groupBy(task.ranges ?? [], range => range.path);
+    for (const file of task.sources) {
+      if (filter && !filter.has(file)) continue;
+      const explicit = taskRangesByFile.get(file);
+      if (explicit?.length) {
+        if (!wholeFiles.has(file)) {
+          partialRanges.set(file, mergeLineRanges([...(partialRanges.get(file) ?? []), ...explicit]));
+        }
+      } else {
+        wholeFiles.add(file);
+        partialRanges.delete(file);
+      }
+    }
+  }
+  const sources = [...new Set([...wholeFiles, ...partialRanges.keys()])].sort();
+  const ranges: SourceRange[] = [];
+  for (const file of sources) {
+    const partial = partialRanges.get(file);
+    if (!partial) continue;
+    for (const interval of partial) ranges.push({ path: file, start: interval.start, end: interval.end });
+  }
+  return { wholeFiles, partialRanges, sources, ranges };
 }
 
 export function inScope(roots: readonly string[], file: string): boolean {

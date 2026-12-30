@@ -147,7 +147,10 @@ export function CommunityInspector({
                     className="pill-btn"
                     onClick={() => onSelect({ kind: 'unit', id: owner.unitId })}
                   >
-                    <span className="pill" data-status={unit?.status ?? 'pending'}>{owner.unitId}</span>
+                    <span className="pill" data-status={unit?.status ?? 'pending'}>
+                      {owner.unitId}
+                      {unit?.jitPending ? ' · JIT' : ''}
+                    </span>
                   </button>
                   <span className="tabular-nums community-owner-count">
                     {owner.wholeFiles.length > 0 ? `${owner.wholeFiles.length} whole` : ''}

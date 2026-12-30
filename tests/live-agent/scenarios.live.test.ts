@@ -6,7 +6,7 @@ import { blockingFinding, type Plan } from '../../src/contracts.ts';
 import { validatePlan } from '../../src/knowledge/index.ts';
 import { dispatchAttempt, resolveMergeConflict } from '../../src/migration/dispatch.ts';
 import { replanUnit } from '../../src/migration/recovery.ts';
-import { planMigration } from '../../src/migration/runner.ts';
+import { planMigration } from '../../src/migration/planning.ts';
 import { preflight } from '../../src/preflight.ts';
 import { getCheckpoint, loadPlan, updateUnit } from '../../src/state/store.ts';
 import {

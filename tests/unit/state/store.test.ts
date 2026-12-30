@@ -40,7 +40,21 @@ describe('relational SQLite plan and guidance store', () => {
     expect(getTask(db, 'alpha-b')?.dependsOn).toEqual(['alpha-a']);
     syncConfigGuidance(writer, spec.guidance);
 
-    expect(loadPlan(db)).toEqual(plan);
+    const loaded = loadPlan(db)!;
+    expect(loaded.architecture).toBe(plan.architecture);
+    expect(loaded.skippedSources).toEqual(plan.skippedSources);
+    expect(loaded.units.map(u => ({
+      id: u.id,
+      root: u.root,
+      contract: u.contract,
+      dependsOn: u.dependsOn,
+      tasks: u.tasks,
+      sources: u.sources,
+    }))).toEqual([
+      { ...plan.units[0], sources: ['a.ts', 'b.ts'] },
+      { ...plan.units[1], sources: ['c.ts'] },
+      { ...plan.units[2], sources: ['main.ts'] },
+    ]);
     expect(getUnit(db, 'app')?.dependsOn).toEqual(['alpha', 'beta']);
 
     const unitG = addGuidance(db, { scope: 'unit', targetId: 'alpha', body: 'Keep alpha pure' });

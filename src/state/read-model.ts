@@ -168,33 +168,24 @@ const stringArraySchema = z.array(z.string());
 const sourceRangeArraySchema = z.array(sourceRange);
 
 export function readUnitSourceOwnership(db: Statements): FileUnitOwnership[] {
-  const byKey = new Map<string, { unitId: string; file: string; whole: boolean; ranges: { start: number; end: number }[] }>();
+  const ownership: FileUnitOwnership[] = [];
   for (const raw of db.prepare(sql.READ_UNIT_SOURCES).all()) {
     const row = unitSourceRow.parse(raw);
     const sources = stringArraySchema.parse(JSON.parse(row.sources_json));
     const ranges: SourceRange[] = row.ranges_json
       ? sourceRangeArraySchema.parse(JSON.parse(row.ranges_json))
       : [];
+    const rangesByFile = ranges.length ? Map.groupBy(ranges, range => range.path) : undefined;
     for (const file of sources) {
-      const key = `${row.unit_id}\0${file}`;
-      let entry = byKey.get(key);
-      if (!entry) {
-        entry = { unitId: row.unit_id, file, whole: false, ranges: [] };
-        byKey.set(key, entry);
-      }
-      const fileRanges = ranges.filter(range => range.path === file);
-      if (!fileRanges.length) {
-        entry.whole = true;
-      } else {
-        for (const r of fileRanges) entry.ranges.push({ start: r.start, end: r.end });
-      }
+      const fileRanges = rangesByFile?.get(file);
+      ownership.push({
+        unitId: row.unit_id,
+        file,
+        ranges: fileRanges?.length ? fileRanges.map(r => ({ start: r.start, end: r.end })) : null,
+      });
     }
   }
-  return [...byKey.values()].map(entry => ({
-    unitId: entry.unitId,
-    file: entry.file,
-    ranges: entry.whole ? null : entry.ranges,
-  }));
+  return ownership;
 }
 
 export interface LoreRunState {
