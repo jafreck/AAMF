@@ -245,7 +245,7 @@ describe('unified LanguageAdapter registry', () => {
         },
       );
       expect(lockExistedDuringRun).toBe(false);
-      expect(commands).toEqual(['cargo metadata --format-version 1 --manifest-path "sub/Cargo.toml" --offline']);
+      expect(commands).toEqual(['cargo update --workspace --manifest-path "sub/Cargo.toml" --offline']);
       expect(updated).toEqual(['sub/Cargo.lock']);
 
       let invokedForMissingLock = false;

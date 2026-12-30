@@ -82,7 +82,7 @@ export const rustAdapter = defineAdapter({
           await rm(lockAbs, { force: true });
         }
         const manifestFlag = dir === '.' ? '' : ` --manifest-path "${manifestPath}"`;
-        const result = await run(`cargo metadata --format-version 1${manifestFlag} --offline`);
+        const result = await run(`cargo update --workspace${manifestFlag} --offline`);
         if (result.exitCode !== 0) {
           throw new Error(`Failed to reconcile ${lockfile} (exit ${result.exitCode}): ${result.stderr || result.stdout}`);
         }
