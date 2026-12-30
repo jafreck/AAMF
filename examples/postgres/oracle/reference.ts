@@ -1,5 +1,4 @@
 import { chmod, copyFile, mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SetupError } from './errors.ts';
@@ -24,30 +23,6 @@ export const PINNED_REFERENCE = Object.freeze({
   xlogPageMagic: 0xd122,
 });
 
-export const UPSTREAM_SLT_CORPUS = Object.freeze({
-  repoUrl: 'https://github.com/gregrahn/sqllogictest.git',
-  commit: '6160208106200b9272d096d07798501641517545',
-  paths: [
-    'test/select1.test',
-    'test/select2.test',
-    'test/select3.test',
-    'test/select4.test',
-    'test/select5.test',
-    'test/evidence/in1.test',
-    'test/evidence/in2.test',
-    'test/evidence/slt_lang_aggfunc.test',
-    'test/evidence/slt_lang_createtrigger.test',
-    'test/evidence/slt_lang_createview.test',
-    'test/evidence/slt_lang_dropindex.test',
-    'test/evidence/slt_lang_droptable.test',
-    'test/evidence/slt_lang_droptrigger.test',
-    'test/evidence/slt_lang_dropview.test',
-    'test/evidence/slt_lang_reindex.test',
-    'test/evidence/slt_lang_replace.test',
-    'test/evidence/slt_lang_update.test',
-  ],
-});
-
 async function loadCachedBinaries(cacheDir: string): Promise<ReferenceBinarySet | null> {
   const indexPath = join(cacheDir, 'bins.json');
   if (!(await fileExists(indexPath))) return null;
@@ -69,9 +44,7 @@ async function computeSourceFingerprint(sourceDir: string, exec: ExecFn): Promis
   const realSource = await realpath(sourceDir);
   const parts: string[] = [realSource];
   const mesonBuild = join(realSource, 'meson.build');
-  if (await fileExists(mesonBuild)) {
-    parts.push(sha256(await readFile(mesonBuild)));
-  }
+  if (await fileExists(mesonBuild)) parts.push(sha256(await readFile(mesonBuild)));
   const head = exec('git', ['-C', realSource, 'rev-parse', 'HEAD'], { isSetup: true });
   if (head.status === 0) {
     const rev = asUtf8(head.stdout).trim();
@@ -89,28 +62,16 @@ export async function buildReferenceBinaries(
   if (!(await fileExists(join(resolvedSource, 'meson.build')))) {
     throw new SetupError(`Missing PostgreSQL meson.build under ${resolvedSource}`);
   }
-  const sourceFingerprint = await computeSourceFingerprint(resolvedSource, exec);
-  const cacheKey = sha256(`${sourceFingerprint}\0pg19-meson-v4`).slice(0, 16);
+  const cacheKey = sha256(`${await computeSourceFingerprint(resolvedSource, exec)}\0pg19-meson-v4`).slice(0, 16);
   const env = options.env ?? process.env;
-  const explicitCacheBase = options.cacheDir ?? env.RAA_POSTGRES_REF_CACHE;
-  const defaultRepoCache = join(here, '.ref-build', cacheKey);
-  const readCandidates = explicitCacheBase
-    ? [join(resolve(explicitCacheBase), cacheKey)]
-    : [defaultRepoCache];
+  const cacheBase = options.cacheDir ?? env.RAA_POSTGRES_REF_CACHE;
+  const cacheDir = cacheBase ? join(resolve(cacheBase), cacheKey) : join(here, '.ref-build', cacheKey);
 
-  for (const candidateDir of readCandidates) {
-    const cached = await loadCachedBinaries(candidateDir);
-    if (cached) {
-      return {
-        binaries: cached,
-        cached: true,
-        cacheDir: candidateDir,
-        cleanup: async () => {},
-      };
-    }
+  const cached = await loadCachedBinaries(cacheDir);
+  if (cached) {
+    return { binaries: cached, cached: true, cacheDir, cleanup: async () => {} };
   }
 
-  const cacheDir = explicitCacheBase ? join(resolve(explicitCacheBase), cacheKey) : defaultRepoCache;
   try {
     await mkdir(cacheDir, { recursive: true });
   } catch (error) {
@@ -176,12 +137,11 @@ export async function buildReferenceBinaries(
     }
   }
 
-  const testBins: ReadonlyArray<readonly [string, string]> = [
+  for (const [name, builtPath] of [
     ['pg_regress', join(buildDir, 'src', 'test', 'regress', 'pg_regress')],
     ['pg_isolation_regress', join(buildDir, 'src', 'test', 'isolation', 'pg_isolation_regress')],
     ['isolationtester', join(buildDir, 'src', 'test', 'isolation', 'isolationtester')],
-  ];
-  for (const [name, builtPath] of testBins) {
+  ] as const) {
     if (!(await executableExists(builtPath))) {
       await rm(cacheDir, { recursive: true, force: true });
       throw new SetupError(`Reference PostgreSQL 19.0 build did not produce test runner ${name} at ${builtPath}`);
@@ -206,73 +166,10 @@ export async function buildReferenceBinaries(
   await rename(tmpIndex, join(cacheDir, 'bins.json'));
   await rm(buildDir, { recursive: true, force: true });
 
-  return {
-    binaries: binaries as ReferenceBinarySet,
-    cached: false,
-    cacheDir,
-    cleanup: async () => {},
-  };
+  return { binaries: binaries as ReferenceBinarySet, cached: false, cacheDir, cleanup: async () => {} };
 }
 
-export async function fetchUpstreamSqllogictest(
-  exec: ExecFn,
-  destDir = join(here, '.slt-corpus'),
-): Promise<{ dir: string; files: string[] }> {
-  const resolvedDest = resolve(destDir);
-  const manifestPath = join(resolvedDest, 'manifest.json');
-  if (await fileExists(manifestPath)) {
-    const existing = JSON.parse(await readFile(manifestPath, 'utf8')) as { commit?: string; files?: string[] };
-    if (existing.commit === UPSTREAM_SLT_CORPUS.commit && Array.isArray(existing.files) && existing.files.length > 0) {
-      return { dir: resolvedDest, files: existing.files };
-    }
-  }
-  const cloneDir = join(tmpdir(), `raa-pg-slt-${process.pid}`);
-  await rm(cloneDir, { recursive: true, force: true });
-  try {
-    const cloned = exec('git', ['clone', '--filter=blob:none', '--no-checkout', UPSTREAM_SLT_CORPUS.repoUrl, cloneDir], {
-      isSetup: true,
-      timeoutMs: 300_000,
-    });
-    if (cloned.status !== 0) {
-      throw new SetupError(`Failed to clone sqllogictest corpus: ${asUtf8(cloned.stderr)}`);
-    }
-    const checkedOut = exec(
-      'git',
-      ['-C', cloneDir, 'checkout', UPSTREAM_SLT_CORPUS.commit, '--', ...UPSTREAM_SLT_CORPUS.paths],
-      { isSetup: true, timeoutMs: 300_000 },
-    );
-    if (checkedOut.status !== 0) {
-      throw new SetupError(`Failed to checkout pinned sqllogictest files: ${asUtf8(checkedOut.stderr)}`);
-    }
-    await rm(resolvedDest, { recursive: true, force: true });
-    await mkdir(resolvedDest, { recursive: true });
-    const copied: string[] = [];
-    const hashes: Record<string, string> = {};
-    for (const rel of UPSTREAM_SLT_CORPUS.paths) {
-      const src = join(cloneDir, rel);
-      if (!(await fileExists(src))) continue;
-      const dest = join(resolvedDest, rel);
-      await mkdir(dirname(dest), { recursive: true });
-      await copyFile(src, dest);
-      hashes[rel] = sha256(await readFile(dest));
-      copied.push(rel);
-    }
-    await writeFile(
-      manifestPath,
-      `${JSON.stringify({ repoUrl: UPSTREAM_SLT_CORPUS.repoUrl, commit: UPSTREAM_SLT_CORPUS.commit, files: copied, hashes }, null, 2)}\n`,
-      'utf8',
-    );
-    return { dir: resolvedDest, files: copied };
-  } finally {
-    await rm(cloneDir, { recursive: true, force: true });
-  }
-}
-
-export function verifyReferenceIdentity(
-  postgresBin: string,
-  sourceDir: string | null,
-  exec: ExecFn,
-): string {
+export function verifyReferenceIdentity(postgresBin: string, sourceDir: string | null, exec: ExecFn): string {
   const versionRes = exec(postgresBin, ['--version'], { isSetup: true });
   if (versionRes.status !== 0) {
     throw new SetupError(`Reference postgres --version failed (exit ${versionRes.status}): ${asUtf8(versionRes.stderr)}`);

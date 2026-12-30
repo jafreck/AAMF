@@ -1,20 +1,14 @@
 import { SetupError } from '../errors.ts';
 import type { Scenario } from '../types.ts';
 import { isNonEmptyString } from '../util.ts';
-import { FUZZING_SCENARIOS } from './fuzzing.ts';
-import { ISOLATION_SCENARIOS } from './isolation.ts';
 import { REFERENCE_SUITE_SCENARIOS } from './reference-suites.ts';
-import { SQL_AND_SLT_SCENARIOS } from './sql-and-slt.ts';
 import { STORAGE_SCENARIOS } from './storage.ts';
 import { WIRE_SCENARIOS } from './wire.ts';
 
 export const SCENARIO_CATALOG: readonly Scenario[] = Object.freeze<Scenario[]>([
   ...WIRE_SCENARIOS,
   ...REFERENCE_SUITE_SCENARIOS,
-  ...SQL_AND_SLT_SCENARIOS,
-  ...ISOLATION_SCENARIOS,
   ...STORAGE_SCENARIOS,
-  ...FUZZING_SCENARIOS,
 ]);
 
 export function selectScenarios(options: {

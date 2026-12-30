@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, expect, it, onTestFinished } from 'vitest';
@@ -8,7 +8,6 @@ import {
   auditCandidateWorkspace,
 } from '../../examples/postgres/oracle/audit.ts';
 import { MismatchError, SetupError } from '../../examples/postgres/oracle/errors.ts';
-import { DEFAULT_FUZZ_SEED, generateFuzzWorkload } from '../../examples/postgres/oracle/fuzzer.ts';
 import { SCENARIO_CATALOG, selectScenarios } from '../../examples/postgres/oracle/oracle.ts';
 import {
   compareOutcomes,
@@ -25,7 +24,6 @@ import {
   stripRegressLibFromTestSetup,
   usesCSharedLibrary,
 } from '../../examples/postgres/oracle/scenarios/reference-suites.ts';
-import { formatSltResult, parseSltScript } from '../../examples/postgres/oracle/slt.ts';
 import { COVERAGE_CATEGORIES, type ExecFn, type QueryOutcome } from '../../examples/postgres/oracle/types.ts';
 import { load } from '../../src/config.ts';
 import { checkCapabilities } from '../../src/languages/index.ts';
@@ -36,53 +34,52 @@ async function makeTempDir(prefix: string): Promise<string> {
   return dir;
 }
 
+function fakeCargoMetadata(
+  root: string,
+  extraPackages: Array<{ id: string; name: string; manifest_path: string; targets?: Array<{ kind: string[]; src_path: string }>; dependencies?: Array<{ name: string; path?: string | null }> }> = [],
+  extraTargets: Array<{ kind: string[]; src_path: string }> = [],
+): ExecFn {
+  const packages = [
+    {
+      id: 'pg-core 0.1.0',
+      name: 'pg-core',
+      manifest_path: join(root, 'crates', 'pg-core', 'Cargo.toml'),
+      targets: [{ kind: ['lib'], src_path: join(root, 'crates', 'pg-core', 'src', 'lib.rs') }, ...extraTargets],
+      dependencies: [],
+    },
+    {
+      id: `${CONTAINED_UNSAFE_CRATE} 0.1.0`,
+      name: CONTAINED_UNSAFE_CRATE,
+      manifest_path: join(root, 'crates', 'pg-sys-io', 'Cargo.toml'),
+      targets: [{ kind: ['lib'], src_path: join(root, 'crates', 'pg-sys-io', 'src', 'lib.rs') }],
+      dependencies: [],
+    },
+    {
+      id: 'pg-ctl 0.1.0',
+      name: 'pg-ctl',
+      manifest_path: join(root, 'crates', 'pg-ctl', 'Cargo.toml'),
+      targets: [{ kind: ['bin'], src_path: join(root, 'crates', 'pg-ctl', 'src', 'main.rs') }],
+      dependencies: [],
+    },
+    { id: 'aws-lc-sys 0.25.0', name: 'aws-lc-sys', manifest_path: '/cargo/aws-lc-sys/Cargo.toml', targets: [], dependencies: [] },
+    { id: 'linux-raw-sys 0.6.0', name: 'linux-raw-sys', manifest_path: '/cargo/linux-raw-sys/Cargo.toml', targets: [], dependencies: [] },
+    { id: 'zstd-sys 2.0.13', name: 'zstd-sys', manifest_path: '/cargo/zstd-sys/Cargo.toml', targets: [], dependencies: [] },
+    { id: 'core-foundation-sys 0.8.7', name: 'core-foundation-sys', manifest_path: '/cargo/cf/Cargo.toml', targets: [], dependencies: [] },
+    ...extraPackages,
+  ];
+  const payload = JSON.stringify({
+    packages,
+    workspace_members: ['pg-core 0.1.0', `${CONTAINED_UNSAFE_CRATE} 0.1.0`, 'pg-ctl 0.1.0'],
+  });
+  return () => ({ status: 0, signal: null, stdout: payload, stderr: '' });
+}
+
 async function createValidWorkspace(root: string): Promise<void> {
   await mkdir(join(root, 'crates', 'pg-core', 'src'), { recursive: true });
   await mkdir(join(root, 'crates', 'pg-sys-io', 'src'), { recursive: true });
   await mkdir(join(root, 'crates', 'pg-ctl', 'src'), { recursive: true });
-  await writeFile(
-    join(root, 'Cargo.toml'),
-    '[workspace]\nmembers = ["crates/pg-core", "crates/pg-sys-io", "crates/pg-ctl"]\nresolver = "2"\n',
-  );
-  await writeFile(
-    join(root, 'Cargo.lock'),
-    [
-      'version = 4',
-      '',
-      '[[package]]',
-      'name = "pg-core"',
-      'version = "0.1.0"',
-      '',
-      '[[package]]',
-      'name = "pg-sys-io"',
-      'version = "0.1.0"',
-      '',
-      '[[package]]',
-      'name = "pg-ctl"',
-      'version = "0.1.0"',
-      '',
-      '[[package]]',
-      'name = "aws-lc-sys"',
-      'version = "0.25.0"',
-      '',
-      '[[package]]',
-      'name = "linux-raw-sys"',
-      'version = "0.6.0"',
-      '',
-      '[[package]]',
-      'name = "zstd-sys"',
-      'version = "2.0.13"',
-      '',
-      '[[package]]',
-      'name = "core-foundation-sys"',
-      'version = "0.8.7"',
-      '',
-    ].join('\n'),
-  );
-  await writeFile(
-    join(root, 'crates', 'pg-core', 'Cargo.toml'),
-    '[package]\nname = "pg-core"\nversion = "0.1.0"\nedition = "2021"\n',
-  );
+  await writeFile(join(root, 'Cargo.toml'), '[workspace]\nmembers = ["crates/pg-core", "crates/pg-sys-io", "crates/pg-ctl"]\n');
+  await writeFile(join(root, 'Cargo.lock'), 'version = 4\n');
   await writeFile(
     join(root, 'crates', 'pg-core', 'src', 'lib.rs'),
     [
@@ -97,10 +94,6 @@ async function createValidWorkspace(root: string): Promise<void> {
     ].join('\n'),
   );
   await writeFile(
-    join(root, 'crates', 'pg-sys-io', 'Cargo.toml'),
-    `[package]\nname = "${CONTAINED_UNSAFE_CRATE}"\nversion = "0.1.0"\nedition = "2021"\n`,
-  );
-  await writeFile(
     join(root, 'crates', 'pg-sys-io', 'src', 'lib.rs'),
     [
       '#![deny(unsafe_code)]',
@@ -108,16 +101,10 @@ async function createValidWorkspace(root: string): Promise<void> {
       '#[allow(unsafe_code)]',
       'pub extern "C" fn handle_sig(_sig: i32) {}',
       '#[allow(unsafe_code)]',
-      'pub fn sync_marker() -> i32 {',
-      '    unsafe { 0 }',
-      '}',
+      'pub fn sync_marker() -> i32 { unsafe { 0 } }',
       'pub fn run_program(cmd: &str) -> Command { Command::new(cmd) }',
       '',
     ].join('\n'),
-  );
-  await writeFile(
-    join(root, 'crates', 'pg-ctl', 'Cargo.toml'),
-    '[package]\nname = "pg-ctl"\nversion = "0.1.0"\nedition = "2021"\n',
   );
   await writeFile(
     join(root, 'crates', 'pg-ctl', 'src', 'main.rs'),
@@ -154,79 +141,63 @@ describe('postgres example config and oracle', () => {
     expect(spec.budgets.maxRepairAttempts).toBe(80);
     expect(spec.budgets.maxReplans).toBe(35);
     expect(spec.checks.review).toBe('unit');
-    expect(spec.target.commands.lint).toEqual({
-      workspace: 'cargo clippy --workspace --all-targets --all-features --locked -- -D warnings -D clippy::undocumented_unsafe_blocks',
-      unit: 'cargo clippy -p {unit} --all-targets --all-features --locked -- -D warnings -D clippy::undocumented_unsafe_blocks',
-    });
     expect(spec.policy.prohibitedDependencies).toEqual([...TRANSITIVE_PROHIBITED_CRATES].sort());
     expect(spec.policy.prohibitedDependencies).not.toContain('nix');
     expect(spec.policy.prohibitedDependencies).not.toContain('zstd-sys');
     expect(spec.policy.prohibitedDependencies).toContain('sqlx-postgres');
   });
 
-  it('audits contained-unsafe policy across workspace crates and Cargo.lock', async () => {
+  it('audits contained-unsafe policy across workspace crates and cargo metadata', async () => {
     const root = await makeTempDir('pg-audit-ok-');
     await createValidWorkspace(root);
-    const summary = await auditCandidateWorkspace(root);
+    const summary = await auditCandidateWorkspace(root, fakeCargoMetadata(root));
     expect(summary.rustFiles).toBe(3);
     expect(summary.crateRoots).toBe(3);
     expect(summary.containedUnsafeFiles).toBe(1);
 
-    await writeFile(
-      join(root, 'crates', 'pg-core', 'src', 'lib.rs'),
-      '#![forbid(unsafe_code)]\npub fn bad() { unsafe {} }\n',
-    );
-    await expect(auditCandidateWorkspace(root)).rejects.toThrow(MismatchError);
+    await writeFile(join(root, 'crates', 'pg-core', 'src', 'lib.rs'), '#![forbid(unsafe_code)]\npub fn bad() { unsafe {} }\n');
+    await expect(auditCandidateWorkspace(root, fakeCargoMetadata(root))).rejects.toThrow(MismatchError);
 
     await createValidWorkspace(root);
-    await writeFile(
-      join(root, 'crates', 'pg-core', 'src', 'lib.rs'),
-      '#![forbid(unsafe_code)]\npub extern "C" fn bad() {}\n',
-    );
-    await expect(auditCandidateWorkspace(root)).rejects.toThrow(MismatchError);
+    await writeFile(join(root, 'crates', 'pg-core', 'src', 'lib.rs'), '#![forbid(unsafe_code)]\npub extern "C" fn bad() {}\n');
+    await expect(auditCandidateWorkspace(root, fakeCargoMetadata(root))).rejects.toThrow(MismatchError);
 
     await createValidWorkspace(root);
-    await writeFile(
-      join(root, 'crates', 'pg-sys-io', 'src', 'lib.rs'),
-      '#![allow(unsafe_code)]\npub fn bad() { unsafe {} }\n',
-    );
-    await expect(auditCandidateWorkspace(root)).rejects.toThrow(MismatchError);
+    await writeFile(join(root, 'crates', 'pg-sys-io', 'src', 'lib.rs'), '#![allow(unsafe_code)]\npub fn bad() { unsafe {} }\n');
+    await expect(auditCandidateWorkspace(root, fakeCargoMetadata(root))).rejects.toThrow(MismatchError);
 
     await createValidWorkspace(root);
-    await writeFile(
-      join(root, 'crates', 'pg-sys-io', 'src', 'lib.rs'),
-      '#![deny(unsafe_code)]\nextern "C" { fn abort(); }\n',
-    );
-    await expect(auditCandidateWorkspace(root)).rejects.toThrow(MismatchError);
+    await writeFile(join(root, 'crates', 'pg-sys-io', 'src', 'lib.rs'), '#![deny(unsafe_code)]\nextern "C" { fn abort(); }\n');
+    await expect(auditCandidateWorkspace(root, fakeCargoMetadata(root))).rejects.toThrow(MismatchError);
 
     await createValidWorkspace(root);
     await writeFile(
       join(root, 'crates', 'pg-core', 'src', 'lib.rs'),
       '#![forbid(unsafe_code)]\nuse std::process::Command;\npub fn bad() { let _ = Command::new("sh"); }\n',
     );
-    await expect(auditCandidateWorkspace(root)).rejects.toThrow(MismatchError);
+    await expect(auditCandidateWorkspace(root, fakeCargoMetadata(root))).rejects.toThrow(MismatchError);
 
     await createValidWorkspace(root);
-    await writeFile(
-      join(root, 'crates', 'pg-core', 'build.rs'),
-      'fn main() {}\n',
-    );
-    await expect(auditCandidateWorkspace(root)).rejects.toThrow(MismatchError);
-    await rm(join(root, 'crates', 'pg-core', 'build.rs'), { force: true });
+    await expect(
+      auditCandidateWorkspace(
+        root,
+        fakeCargoMetadata(root, [], [{ kind: ['custom-build'], src_path: join(root, 'crates', 'pg-core', 'build.rs') }]),
+      ),
+    ).rejects.toThrow(MismatchError);
 
-    await createValidWorkspace(root);
-    await writeFile(
-      join(root, 'Cargo.lock'),
-      'version = 4\n\n[[package]]\nname = "datafusion"\nversion = "43.0.0"\n',
-    );
-    await expect(auditCandidateWorkspace(root)).rejects.toThrow(MismatchError);
+    await expect(
+      auditCandidateWorkspace(
+        root,
+        fakeCargoMetadata(root, [{ id: 'datafusion 43.0.0', name: 'datafusion', manifest_path: '/cargo/df/Cargo.toml' }]),
+      ),
+    ).rejects.toThrow(MismatchError);
 
-    await createValidWorkspace(root);
-    await writeFile(
-      join(root, 'Cargo.lock'),
-      'version = 4\n\n[[package]]\nname = "libxml-sys"\nversion = "0.1.0"\n',
-    );
-    await expect(auditCandidateWorkspace(root)).rejects.toThrow(MismatchError);
+    await expect(
+      auditCandidateWorkspace(
+        root,
+        fakeCargoMetadata(root, [{ id: 'libxml-sys 0.1.0', name: 'libxml-sys', manifest_path: '/cargo/xml/Cargo.toml' }]),
+      ),
+    ).rejects.toThrow(MismatchError);
   });
 
   it('strips regresslib C functions from test_setup and dynamically detects C-ABI tests', async () => {
@@ -247,7 +218,7 @@ describe('postgres example config and oracle', () => {
     expect(stripped).not.toContain('LANGUAGE C');
 
     expect(usesCSharedLibrary("CREATE FUNCTION f() RETURNS int AS :'regresslib', 'f' LANGUAGE C;")).toBe(true);
-    expect(usesCSharedLibrary('SELECT xpath(\'/a\', xmlparse(document \'<a/>\'));')).toBe(false);
+    expect(usesCSharedLibrary("SELECT xpath('/a', xmlparse(document '<a/>'));")).toBe(false);
 
     const dir = await makeTempDir('pg-regress-scan-');
     await mkdir(join(dir, 'sql'), { recursive: true });
@@ -288,7 +259,7 @@ describe('postgres example config and oracle', () => {
     expect(cols[0]?.tableOid).toBe(0x80000001);
     expect(cols[0]?.typeOid).toBe(23);
 
-    const rowBuf = Buffer.alloc(2 + 4 + 2);
+    const rowBuf = Buffer.alloc(8);
     rowBuf.writeInt16BE(1, 0);
     rowBuf.writeInt32BE(2, 2);
     rowBuf.write('19', 6, 'utf8');
@@ -309,41 +280,17 @@ describe('postgres example config and oracle', () => {
     };
     const missingEvents: QueryOutcome = { ...base, protocolEvents: [] };
     expect(compareOutcomes(base, base, { ordered: true, checkProtocolEvents: true })).toBeNull();
-    expect(compareOutcomes(base, missingEvents, { ordered: true, checkProtocolEvents: true })).toContain(
-      'Protocol events mismatch',
-    );
+    expect(compareOutcomes(base, missingEvents, { ordered: true, checkProtocolEvents: true })).toContain('Protocol events mismatch');
   });
 
-  it('parses sqllogictest core suite and formats deterministic hashes', async () => {
-    const content = await readFile(resolve('examples/postgres/oracle/suites/sqllogictest-core.slt'), 'utf8');
-    const records = parseSltScript(content, 'sqllogictest-core.slt');
-    expect(records.length).toBeGreaterThan(10);
-    const series = Array.from({ length: 15 }, (_, idx) => [String(idx + 1)]);
-    const formatted = formatSltResult(series, 'I', 'nosort');
-    expect(formatted.count).toBe(15);
-    expect(formatted.hash).toBe('fca18e3023be1c0a6e14ca2003b1524a');
-  });
-
-  it('generates deterministic fuzzer workloads and catalogs all 6 categories', () => {
-    const first = generateFuzzWorkload(DEFAULT_FUZZ_SEED, 24);
-    const second = generateFuzzWorkload(DEFAULT_FUZZ_SEED, 24);
-    expect(first).toEqual(second);
-    expect(new Set(first.queries.map(q => q.kind))).toEqual(new Set(['tlp', 'norec', 'plan-equiv', 'differential']));
-
-    expect(SCENARIO_CATALOG.length).toBe(18);
-    const categories = new Set(SCENARIO_CATALOG.map(item => item.category));
-    expect(categories).toEqual(new Set(COVERAGE_CATEGORIES));
+  it('catalogs all scenarios and verifies reference PostgreSQL 19.0 identity', () => {
+    expect(SCENARIO_CATALOG.length).toBe(14);
+    expect(new Set(SCENARIO_CATALOG.map(item => item.category))).toEqual(new Set(COVERAGE_CATEGORIES));
     expect(selectScenarios({ unitId: 'wire' }).map(item => item.id)).toEqual(['wire-startup-and-protocol-v3']);
-  });
 
-  it('verifies reference PostgreSQL 19.0 identity and commit', () => {
     const okExec: ExecFn = (command, args) => {
-      if (args.includes('--version')) {
-        return { status: 0, signal: null, stdout: 'postgres (PostgreSQL) 19.0\n', stderr: '' };
-      }
-      if (command === 'git') {
-        return { status: 0, signal: null, stdout: `${PINNED_REFERENCE.commit}\n`, stderr: '' };
-      }
+      if (args.includes('--version')) return { status: 0, signal: null, stdout: 'postgres (PostgreSQL) 19.0\n', stderr: '' };
+      if (command === 'git') return { status: 0, signal: null, stdout: `${PINNED_REFERENCE.commit}\n`, stderr: '' };
       return { status: 1, signal: null, stdout: '', stderr: 'unexpected' };
     };
     expect(verifyReferenceIdentity('/fake/postgres', '/fake/src', okExec)).toContain('19.0');

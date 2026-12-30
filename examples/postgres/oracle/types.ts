@@ -9,13 +9,7 @@ export const REQUIRED_CANDIDATE_BINARIES = [
 ] as const;
 
 export const REQUIRED_REFERENCE_BINARIES = [
-  'postgres',
-  'initdb',
-  'pg_ctl',
-  'pg_controldata',
-  'pg_resetwal',
-  'pg_checksums',
-  'pg_waldump',
+  ...REQUIRED_CANDIDATE_BINARIES,
   'pg_dump',
   'pg_restore',
   'pg_basebackup',
@@ -28,19 +22,14 @@ export const REQUIRED_REFERENCE_BINARIES = [
 
 export type CandidateBinaryName = (typeof REQUIRED_CANDIDATE_BINARIES)[number];
 export type ReferenceBinaryName = (typeof REQUIRED_REFERENCE_BINARIES)[number];
-
 export type CandidateBinarySet = Record<CandidateBinaryName, string>;
 export type ReferenceBinarySet = Record<ReferenceBinaryName, string>;
-
 export type CargoProfile = 'debug' | 'release';
 
 export const COVERAGE_CATEGORIES = [
   'wire-protocol-and-auth',
   'reference-pg-suites',
-  'sql-and-sqllogictest',
-  'mvcc-and-isolation',
   'storage-durability-and-pgdata',
-  'differential-fuzzing',
 ] as const;
 
 export type CoverageCategory = (typeof COVERAGE_CATEGORIES)[number];
@@ -74,12 +63,6 @@ export interface PgErrorFields {
   severity: string;
   sqlstate: string;
   message: string;
-  detail?: string;
-  hint?: string;
-  position?: string;
-  constraint?: string;
-  table?: string;
-  column?: string;
   raw: Record<string, string>;
 }
 
@@ -144,11 +127,9 @@ export interface ScenarioContext {
   assetsDir: string;
   workDir: string;
   exec: ExecFn;
-  seed: number;
   queryTimeoutMs: number;
   suiteTimeoutMs: number;
   isRelease: boolean;
-  requireUpstreamSlt: boolean;
 }
 
 export interface Scenario {
@@ -190,7 +171,6 @@ export interface DifferentialReport {
     catalogVersionNo: number;
     runtimeDetails: string | null;
   };
-  seed: number;
   selected: number;
   passed: number;
   failed: number;

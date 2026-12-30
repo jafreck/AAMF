@@ -59,7 +59,6 @@
     "certify:celeborn:jvm": "node examples/celeborn-worker/oracle/oracle.ts certify-jvm",
     "build:libarchive-ref": "node examples/libarchive/oracle/oracle.ts build-reference --source examples/libarchive/source",
     "build:postgres-ref": "node examples/postgres/oracle/oracle.ts build-reference --source examples/postgres/source",
-    "fetch:postgres-slt": "node examples/postgres/oracle/oracle.ts fetch-sqllogictest",
     "certify:postgres:ref": "node examples/postgres/oracle/oracle.ts certify-reference --source examples/postgres/source",
     "predev": "npm run sql && npm run client",
     "dev": "node src/index.ts",
