@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { canonical, SemanticCorrection, type Plan, type PlanPatch, type Revision, type UndoPreview } from '../contracts.ts';
+import { canonical, inScope, SemanticCorrection, type Plan, type PlanPatch, type Revision, type UndoPreview } from '../contracts.ts';
 import { validatePlan } from '../knowledge/index.ts';
 import { mergePlanPatch } from '../knowledge/plan.ts';
 import { write } from '../state/schema.ts';
@@ -677,13 +677,19 @@ export async function replanUnit(
     }
   }
 
-  const files = await s.git.listFiles(headRev);
-  const unitStates = listUnits(db).map(u => ({
+  const allFiles = await s.git.listFiles(headRev);
+  const scopedTargetFiles = allFiles.filter(file => inScope([triggerUnit.root], file));
+  const statusByUnit = new Map(listUnits(db).map(item => [item.id, item.status]));
+  const unitSummaries = currentPlan.units.map(u => ({
     id: u.id,
     root: u.root,
-    status: u.status,
+    status: statusByUnit.get(u.id) ?? 'pending',
+    planned: u.tasks.length > 0,
     dependsOn: u.dependsOn,
+    sourceCount: u.sources?.length ?? 0,
+    sourceLines: u.sourceLines ?? 0,
   }));
+  const unitGraph = await s.source.unitGraph(triggerUnit.sources ?? []);
   const guidance = activeGuidanceFor(db, unitId);
   const recentAttempts = listAttempts(db, { unitId }).slice(-5).map(a => ({
     kind: a.kind,
@@ -692,14 +698,16 @@ export async function replanUnit(
     diagnostics: a.diagnostics,
   }));
   const validator = s.validatePlan ?? validatePlan;
-  const applyAndValidate = (patch: PlanPatch): Plan => {
-    const merged = mergePlanPatch(currentPlan, patch);
-    const validated = validator(s.spec, s.source, merged);
+  const applyAndValidate = async (patch: PlanPatch): Promise<Plan> => {
+    const merged = mergePlanPatch(currentPlan, patch, {
+      allFiles: s.source.files,
+      fileLines: s.source.lines,
+    });
+    const validated = await validator(s.spec, s.source, merged);
     assertDoneUnitsPreserved(currentPlan, validated, doneUnits);
     return validated;
   };
 
-  const clusterGraph = JSON.stringify(await s.source.clusterGraph());
   const maxAttempts = 1 + s.spec.budgets.maxRepairAttempts;
   return retrySemanticPlan(maxAttempts, `Replan failed for ${unitId}`, signal, async (attempt, previousError) => {
     const { output } = await s.git.checkout(headRev, cwd => dispatchAttempt(s, {
@@ -715,23 +723,22 @@ export async function replanUnit(
         attempt,
         architecture: currentPlan.architecture,
         unit: toUnitRef(triggerUnit),
-        scope: [],
+        scope: [triggerUnit.root],
         guidance,
-        sourceContext: clusterGraph,
+        sourceContext: JSON.stringify(unitGraph),
         details: {
-          triggerUnit: unitId,
+          triggerUnit,
           reason,
-          currentPlan,
-          unitStates,
-          targetFiles: files,
+          unitSummaries,
+          targetFiles: scopedTargetFiles,
           recentAttempts,
         },
         previousError,
       },
-      validate: candidate => {
+      validate: async candidate => {
         if (candidate.status !== 'pass' || !candidate.planPatch) return;
         try {
-          applyAndValidate(candidate.planPatch);
+          await applyAndValidate(candidate.planPatch);
         } catch (error) {
           throw new SemanticCorrection(error instanceof Error ? error.message : String(error), candidate);
         }
@@ -742,7 +749,7 @@ export async function replanUnit(
       return { ok: false, error: output.summary || 'Replan returned failed status without planPatch' };
     }
 
-    const nextPlan = applyAndValidate(output.planPatch);
+    const nextPlan = await applyAndValidate(output.planPatch);
     const prevById = new Map(currentPlan.units.map(u => [u.id, u]));
     const directlyChanged: string[] = [];
     for (const next of nextPlan.units) {

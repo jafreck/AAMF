@@ -69,11 +69,16 @@ export function projectFacts(
   const units: DashboardUnit[] = facts.units.map(u => {
     const unitTasks = tasksByUnit.get(u.id) ?? [];
     const stats = attemptsByUnit.get(u.id) ?? { count: 0, cost: 0, priced: false };
+    const effectiveSources = u.sources.length
+      ? u.sources
+      : [...new Set(unitTasks.flatMap(t => t.sources))];
     return {
       id: u.id,
       root: u.root,
       packageName: u.packageName,
       contract: u.contract,
+      sourceCount: effectiveSources.length,
+      sourceLines: u.sourceLines,
       status: u.status,
       dependsOn: u.dependsOn,
       baseCommit: u.baseCommit,

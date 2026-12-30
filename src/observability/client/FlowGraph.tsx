@@ -382,7 +382,9 @@ export function FlowGraph({
         title: unit.id,
         subtitle: unit.root,
         status: unit.status,
-        metaRight: entry.expanded ? `${unit.taskDone}/${unit.taskTotal}` : `${unit.taskDone}/${unit.taskTotal} tasks`,
+        metaRight: unit.taskTotal > 0
+          ? (entry.expanded ? `${unit.taskDone}/${unit.taskTotal}` : `${unit.taskDone}/${unit.taskTotal} tasks`)
+          : 'JIT pending',
         flags: stageFlags(unit.repairAttempts, unit.reviewRounds, unit.needsReverify),
         toggleable: entry.toggleable,
         expanded: entry.expanded,

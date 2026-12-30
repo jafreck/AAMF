@@ -5,6 +5,7 @@ import {
   issue,
   planPatchSchema,
   planSchema,
+  unitTaskPlanSchema,
   type AgentAssignment,
   type AgentJob,
   type Role,
@@ -30,6 +31,11 @@ const planOutput = z.discriminatedUnion('status', [
   baseResult.extend({ status: z.literal('failed') }),
 ]);
 
+const unitTaskPlanOutput = z.discriminatedUnion('status', [
+  baseResult.extend({ status: z.literal('pass'), unitTaskPlan: unitTaskPlanSchema }),
+  baseResult.extend({ status: z.literal('failed') }),
+]);
+
 const replanOutput = z.discriminatedUnion('status', [
   baseResult.extend({ status: z.literal('pass'), planPatch: planPatchSchema }),
   baseResult.extend({ status: z.literal('failed') }),
@@ -50,11 +56,11 @@ export const ROLES: Record<Role, RoleDefinition> = {
     role: 'planner',
     grants: { write: false, shell: false },
     duties: [
-      'Design a clear, modular migration plan with acyclic unit and task DAGs.',
-      'Choose natural target architecture boundaries with strictly disjoint unit roots.',
+      'Design a clear, modular migration architecture idiomatic to the target language, with strictly acyclic unit and task DAGs.',
+      'Partition source files into disjoint whole-file units using semantic symbol-graph community IDs in unit.clusters and/or exact paths or POSIX globs in unit.sources (with optional excludeSources), choosing strictly disjoint unit roots; use lore MCP tools when inspecting complex subsystems.',
+      'Keep each unit within maxUnitFiles and maxUnitLines (unless a single file) and account for every source file in a unit or in skippedSources; never skip entry points or files referenced by other non-skipped units.',
+      'When details.canInlineTasks is true and fileDeclarations are provided inline, emit concrete inline tasks directly on units so small repos finish planning in one call; otherwise omit tasks (tasks: []) so JIT plan-unit runs against real compiled upstream target code.',
       'Keep every task path inside its unit root and ensure concurrent tasks do not overlap on target paths.',
-      'Account for every source file in at least one task or in skippedSources with a reason; never skip entry points.',
-      'Keep task sizes focused and cohesive so independent units and subdirectories can execute in parallel without conflicts.',
     ].join('\n'),
   },
   worker: {
@@ -81,6 +87,7 @@ export const ROLES: Record<Role, RoleDefinition> = {
 
 export function outputSchemaFor(job: AgentJob) {
   if (job === 'plan') return planOutput;
+  if (job === 'plan-unit') return unitTaskPlanOutput;
   if (job === 'replan') return replanOutput;
   if (job === 'review') return reviewOutput;
   return workOutput;
@@ -89,9 +96,11 @@ export function outputSchemaFor(job: AgentJob) {
 export function jobInstruction(job: AgentJob): string {
   switch (job) {
     case 'plan':
-      return 'Return the complete initial migration plan in "plan".';
+      return 'Return the migration plan in "plan" with disjoint unit sources (via semantic cluster IDs in "clusters" and/or paths/globs in "sources"), skippedSources, and acyclic unit dependencies. When details.canInlineTasks is true, emit concrete inline tasks directly on units; otherwise leave tasks empty so JIT plan-unit plans each unit against compiled upstream target code.';
+    case 'plan-unit':
+      return 'Inspect the real compiled upstream target code in the working directory and return concrete implementation tasks for this unit in "unitTaskPlan".';
     case 'replan':
-      return 'Return a minimal "planPatch" updating only the affected unfinished units without altering completed units.';
+      return 'Return a minimal "planPatch" updating only the affected unfinished units without altering completed units. Patched units may use exact paths or POSIX globs in sources and may omit tasks for JIT planning.';
     case 'scaffold':
       return 'Create a compiling workspace skeleton and manifests for all planned unit roots. Verify build before returning pass.';
     case 'task':

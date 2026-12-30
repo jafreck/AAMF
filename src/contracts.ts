@@ -11,6 +11,12 @@ export const path = z.string().min(1).refine(
     && value.split('/').every(part => part && part !== '.' && part !== '..' && part.toLowerCase() !== '.git'),
   'Expected a relative POSIX path',
 );
+export const pathOrGlob = z.string().min(1).refine(
+  value => !/[\0\\:\r\n]/.test(value)
+    && !value.startsWith('/')
+    && value.split('/').every(part => part && part !== '.' && part !== '..' && part.toLowerCase() !== '.git'),
+  'Expected a relative POSIX path or glob',
+);
 export const scope = z.union([path, z.literal('.')]);
 const line = z.int().positive();
 
@@ -137,16 +143,26 @@ export const unitSchema = z.strictObject({
   root: scope,
   contract: z.string().min(1),
   dependsOn: z.array(id).default([]),
-  tasks: z.array(taskSchema).min(1),
+  tasks: z.array(taskSchema).default([]),
   packageName: packageName.optional(),
+  clusters: z.array(id).optional(),
+  sources: z.array(pathOrGlob).optional(),
+  excludeSources: z.array(pathOrGlob).optional(),
+  sourceLines: z.int().nonnegative().optional(),
 });
 export type Unit = z.infer<typeof unitSchema>;
 
 export const skippedSourceSchema = z.strictObject({
-  path,
+  path: pathOrGlob,
   reason: z.string().trim().min(1),
 });
 export type SkippedSource = z.infer<typeof skippedSourceSchema>;
+
+export const unitTaskPlanSchema = z.strictObject({
+  tasks: z.array(taskSchema).min(1),
+  skippedSources: z.array(skippedSourceSchema).default([]),
+});
+export type UnitTaskPlan = z.infer<typeof unitTaskPlanSchema>;
 
 export const planSchema = z.strictObject({
   architecture: z.string().min(1),
@@ -169,6 +185,7 @@ export type Role = z.infer<typeof roleSchema>;
 
 export const agentJobSchema = z.enum([
   'plan',
+  'plan-unit',
   'replan',
   'scaffold',
   'task',
@@ -183,6 +200,7 @@ export const agentResultSchema = z.strictObject({
   summary: z.string(),
   findings: z.array(issue).default([]),
   plan: planSchema.optional(),
+  unitTaskPlan: unitTaskPlanSchema.optional(),
   planPatch: planPatchSchema.optional(),
   replanReason: z.string().trim().min(1).optional(),
 });
@@ -488,4 +506,13 @@ export function digest(domain: string, value: unknown): string {
 
 export function compareText(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
+}
+
+export function mergeSkippedSources(
+  existing: readonly SkippedSource[],
+  added: readonly SkippedSource[],
+): SkippedSource[] {
+  const byPath = new Map(existing.map(item => [item.path, item]));
+  for (const item of added) byPath.set(item.path, item);
+  return [...byPath.values()].sort((a, b) => compareText(a.path, b.path));
 }

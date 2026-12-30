@@ -401,6 +401,8 @@ function UnitInspector({
       ) : null}
       <div className="kv tabular-nums">
         <span>Status</span><strong>{unit.status}</strong>
+        <span>Tasks</span><strong>{unit.taskTotal > 0 ? `${unit.taskDone}/${unit.taskTotal}` : 'JIT pending'}</strong>
+        <span>Sources</span><span>{unit.sourceCount} files · {unit.sourceLines} LOC</span>
         {unit.needsReverify ? (
           <>
             <span>Reverify</span>
@@ -417,7 +419,7 @@ function UnitInspector({
       </div>
       <h4>Contract</h4>
       <p className="prose">{unit.contract}</p>
-      <h4>Tasks ({unit.taskDone}/{unit.taskTotal})</h4>
+      <h4>Tasks ({unit.taskTotal > 0 ? `${unit.taskDone}/${unit.taskTotal}` : 'JIT pending'})</h4>
       <ul className="compact-list">
         {tasks.map(task => (
           <li key={task.id}>

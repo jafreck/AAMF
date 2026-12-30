@@ -86,15 +86,19 @@ export class RunObservations {
     const facts = queryRun(this.dbPath, readFacts);
     if (!facts) return new Map();
     const byFile = new Map<string, Set<string>>();
-    for (const task of facts.tasks) {
-      for (const file of task.sources) {
-        let owners = byFile.get(file);
-        if (!owners) {
-          owners = new Set<string>();
-          byFile.set(file, owners);
-        }
-        owners.add(task.unitId);
+    const addOwner = (file: string, unitId: string) => {
+      let owners = byFile.get(file);
+      if (!owners) {
+        owners = new Set<string>();
+        byFile.set(file, owners);
       }
+      owners.add(unitId);
+    };
+    for (const unit of facts.units) {
+      for (const file of unit.sources) addOwner(file, unit.id);
+    }
+    for (const task of facts.tasks) {
+      for (const file of task.sources) addOwner(file, task.unitId);
     }
     return new Map([...byFile.entries()].map(([file, owners]) => [file, [...owners].sort()]));
   }

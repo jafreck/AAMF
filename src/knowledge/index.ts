@@ -349,7 +349,7 @@ export function readLoreClusterGraph(
   }
 }
 
-export function validatePlan(spec: Spec, source: Source, plan: Plan): Plan {
+export async function validatePlan(spec: Spec, source: Source, plan: Plan): Promise<Plan> {
   if (released.has(source)) throw new Error('Source snapshot released');
   return validate(spec, source, plan);
 }

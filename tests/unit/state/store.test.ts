@@ -17,6 +17,7 @@ import {
   recordEvent,
   resolveSelector,
   savePlan,
+  saveUnitTasks,
   setGuidanceActive,
   startAttempt,
   syncConfigGuidance,
@@ -277,5 +278,38 @@ describe('relational SQLite plan and guidance store', () => {
       ['unrelated', []],
     ]);
     expect([...transitiveDependents(edges, ['alpha'])].sort()).toEqual(['alpha', 'beta', 'gamma']);
+  });
+
+  it('persists JIT unit tasks and unit-local skippedSources via saveUnitTasks', () => {
+    using db = open(':memory:');
+    const spec = makeSpec('/tmp/store-jit');
+    const writer = claim(db, spec);
+    savePlan(writer, {
+      architecture: 'JIT unit plan',
+      skippedSources: [],
+      units: [{
+        id: 'core',
+        root: 'src/core',
+        contract: 'Core',
+        dependsOn: [],
+        sources: ['a.ts', 'unused.ts'],
+        sourceLines: 30,
+        tasks: [],
+      }],
+    });
+    expect(loadPlan(db)?.units[0]?.tasks).toEqual([]);
+
+    saveUnitTasks(writer, {
+      unitId: 'core',
+      tasks: [{ id: 'core-a', description: 'Port a', sources: ['a.ts'], paths: ['src/core/a.js'], dependsOn: [] }],
+      skippedSources: [{ path: 'unused.ts', reason: 'Dead code' }],
+      sourceLines: 10,
+    });
+
+    const loaded = loadPlan(db)!;
+    expect(loaded.units[0]?.tasks.map(t => t.id)).toEqual(['core-a']);
+    expect(loaded.units[0]?.sources).toEqual(['a.ts']);
+    expect(loaded.units[0]?.sourceLines).toBe(10);
+    expect(loaded.skippedSources).toEqual([{ path: 'unused.ts', reason: 'Dead code' }]);
   });
 });

@@ -4,7 +4,6 @@ import {
   SemanticCorrection,
   type Accounting,
   type AgentAssignment,
-  type AgentJob,
   type AgentResult,
   type HttpMcpServer,
   type Plan,
@@ -22,6 +21,7 @@ import {
   setAttemptModel,
   startAttempt,
   totalTokensUsed,
+  type AttemptKind,
   type AttemptScope,
 } from '../state/store.ts';
 import { ReplanRequestedError, TokenBudgetExceededError, type UndoServices } from './services.ts';
@@ -53,6 +53,12 @@ export function upstreamContractsFor(plan: Plan, unit: Unit) {
     .map(candidate => ({ id: candidate.id, root: candidate.root, contract: candidate.contract }));
 }
 
+export function downstreamContractsFor(plan: Plan, unitId: string) {
+  return plan.units
+    .filter(candidate => candidate.dependsOn.includes(unitId))
+    .map(candidate => ({ id: candidate.id, root: candidate.root, contract: candidate.contract }));
+}
+
 function sumOptional(a: number | undefined, b: number | undefined): number | undefined {
   if (a === undefined) return b;
   if (b === undefined) return a;
@@ -74,7 +80,7 @@ function accumulateUsage(total: Usage, next: Usage): Usage {
 export async function dispatchAttempt(
   s: UndoServices,
   params: {
-    readonly kind: AgentJob;
+    readonly kind: AttemptKind;
     readonly scope?: AttemptScope;
     readonly unitId?: string | null;
     readonly taskId?: string | null;

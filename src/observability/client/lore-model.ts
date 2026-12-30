@@ -138,7 +138,9 @@ export function buildLoreModel(
       kind: 'unit',
       title: u.id,
       subtitle: `target: ${u.root}`,
-      detail: `${u.taskDone}/${u.taskTotal} tasks · ${u.status}`,
+      detail: u.taskTotal > 0
+        ? `${u.taskDone}/${u.taskTotal} tasks · ${u.status}`
+        : `${u.sourceCount} files · JIT pending`,
       status: u.status,
       unitId: u.id,
       drillClusterId: null,

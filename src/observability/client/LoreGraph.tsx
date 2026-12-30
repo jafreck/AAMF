@@ -93,6 +93,11 @@ export function LoreGraph({
       const surface: 'status' | 'neutral' = item.kind === 'source' || (item.kind === 'cluster' && status === 'done')
         ? 'neutral'
         : 'status';
+      const detail = freshUnit
+        ? (freshUnit.taskTotal > 0
+            ? `${freshUnit.taskDone}/${freshUnit.taskTotal} tasks · ${freshUnit.status}`
+            : `${freshUnit.sourceCount} files · JIT pending`)
+        : item.detail;
       computedNodes.push({
         id: item.id,
         type: 'loreCard',
@@ -105,7 +110,7 @@ export function LoreGraph({
         data: {
           title: item.title,
           subtitle: freshUnit ? `target: ${freshUnit.root}` : item.subtitle,
-          detail: freshUnit ? `${freshUnit.taskDone}/${freshUnit.taskTotal} tasks · ${freshUnit.status}` : item.detail,
+          detail,
           status,
           surface,
           unitId: item.unitId,

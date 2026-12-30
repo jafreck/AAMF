@@ -640,7 +640,13 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
 
       {hasRun && snapshot.run?.status === 'planned' && canResume ? (
         <div className="plan-banner">
-          <span>Plan complete ({snapshot.units.length} units, {snapshot.tasks.length} tasks). Inspect the DAG or Index mapping, then continue.</span>
+          <span>
+            Plan complete ({snapshot.units.length} units,{' '}
+            {snapshot.tasks.length > 0 || !snapshot.units.some(u => u.taskTotal === 0)
+              ? `${snapshot.tasks.length} tasks`
+              : 'tasks planned JIT'}
+            ). Inspect the DAG or Index mapping, then continue.
+          </span>
           <div className="plan-banner-actions">
             <button
               type="button"

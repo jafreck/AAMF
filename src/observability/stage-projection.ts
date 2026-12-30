@@ -242,12 +242,21 @@ export function buildSetup(
       : latestPlan
         ? mapAttemptStatus(latestPlan.status)
         : 'pending';
+  const plannedUnitIds = new Set(facts.tasks.map(t => t.unitId));
+  const hasJitUnits = facts.units.some(u => !plannedUnitIds.has(u.id));
+  const planMeta = planCp
+    ? (facts.tasks.length > 0 || !hasJitUnits
+      ? `${facts.units.length} units · ${facts.tasks.length} tasks`
+      : `${facts.units.length} units · JIT tasks`)
+    : planStatus === 'running'
+      ? 'planning…'
+      : latestPlan?.status ?? 'pending';
   const planStep = makeStep(
     'setup',
     'plan',
     'setup:plan',
     'Plan',
-    planCp ? `${facts.units.length} units · ${facts.tasks.length} tasks` : planStatus === 'running' ? 'planning…' : latestPlan?.status ?? 'pending',
+    planMeta,
     planStatus,
     {
       attemptId: latestPlan?.id ?? null,

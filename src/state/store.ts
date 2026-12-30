@@ -2,8 +2,10 @@ import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import {
   checkResultSchema,
+  compareText,
   DomainError,
   issue,
+  mergeSkippedSources,
   skippedSourceSchema,
   sourceRange,
   type CheckResult,
@@ -28,8 +30,9 @@ type UnitStatus = 'pending' | 'running' | 'verifying' | 'reviewing' | 'done' | '
 type TaskStatus = 'pending' | 'running' | 'done' | 'paused' | 'failed';
 export type AttemptScope = 'setup' | 'unit' | 'finalization';
 export type ReviewMode = 'none' | 'unit' | 'task';
-type AttemptKind =
+export type AttemptKind =
   | 'plan'
+  | 'plan-unit'
   | 'replan'
   | 'scaffold'
   | 'task'
@@ -64,6 +67,8 @@ export interface UnitRecord {
   readonly root: string;
   readonly packageName: string | null;
   readonly contract: string;
+  readonly sources: readonly string[];
+  readonly sourceLines: number;
   readonly status: UnitStatus;
   readonly baseCommit: string | null;
   readonly branchCommit: string | null;
@@ -165,6 +170,8 @@ const unitRowSchema = z.object({
   root: z.string(),
   package_name: z.string().nullable(),
   contract: z.string(),
+  sources_json: z.string(),
+  source_lines: z.number(),
   status: z.enum(['pending', 'running', 'verifying', 'reviewing', 'done', 'paused', 'failed']),
   base_commit: z.string().nullable(),
   branch_commit: z.string().nullable(),
@@ -209,7 +216,7 @@ const attemptRowSchema = z.object({
   unit_id: z.string().nullable(),
   task_id: z.string().nullable(),
   scope: z.enum(['setup', 'unit', 'finalization']),
-  kind: z.enum(['plan', 'replan', 'scaffold', 'task', 'check', 'repair', 'review', 'conflict', 'merge']),
+  kind: z.enum(['plan', 'plan-unit', 'replan', 'scaffold', 'task', 'check', 'repair', 'review', 'conflict', 'merge']),
   role: z.enum(['planner', 'worker', 'reviewer']).nullable(),
   model: z.string().nullable(),
   prompt_hash: z.string().nullable(),
@@ -285,6 +292,8 @@ export function mapUnit(raw: unknown, depsByUnit: ReadonlyMap<string, readonly s
     root: row.root,
     packageName: row.package_name,
     contract: row.contract,
+    sources: z.array(z.string()).parse(JSON.parse(row.sources_json)),
+    sourceLines: row.source_lines,
     status: row.status,
     baseCommit: row.base_commit,
     branchCommit: row.branch_commit,
@@ -503,9 +512,38 @@ export function loadPlan(db: Statements): Plan | undefined {
       contract: unit.contract,
       dependsOn: [...unit.dependsOn],
       ...(unit.packageName ? { packageName: unit.packageName } : {}),
+      sources: [...unit.sources],
+      sourceLines: unit.sourceLines,
       tasks: byUnit.get(unit.id) ?? [],
     })),
   };
+}
+
+function insertUnitTasks(
+  db: Statements,
+  unitId: string,
+  tasks: readonly Task[],
+  now: number,
+  preservedTasks?: ReadonlyMap<string, TaskRecord>,
+): void {
+  const insertTask = db.prepare(sql.INSERT_TASK);
+  const insertTaskDep = db.prepare('INSERT INTO task_deps(task_id, depends_on) VALUES(?, ?)');
+  tasks.forEach((task, taskIndex) => {
+    const prior = preservedTasks?.get(task.id);
+    insertTask.run(
+      task.id, unitId, task.description, JSON.stringify(task.sources), JSON.stringify(task.paths),
+      task.ranges ? JSON.stringify(task.ranges) : null, task.estimatedLines ?? null,
+      prior?.status ?? 'pending',
+      prior?.baseCommit ?? null,
+      prior?.commitSha ?? null,
+      prior?.attempts ?? 0,
+      taskIndex,
+      now,
+    );
+  });
+  for (const task of tasks) {
+    for (const dep of task.dependsOn) insertTaskDep.run(task.id, dep);
+  }
 }
 
 function writePlan(
@@ -528,12 +566,15 @@ function writePlan(
     }
     const insertUnit = db.prepare(sql.INSERT_UNIT);
     const insertUnitDep = db.prepare('INSERT INTO unit_deps(unit_id, depends_on) VALUES(?, ?)');
-    const insertTask = db.prepare(sql.INSERT_TASK);
-    const insertTaskDep = db.prepare('INSERT INTO task_deps(task_id, depends_on) VALUES(?, ?)');
     plan.units.forEach((unit, unitIndex) => {
       const prior = preserved?.has(unit.id) ? existingUnits?.get(unit.id) : undefined;
+      const unitSources = unit.sources?.length
+        ? [...new Set(unit.sources)].sort(compareText)
+        : [...new Set(unit.tasks.flatMap(t => t.sources))].sort(compareText);
+      const unitSourceLines = unit.sourceLines ?? prior?.sourceLines ?? 0;
       insertUnit.run(
         unit.id, unit.root, unit.packageName ?? null, unit.contract,
+        JSON.stringify(unitSources), unitSourceLines,
         prior?.status ?? 'pending',
         prior?.baseCommit ?? null,
         prior?.branchCommit ?? null,
@@ -548,22 +589,7 @@ function writePlan(
     });
     for (const unit of plan.units) {
       for (const dep of unit.dependsOn) insertUnitDep.run(unit.id, dep);
-      unit.tasks.forEach((task, taskIndex) => {
-        const prior = preserved?.has(unit.id) ? existingTasks?.get(task.id) : undefined;
-        insertTask.run(
-          task.id, unit.id, task.description, JSON.stringify(task.sources), JSON.stringify(task.paths),
-          task.ranges ? JSON.stringify(task.ranges) : null, task.estimatedLines ?? null,
-          prior?.status ?? 'pending',
-          prior?.baseCommit ?? null,
-          prior?.commitSha ?? null,
-          prior?.attempts ?? 0,
-          taskIndex,
-          now,
-        );
-      });
-      for (const task of unit.tasks) {
-        for (const dep of task.dependsOn) insertTaskDep.run(task.id, dep);
-      }
+      insertUnitTasks(db, unit.id, unit.tasks, now, preserved?.has(unit.id) ? existingTasks : undefined);
     }
     db.prepare("DELETE FROM guidance WHERE scope = 'unit' AND target_id NOT IN (SELECT id FROM units)").run();
     db.prepare("DELETE FROM guidance WHERE scope = 'task' AND target_id NOT IN (SELECT id FROM tasks)").run();
@@ -572,6 +598,40 @@ function writePlan(
 
 export function savePlan(writer: Writer, plan: Plan): void {
   writePlan(writer, plan, { status: 'planned' });
+}
+
+export function saveUnitTasks(
+  writer: Writer,
+  input: {
+    readonly unitId: string;
+    readonly tasks: readonly Task[];
+    readonly skippedSources: readonly SkippedSource[];
+    readonly sourceLines?: number;
+  },
+): void {
+  write(writer, db => {
+    const current = getUnit(db, input.unitId);
+    if (!current) throw new Error(`Unknown unit: ${input.unitId}`);
+    const run = getRun(db);
+    if (!run) throw new Error('Missing run row');
+    const now = Date.now();
+    db.prepare('DELETE FROM tasks WHERE unit_id = ?').run(input.unitId);
+    insertUnitTasks(db, input.unitId, input.tasks, now);
+
+    if (input.skippedSources.length) {
+      const skippedSet = new Set(input.skippedSources.map(item => item.path));
+      const nextSources = current.sources.filter(file => !skippedSet.has(file));
+      const nextLines = input.sourceLines ?? current.sourceLines;
+      db.prepare('UPDATE units SET sources_json = ?, source_lines = ?, updated_at = ? WHERE id = ?')
+        .run(JSON.stringify(nextSources), nextLines, now, input.unitId);
+      const nextSkippedSources = mergeSkippedSources(run.skippedSources, input.skippedSources);
+      db.prepare('UPDATE runs SET skipped_sources_json = ?, updated_at = ? WHERE id = ?')
+        .run(JSON.stringify(nextSkippedSources), now, writer.runId);
+    } else {
+      db.prepare('UPDATE units SET updated_at = ? WHERE id = ?').run(now, input.unitId);
+    }
+    db.prepare("DELETE FROM guidance WHERE scope = 'task' AND target_id NOT IN (SELECT id FROM tasks)").run();
+  });
 }
 
 export function applyPlanUpdate(writer: Writer, nextPlan: Plan, preservedUnitIds: ReadonlySet<string>): void {

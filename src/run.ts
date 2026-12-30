@@ -28,14 +28,19 @@ import {
   probeSource,
   releaseSource,
   reuseSource,
-  validatePlan,
 } from './knowledge/index.ts';
 import { checkCapabilities } from './languages/index.ts';
 import { migrationLanes } from './migration/graph.ts';
 import { CommitQueue, FileLockManager } from './migration/locks.ts';
 import { previewUndo, replanUnit, rewindTarget, undoTarget, type RewindResult, type UndoResult } from './migration/recovery.ts';
 import { execute } from './migration/runner.ts';
-import { MigrationPausedError, type RecoverySession, type Services, type UndoServices } from './migration/services.ts';
+import {
+  MigrationPausedError,
+  type PlanValidator,
+  type RecoverySession,
+  type Services,
+  type UndoServices,
+} from './migration/services.ts';
 import { checkPaths } from './preflight.ts';
 import { containsPath, errorCode } from './platform.ts';
 import { ReportGenerator } from './reporting/index.ts';
@@ -66,7 +71,7 @@ export interface Adapters {
   readonly index?: typeof indexSource;
   readonly dispatch?: Dispatch;
   readonly check?: CheckRunner;
-  readonly validatePlan?: typeof validatePlan;
+  readonly validatePlan?: PlanValidator;
   readonly git?: Git;
   readonly format?: (cwd: string, paths: readonly string[], signal: AbortSignal) => Promise<void>;
   readonly reconcile?: (cwd: string, signal: AbortSignal) => Promise<readonly string[]>;

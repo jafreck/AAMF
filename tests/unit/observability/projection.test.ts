@@ -517,4 +517,32 @@ describe('observability projection and reporting', () => {
     expect(retrySnap.finalization.oracleStatus).toBe('pending');
     expect(retrySnap.finalization.steps.find(s => s.id === 'fin:check:1')?.diagnostics).toBe('runner crashed after advisory lint');
   });
+
+  it('projects JIT-pending units with sourceCount, sourceLines, and JIT setup metadata', () => {
+    using db = open(':memory:');
+    const spec = makeSpec('/tmp/proj-jit');
+    const writer = claim(db, spec);
+    const rev = { commit: 'c'.repeat(40), tree: 'd'.repeat(40) };
+    recordCheckpoint(writer, { name: 'init', stage: 0, revision: rev });
+    savePlan(writer, {
+      architecture: 'JIT units',
+      skippedSources: [],
+      units: [{
+        id: 'core',
+        root: 'src/core',
+        contract: 'Core',
+        dependsOn: [],
+        sources: ['a.ts', 'b.ts'],
+        sourceLines: 120,
+        tasks: [],
+      }],
+    });
+    recordCheckpoint(writer, { name: 'plan', stage: 1, revision: rev });
+
+    const snap = projectFacts(readFacts(db)!);
+    expect(snap.setup.steps.find(s => s.id === 'setup:plan')?.meta).toBe('1 units · JIT tasks');
+    expect(snap.units[0]?.sourceCount).toBe(2);
+    expect(snap.units[0]?.sourceLines).toBe(120);
+    expect(snap.units[0]?.taskTotal).toBe(0);
+  });
 });

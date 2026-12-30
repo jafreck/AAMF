@@ -139,6 +139,8 @@ export function makeMultiUnitPlan(): Plan {
         root: 'src/alpha',
         contract: 'Provides alpha utilities',
         dependsOn: [],
+        sources: ['a.ts', 'b.ts'],
+        sourceLines: 2,
         tasks: [
           {
             id: 'alpha-a',
@@ -161,6 +163,8 @@ export function makeMultiUnitPlan(): Plan {
         root: 'src/beta',
         contract: 'Provides beta utilities',
         dependsOn: [],
+        sources: ['c.ts'],
+        sourceLines: 1,
         tasks: [
           {
             id: 'beta-c',
@@ -176,6 +180,8 @@ export function makeMultiUnitPlan(): Plan {
         root: 'src/app',
         contract: 'Wires alpha and beta together',
         dependsOn: ['alpha', 'beta'],
+        sources: ['main.ts'],
+        sourceLines: 1,
         tasks: [
           {
             id: 'app-main',

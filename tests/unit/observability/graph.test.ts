@@ -30,6 +30,8 @@ function makeUnit(overrides: Partial<DashboardUnit> & { readonly id: string }): 
     root: `crates/${overrides.id}`,
     packageName: overrides.id,
     contract: '',
+    sourceCount: 0,
+    sourceLines: 0,
     status: 'done',
     dependsOn: [],
     baseCommit: null,

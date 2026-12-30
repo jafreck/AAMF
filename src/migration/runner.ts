@@ -1,7 +1,6 @@
 import { planDag, task, type DagPlan, type GraphNode } from '@cadre-dev/framework/graph';
 import {
   pathsOverlap,
-  SemanticCorrection,
   type Plan,
   type Revision,
   type Stop,
@@ -9,7 +8,7 @@ import {
   type Unit,
 } from '../contracts.ts';
 import { copyAssets, deliverables } from '../knowledge/assets.ts';
-import { sourceManifest, validatePlan } from '../knowledge/index.ts';
+import { sourceManifest } from '../knowledge/index.ts';
 import {
   activeGuidanceFor,
   finishAttempt,
@@ -17,9 +16,9 @@ import {
   getRun,
   getTask,
   getUnit,
+  listUnits,
   loadPlan,
   recordCheckpoint,
-  savePlan,
   setAttemptCommit,
   setRunHead,
   setSourceBinding,
@@ -33,13 +32,13 @@ import {
 import {
   dispatchAttempt,
   mergeWithConflictRecovery,
-  retrySemanticPlan,
   toTaskRef,
   toUnitRef,
   upstreamContractsFor,
 } from './dispatch.ts';
 import { runGraph, taskSubgraphWeights } from './graph.ts';
 import { CommitQueue } from './locks.ts';
+import { planMigration, planUnitTasks } from './planning.ts';
 import { replanUnit } from './recovery.ts';
 import {
   MigrationPausedError,
@@ -49,6 +48,8 @@ import {
   type UnitBranch,
 } from './services.ts';
 import { formatAndReconcile, runCheckAndRepair, runReviewLoop } from './verify.ts';
+
+export { planMigration, planUnitTasks } from './planning.ts';
 
 async function runTask(
   s: Services,
@@ -352,12 +353,14 @@ async function mergeUnitToHead(
 
 async function runUnit(
   s: Services,
-  plan: Plan,
-  unit: Unit,
+  initialPlan: Plan,
+  initialUnit: Unit,
   unitDag: DagPlan,
   signal: AbortSignal,
 ): Promise<void> {
   signal.throwIfAborted();
+  let plan = initialPlan;
+  let unit = initialUnit;
   const state = getUnit(s.writer.db, unit.id);
   if (state?.status === 'done' && !state.needsReverify && getCheckpoint(s.writer.db, `unit:${unit.id}`)) return;
 
@@ -386,39 +389,46 @@ async function runUnit(
     updateUnit(s.writer, unit.id, { status: 'running', baseCommit: forkBase.commit, branch: branchTip });
   }
 
-  const branchQueue = new CommitQueue();
-  const unitBranch: UnitBranch = {
-    current: () => branchTip,
-    commit(base, delta, ctx, commitSignal) {
-      return branchQueue.run(async () => {
-        if (delta.tree === base.tree) return null;
-        branchTip = await mergeWithConflictRecovery(s, {
-          base,
-          ours: branchTip,
-          theirs: delta,
-          unit,
-          unitId: unit.id,
-          taskId: ctx.taskId ?? null,
-          attemptId: ctx.attemptId,
-          plan,
-          message: ctx.message,
-          kind: 'task',
-          signal: commitSignal,
-        });
-        await s.git.setRef(unitBranchRef, branchTip);
-        updateUnit(s.writer, unit.id, { branch: branchTip });
-        return branchTip;
-      }, commitSignal);
-    },
-  };
-
-  const taskDag = planDag({
-    nodes: unit.tasks.map(t => ({ id: t.id, dependsOn: t.dependsOn, weight: t.estimatedLines ?? 1 })),
-  });
-  const taskById = new Map(unit.tasks.map(t => [t.id, t]));
-  const remaining = taskDag.topologicalOrder.filter(taskId => getTask(s.writer.db, taskId)?.status !== 'done');
-
   try {
+    if (!unit.tasks.length) {
+      unit = await planUnitTasks(s, plan, unit, forkBase, unitPriority, signal);
+      plan = loadPlan(s.writer.db) ?? plan;
+    }
+    if (!unit.tasks.length) {
+      throw new Error(`Unit ${unit.id} has zero tasks after planning`);
+    }
+
+    const branchQueue = new CommitQueue();
+    const unitBranch: UnitBranch = {
+      current: () => branchTip,
+      commit(base, delta, ctx, commitSignal) {
+        return branchQueue.run(async () => {
+          if (delta.tree === base.tree) return null;
+          branchTip = await mergeWithConflictRecovery(s, {
+            base,
+            ours: branchTip,
+            theirs: delta,
+            unit,
+            unitId: unit.id,
+            taskId: ctx.taskId ?? null,
+            attemptId: ctx.attemptId,
+            plan,
+            message: ctx.message,
+            kind: 'task',
+            signal: commitSignal,
+          });
+          await s.git.setRef(unitBranchRef, branchTip);
+          updateUnit(s.writer, unit.id, { branch: branchTip });
+          return branchTip;
+        }, commitSignal);
+      },
+    };
+
+    const taskDag = planDag({
+      nodes: unit.tasks.map(t => ({ id: t.id, dependsOn: t.dependsOn, weight: t.estimatedLines ?? 1 })),
+    });
+    const taskById = new Map(unit.tasks.map(t => [t.id, t]));
+    const remaining = taskDag.topologicalOrder.filter(taskId => getTask(s.writer.db, taskId)?.status !== 'done');
     if (remaining.length) {
       updateUnit(s.writer, unit.id, { status: 'running', branch: branchTip });
       const remainingSet = new Set(remaining);
@@ -516,56 +526,6 @@ export async function initialize(s: Services): Promise<void> {
   });
   setRunHead(s.writer, first, 'init');
   recordCheckpoint(s.writer, { name: 'init', stage: 0, revision: first });
-}
-
-export async function planMigration(s: Services, signal: AbortSignal): Promise<void> {
-  if (getCheckpoint(s.writer.db, 'plan') && loadPlan(s.writer.db)) return;
-  s.onPhase?.('planning', 'Generating migration plan');
-  const initCp = getCheckpoint(s.writer.db, 'init');
-  if (!initCp) throw new Error('Planning requires init checkpoint');
-  const base: Revision = { commit: initCp.commit, tree: initCp.tree };
-  const maxAttempts = 1 + s.spec.budgets.maxRepairAttempts;
-  const validator = s.validatePlan ?? validatePlan;
-
-  const clusterGraph = JSON.stringify(await s.source.clusterGraph());
-
-  await retrySemanticPlan(maxAttempts, 'No valid plan produced', signal, async (attempt, previousError) => {
-    const { output } = await s.git.checkout(base, cwd => dispatchAttempt(s, {
-      kind: 'plan',
-      base,
-      cwd,
-      signal,
-      assignment: {
-        role: 'planner',
-        job: 'plan',
-        workId: 'plan',
-        attempt,
-        architecture: '',
-        scope: [],
-        guidance: activeGuidanceFor(s.writer.db),
-        sourceContext: clusterGraph,
-        details: { sourceFiles: s.source.files, entryPoints: s.spec.source.entryPoints },
-        previousError,
-      },
-      validate: candidate => {
-        if (candidate.status !== 'pass' || !candidate.plan) return;
-        try {
-          validator(s.spec, s.source, candidate.plan);
-        } catch (error) {
-          throw new SemanticCorrection(error instanceof Error ? error.message : String(error), candidate);
-        }
-      },
-    }));
-
-    if (output.status !== 'pass' || !output.plan) {
-      return { ok: false, error: output.summary || 'Planner returned failed status' };
-    }
-    const validated = validator(s.spec, s.source, output.plan);
-    savePlan(s.writer, validated);
-    await s.git.setRef(`${s.git.runPrefix}/checkpoints/plan`, base);
-    recordCheckpoint(s.writer, { name: 'plan', stage: 1, revision: base });
-    return { ok: true, value: undefined };
-  });
 }
 
 export async function scaffold(s: Services, signal: AbortSignal): Promise<void> {
@@ -671,7 +631,9 @@ export async function migrateUnits(s: Services, stop: Stop, signal: AbortSignal)
       nodes: plan.units.map(u => ({
         id: u.id,
         dependsOn: u.dependsOn,
-        weight: u.tasks.reduce((sum, t) => sum + (t.estimatedLines ?? 1), 0),
+        weight: u.tasks.length
+          ? u.tasks.reduce((sum, t) => sum + (t.estimatedLines ?? 1), 0)
+          : Math.max(1, u.sourceLines ?? 0),
       })),
     });
     const needed = selectTargetUnits(plan, dag, untilUnit).filter(u => {
@@ -764,6 +726,12 @@ export async function finalize(s: Services, signal: AbortSignal): Promise<void> 
   s.onPhase?.('finalizing', 'Running full-workspace verification');
   const plan = loadPlan(s.writer.db);
   if (!plan) throw new Error('Finalization requires a plan');
+  const incompleteUnits = listUnits(s.writer.db).filter(u => u.status !== 'done');
+  if (incompleteUnits.length) {
+    throw new Error(
+      `Finalization requires all units done: ${incompleteUnits.map(u => `${u.id}(${u.status})`).join(', ')}`,
+    );
+  }
   const run = getRun(s.writer.db);
   if (!run?.headCommit) throw new Error('Finalization requires completed units');
   let headRev = await s.git.resolveCommit(run.headCommit);
