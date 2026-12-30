@@ -463,20 +463,21 @@ async function resolveReadablePathRoots(
   return [...new Set(roots)];
 }
 
-async function resolveLanguageHostPaths(
+export async function resolveLanguageHostPaths(
   spec: Spec,
+  sourceEnv: NodeJS.ProcessEnv = process.env,
 ): Promise<{ readonly roots: readonly string[]; readonly env: Record<string, string> }> {
-  const varNames = new Set<string>();
+  const candidates = new Map<string, string>();
   for (const name of [...spec.source.languages, spec.target.language]) {
-    for (const envVar of language(spec, name).env.hostPathVars) {
-      varNames.add(envVar);
+    const resolved = await language(spec, name).env.resolveHostPaths?.(sourceEnv);
+    if (!resolved) continue;
+    for (const [envVar, value] of Object.entries(resolved)) {
+      if (value && !candidates.has(envVar)) candidates.set(envVar, value);
     }
   }
   const roots: string[] = [];
   const env: Record<string, string> = {};
-  for (const varName of varNames) {
-    const value = process.env[varName];
-    if (!value) continue;
+  for (const [varName, value] of candidates) {
     const resolved = await resolveReadablePathRoots([value], spec.stateDir, { ignoreMissing: true });
     if (resolved.length > 0) {
       roots.push(...resolved);
@@ -544,7 +545,7 @@ export async function runInSandbox<T>(
 ): Promise<T> {
   const oracleAssets = spec.target.oracle?.assetsPath;
   const oracleNetwork = spec.target.oracle?.network === 'unix-socket';
-  const languageHostPaths = await resolveLanguageHostPaths(spec);
+  let languageHostPaths: Awaited<ReturnType<typeof resolveLanguageHostPaths>> | undefined;
   const oracleLogsBase = join(resolve(spec.stateDir), 'oracle-logs');
   let oracleSocketDir: string | undefined;
   let oracleNetworkDir: string | undefined;
@@ -570,6 +571,7 @@ export async function runInSandbox<T>(
         let result: SandboxExecResult;
         try {
           if (options.oracle) {
+            languageHostPaths ??= await resolveLanguageHostPaths(spec);
             oracleReadableRoots = await resolveReadablePathRoots(
               [spec.source.path, ...(spec.target.oracle?.readablePaths ?? [])],
               spec.stateDir,
@@ -607,7 +609,7 @@ export async function runInSandbox<T>(
             readableRoots: [
               ...(options.oracle ? oracleReadableRoots : [env.sourceRoot]),
               ...(oracleAssets ? [oracleAssets] : []),
-              ...(options.oracle ? languageHostPaths.roots : []),
+              ...(options.oracle && languageHostPaths ? languageHostPaths.roots : []),
               ...(oracleLogDir ? [oracleLogDir] : []),
               ...(options.readableRoots ?? []),
             ],
@@ -626,7 +628,7 @@ export async function runInSandbox<T>(
               : undefined,
             maxBuffer: oracleLogDir ? ORACLE_SUMMARY_BUFFER_BYTES : undefined,
             vars: {
-              ...(options.oracle ? languageHostPaths.env : undefined),
+              ...(options.oracle ? languageHostPaths?.env : undefined),
               RAA_SOURCE_PATH: options.oracle ? spec.source.path : env.sourceRoot,
               RAA_TARGET_PATH: ctx.cwd,
               RAA_ORACLE_ASSETS: oracleAssets,
