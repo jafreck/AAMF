@@ -253,7 +253,7 @@ function declaredCrateRootPaths(manifest: string): string[] {
   const paths: string[] = [];
   let section = '';
   for (const raw of manifest.split(/\r?\n/)) {
-    const line = raw.replace(/#.*$/, '');
+    const line = stripTomlComment(raw);
     const header = /^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*$/.exec(line);
     if (header) {
       section = header[1].trim();
@@ -261,7 +261,7 @@ function declaredCrateRootPaths(manifest: string): string[] {
     }
     if (section !== 'lib' && section !== 'bin') continue;
     const entry = /^\s*path\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')/.exec(line);
-    if (entry) paths.push((entry[1] ?? entry[2]).replace(/\\(["\\])/g, '$1'));
+    if (entry) paths.push(decodeTomlString(entry));
   }
   return paths;
 }
@@ -285,7 +285,7 @@ function declaredPackageName(manifest: string): string | null {
 function declaredCustomBuildScript(manifest: string): string | null {
   let section = '';
   for (const raw of manifest.split(/\r?\n/)) {
-    const line = raw.replace(/#.*$/, '');
+    const line = stripTomlComment(raw);
     const header = /^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*$/.exec(line);
     if (header) {
       section = header[1].trim();
@@ -293,7 +293,7 @@ function declaredCustomBuildScript(manifest: string): string | null {
     }
     if (section !== 'package') continue;
     const entry = /^\s*build\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')/.exec(line);
-    if (entry) return (entry[1] ?? entry[2]).replace(/\\(["\\])/g, '$1');
+    if (entry) return decodeTomlString(entry);
   }
   return null;
 }
@@ -313,7 +313,7 @@ function declaredDependencyPaths(manifest: string): string[] {
     name.startsWith('patch.') ||
     /\.dependencies(?:\.|$)|\.dev-dependencies(?:\.|$)|\.build-dependencies(?:\.|$)/.test(name);
   for (const raw of manifest.split(/\r?\n/)) {
-    const line = raw.replace(/#.*$/, '');
+    const line = stripTomlComment(raw);
     const header = /^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*$/.exec(line);
     if (header) {
       section = header[1].trim();
@@ -322,7 +322,7 @@ function declaredDependencyPaths(manifest: string): string[] {
     if (!isDepSection(section)) continue;
     const inlineMatches = line.matchAll(/\bpath\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')/g);
     for (const match of inlineMatches) {
-      paths.push((match[1] ?? match[2]).replace(/\\(["\\])/g, '$1'));
+      paths.push(decodeTomlString(match));
     }
   }
   return paths;
@@ -367,8 +367,10 @@ function parseCargoLockPackages(content: string): CargoLockPackage[] {
     if (!inPackage) continue;
     const nameMatch = /^name\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')$/.exec(line);
     if (nameMatch) name = decodeTomlString(nameMatch);
-    const sourceMatch = /^source\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')$/.exec(line);
-    if (sourceMatch) source = decodeTomlString(sourceMatch);
+    if (/^source\s*=/.test(line)) {
+      const sourceMatch = /^source\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')$/.exec(line);
+      source = sourceMatch ? decodeTomlString(sourceMatch) : '<unparsed>';
+    }
   }
   flush();
   return packages;

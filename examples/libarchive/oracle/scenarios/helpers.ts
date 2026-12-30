@@ -377,11 +377,7 @@ export async function verifyBidirectionalInterop(
     const normOpts = {
       format: candArchive.format ?? refExpected.format ?? undefined,
       cliInterop: candArchive.cliInterop,
-      stripDiskTimes:
-        Boolean(candArchive.stripDiskTimes) ||
-        candArchive.cliInterop === 'bsdtar' ||
-        candArchive.cliInterop === 'bsdcpio' ||
-        candArchive.cliInterop === 'bsdunzip',
+      stripDiskTimes: candArchive.stripDiskTimes,
     };
     const rustVsRefBaseline = firstDiff(
       stripVolatileFields(refExpected, normOpts),

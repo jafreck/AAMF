@@ -823,6 +823,12 @@ it('audits candidate workspace for #![forbid(unsafe_code)], zero unsafe/FFI, no 
 
   await writeFile(
     join(ws, 'Cargo.lock'),
+    'version = 4\n\n[[package]]\nname = "libarchive-cli"\nversion = "0.1.0"\n\n[[package]]\nname = "libarchive"\nversion = "0.1.0"\nsource = """registry+https://github.com/rust-lang/crates.io-index"""\n',
+  );
+  await expect(auditCandidateWorkspace(ws)).rejects.toThrow(MismatchError);
+
+  await writeFile(
+    join(ws, 'Cargo.lock'),
     'version = 4\n\n[[package]]\nname = "libarchive-cli"\nversion = "0.1.0"\n\n[[package]]\nname = "zstd"\nversion = "0.13.0"\n',
   );
   await expect(auditCandidateWorkspace(ws)).rejects.toThrow(MismatchError);
