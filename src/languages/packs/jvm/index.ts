@@ -1,5 +1,35 @@
+import { execFile } from 'node:child_process';
 import { defineAdapter, parseProjectXml } from '../shared.ts';
 import { jvmConflictExclusions, prepareJvmMirror } from './indexing.ts';
+
+let cachedDarwinJavaHome: string | undefined;
+
+function resolveDarwinJavaHome(): Promise<string | undefined> {
+  if (cachedDarwinJavaHome) return Promise.resolve(cachedDarwinJavaHome);
+  return new Promise(resolve => {
+    execFile(
+      '/usr/libexec/java_home',
+      [],
+      { encoding: 'utf8', timeout: 5000 },
+      (error, stdout) => {
+        const home = !error ? stdout.trim() : '';
+        if (home) cachedDarwinJavaHome = home;
+        resolve(home || undefined);
+      },
+    );
+  });
+}
+
+export async function resolveJvmHostPaths(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  lookupDarwinJavaHome: () => Promise<string | undefined> = resolveDarwinJavaHome,
+): Promise<Readonly<Record<string, string>>> {
+  if (env.JAVA_HOME) return { JAVA_HOME: env.JAVA_HOME };
+  if (platform !== 'darwin') return {};
+  const home = await lookupDarwinJavaHome();
+  return home ? { JAVA_HOME: home } : {};
+}
 
 function jvmAdapter(id: string, extensions: string, aliases = '') {
   return defineAdapter({
@@ -21,7 +51,7 @@ function jvmAdapter(id: string, extensions: string, aliases = '') {
     },
     env: {
       cache: { MAVEN_USER_HOME: 'maven' },
-      hostPathVars: ['JAVA_HOME'],
+      resolveHostPaths: resolveJvmHostPaths,
     },
   });
 }

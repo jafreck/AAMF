@@ -1,4 +1,4 @@
-import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -10,7 +10,7 @@ import {
 } from '../../../src/platform.ts';
 import { targetTools } from '../../../src/preflight.ts';
 import { trimOutput } from '../../../src/verification/index.ts';
-import { cloneDirectory, directCommand } from '../../../src/verification/sandbox.ts';
+import { cloneDirectory, directCommand, resolveLanguageHostPaths } from '../../../src/verification/sandbox.ts';
 
 describe('sandbox directCommand parser', () => {
   it('parses simple commands without invoking a shell', () => {
@@ -227,6 +227,48 @@ describe('sandbox directCommand parser', () => {
       );
       expect(await readFile(join(destExcludedLink, 'keep.txt'), 'utf8')).toBe('keep');
       await expect(lstat(join(destExcludedLink, 'excluded-secret-link'))).rejects.toThrow();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('resolves language host paths read-only, skips missing paths, and rejects stateDir overlap', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-host-paths-unit-'));
+    try {
+      const stateDir = join(root, 'state');
+      const fakeJdk = join(root, 'fake-jdk');
+      const stateNestedJdk = join(stateDir, 'nested-jdk');
+      await mkdir(fakeJdk, { recursive: true });
+      await mkdir(stateNestedJdk, { recursive: true });
+
+      const jvmSpec = parseConfig({
+        name: 'host-paths-jvm',
+        stateDir,
+        source: { path: join(root, 'src'), languages: ['scala'] },
+        target: { path: join(root, 'out'), language: 'rust' },
+      }, root);
+      const tsSpec = parseConfig({
+        name: 'host-paths-ts',
+        stateDir,
+        source: { path: join(root, 'src'), languages: ['typescript'] },
+        target: { path: join(root, 'out'), language: 'javascript' },
+      }, root);
+
+      const resolved = await resolveLanguageHostPaths(jvmSpec, { JAVA_HOME: fakeJdk });
+      expect(resolved.env).toEqual({ JAVA_HOME: fakeJdk });
+      expect(resolved.roots).toContain(await realpath(fakeJdk));
+
+      await expect(resolveLanguageHostPaths(jvmSpec, { JAVA_HOME: join(root, 'missing-jdk') })).resolves.toEqual({
+        roots: [],
+        env: {},
+      });
+      await expect(resolveLanguageHostPaths(tsSpec, { JAVA_HOME: fakeJdk })).resolves.toEqual({
+        roots: [],
+        env: {},
+      });
+      await expect(resolveLanguageHostPaths(jvmSpec, { JAVA_HOME: stateNestedJdk })).rejects.toThrow(
+        'cannot overlap stateDir',
+      );
     } finally {
       await rm(root, { recursive: true, force: true });
     }

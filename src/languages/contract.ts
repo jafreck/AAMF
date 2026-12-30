@@ -67,7 +67,9 @@ export interface LanguageEnv {
   readonly sharedCache: Readonly<Record<string, string>>;
   readonly offline: Readonly<Record<string, string>>;
   readonly localBinDirs: readonly string[];
-  readonly hostPathVars: readonly string[];
+  readonly resolveHostPaths?: (
+    env: NodeJS.ProcessEnv,
+  ) => Promise<Readonly<Record<string, string>>> | Readonly<Record<string, string>>;
 }
 
 export interface LanguageAdapter {
