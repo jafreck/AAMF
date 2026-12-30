@@ -725,6 +725,50 @@ it('audits candidate workspace for #![forbid(unsafe_code)], zero unsafe/FFI, no 
   );
   await expect(auditCandidateWorkspace(ws)).rejects.toThrow(MismatchError);
 
+  await mkdir(join(ws, 'crates', 'libarchive', 'src'), { recursive: true });
+  await writeFile(
+    join(ws, 'crates', 'libarchive', 'Cargo.toml'),
+    '[package]\nname = "libarchive"\nversion = "0.1.0"\nedition = "2021"\n',
+  );
+  await writeFile(join(ws, 'crates', 'libarchive', 'src', 'lib.rs'), '#![forbid(unsafe_code)]\n');
+  await writeFile(
+    join(ws, 'Cargo.lock'),
+    'version = 4\n\n[[package]]\nname = "libarchive-cli"\nversion = "0.1.0"\n\n[[package]]\nname = "libarchive"\nversion = "0.1.0"\n',
+  );
+  expect((await auditCandidateWorkspace(ws)).crateRoots).toBe(2);
+
+  await writeFile(
+    join(ws, 'Cargo.lock'),
+    'version = 4\n\n[[package]]\nname = "libarchive-cli"\nversion = "0.1.0"\n\n[[package]]\nname = "libarchive"\nversion = "0.1.0"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n',
+  );
+  await expect(auditCandidateWorkspace(ws)).rejects.toThrow(MismatchError);
+
+  await writeFile(
+    join(ws, 'Cargo.lock'),
+    'version = 4\n\n[[package]]\nname = "libarchive-cli"\nversion = "0.1.0"\n\n[[package]]\nname = "libarchive"\nversion = "0.1.0"\nsource = "git+https://github.com/example/libarchive?branch=main#0123456789abcdef"\n',
+  );
+  await expect(auditCandidateWorkspace(ws)).rejects.toThrow(MismatchError);
+
+  await writeFile(
+    join(ws, 'Cargo.lock'),
+    'version = 4\n\n[[package]]\nname = "libarchive-cli"\nversion = "0.1.0"\n\n[[package]]\nname = "zstd"\nversion = "0.13.0"\n',
+  );
+  await expect(auditCandidateWorkspace(ws)).rejects.toThrow(MismatchError);
+
+  await mkdir(join(ws, 'crates', 'libarchive-sys', 'src'), { recursive: true });
+  await writeFile(
+    join(ws, 'crates', 'libarchive-sys', 'Cargo.toml'),
+    '[package]\nname = "libarchive-sys"\nversion = "0.1.0"\nedition = "2021"\n',
+  );
+  await writeFile(join(ws, 'crates', 'libarchive-sys', 'src', 'lib.rs'), '#![forbid(unsafe_code)]\n');
+  await writeFile(
+    join(ws, 'Cargo.lock'),
+    'version = 4\n\n[[package]]\nname = "libarchive-cli"\nversion = "0.1.0"\n\n[[package]]\nname = "libarchive-sys"\nversion = "0.1.0"\n',
+  );
+  await expect(auditCandidateWorkspace(ws)).rejects.toThrow(MismatchError);
+  await rm(join(ws, 'crates', 'libarchive-sys'), { recursive: true, force: true });
+  await rm(join(ws, 'crates', 'libarchive'), { recursive: true, force: true });
+
   await writeFile(
     join(ws, 'Cargo.lock'),
     'version = 4\n\n[[package]]\nname = "libarchive-cli"\nversion = "0.1.0"\n',
