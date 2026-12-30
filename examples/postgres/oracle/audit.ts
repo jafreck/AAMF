@@ -7,6 +7,10 @@ import { fileExists } from './util.ts';
 
 const IGNORED_DIRECTORIES = new Set(['.git', '.raa', '.aamf', '.cargo', 'node_modules', 'target']);
 
+export const CONTAINED_UNSAFE_CRATE = 'pg-sys-io';
+
+const PROCESS_LAUNCHER_CRATES = new Set(['pg-ctl', 'initdb', CONTAINED_UNSAFE_CRATE]);
+
 const ALLOWED_SYS_CRATES = new Set([
   'windows-sys',
   'linux-raw-sys',
@@ -16,17 +20,25 @@ const ALLOWED_SYS_CRATES = new Set([
 ]);
 
 export const TRANSITIVE_PROHIBITED_CRATES: readonly string[] = Object.freeze([
+  'arrow',
   'bindgen',
   'cxx',
+  'datafusion',
+  'datafusion-sql',
+  'duckdb',
+  'fjall',
   'glommio',
+  'gluesql',
   'io-uring',
   'j4rs',
   'jni',
+  'libduckdb-sys',
   'libpg-query-sys',
   'libpq-sys',
   'librocksdb-sys',
   'libsqlite3-sys',
   'libz-sys',
+  'lsm-tree',
   'lz4-sys',
   'memmap',
   'memmap2',
@@ -36,9 +48,20 @@ export const TRANSITIVE_PROHIBITED_CRATES: readonly string[] = Object.freeze([
   'openssl-sys',
   'pg-query',
   'pg-query-sys',
+  'pgwire',
+  'polars',
+  'postgres',
+  'postgres-protocol',
+  'postgres-types',
   'pq-sys',
+  'redb',
   'rocksdb',
+  'rusqlite',
+  'sled',
+  'sqlparser',
+  'tokio-postgres',
   'tokio-uring',
+  'turso',
   'zstd-sys',
 ]);
 
@@ -150,7 +173,7 @@ export function maskRust(source: string): string {
 
 function stripCfgTestBlocks(masked: string): string {
   const chars = masked.split('');
-  const pattern = /#\[\s*cfg\s*\(\s*test\s*\)\s*\]/g;
+  const pattern = /#\[\s*cfg\s*\(\s*(?:test|all\s*\([^)]*\btest\b[^)]*\))\s*\)\s*\]/g;
   let match: RegExpExecArray | null;
   while ((match = pattern.exec(masked)) !== null) {
     let cursor = match.index + match[0].length;
@@ -189,10 +212,14 @@ function collectDepPaths(table: unknown, out: string[]): void {
   }
 }
 
-function inspectCargoManifest(
-  manifestText: string,
-  rel: string,
-): { customBuild: string | null; crateRootPaths: string[]; depPaths: string[] } {
+interface ManifestInfo {
+  packageName: string | null;
+  customBuild: string | null;
+  crateRootPaths: string[];
+  depPaths: string[];
+}
+
+function inspectCargoManifest(manifestText: string, rel: string): ManifestInfo {
   let parsed: Record<string, unknown>;
   try {
     parsed = parseToml(manifestText) as Record<string, unknown>;
@@ -203,6 +230,7 @@ function inspectCargoManifest(
     });
   }
   const pkg = isRecord(parsed.package) ? parsed.package : null;
+  const packageName = pkg && typeof pkg.name === 'string' ? normalizeCrateName(pkg.name) : null;
   const customBuild = pkg && typeof pkg.build === 'string' ? pkg.build : null;
   const crateRootPaths: string[] = [];
   if (isRecord(parsed.lib) && typeof parsed.lib.path === 'string') {
@@ -233,7 +261,7 @@ function inspectCargoManifest(
       collectDepPaths(patchTable, depPaths);
     }
   }
-  return { customBuild, crateRootPaths, depPaths };
+  return { packageName, customBuild, crateRootPaths, depPaths };
 }
 
 function isCrateRootRelative(rel: string): boolean {
@@ -245,8 +273,16 @@ function isProductionSourceRelative(rel: string, crateRoots: ReadonlySet<string>
   return rel.endsWith('.rs') && !/(?:^|\/)(?:tests|benches|examples)\//.test(rel);
 }
 
-function isProcessLauncherCrate(rel: string): boolean {
-  return /(?:^|\/)(?:pg[_-]?ctl|initdb)(?:\/|\.rs$)/i.test(rel);
+function resolveOwningPackage(rel: string, crateDirs: ReadonlyArray<{ dir: string; name: string }>): string | null {
+  for (const entry of crateDirs) {
+    if (entry.dir === '' || rel.startsWith(`${entry.dir}/`)) return entry.name;
+  }
+  return null;
+}
+
+function isProcessLauncherSource(rel: string, ownerPackage: string | null): boolean {
+  if (ownerPackage && PROCESS_LAUNCHER_CRATES.has(ownerPackage)) return true;
+  return /(?:^|\/)src\/bin\/(?:pg[_-]?ctl|initdb)(?:\.rs|\/main\.rs)$/i.test(rel);
 }
 
 function parseCargoLockPackages(content: string): string[] {
@@ -299,12 +335,27 @@ export async function auditCandidateWorkspace(target: string): Promise<AuditSumm
 
   const fileSet = new Set(allFiles);
   const crateRoots = new Set<string>();
+  const crateDirs: Array<{ dir: string; name: string }> = [];
+  let containedUnsafeCrates = 0;
+
   for (const rel of allFiles) {
     if (isCrateRootRelative(rel)) crateRoots.add(rel);
     if (rel === 'Cargo.toml' || rel.endsWith('/Cargo.toml')) {
       const manifest = await readFile(join(resolvedTarget, rel), 'utf8');
       const base = rel === 'Cargo.toml' ? '' : rel.slice(0, -'/Cargo.toml'.length);
-      const { customBuild, crateRootPaths, depPaths } = inspectCargoManifest(manifest, rel);
+      const { packageName, customBuild, crateRootPaths, depPaths } = inspectCargoManifest(manifest, rel);
+      if (packageName) {
+        crateDirs.push({ dir: base, name: packageName });
+        if (packageName === CONTAINED_UNSAFE_CRATE) {
+          containedUnsafeCrates += 1;
+          if (base === '') {
+            throw new MismatchError(
+              `Contained unsafe crate ${CONTAINED_UNSAFE_CRATE} must be an isolated workspace member, not the root package`,
+              { caseId: 'workspace-safety-and-policy', phaseId: 'contained-unsafe-isolation' },
+            );
+          }
+        }
+      }
       if (customBuild !== null) {
         throw new MismatchError(`First-party manifest ${rel} declares forbidden custom build script ${customBuild}`, {
           caseId: 'workspace-safety-and-policy',
@@ -328,6 +379,15 @@ export async function auditCandidateWorkspace(target: string): Promise<AuditSumm
     }
   }
 
+  if (containedUnsafeCrates > 1) {
+    throw new MismatchError(`Workspace defines multiple ${CONTAINED_UNSAFE_CRATE} crates`, {
+      caseId: 'workspace-safety-and-policy',
+      phaseId: 'contained-unsafe-isolation',
+    });
+  }
+
+  crateDirs.sort((a, b) => b.dir.length - a.dir.length);
+
   const rsFiles = allFiles.filter(file => file.endsWith('.rs'));
   if (rsFiles.length === 0) {
     throw new MismatchError('Target workspace contains no Rust source files', {
@@ -336,33 +396,58 @@ export async function auditCandidateWorkspace(target: string): Promise<AuditSumm
     });
   }
 
+  let containedUnsafeFiles = 0;
+
   for (const rel of rsFiles) {
     if (/(?:^|\/)build\.rs$/.test(rel)) {
-      throw new MismatchError(`First-party build script ${rel} is forbidden in pure safe Rust workspace`, {
+      throw new MismatchError(`First-party build script ${rel} is forbidden in workspace`, {
         caseId: 'workspace-safety-and-policy',
         phaseId: 'no-build-rs',
       });
     }
+    const ownerPackage = resolveOwningPackage(rel, crateDirs);
+    const isContainedUnsafeCrate = ownerPackage === CONTAINED_UNSAFE_CRATE;
     const source = await readFile(join(resolvedTarget, rel), 'utf8');
     const masked = maskRust(source);
-    if (crateRoots.has(rel) && !/#!\[\s*forbid\s*\([^)]*\bunsafe_code\b[^)]*\)\s*\]/.test(masked)) {
-      throw new MismatchError(`Crate root ${rel} is missing #![forbid(unsafe_code)]`, {
-        caseId: 'workspace-safety-and-policy',
-        phaseId: 'forbid-unsafe',
-      });
+
+    if (isContainedUnsafeCrate) {
+      if (
+        crateRoots.has(rel) &&
+        !/#!\[\s*(?:deny|forbid)\s*\([^)]*\bunsafe_code\b[^)]*\)\s*\]/.test(masked)
+      ) {
+        throw new MismatchError(`Crate root ${rel} in ${CONTAINED_UNSAFE_CRATE} is missing #![deny(unsafe_code)]`, {
+          caseId: 'workspace-safety-and-policy',
+          phaseId: 'deny-unsafe',
+        });
+      }
+      if (/#!\[\s*(?:allow|warn|expect)\s*\([^)]*\bunsafe_code\b[^)]*\)\s*\]/.test(masked)) {
+        throw new MismatchError(`Source ${rel} in ${CONTAINED_UNSAFE_CRATE} relaxes unsafe_code at crate/module level`, {
+          caseId: 'workspace-safety-and-policy',
+          phaseId: 'no-crate-unsafe-allow',
+        });
+      }
+      if (/\bunsafe\b/.test(masked)) containedUnsafeFiles += 1;
+    } else {
+      if (crateRoots.has(rel) && !/#!\[\s*forbid\s*\([^)]*\bunsafe_code\b[^)]*\)\s*\]/.test(masked)) {
+        throw new MismatchError(`Crate root ${rel} is missing #![forbid(unsafe_code)]`, {
+          caseId: 'workspace-safety-and-policy',
+          phaseId: 'forbid-unsafe',
+        });
+      }
+      if (/#\s*!?\s*\[\s*(?:allow|warn|expect)\s*\([^)]*\bunsafe_code\b[^)]*\)\s*\]/.test(masked)) {
+        throw new MismatchError(`First-party source ${rel} relaxes unsafe_code lint outside ${CONTAINED_UNSAFE_CRATE}`, {
+          caseId: 'workspace-safety-and-policy',
+          phaseId: 'no-unsafe-allow',
+        });
+      }
+      if (/\bunsafe\b/.test(masked)) {
+        throw new MismatchError(`First-party source ${rel} contains forbidden unsafe code outside ${CONTAINED_UNSAFE_CRATE}`, {
+          caseId: 'workspace-safety-and-policy',
+          phaseId: 'no-unsafe',
+        });
+      }
     }
-    if (/#\s*!?\s*\[\s*(?:allow|warn|expect)\s*\([^)]*\bunsafe_code\b[^)]*\)\s*\]/.test(masked)) {
-      throw new MismatchError(`First-party source ${rel} relaxes unsafe_code lint`, {
-        caseId: 'workspace-safety-and-policy',
-        phaseId: 'no-unsafe-allow',
-      });
-    }
-    if (/\bunsafe\b/.test(masked)) {
-      throw new MismatchError(`First-party source ${rel} contains forbidden unsafe code`, {
-        caseId: 'workspace-safety-and-policy',
-        phaseId: 'no-unsafe',
-      });
-    }
+
     if (/\bextern\s+(?:fn\b|\{)/.test(masked)) {
       throw new MismatchError(`First-party source ${rel} contains forbidden extern FFI declaration`, {
         caseId: 'workspace-safety-and-policy',
@@ -372,14 +457,14 @@ export async function auditCandidateWorkspace(target: string): Promise<AuditSumm
     if (isProductionSourceRelative(rel, crateRoots)) {
       const prodMasked = stripCfgTestBlocks(masked);
       if (
-        !isProcessLauncherCrate(rel) &&
+        !isProcessLauncherSource(rel, ownerPackage) &&
         (/\bprocess\s*::\s*(?:Command|\*|\{[^}]*\bCommand\b[^}]*\})/.test(prodMasked) ||
           /\bCommand\s*::\s*new\s*\(/.test(prodMasked))
       ) {
-        throw new MismatchError(`First-party server source ${rel} spawns external processes via Command`, {
-          caseId: 'workspace-safety-and-policy',
-          phaseId: 'no-shellout',
-        });
+        throw new MismatchError(
+          `First-party source ${rel} spawns external processes via Command outside pg_ctl, initdb, or ${CONTAINED_UNSAFE_CRATE}`,
+          { caseId: 'workspace-safety-and-policy', phaseId: 'no-shellout' },
+        );
       }
       if (/\binclude!\s*\(/.test(prodMasked)) {
         const includePattern = /\binclude!\s*\(/g;
@@ -434,5 +519,6 @@ export async function auditCandidateWorkspace(target: string): Promise<AuditSumm
     rustFiles: rsFiles.length,
     crateRoots: crateRoots.size,
     lockPackages: lockPackages.length,
+    containedUnsafeFiles,
   };
 }

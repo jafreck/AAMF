@@ -1,4 +1,6 @@
 import { type ChildProcess, spawn } from 'node:child_process';
+import { join } from 'node:path';
+import type { ConnectionOptions } from 'node:tls';
 import { MismatchError, SetupError } from './errors.ts';
 import { type PgClientOptions, PgWireClient } from './pgwire.ts';
 import type { ExecFn, PgEndpoint } from './types.ts';
@@ -11,6 +13,9 @@ export interface ManagedServerOptions {
   pgdata: string;
   exec: ExecFn;
   password?: string;
+  socketDir?: string;
+  readySsl?: boolean;
+  readyTlsOptions?: ConnectionOptions;
   extraArgs?: readonly string[];
   extraEnv?: NodeJS.ProcessEnv;
   timeoutMs?: number;
@@ -63,6 +68,9 @@ export class ManagedPgServer {
   readonly pgdata: string;
   private readonly exec: ExecFn;
   private readonly password: string;
+  private readonly socketDir: string | null;
+  private readonly readySsl: boolean;
+  private readonly readyTlsOptions: ConnectionOptions;
   private readonly extraArgs: readonly string[];
   private readonly extraEnv: NodeJS.ProcessEnv;
   private readonly timeoutMs: number;
@@ -80,6 +88,9 @@ export class ManagedPgServer {
     this.pgdata = options.pgdata;
     this.exec = options.exec;
     this.password = options.password ?? '';
+    this.socketDir = options.socketDir ?? null;
+    this.readySsl = options.readySsl ?? false;
+    this.readyTlsOptions = options.readyTlsOptions ?? {};
     this.extraArgs = options.extraArgs ?? [];
     this.extraEnv = options.extraEnv ?? {};
     this.timeoutMs = options.timeoutMs ?? 30_000;
@@ -111,6 +122,7 @@ export class ManagedPgServer {
     return {
       host: '127.0.0.1',
       port: this.port,
+      ...(this.socketDir ? { socketPath: join(this.socketDir, `.s.PGSQL.${this.port}`) } : {}),
     };
   }
 
@@ -121,7 +133,7 @@ export class ManagedPgServer {
       '-h', '127.0.0.1',
       '-p', String(this.port),
       '-c', 'listen_addresses=127.0.0.1',
-      '-c', 'unix_socket_directories=',
+      ...(this.socketDir ? ['-k', this.socketDir] : ['-c', 'unix_socket_directories=']),
       '-c', 'fsync=on',
       '-c', 'synchronous_commit=on',
       '-c', 'log_min_messages=warning',
@@ -161,6 +173,8 @@ export class ManagedPgServer {
         host: '127.0.0.1',
         port: this.port,
         password: this.password,
+        ssl: this.readySsl,
+        tlsOptions: this.readyTlsOptions,
         timeoutMs: 1500,
       });
       try {
@@ -181,12 +195,14 @@ export class ManagedPgServer {
   async openClient(
     options: Omit<PgClientOptions, 'host' | 'port'> & {
       startupParams?: Record<string, string>;
+      useUnixSocket?: boolean;
     } = {},
   ): Promise<PgWireClient> {
     const ep = this.endpoint();
     const client = new PgWireClient({
       host: ep.host,
       port: ep.port,
+      socketPath: options.useUnixSocket ? ep.socketPath : options.socketPath,
       user: options.user ?? 'postgres',
       database: options.database ?? 'postgres',
       password: options.password ?? this.password,

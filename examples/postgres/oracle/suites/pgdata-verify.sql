@@ -1,4 +1,8 @@
-SELECT id, seq_no, code, length(payload) AS payload_len, md5(payload) AS payload_md5, tags, loc::text AS loc_txt FROM pgdata_items ORDER BY id;
-SELECT count(*)::int AS gin_hits FROM pgdata_items WHERE tags @> ARRAY['toast'];
+SELECT count(*)::int AS total_rows, sum(length(payload))::bigint AS total_payload_bytes, md5(string_agg(id::text || ':' || code || ':' || md5(payload), ',' ORDER BY id)) AS table_digest FROM pgdata_items;
+SET enable_seqscan = off;
 SELECT count(*)::int AS btree_hits FROM pgdata_items WHERE code = 'beta-v2';
+SELECT count(*)::int AS hash_hits FROM pgdata_items WHERE code = 'gamma-post-ckpt';
+SELECT count(*)::int AS gin_hits FROM pgdata_items WHERE tags @> ARRAY['toast'];
+SELECT count(*)::int AS gist_spgist_hits FROM pgdata_items WHERE loc <@ box(point(0.0, 0.0), point(12.0, 12.0));
+SELECT count(*)::int AS brin_hits FROM pgdata_items WHERE id >= 300;
 SELECT pg_control_version, catalog_version_no FROM pg_control_system();

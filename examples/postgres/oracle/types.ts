@@ -66,6 +66,7 @@ export type ExecFn = (command: string, args: string[], options?: ExecOptions) =>
 export interface PgEndpoint {
   host: string;
   port: number;
+  socketPath?: string;
 }
 
 export interface PgErrorFields {
@@ -113,12 +114,14 @@ export interface QueryOutcome {
   txStatus: string;
   suspended: boolean;
   notifications: PgNotification[];
+  protocolEvents?: string[];
 }
 
 export interface AuditSummary {
   rustFiles: number;
   crateRoots: number;
   lockPackages: number;
+  containedUnsafeFiles: number;
 }
 
 export interface ReferenceBuildHandle {

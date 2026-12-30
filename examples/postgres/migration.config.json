@@ -28,25 +28,44 @@
       "src/interfaces",
       "src/pl/plperl",
       "src/pl/plpython",
-      "src/pl/pltcl"
+      "src/pl/pltcl",
+      "src/backend/jit",
+      "src/backend/libpq/be-secure-openssl.c",
+      "src/backend/libpq/be-secure-gssapi.c",
+      "src/backend/libpq/be-gssapi-common.c",
+      "src/backend/utils/adt/xml.c",
+      "src/port/win32*",
+      "src/backend/port/win32*"
     ],
     "entryPoints": [
       "src/backend/main/main.c",
       "src/backend/postmaster/postmaster.c",
       "src/backend/tcop/postgres.c",
+      "src/pl/plpgsql/src/pl_handler.c",
       "src/bin/initdb/initdb.c",
-      "src/bin/pg_ctl/pg_ctl.c"
+      "src/bin/pg_ctl/pg_ctl.c",
+      "src/bin/pg_controldata/pg_controldata.c",
+      "src/bin/pg_resetwal/pg_resetwal.c",
+      "src/bin/pg_checksums/pg_checksums.c",
+      "src/bin/pg_waldump/pg_waldump.c"
     ],
-    "indexers": {
-      "c": {
-        "command": "/bin/sh",
-        "args": [
-          "-c",
-          "set -eu\nscip=\"${SCIP_CLANG:-}\"\nif [ -z \"$scip\" ]; then\n  if command -v scip-clang >/dev/null 2>&1; then scip=\"$(command -v scip-clang)\"; else scip=\"$HOME/.lore/bin/scip-clang\"; fi\nfi\nout=\"$1\"\ntmp=\"${TMPDIR:-/tmp}/raa-postgres-scip-$$\"\nmkdir -p \"$tmp\"\ntrap 'rm -rf \"$tmp\"' EXIT\nmeson setup \"$tmp/build\" --buildtype=debug -Dcassert=false -Dnls=disabled -Dreadline=disabled -Dssl=auto -Dicu=auto -Dzlib=auto -Dlz4=auto -Dzstd=auto\nninja -C \"$tmp/build\" src/backend/postgres src/bin/initdb/initdb src/bin/pg_ctl/pg_ctl src/bin/pg_controldata/pg_controldata src/bin/pg_resetwal/pg_resetwal src/bin/pg_checksums/pg_checksums src/bin/pg_waldump/pg_waldump\n\"$scip\" --compdb-path=\"$tmp/build/compile_commands.json\" --index-output-path=\"$out\"",
-          "sh",
-          "{output}"
-        ],
-        "timeoutMs": 2400000
+    "indexing": {
+      "exclude": [
+        "build",
+        "tmp_install",
+        "doc"
+      ],
+      "indexers": {
+        "c": {
+          "command": "/bin/sh",
+          "args": [
+            "-c",
+            "set -eu\nscip=\"${SCIP_CLANG:-}\"\nif [ -z \"$scip\" ]; then\n  if command -v scip-clang >/dev/null 2>&1; then scip=\"$(command -v scip-clang)\"; else scip=\"$HOME/.lore/bin/scip-clang\"; fi\nfi\nout=\"$1\"\ntmp=\"${TMPDIR:-/tmp}/raa-postgres-scip-$$\"\nmkdir -p \"$tmp\"\ntrap 'rm -rf \"$tmp\"' EXIT\nmeson setup \"$tmp/build\" --buildtype=debug -Dcassert=false -Dnls=disabled -Dreadline=disabled -Dssl=enabled -Dicu=enabled -Dzlib=enabled -Dlz4=enabled -Dzstd=enabled\nmeson compile -C \"$tmp/build\" postgres initdb pg_ctl pg_controldata pg_resetwal pg_checksums pg_waldump plpgsql\n\"$scip\" --compdb-path=\"$tmp/build/compile_commands.json\" --index-output-path=\"$out\"",
+            "sh",
+            "{output}"
+          ],
+          "timeoutMs": 2400000
+        }
       }
     },
     "assets": [
@@ -129,8 +148,8 @@
         "unit": "cargo test -p {unit} --all-features --locked"
       },
       "lint": {
-        "workspace": "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings -F unsafe_code",
-        "unit": "cargo clippy -p {unit} --all-targets --all-features --locked -- -D warnings -F unsafe_code"
+        "workspace": "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings -D clippy::undocumented_unsafe_blocks",
+        "unit": "cargo clippy -p {unit} --all-targets --all-features --locked -- -D warnings -D clippy::undocumented_unsafe_blocks"
       },
       "format": {
         "fix": "cargo fmt --all",
@@ -139,7 +158,7 @@
     },
     "oracle": {
       "command": "node \"$RAA_ORACLE_ASSETS/oracle.ts\" differential --target \"$RAA_TARGET_PATH\" --source \"$RAA_SOURCE_PATH\"",
-      "timeoutMs": 3600000,
+      "timeoutMs": 7200000,
       "assetsPath": "oracle",
       "readablePaths": [
         "../../node_modules"
@@ -148,25 +167,33 @@
     }
   },
   "guidance": [
-    "Replace PostgreSQL 19.0 (REL_19_0, commit 5c839a2a08b9b87a349be97371fac6c5a2873b10) server and core cluster binaries (postgres, initdb, pg_ctl, pg_controldata, pg_resetwal, pg_checksums, pg_waldump) in 100% safe Rust. Use a Cargo workspace with one crate per migration unit, keep Cargo.lock committed, run cargo check or cargo test after any Cargo.toml edit, and ensure `cargo build --release` compiles cleanly (the oracle verifies target/release/ after debug parity passes).",
-    "Every crate root (lib.rs, main.rs, src/bin/*.rs) MUST declare #![forbid(unsafe_code)] with zero first-party unsafe, FFI, build.rs/custom Cargo.toml build scripts, or server-side std::process::Command shell-outs (enforced by clippy -F unsafe_code and oracle audit.ts; only pg_ctl and initdb CLI binaries may spawn sibling candidate binaries). Transitive libc and rustls + aws-lc-rs are permitted for signals, sockets, and TLS; third-party Postgres/SQLite/RocksDB/OpenSSL/libpq/pg_query/mmap/io_uring/native compression -sys crates are forbidden transitively in Cargo.lock.",
-    "Design a Rust-native server architecture (replacing fork-per-connection, POSIX/SysV mmap shared memory, and sigsetjmp error handling with safe-Rust threads/async tasks, typed Result propagation, and ownership-based buffer pools) while preserving exact PostgreSQL 19.0 external contracts: wire protocol v3 over loopback TCP (-h/-p) and Unix domain sockets (-k), StartupMessage, SSLRequest (with TLS 1.2/1.3), GSSENCRequest, CancelRequest, trust/cleartext/MD5/SCRAM-SHA-256 auth, Simple and Extended Query (Parse/Bind/Describe/Execute with portal suspension and resumption/Close/Sync), COPY IN/OUT/BOTH and CopyFail, LISTEN/NOTIFY, ParameterStatus, ReadyForQuery (I/T/E), exact 5-char SQLSTATE errors, and text/binary OID codecs so unmodified libpq, psql, pg_regress, isolationtester, pg_dump, pg_restore, and pgbench interoperate cleanly.",
-    "Maintain bidirectional binary on-disk PGDATA, WAL, and 8 KiB page compatibility with C PostgreSQL 19.0: PG_VERSION = 19, PG_CONTROL_VERSION = 1905, CATALOG_VERSION_NO = 202610061, PG_PAGE_LAYOUT_VERSION = 4, XLOG_PAGE_MAGIC = 0xD122, CRC32C WAL/pg_control checksums, heap/TOAST/B-tree/Hash/GiST/GIN/SP-GiST/BRIN pages, pg_xact, pg_multixact, FSM, VM, and data checksums. Clusters created or SIGKILL-crashed by C Postgres 19.0 must boot and recover on Rust Postgres, and clusters created or SIGKILL-crashed by Rust Postgres must pass C pg_controldata, pg_checksums --check, pg_waldump, amcheck (verify_heapam/bt_index_check), and query verification.",
-    "Cover full PostgreSQL 19 SQL, PL/pgSQL, pg_catalog/information_schema, planner/optimizer (including enable_* plan toggles), executor, MVCC, Serializable Snapshot Isolation (SSI), deadlock detection (40P01), transactional DDL, savepoints, triggers, rules, CTEs, window functions, partitioning, JSON/JSONB, arrays, ranges, multiranges, full-text search, VACUUM, REPACK, checkpoints, crash recovery (WAL-before-data with synchronous_commit=on), strict GUC (-c/-C) and pg_hba.conf validation, and bounded allocations without panicking on malformed frames or corrupt pages."
+    "Replace PostgreSQL 19.0 (REL_19_0, commit 5c839a2a08b9b87a349be97371fac6c5a2873b10) server, PL/pgSQL, and 6 core cluster binaries (postgres, initdb, pg_ctl, pg_controldata, pg_resetwal, pg_checksums, pg_waldump) in Rust with strictly contained unsafe. Use a Cargo workspace with one crate per migration unit, keep Cargo.lock committed, run cargo check or cargo test after any Cargo.toml edit, and ensure `cargo build --release` compiles cleanly (the oracle verifies target/release/ after debug parity passes).",
+    "Every crate root (lib.rs, main.rs, src/bin/*.rs) EXCEPT the single dedicated OS/IO crate `pg-sys-io` MUST declare `#![forbid(unsafe_code)]` with zero `unsafe` or `extern` FFI. Isolate all OS primitives (POSIX signals, pread/pwrite/fdatasync, directory fsync, file locks, SO_PEERCRED, and subprocess execution for COPY PROGRAM, archive_command, restore_command, and ssl_passphrase_command) inside `pg-sys-io` with `#![deny(unsafe_code)]`, narrow item-level `#[allow(unsafe_code)]`, and `// SAFETY:` comments (enforced by clippy `-D clippy::undocumented_unsafe_blocks` and oracle `audit.ts`). Only `pg_ctl`, `initdb`, and `pg-sys-io` may use `std::process::Command`; `build.rs` and custom `Cargo.toml` build scripts are forbidden. Transitive `libc`, `rustix`, and `rustls` + `aws-lc-rs` are permitted; third-party SQL/database/Postgres/wire-protocol crates, OpenSSL, libpq, mmap, io_uring, and native compression `-sys` crates are forbidden transitively in `Cargo.lock`.",
+    "Design a Rust-native server architecture (replacing fork-per-connection, POSIX/SysV mmap shared memory, and sigsetjmp error handling with threads/async tasks, typed Result propagation, and ownership-based buffer pools) while preserving exact PostgreSQL 19.0 external contracts: wire protocol v3 over loopback TCP (-h/-p) and Unix domain sockets (-k), StartupMessage, SSLRequest (TLS 1.2 and 1.3), GSSENCRequest, CancelRequest, trust/password/md5/scram-sha-256 auth with strict pg_hba.conf evaluation, Simple and Extended Query (Parse/Bind/Describe/Execute with portal suspension and resumption, Close, Sync, ParseComplete/BindComplete/CloseComplete/NoData/ParameterDescription), COPY IN/OUT/BOTH and CopyFail, LISTEN/NOTIFY, ParameterStatus, ReadyForQuery (I/T/E), exact 5-char SQLSTATE errors, and full text/binary OID codecs so unmodified libpq, psql, pg_dump, pg_restore, and pgbench interoperate cleanly.",
+    "Maintain bidirectional binary on-disk PGDATA, WAL, and 8 KiB page compatibility with C PostgreSQL 19.0: PG_VERSION = 19, PG_CONTROL_VERSION = 1905, CATALOG_VERSION_NO = 202610061, PG_PAGE_LAYOUT_VERSION = 4, XLOG_PAGE_MAGIC = 0xD122, CRC32C WAL and pg_control checksums, heap/TOAST/B-tree/Hash/GiST/GIN/SP-GiST/BRIN pages, pg_xact, pg_multixact, FSM, VM, and FNV-1a data page checksums. Clusters created or SIGKILL-crashed by C Postgres 19.0 must boot and recover on Rust Postgres, and clusters created or SIGKILL-crashed by Rust Postgres must pass C pg_controldata, pg_checksums --check, pg_waldump, amcheck (verify_heapam on heap and TOAST, bt_index_check), and query verification.",
+    "Cover full PostgreSQL 19 SQL, PL/pgSQL, pg_catalog/information_schema, planner/optimizer (including enable_* plan toggles), executor, MVCC, Serializable Snapshot Isolation (SSI), deadlock detection (40P01), transactional DDL, savepoints, triggers, rules, CTEs, window functions, partitioning, JSON/JSONB, arrays, ranges, multiranges, full-text search, VACUUM, REPACK, checkpoints, WAL-before-data crash recovery (synchronous_commit=on), strict GUC (-c/-C) validation, and bounded allocations without panicking on malformed frames or corrupt pages. C shared-library extensions (LANGUAGE C / .so loading) and LLVM JIT are out of scope."
   ],
   "policy": {
     "prohibitedDependencies": [
+      "arrow",
       "bindgen",
       "cxx",
+      "datafusion",
+      "datafusion-sql",
+      "duckdb",
+      "fjall",
       "glommio",
+      "gluesql",
       "io-uring",
       "j4rs",
       "jni",
+      "libduckdb-sys",
       "libpg-query-sys",
       "libpq-sys",
       "librocksdb-sys",
       "libsqlite3-sys",
       "libz-sys",
+      "lsm-tree",
       "lz4-sys",
       "memmap",
       "memmap2",
@@ -176,9 +203,20 @@
       "openssl-sys",
       "pg-query",
       "pg-query-sys",
+      "pgwire",
+      "polars",
+      "postgres",
+      "postgres-protocol",
+      "postgres-types",
       "pq-sys",
+      "redb",
       "rocksdb",
+      "rusqlite",
+      "sled",
+      "sqlparser",
+      "tokio-postgres",
       "tokio-uring",
+      "turso",
       "zstd-sys"
     ]
   },

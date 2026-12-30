@@ -101,6 +101,19 @@ async function verifyClusterState(
           { caseId: 'storage-pgdata-wal-bidirectional', phaseId: `${phaseId}-amcheck` },
         );
       }
+      const toastLookup = await client.query(
+        "SELECT reltoastrelid::regclass::text FROM pg_class WHERE relname = 'pgdata_items' AND reltoastrelid <> 0",
+      );
+      const toastRel = toastLookup.results[0]?.rows[0]?.[0];
+      if (toastLookup.ok && toastRel) {
+        const toastCheck = await client.query(`SELECT count(*)::int FROM verify_heapam('${toastRel}')`);
+        if (!toastCheck.ok || toastCheck.results[0]?.rows[0]?.[0] !== '0') {
+          throw new MismatchError(
+            `amcheck verify_heapam on TOAST relation ${toastRel} reported corruption in ${phaseId}: ${JSON.stringify(toastCheck.results[0]?.rows)} ${toastCheck.error?.message ?? ''}`,
+            { caseId: 'storage-pgdata-wal-bidirectional', phaseId: `${phaseId}-amcheck-toast` },
+          );
+        }
+      }
       for (const idxName of ['pgdata_items_pkey', 'pgdata_items_code_idx']) {
         const idxCheck = await client.query(`SELECT bt_index_check('${idxName}')`);
         if (!idxCheck.ok) {
@@ -130,18 +143,27 @@ async function verifyWalDump(
   timeoutMs: number,
   caseId: string,
   phaseId: string,
-): Promise<void> {
+): Promise<string[]> {
   const segments = await listWalSegments(pgdata);
   if (segments.length === 0) {
     throw new MismatchError(`No WAL segment files found in ${join(pgdata, 'pg_wal')}`, { caseId, phaseId });
   }
-  const dump = exec(waldumpBin, ['-n', '20', '-p', join(pgdata, 'pg_wal'), segments[0]], { timeoutMs });
-  if (dump.status !== 0 || asUtf8(dump.stdout).trim().length === 0) {
+  const walArgs =
+    segments.length > 1
+      ? ['-p', join(pgdata, 'pg_wal'), segments[0], segments[segments.length - 1]]
+      : ['-p', join(pgdata, 'pg_wal'), segments[0]];
+  const dump = exec(waldumpBin, walArgs, { timeoutMs });
+  const lines = asUtf8(dump.stdout)
+    .split('\n')
+    .map(line => line.trim())
+    .filter(line => line.startsWith('rmgr:'));
+  if (dump.status !== 0 || lines.length === 0) {
     throw new MismatchError(
       `pg_waldump failed on ${segments[0]} (exit ${dump.status}): ${asUtf8(dump.stderr).trim()}`,
       { caseId, phaseId },
     );
   }
+  return lines;
 }
 
 function parseControlFields(output: string): Record<string, string> {
@@ -563,6 +585,22 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
             phaseId: 'pg_ctl-status',
           });
         }
+        const reloadRes = ctx.exec(ctx.candidate.pg_ctl, ['-D', pgdata, 'reload'], { timeoutMs: ctx.queryTimeoutMs });
+        if (reloadRes.status !== 0) {
+          throw new MismatchError(`Candidate pg_ctl reload failed (exit ${reloadRes.status}): ${asUtf8(reloadRes.stderr)}`, {
+            caseId: 'storage-cluster-cli-parity',
+            phaseId: 'pg_ctl-reload',
+          });
+        }
+        const restartRes = ctx.exec(ctx.candidate.pg_ctl, ['-D', pgdata, '-l', logFile, '-o', pgOpts, 'restart'], {
+          timeoutMs: ctx.queryTimeoutMs,
+        });
+        if (restartRes.status !== 0) {
+          throw new MismatchError(`Candidate pg_ctl restart failed (exit ${restartRes.status}): ${asUtf8(restartRes.stderr)}`, {
+            caseId: 'storage-cluster-cli-parity',
+            phaseId: 'pg_ctl-restart',
+          });
+        }
         const stopRes = ctx.exec(ctx.candidate.pg_ctl, ['-D', pgdata, '-m', 'fast', 'stop'], {
           timeoutMs: ctx.queryTimeoutMs,
         });
@@ -593,6 +631,10 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
         'pg_control version number',
         'Catalog version number',
         'Database cluster state',
+        'Database block size',
+        'WAL block size',
+        'Bytes per WAL segment',
+        'Maximum data alignment',
         'Data page checksum version',
       ];
       for (const key of keys) {
@@ -604,6 +646,24 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
         }
       }
 
+      const csumDisable = ctx.exec(ctx.candidate.pg_checksums, ['--disable', '-D', pgdata], {
+        timeoutMs: ctx.queryTimeoutMs,
+      });
+      if (csumDisable.status !== 0) {
+        throw new MismatchError(`Candidate pg_checksums --disable failed: ${asUtf8(csumDisable.stderr)}`, {
+          caseId: 'storage-cluster-cli-parity',
+          phaseId: 'pg_checksums-disable',
+        });
+      }
+      const csumEnable = ctx.exec(ctx.candidate.pg_checksums, ['--enable', '-D', pgdata], {
+        timeoutMs: ctx.queryTimeoutMs,
+      });
+      if (csumEnable.status !== 0) {
+        throw new MismatchError(`Candidate pg_checksums --enable failed: ${asUtf8(csumEnable.stderr)}`, {
+          caseId: 'storage-cluster-cli-parity',
+          phaseId: 'pg_checksums-enable',
+        });
+      }
       const csumOk = ctx.exec(ctx.candidate.pg_checksums, ['--check', '-D', pgdata], { timeoutMs: ctx.queryTimeoutMs });
       if (csumOk.status !== 0) {
         throw new MismatchError(`Candidate pg_checksums --check failed on clean cluster: ${asUtf8(csumOk.stderr)}`, {
@@ -634,14 +694,28 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
         });
       }
 
-      await verifyWalDump(
+      const refWalLines = await verifyWalDump(
+        ctx.reference.pg_waldump,
+        pgdata,
+        ctx.exec,
+        ctx.queryTimeoutMs,
+        'storage-cluster-cli-parity',
+        'pg_waldump-ref',
+      );
+      const candWalLines = await verifyWalDump(
         ctx.candidate.pg_waldump,
         pgdata,
         ctx.exec,
         ctx.queryTimeoutMs,
         'storage-cluster-cli-parity',
-        'pg_waldump',
+        'pg_waldump-cand',
       );
+      if (refWalLines.length !== candWalLines.length) {
+        throw new MismatchError(
+          `pg_waldump record count mismatch: reference ${refWalLines.length} vs candidate ${candWalLines.length}`,
+          { caseId: 'storage-cluster-cli-parity', phaseId: 'pg_waldump-parity' },
+        );
+      }
 
       const resetDry = ctx.exec(ctx.candidate.pg_resetwal, ['-n', '-D', pgdata], { timeoutMs: ctx.queryTimeoutMs });
       if (resetDry.status !== 0 || !asUtf8(resetDry.stdout).includes(String(PINNED_REFERENCE.pgControlVersion))) {
@@ -664,10 +738,10 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
     description: 'Concurrent pgbench transactional workload with mid-flight SIGKILL and double-entry accounting invariant check',
     async run(ctx) {
       return withCandidateServer(ctx, 'pgbench', async server => {
-        const ep = server.endpoint();
+        const ep0 = server.endpoint();
         const initBench = ctx.exec(
           ctx.reference.pgbench,
-          ['-i', '-s', '1', '-h', ep.host, '-p', String(ep.port), '-U', 'postgres', 'postgres'],
+          ['-i', '-s', '1', '-h', ep0.host, '-p', String(ep0.port), '-U', 'postgres', 'postgres'],
           { timeoutMs: Math.max(ctx.queryTimeoutMs, 120_000) },
         );
         if (initBench.status !== 0) {
@@ -676,48 +750,81 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
             { caseId: 'storage-pgbench-crash-loop', phaseId: 'pgbench-init' },
           );
         }
-        const benchProc = spawn(
-          ctx.reference.pgbench,
-          ['-c', '4', '-j', '2', '-T', '10', '-h', ep.host, '-p', String(ep.port), '-U', 'postgres', 'postgres'],
-          { stdio: 'ignore' },
-        );
-        const benchDone = new Promise<void>(resolveDone => {
-          benchProc.once('exit', () => resolveDone());
-          benchProc.once('error', () => resolveDone());
-        });
-        await delay(1200);
-        await server.killHard();
-        await Promise.race([benchDone, delay(5000)]);
-        if (benchProc.exitCode === null && benchProc.signalCode === null) {
-          benchProc.kill('SIGKILL');
-          await benchDone;
-        }
-        await server.start();
-        const client = await server.openClient();
-        try {
-          const check = await client.query(
-            'SELECT (SELECT count(*)::int FROM pgbench_accounts) AS acct_cnt, ((SELECT sum(abalance) FROM pgbench_accounts) = (SELECT COALESCE(sum(delta), 0) FROM pgbench_history)) AS balanced',
+        let priorHistory = 0;
+        const iterationDigests: string[] = [];
+        for (let iter = 0; iter < 2; iter += 1) {
+          const ep = server.endpoint();
+          const benchProc = spawn(
+            ctx.reference.pgbench,
+            ['-c', '4', '-j', '2', '-T', '15', '-h', ep.host, '-p', String(ep.port), '-U', 'postgres', 'postgres'],
+            { stdio: 'ignore' },
           );
-          if (!check.ok) {
-            throw new MismatchError(`Post-crash pgbench invariant query failed: ${check.error?.message}`, {
-              caseId: 'storage-pgbench-crash-loop',
-              phaseId: 'pgbench-verify',
-            });
+          const benchDone = new Promise<void>(resolveDone => {
+            benchProc.once('exit', () => resolveDone());
+            benchProc.once('error', () => resolveDone());
+          });
+          const progressClient = await server.openClient();
+          try {
+            const deadline = Date.now() + 10_000;
+            while (Date.now() < deadline) {
+              const hist = await progressClient.query('SELECT count(*)::int FROM pgbench_history');
+              const count = Number(hist.results[0]?.rows[0]?.[0] ?? '0');
+              if (hist.ok && count > priorHistory) break;
+              await delay(100);
+            }
+          } finally {
+            progressClient.close();
           }
-          const row = check.results[0]?.rows[0];
-          if (!row || row[0] !== '100000' || row[1] !== 't') {
-            throw new MismatchError(
-              `pgbench double-entry accounting violated after SIGKILL: acct_cnt=${row?.[0]} balanced=${row?.[1]}`,
-              { caseId: 'storage-pgbench-crash-loop', phaseId: 'pgbench-invariant' },
+          await server.killHard();
+          await Promise.race([benchDone, delay(5000)]);
+          if (benchProc.exitCode === null && benchProc.signalCode === null) {
+            benchProc.kill('SIGKILL');
+            await benchDone;
+          }
+          await server.start();
+          const client = await server.openClient();
+          try {
+            const check = await client.query(
+              [
+                'SELECT',
+                '(SELECT count(*)::int FROM pgbench_accounts) AS acct_cnt,',
+                '(SELECT count(*)::int FROM pgbench_history) AS hist_cnt,',
+                '((SELECT sum(abalance) FROM pgbench_accounts) = (SELECT COALESCE(sum(delta), 0) FROM pgbench_history)) AS acct_bal,',
+                '((SELECT sum(bbalance) FROM pgbench_branches) = (SELECT COALESCE(sum(delta), 0) FROM pgbench_history)) AS branch_bal,',
+                '((SELECT sum(tbalance) FROM pgbench_tellers) = (SELECT COALESCE(sum(delta), 0) FROM pgbench_history)) AS teller_bal',
+              ].join(' '),
             );
+            if (!check.ok) {
+              throw new MismatchError(`Post-crash pgbench invariant query failed (iter ${iter}): ${check.error?.message}`, {
+                caseId: 'storage-pgbench-crash-loop',
+                phaseId: `pgbench-verify-${iter}`,
+              });
+            }
+            const row = check.results[0]?.rows[0];
+            const histCount = Number(row?.[1] ?? '0');
+            if (
+              !row ||
+              row[0] !== '100000' ||
+              !(histCount > priorHistory) ||
+              row[2] !== 't' ||
+              row[3] !== 't' ||
+              row[4] !== 't'
+            ) {
+              throw new MismatchError(
+                `pgbench accounting invariant violated after SIGKILL iter ${iter}: acct_cnt=${row?.[0]} hist_cnt=${row?.[1]} (prior=${priorHistory}) acct=${row?.[2]} branch=${row?.[3]} teller=${row?.[4]}`,
+                { caseId: 'storage-pgbench-crash-loop', phaseId: `pgbench-invariant-${iter}` },
+              );
+            }
+            priorHistory = histCount;
+            iterationDigests.push(`iter${iter}:acct=100000:bal=t,t,t`);
+          } finally {
+            client.close();
           }
-          return {
-            detail: 'pgbench concurrent load + mid-flight SIGKILL preserved 100000 accounts and double-entry accounting invariant',
-            digest: sha256(JSON.stringify(row)),
-          };
-        } finally {
-          client.close();
         }
+        return {
+          detail: `pgbench concurrent load + 2 mid-flight SIGKILL cycles preserved 100000 accounts, ${priorHistory} committed txns, and 3-table TPC-B balance invariants`,
+          digest: sha256(iterationDigests.join('\n')),
+        };
       });
     },
   },

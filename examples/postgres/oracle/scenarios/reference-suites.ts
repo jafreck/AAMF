@@ -24,6 +24,8 @@ const C_ABI_REGRESS_EXCLUSIONS: ReadonlySet<string> = new Set([
   'subscription',
   'publication',
   'tablesample',
+  'xml',
+  'xmlmap',
 ]);
 
 const C_ABI_ISOLATION_EXCLUSIONS: ReadonlySet<string> = new Set([
@@ -44,8 +46,6 @@ const TAP_SUITE_DIRS: readonly string[] = [
   'src/bin/pg_checksums/t',
   'src/bin/pg_waldump/t',
   'src/test/authentication/t',
-  'src/test/recovery/t',
-  'src/test/ssl/t',
 ];
 
 function requireSourceDir(ctx: ScenarioContext): string {
@@ -125,6 +125,10 @@ async function runRegressRunner(
     async server => {
       const ep = server.endpoint();
       const refBinDir = dirname(ctx.reference.psql);
+      const refInstallDir = dirname(refBinDir);
+      const regressLibDir = join(refInstallDir, 'lib', 'pgregress');
+      const hasDlPath = await fileExists(regressLibDir);
+      const dlSuffix = process.platform === 'darwin' ? '.dylib' : '.so';
       const args = [
         '--use-existing',
         `--bindir=${refBinDir}`,
@@ -134,10 +138,17 @@ async function runRegressRunner(
         '--dbname=regression',
         `--inputdir=${inputDir}`,
         `--outputdir=${outDir}`,
+        ...(hasDlPath ? [`--dlpath=${regressLibDir}`] : []),
         `--schedule=${filteredSchedulePath}`,
       ];
       const result = ctx.exec(runner, args, {
-        env: { ...process.env, PATH: `${refBinDir}:${process.env.PATH ?? ''}` },
+        env: {
+          ...process.env,
+          PATH: `${refBinDir}:${process.env.PATH ?? ''}`,
+          PG_ABS_SRCDIR: inputDir,
+          PG_ABS_BUILDDIR: outDir,
+          ...(hasDlPath ? { PG_LIBDIR: regressLibDir, PG_DLSUFFIX: dlSuffix } : {}),
+        },
         timeoutMs: ctx.suiteTimeoutMs,
       });
       const stdout = asUtf8(result.stdout);
@@ -265,7 +276,7 @@ export const REFERENCE_SUITE_SCENARIOS: readonly Scenario[] = Object.freeze<Scen
     id: 'ref-tap-suites',
     category: 'reference-pg-suites',
     unit: 'tap',
-    description: 'PostgreSQL 19.0 Perl TAP suites (initdb, pg_ctl, pg_controldata, pg_resetwal, pg_checksums, pg_waldump, auth, recovery, ssl)',
+    description: 'PostgreSQL 19.0 Perl TAP suites (initdb, pg_ctl, pg_controldata, pg_resetwal, pg_checksums, pg_waldump, authentication)',
     async run(ctx) {
       const sourceDir = requireSourceDir(ctx);
       const perlCheck = ctx.exec('perl', ['-MIPC::Run', '-e', '1'], { isSetup: true, timeoutMs: 10_000 });

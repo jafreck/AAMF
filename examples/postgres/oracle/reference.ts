@@ -90,14 +90,13 @@ export async function buildReferenceBinaries(
     throw new SetupError(`Missing PostgreSQL meson.build under ${resolvedSource}`);
   }
   const sourceFingerprint = await computeSourceFingerprint(resolvedSource, exec);
-  const cacheKey = sha256(`${sourceFingerprint}\0pg19-meson-v2`).slice(0, 16);
+  const cacheKey = sha256(`${sourceFingerprint}\0pg19-meson-v3`).slice(0, 16);
   const env = options.env ?? process.env;
   const explicitCacheBase = options.cacheDir ?? env.RAA_POSTGRES_REF_CACHE;
   const defaultRepoCache = join(here, '.ref-build', cacheKey);
-  const tmpFallbackCache = join(tmpdir(), `postgres-ref-cache-${cacheKey}`);
   const readCandidates = explicitCacheBase
     ? [join(resolve(explicitCacheBase), cacheKey)]
-    : [defaultRepoCache, tmpFallbackCache];
+    : [defaultRepoCache];
 
   for (const candidateDir of readCandidates) {
     const cached = await loadCachedBinaries(candidateDir);
@@ -111,18 +110,19 @@ export async function buildReferenceBinaries(
     }
   }
 
-  let cacheDir = explicitCacheBase ? join(resolve(explicitCacheBase), cacheKey) : defaultRepoCache;
-  if (!explicitCacheBase) {
-    try {
-      await mkdir(cacheDir, { recursive: true });
-    } catch {
-      cacheDir = tmpFallbackCache;
-    }
+  const cacheDir = explicitCacheBase ? join(resolve(explicitCacheBase), cacheKey) : defaultRepoCache;
+  try {
+    await mkdir(cacheDir, { recursive: true });
+  } catch (error) {
+    throw new SetupError(
+      `Reference PostgreSQL 19.0 cache is missing at ${cacheDir} and directory is not writable (${error instanceof Error ? error.message : String(error)}); pre-build it on the host with npm run build:postgres-ref`,
+    );
   }
 
   const buildDir = join(cacheDir, 'build');
   const installDir = join(cacheDir, 'install');
   const binDir = join(installDir, 'bin');
+  const regressLibDir = join(installDir, 'lib', 'pgregress');
   await mkdir(buildDir, { recursive: true });
 
   const setupOpts = { isSetup: true, timeoutMs: 1_800_000, env };
@@ -137,11 +137,11 @@ export async function buildReferenceBinaries(
       '-Dcassert=false',
       '-Dnls=disabled',
       '-Dreadline=disabled',
-      '-Dssl=auto',
-      '-Dicu=auto',
-      '-Dzlib=auto',
-      '-Dlz4=auto',
-      '-Dzstd=auto',
+      '-Dssl=enabled',
+      '-Dicu=enabled',
+      '-Dzlib=enabled',
+      '-Dlz4=enabled',
+      '-Dzstd=enabled',
       '-Dtap_tests=enabled',
     ],
     setupOpts,
@@ -159,6 +159,20 @@ export async function buildReferenceBinaries(
     throw new SetupError(
       `Ninja build/install failed for reference PostgreSQL 19.0:\n${asUtf8(compiled.stderr)}\n${asUtf8(compiled.stdout)}`,
     );
+  }
+
+  await mkdir(regressLibDir, { recursive: true });
+  const shlibSuffix = process.platform === 'darwin' ? '.dylib' : '.so';
+  for (const shlib of [
+    join(buildDir, 'src', 'test', 'regress', `regress${shlibSuffix}`),
+    join(buildDir, 'contrib', 'spi', `autoinc${shlibSuffix}`),
+    join(buildDir, 'contrib', 'spi', `refint${shlibSuffix}`),
+  ]) {
+    if (await fileExists(shlib)) {
+      const dest = join(regressLibDir, shlib.split('/').pop()!);
+      await copyFile(shlib, dest);
+      await chmod(dest, 0o755);
+    }
   }
 
   const testBins: ReadonlyArray<readonly [string, string]> = [

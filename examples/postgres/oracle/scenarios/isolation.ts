@@ -55,6 +55,20 @@ async function resolveDeadlockPair(
   return '40P01+ok';
 }
 
+async function waitForBlockedLocks(
+  admin: PgWireClient,
+  minWaiting: number,
+  timeoutMs: number,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const res = await admin.query('SELECT count(*)::int FROM pg_locks WHERE NOT granted');
+    const count = Number(res.results[0]?.rows[0]?.[0] ?? '0');
+    if (res.ok && count >= minWaiting) return;
+    await delay(15);
+  }
+}
+
 export const ISOLATION_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>([
   {
     id: 'isolation-hermitage-mvcc-ssi',
@@ -143,7 +157,11 @@ export const ISOLATION_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]
                   const [refConn, candConn] = await getPair(step.session);
                   refPending.set(stepId, { session: step.session, promise: refConn.query(step.sql) });
                   candPending.set(stepId, { session: step.session, promise: candConn.query(step.sql) });
-                  await delay(120);
+                  const expectedWaiting = refPending.size;
+                  await Promise.all([
+                    waitForBlockedLocks(refAdmin, expectedWaiting, 5000),
+                    waitForBlockedLocks(candAdmin, expectedWaiting, 5000),
+                  ]);
                 } else {
                   const [refConn, candConn] = await getPair(step.session);
                   const r = await refConn.query(step.sql);

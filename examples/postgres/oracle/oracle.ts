@@ -371,7 +371,7 @@ export async function differential(
         const buildRes = exec(
           'cargo',
           ['build', '--workspace', '--bins', '--all-features', '--locked', '--offline', '--release'],
-          { cwd: target, env, timeoutMs: 600_000 },
+          { cwd: target, env, timeoutMs: 1_800_000 },
         );
         if (buildRes.status !== 0) {
           throw new MismatchError(

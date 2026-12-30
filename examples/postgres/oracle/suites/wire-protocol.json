@@ -1,11 +1,25 @@
 {
-  "version": 1,
+  "version": 2,
   "probes": [
     {
-      "id": "malformed-startup-rejected",
+      "id": "malformed-startup-protocol-version",
       "kind": "malformed-startup",
-      "hexBytes": "00000008deadbeef",
-      "expectClosedOrError": true
+      "hexBytes": "00000008deadbeef"
+    },
+    {
+      "id": "malformed-startup-oversized-length",
+      "kind": "malformed-startup",
+      "hexBytes": "7fffffff00030000"
+    },
+    {
+      "id": "malformed-startup-undersized-length",
+      "kind": "malformed-startup",
+      "hexBytes": "0000000300030000"
+    },
+    {
+      "id": "malformed-startup-truncated",
+      "kind": "malformed-startup",
+      "hexBytes": "00000040000300007573657200"
     },
     {
       "id": "ssl-request-negotiation",
@@ -21,18 +35,11 @@
   "simpleQueries": [
     {
       "id": "simple-multi-statement",
-      "sql": "SELECT 1 AS a; SELECT 'hello'::text AS b, NULL::int AS c",
-      "expectTxStatus": "I",
-      "expectResults": [
-        { "commandTag": "SELECT 1", "rows": [["1"]] },
-        { "commandTag": "SELECT 1", "rows": [["hello", null]] }
-      ]
+      "sql": "SELECT 1 AS a; SELECT 'hello'::text AS b, NULL::int AS c"
     },
     {
       "id": "simple-error-tx-state",
       "sql": "BEGIN; SELECT 1/0",
-      "expectErrorSqlstate": "22012",
-      "expectTxStatus": "E",
       "cleanupSql": "ROLLBACK"
     }
   ],
@@ -41,20 +48,13 @@
       "id": "extended-bind-describe-execute",
       "sql": "SELECT $1::int + $2::int AS total, $3::text AS label",
       "paramOids": [23, 23, 25],
-      "params": ["19", "23", "pg19"],
-      "expectColumns": [
-        { "name": "total", "typeOid": 23 },
-        { "name": "label", "typeOid": 25 }
-      ],
-      "expectRows": [["42", "pg19"]],
-      "expectCommandTag": "SELECT 1"
+      "params": ["19", "23", "pg19"]
     },
     {
       "id": "extended-portal-suspension",
       "sql": "SELECT g AS n FROM generate_series(1, 5) AS g ORDER BY g",
       "maxRows": 2,
-      "expectSuspended": true,
-      "expectRows": [["1"], ["2"]]
+      "expectSuspended": true
     }
   ],
   "copyRoundTrip": {
@@ -62,8 +62,7 @@
     "setupSql": "CREATE TEMP TABLE wire_copy (id INT, val TEXT)",
     "copyInSql": "COPY wire_copy (id, val) FROM STDIN",
     "copyInPayload": "1\talpha\n2\tbeta\n3\t\\N\n",
-    "copyOutSql": "COPY (SELECT id, val FROM wire_copy ORDER BY id) TO STDOUT",
-    "expectCopyOut": "1\talpha\n2\tbeta\n3\t\\N\n"
+    "copyOutSql": "COPY (SELECT id, val FROM wire_copy ORDER BY id) TO STDOUT"
   },
   "listenNotify": {
     "id": "listen-notify",

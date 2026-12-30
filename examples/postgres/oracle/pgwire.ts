@@ -150,9 +150,9 @@ export function parseRowDescription(payload: Buffer): PgColumnDescription[] {
   for (let index = 0; index < count; index += 1) {
     const { text: name, next } = readCString(payload, offset);
     offset = next;
-    const tableOid = payload.readInt32BE(offset);
+    const tableOid = payload.readUInt32BE(offset);
     const columnAttr = payload.readInt16BE(offset + 4);
-    const typeOid = payload.readInt32BE(offset + 6);
+    const typeOid = payload.readUInt32BE(offset + 6);
     const typeSize = payload.readInt16BE(offset + 10);
     const typeModifier = payload.readInt32BE(offset + 12);
     const formatCode = payload.readInt16BE(offset + 16);
@@ -160,6 +160,15 @@ export function parseRowDescription(payload: Buffer): PgColumnDescription[] {
     columns.push({ name, tableOid, columnAttr, typeOid, typeSize, typeModifier, formatCode });
   }
   return columns;
+}
+
+export function parseParameterDescription(payload: Buffer): number[] {
+  const count = payload.readInt16BE(0);
+  const oids: number[] = [];
+  for (let index = 0; index < count; index += 1) {
+    oids.push(payload.readUInt32BE(2 + index * 4));
+  }
+  return oids;
 }
 
 export function parseDataRow(payload: Buffer, columns: readonly PgColumnDescription[] = []): Array<string | null> {
@@ -330,6 +339,7 @@ export class PgStartupError extends Error {
 export interface PgClientOptions {
   host?: string;
   port?: number;
+  socketPath?: string;
   user?: string;
   database?: string;
   password?: string;
@@ -361,6 +371,7 @@ export interface QueryExecOptions {
 export class PgWireClient {
   private readonly host: string;
   private readonly port: number;
+  private readonly socketPath: string | null;
   private readonly user: string;
   private readonly database: string;
   private readonly password: string;
@@ -380,6 +391,7 @@ export class PgWireClient {
   constructor(options: PgClientOptions = {}) {
     this.host = options.host ?? '127.0.0.1';
     this.port = options.port ?? 5432;
+    this.socketPath = options.socketPath ?? null;
     this.user = options.user ?? 'postgres';
     this.database = options.database ?? 'postgres';
     this.password = options.password ?? '';
@@ -390,10 +402,13 @@ export class PgWireClient {
 
   private openTransport(): Promise<Socket> {
     return new Promise((resolveSocket, rejectSocket) => {
-      const socket = netConnect({ host: this.host, port: this.port });
+      const socket = this.socketPath
+        ? netConnect({ path: this.socketPath })
+        : netConnect({ host: this.host, port: this.port });
+      const label = this.socketPath ?? `${this.host}:${this.port}`;
       const timer = setTimeout(() => {
         socket.destroy();
-        rejectSocket(new Error(`Timed out connecting to PostgreSQL endpoint ${this.host}:${this.port}`));
+        rejectSocket(new Error(`Timed out connecting to PostgreSQL endpoint ${label}`));
       }, this.timeoutMs);
       socket.once('connect', () => {
         clearTimeout(timer);
@@ -558,6 +573,7 @@ export class PgWireClient {
   private async readUntilReady(timeoutMs: number, options: QueryExecOptions = {}): Promise<QueryOutcome> {
     if (!this.socket || !this.reader) throw new Error('Client is not connected');
     const results: PgResultSet[] = [];
+    const protocolEvents: string[] = [];
     let current: PgResultSet | null = null;
     let error: PgErrorFields | null = null;
     let copyOutChunks: Buffer[] = [];
@@ -573,7 +589,17 @@ export class PgWireClient {
     };
     while (true) {
       const msg = await this.reader.readMessage(timeoutMs);
-      if (msg.type === 'T') {
+      if (msg.type === '1') {
+        protocolEvents.push('ParseComplete');
+      } else if (msg.type === '2') {
+        protocolEvents.push('BindComplete');
+      } else if (msg.type === '3') {
+        protocolEvents.push('CloseComplete');
+      } else if (msg.type === 'n') {
+        protocolEvents.push('NoData');
+      } else if (msg.type === 't') {
+        protocolEvents.push(`ParameterDescription:${parseParameterDescription(msg.payload).join(',')}`);
+      } else if (msg.type === 'T') {
         ensureResult().columns = parseRowDescription(msg.payload);
       } else if (msg.type === 'D') {
         const target = ensureResult();
@@ -625,6 +651,7 @@ export class PgWireClient {
           txStatus: this.txStatus,
           suspended,
           notifications: this.notifications.splice(0),
+          protocolEvents,
         };
       }
     }
@@ -709,6 +736,7 @@ export interface CanonicalOutcome {
   sqlstate?: string;
   txStatus: string;
   suspended?: boolean;
+  protocolEvents?: string[];
   notifications?: Array<{ channel: string; payload: string }>;
   results?: Array<{
     columns: Array<{ name: string; typeOid: number; formatCode: number }>;
@@ -723,6 +751,7 @@ export interface CompareOptions {
   ordered?: boolean;
   checkColumns?: boolean;
   checkTags?: boolean;
+  checkProtocolEvents?: boolean;
 }
 
 function byteCompare(left: string, right: string): number {
@@ -742,6 +771,7 @@ export function canonicalizeOutcome(outcome: QueryOutcome, options: CompareOptio
     ok: true,
     txStatus: outcome.txStatus,
     suspended: Boolean(outcome.suspended),
+    protocolEvents: outcome.protocolEvents ? [...outcome.protocolEvents] : [],
     notifications: outcome.notifications.map(item => ({ channel: item.channel, payload: item.payload })),
     results: outcome.results.map(res => {
       const columns = res.columns.map(col => ({
@@ -788,6 +818,9 @@ export function compareOutcomes(
   }
   if (left.suspended !== right.suspended) {
     return `Portal suspension mismatch: reference ${left.suspended} vs candidate ${right.suspended}`;
+  }
+  if (options.checkProtocolEvents && JSON.stringify(left.protocolEvents) !== JSON.stringify(right.protocolEvents)) {
+    return `Protocol events mismatch: reference ${JSON.stringify(left.protocolEvents)} vs candidate ${JSON.stringify(right.protocolEvents)}`;
   }
   if (JSON.stringify(left.notifications) !== JSON.stringify(right.notifications)) {
     return `Notifications mismatch: reference ${JSON.stringify(left.notifications)} vs candidate ${JSON.stringify(right.notifications)}`;

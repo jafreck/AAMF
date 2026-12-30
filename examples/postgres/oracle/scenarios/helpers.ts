@@ -97,7 +97,12 @@ export async function withPairedServers<T>(
   ctx: ScenarioContext,
   label: string,
   fn: (refServer: ManagedPgServer, candServer: ManagedPgServer) => Promise<T>,
-  options: { extraArgs?: readonly string[]; timeoutMs?: number } = {},
+  options: {
+    extraArgs?: readonly string[];
+    timeoutMs?: number;
+    refSocketDir?: string;
+    candSocketDir?: string;
+  } = {},
 ): Promise<T> {
   const timeoutMs = options.timeoutMs ?? ctx.queryTimeoutMs;
   const refServer = new ManagedPgServer({
@@ -106,6 +111,7 @@ export async function withPairedServers<T>(
     initdbBin: ctx.reference.initdb,
     pgdata: join(ctx.workDir, `ref-${label}-data`),
     exec: ctx.exec,
+    socketDir: options.refSocketDir,
     extraArgs: options.extraArgs,
     timeoutMs,
   });
@@ -115,6 +121,7 @@ export async function withPairedServers<T>(
     initdbBin: ctx.candidate.initdb,
     pgdata: join(ctx.workDir, `cand-${label}-data`),
     exec: ctx.exec,
+    socketDir: options.candSocketDir,
     extraArgs: options.extraArgs,
     timeoutMs,
   });
