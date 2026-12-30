@@ -21,47 +21,95 @@ export const sourceRange = z.strictObject({
 }).refine(range => range.end >= range.start, 'Source range ends before its first line');
 export type SourceRange = z.infer<typeof sourceRange>;
 
-export const sourceOverviewDeclaration = z.strictObject({
-  id: z.string(),
-  name: z.string(),
-  kind: z.string(),
-  signature: z.string().nullable(),
-  startLine: line,
-  endLine: line,
-});
-export type SourceOverviewDeclaration = z.infer<typeof sourceOverviewDeclaration>;
+export interface SourceDeclaration {
+  readonly id: string;
+  readonly name: string;
+  readonly qualifiedName?: string;
+  readonly kind: string;
+  readonly signature: string | null;
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly parentId: string | null;
+}
 
-export const sourceOverviewModule = z.strictObject({
-  id: z.int().nonnegative(),
-  files: z.array(z.string()),
-  symbolCount: z.int().nonnegative(),
-  symbols: z.array(z.string()),
-  totalLines: z.int().nonnegative(),
-  dependsOn: z.array(z.int().nonnegative()),
-  dependedOnBy: z.array(z.int().nonnegative()),
-});
-export type SourceOverviewModule = z.infer<typeof sourceOverviewModule>;
+export interface FileGraphEdge {
+  readonly from: string;
+  readonly to: string;
+  readonly weight: number;
+}
 
-export const sourceOverviewSeam = z.strictObject({
-  id: z.string(),
-  from: z.string(),
-  to: z.string(),
-  kind: z.string(),
-  name: z.string(),
-  lines: z.array(line),
-});
-export type SourceOverviewSeam = z.infer<typeof sourceOverviewSeam>;
+export interface CrossFileEdge {
+  readonly from: string;
+  readonly to: string;
+  readonly kind: string;
+  readonly name: string;
+  readonly line: number;
+  readonly sourceId?: string;
+  readonly targetId?: string;
+}
 
-export const sourceOverview = z.strictObject({
-  files: z.record(z.string(), z.int().nonnegative()),
-  entryPoints: z.array(z.string()),
-  declarations: z.record(z.string(), z.array(sourceOverviewDeclaration)),
-  modules: z.array(sourceOverviewModule),
-  cycles: z.array(z.array(z.int().nonnegative())),
-  seams: z.array(sourceOverviewSeam),
-  unresolved: z.array(z.tuple([z.string(), z.int().nonnegative()])),
-});
-export type SourceOverview = z.infer<typeof sourceOverview>;
+export interface ClusterScopeStep {
+  readonly id: string;
+  readonly label: string;
+}
+
+export interface ClusterNode {
+  readonly id: string;
+  readonly label: string;
+  readonly kind: 'community' | 'symbol' | 'file';
+  readonly fileCount: number;
+  readonly symbolCount: number;
+  readonly totalLines: number;
+  readonly hubSymbols: readonly string[];
+  readonly sampleFiles: readonly string[];
+  readonly hasEntryPoint: boolean;
+  readonly canDrillDown: boolean;
+  readonly unitIds?: readonly string[];
+}
+
+export interface ClusterEdge {
+  readonly from: string;
+  readonly to: string;
+  readonly count: number;
+}
+
+export interface ClusterGraph {
+  readonly scope: readonly ClusterScopeStep[];
+  readonly totalFiles: number;
+  readonly totalLines: number;
+  readonly totalSymbols: number;
+  readonly entryPoints: readonly string[];
+  readonly clusters: readonly ClusterNode[];
+  readonly edges: readonly ClusterEdge[];
+  readonly cycles: readonly (readonly string[])[];
+  readonly unresolvedCount: number;
+  readonly fileDeclarations?: Readonly<Record<string, readonly SourceDeclaration[]>>;
+}
+
+export interface UnitInternalEdge {
+  readonly from: string;
+  readonly to: string;
+  readonly kind: string;
+  readonly name: string;
+  readonly lines: readonly number[];
+}
+
+export interface UnitBoundarySeam {
+  readonly direction: 'outbound' | 'inbound';
+  readonly from: string;
+  readonly to: string;
+  readonly kind: string;
+  readonly name: string;
+  readonly lines: readonly number[];
+}
+
+export interface UnitSourceGraph {
+  readonly files: Readonly<Record<string, number>>;
+  readonly entryPoints: readonly string[];
+  readonly declarations: Readonly<Record<string, readonly SourceDeclaration[]>>;
+  readonly internalEdges: readonly UnitInternalEdge[];
+  readonly boundarySeams: readonly UnitBoundarySeam[];
+}
 
 export const issue = z.strictObject({
   id,
@@ -214,11 +262,25 @@ export interface GuidanceRecord {
   readonly createdAt: number;
 }
 
+export interface ClusterGraphQuery {
+  readonly files?: readonly string[];
+  readonly clusterPath?: readonly string[];
+  readonly maxClusters?: number;
+  readonly maxInlineFiles?: number;
+  readonly maxInlineBytes?: number;
+}
+
 export interface Source {
   readonly fingerprint: string;
   readonly root: string;
   readonly files: readonly string[];
-  readonly overview: string;
+  readonly lines: ReadonlyMap<string, number>;
+  clusterGraph(options?: ClusterGraphQuery): Promise<ClusterGraph>;
+  clusterFiles(clusterId: string): Promise<readonly string[] | null>;
+  unitGraph(files: readonly string[]): Promise<UnitSourceGraph>;
+  declarationsFor(files: readonly string[]): Promise<ReadonlyMap<string, readonly SourceDeclaration[]>>;
+  fileGraph(): Promise<readonly FileGraphEdge[]>;
+  incidentEdgesFor(files: readonly string[]): Promise<readonly CrossFileEdge[]>;
   context(files: readonly string[], ranges?: readonly SourceRange[]): Promise<string>;
 }
 
@@ -422,4 +484,8 @@ export function canonical(value: unknown): string {
 export function digest(domain: string, value: unknown): string {
   if (!domain.trim()) throw new TypeError('A digest domain is required');
   return createHash('sha256').update(canonical(['raa', 2, domain, value]), 'utf8').digest('hex');
+}
+
+export function compareText(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
 }

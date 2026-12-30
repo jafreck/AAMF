@@ -60,7 +60,18 @@ async function seedReusableSource(root: string) {
     runIndexers: false,
   });
 
-  const structure = sha256(JSON.stringify(['index.ts', [], []]));
+  const lore = openLore(dbPath);
+  let structure: string;
+  try {
+    const status = lore.status();
+    const record = lore.listFiles().find(file => file.path === 'index.ts')!;
+    structure = createHash('sha256')
+      .update(JSON.stringify(['index.ts', record.hash, record.lineCount, record.scipIndexed]))
+      .update(JSON.stringify([status.symbols, status.edges, status.imports]))
+      .digest('hex');
+  } finally {
+    lore.close();
+  }
   const manifest = canonical({
     files: ['index.ts'],
     inputs: {
@@ -158,7 +169,7 @@ describe('knowledge source management', () => {
     }
   });
 
-  it('reuses Source.overview and bound assets on reuseSource without duplicating assets in overview', async () => {
+  it('reuses lazy Source queries and bound assets on reuseSource without duplicating assets in clusterGraph', async () => {
     const root = await mkdtemp(join(tmpdir(), 'raa-sys-reuse-assets-'));
     try {
       const { spec, binding } = await seedReusableSource(root);
@@ -167,10 +178,12 @@ describe('knowledge source management', () => {
       const source = await reuseSource(spec, binding, signal);
       expect(source).not.toBeNull();
 
-      const parsedOverview = JSON.parse(source!.overview) as Record<string, unknown>;
-      expect('assets' in parsedOverview).toBe(false);
-      expect(parsedOverview.files).toEqual({ 'index.ts': 1 });
-      expect(parsedOverview.entryPoints).toEqual(['index.ts']);
+      const graph = await source!.clusterGraph();
+      expect('assets' in graph).toBe(false);
+      expect(graph.totalFiles).toBe(1);
+      expect(graph.clusters.map(c => c.sampleFiles)).toEqual([['index.ts']]);
+      expect(graph.entryPoints).toEqual(['index.ts']);
+      expect(graph.fileDeclarations).toEqual({ 'index.ts': [] });
 
       expect(sourceManifest(source!)).toBe(binding.manifest);
       expect(sourceRetrieval(source!)).toBeDefined();

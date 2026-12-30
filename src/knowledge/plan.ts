@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { planDag } from '@cadre-dev/framework/graph';
 import type { Spec } from '../config.ts';
 import {
@@ -12,29 +11,6 @@ import {
   type Unit,
 } from '../contracts.ts';
 import { isIgnoredPath, language } from '../languages/index.ts';
-
-export interface Evidence {
-  readonly lines: ReadonlyMap<string, number>;
-}
-
-export function symbolId(
-  file: string,
-  symbol: { readonly kind: string; readonly name: string; readonly signature: string | null; readonly startLine: number },
-): string {
-  return createHash('sha256')
-    .update(JSON.stringify([file, symbol.kind, symbol.name, symbol.signature ?? '', symbol.startLine]))
-    .digest('hex')
-    .slice(0, 12);
-}
-
-export function seamId(
-  edge: { readonly from: string; readonly to: string | null; readonly kind: string; readonly name: string },
-): string {
-  return createHash('sha256')
-    .update(JSON.stringify([edge.from, edge.to, edge.kind, edge.name]))
-    .digest('hex')
-    .slice(0, 12);
-}
 
 function assertUnique(values: readonly string[], label: string, problems: string[]): Set<string> {
   const seen = new Set<string>();
@@ -76,7 +52,7 @@ function checkUnitTasks(unit: Unit, problems: string[]): void {
   }
 }
 
-export function validate(spec: Spec, source: Source, input: Plan, evidence?: Evidence): Plan {
+export function validate(spec: Spec, source: Source, input: Plan): Plan {
   const plan = planSchema.parse(input);
   const problems: string[] = [];
   const adapter = language(spec, spec.target.language);
@@ -155,7 +131,7 @@ export function validate(spec: Spec, source: Source, input: Plan, evidence?: Evi
         if (!taskSources.has(range.path)) {
           problems.push(`Range in task ${task.id} references unassigned source ${range.path}`);
         }
-        const totalLines = evidence?.lines.get(range.path);
+        const totalLines = source.lines.get(range.path);
         if (totalLines !== undefined && range.end > totalLines) {
           problems.push(`Range in task ${task.id} exceeds line count (${totalLines}) of ${range.path}`);
         }

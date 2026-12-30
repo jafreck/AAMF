@@ -16,7 +16,7 @@ import {
 } from '../../../src/observability/client/graph-model.ts';
 import { layoutGraph, orthogonalPath } from '../../../src/observability/client/layout.ts';
 import { buildLoreModel } from '../../../src/observability/client/lore-model.ts';
-import type { SourceOverview } from '../../../src/contracts.ts';
+import type { ClusterGraph } from '../../../src/contracts.ts';
 import type {
   DashboardFinalization,
   DashboardSetup,
@@ -408,15 +408,57 @@ describe('observability graph model', () => {
     expect(afterUnitsArrive.expanded.has(SETUP_NODE_ID)).toBe(false);
   });
 
-  it('preserves mapped units when searching source files in Lore mapping mode', () => {
-    const lore: SourceOverview = {
-      files: { 'src/parser/lexer.ts': 20, 'src/common.ts': 15, 'src/unused.ts': 10 },
+  it('preserves mapped units when searching source clusters in Lore mapping mode', () => {
+    const lore: ClusterGraph = {
+      scope: [],
+      totalFiles: 3,
+      totalLines: 45,
+      totalSymbols: 3,
       entryPoints: [],
-      declarations: {},
-      modules: [],
+      clusters: [
+        {
+          id: 'sym-lexer',
+          label: 'Lexer',
+          kind: 'symbol',
+          fileCount: 1,
+          symbolCount: 1,
+          totalLines: 20,
+          hubSymbols: ['Lexer'],
+          sampleFiles: ['src/parser/lexer.ts'],
+          hasEntryPoint: false,
+          canDrillDown: false,
+          unitIds: ['parser'],
+        },
+        {
+          id: 'sym-common',
+          label: 'Common',
+          kind: 'symbol',
+          fileCount: 1,
+          symbolCount: 1,
+          totalLines: 15,
+          hubSymbols: ['Common'],
+          sampleFiles: ['src/common.ts'],
+          hasEntryPoint: false,
+          canDrillDown: false,
+          unitIds: ['lexer', 'parser'],
+        },
+        {
+          id: 'sym-unused',
+          label: 'Unused',
+          kind: 'symbol',
+          fileCount: 1,
+          symbolCount: 1,
+          totalLines: 10,
+          hubSymbols: ['Unused'],
+          sampleFiles: ['src/unused.ts'],
+          hasEntryPoint: false,
+          canDrillDown: false,
+          unitIds: [],
+        },
+      ],
+      edges: [],
       cycles: [],
-      seams: [],
-      unresolved: [],
+      unresolvedCount: 0,
     };
     const units = [
       makeUnit({ id: 'lexer', root: 'out/lexer', taskTotal: 1 }),
@@ -428,26 +470,37 @@ describe('observability graph model', () => {
     ];
 
     const searched = buildLoreModel(lore, { units, tasks }, 'mapping', 'lexer.ts');
-    const srcNode = searched.items.find(item => item.id === 'src:src/parser/lexer.ts');
+    const srcNode = searched.items.find(item => item.id === 'src:sym-lexer');
     const unitNode = searched.items.find(item => item.id === 'unit:parser');
     expect(srcNode?.detail).toBe('→ parser');
     expect(unitNode?.id).toBe('unit:parser');
     expect(searched.links).toEqual([
-      { id: 'src:src/parser/lexer.ts->unit:parser', source: 'src:src/parser/lexer.ts', target: 'unit:parser' },
+      { id: 'src:sym-lexer->unit:parser', source: 'src:sym-lexer', target: 'unit:parser' },
     ]);
 
     const unitSearch = buildLoreModel(lore, { units, tasks }, 'mapping', 'parser');
-    const sharedSrc = unitSearch.items.find(item => item.id === 'src:src/common.ts');
+    const sharedSrc = unitSearch.items.find(item => item.id === 'src:sym-common');
     expect(sharedSrc?.unitId).toBe('parser');
 
-    const loreWithModules: SourceOverview = {
+    const loreWithClusters: ClusterGraph = {
       ...lore,
-      modules: [
-        { id: 2, files: ['src/parser/lexer.ts'], symbolCount: 3, symbols: ['lex'], totalLines: 20, dependsOn: [], dependedOnBy: [] },
+      clusters: [
+        {
+          id: 'c-parser1',
+          label: 'ParserEngine',
+          kind: 'community',
+          fileCount: 2,
+          symbolCount: 5,
+          totalLines: 20,
+          hubSymbols: ['ParserEngine', 'Lexer'],
+          sampleFiles: ['src/parser/lexer.ts'],
+          hasEntryPoint: false,
+          canDrillDown: true,
+        },
       ],
     };
-    expect(buildLoreModel(loreWithModules, { units, tasks }, 'modules', 'module 2').items.map(i => i.id)).toEqual(['mod:2']);
-    expect(buildLoreModel(loreWithModules, { units, tasks }, 'modules', 'module-2').items.map(i => i.id)).toEqual(['mod:2']);
+    expect(buildLoreModel(loreWithClusters, { units, tasks }, 'modules', 'parser').items.map(i => i.id)).toEqual(['cluster:c-parser1']);
+    expect(buildLoreModel(loreWithClusters, { units, tasks }, 'modules', 'parser').items[0]?.drillClusterId).toBe('c-parser1');
 
     const pkgUnit = makeUnit({ id: 'lexer', root: 'out/lexer', packageName: '@demo/lexer-pkg', taskTotal: 1 });
     const pkgTask = makeTask({ id: 't-pkg', unitId: 'lexer', sources: ['src/origin.ts'], paths: ['out/lexer/index.js'] });

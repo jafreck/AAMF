@@ -9,7 +9,7 @@ import { buildPrompt } from '../../../src/agents/prompt.ts';
 import { applyReplay } from '../../../src/agents/replay.ts';
 import { parseConfig, type Spec } from '../../../src/config.ts';
 import type { Plan } from '../../../src/contracts.ts';
-import { lorePathForRun, readLoreOverview } from '../../../src/knowledge/index.ts';
+import { lorePathForRun, readLoreClusterGraph } from '../../../src/knowledge/index.ts';
 import { preservesPosixMode } from '../../../src/platform.ts';
 import { preflight } from '../../../src/preflight.ts';
 import { database, deliver, migrate, preview, rewind, undo } from '../../../src/run.ts';
@@ -461,10 +461,11 @@ describe('end-to-end real-subsystem migrations', () => {
       expect(head.name).toBe('final');
       expect(recorded.recordedHashes.length).toBeGreaterThanOrEqual(8);
 
-      const overview = readLoreOverview(lorePathForRun(database(liveSpec)));
-      expect(overview).not.toBeNull();
-      expect(Object.keys(overview!.files).sort()).toEqual(['app.ts', 'format.ts', 'math.ts']);
-      expect(overview!.seams.length).toBeGreaterThanOrEqual(2);
+      const clusterGraph = readLoreClusterGraph(lorePathForRun(database(liveSpec)));
+      expect(clusterGraph).not.toBeNull();
+      expect(clusterGraph!.totalFiles).toBe(3);
+      expect(clusterGraph!.clusters.length).toBeGreaterThanOrEqual(3);
+      expect(clusterGraph!.edges.length).toBeGreaterThanOrEqual(2);
 
       const facts = queryRun(database(liveSpec), readFacts)!;
       expect(facts.run.status).toBe('completed');

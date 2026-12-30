@@ -119,6 +119,11 @@ html, body, #app { margin: 0; height: 100%; background: var(--bg-canvas); color:
 .main-pane { flex: 1; min-width: 0; position: relative; overflow: hidden; }
 .main-pane-column { display: flex; flex-direction: column; }
 .main-pane-body { flex: 1; min-height: 0; position: relative; }
+.lore-pane { display: flex; flex-direction: column; width: 100%; height: 100%; }
+.lore-breadcrumb { display: flex; align-items: center; gap: 6px; padding: 6px 12px; background: var(--bg-surface); border-bottom: 1px solid var(--border-subtle); font-size: 12px; color: var(--text-muted); flex-wrap: wrap; }
+.lore-breadcrumb button { background: transparent; border: 0; color: var(--accent-link); cursor: pointer; padding: 0 2px; font-size: 12px; }
+.lore-breadcrumb button:hover { text-decoration: underline; }
+.lore-canvas { flex: 1; min-height: 0; position: relative; }
 .flow-pane { width: 100%; height: 100%; position: relative; }
 .flow-error-banner { position: absolute; top: 8px; left: 8px; right: 8px; z-index: 20; border: 1px solid var(--status-failed-border); border-radius: 6px; }
 .graph-search-summary { position: absolute; top: 10px; right: 12px; z-index: 18; padding: 4px 10px; border-radius: 999px; font-size: 11px; font-weight: 500; background: rgba(22, 27, 34, 0.92); border: 1px solid #d29922; color: #f2cc60; pointer-events: none; }

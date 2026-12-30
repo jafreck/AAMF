@@ -527,6 +527,8 @@ export async function planMigration(s: Services, signal: AbortSignal): Promise<v
   const maxAttempts = 1 + s.spec.budgets.maxRepairAttempts;
   const validator = s.validatePlan ?? validatePlan;
 
+  const clusterGraph = JSON.stringify(await s.source.clusterGraph());
+
   await retrySemanticPlan(maxAttempts, 'No valid plan produced', signal, async (attempt, previousError) => {
     const { output } = await s.git.checkout(base, cwd => dispatchAttempt(s, {
       kind: 'plan',
@@ -541,7 +543,7 @@ export async function planMigration(s: Services, signal: AbortSignal): Promise<v
         architecture: '',
         scope: [],
         guidance: activeGuidanceFor(s.writer.db),
-        sourceContext: s.source.overview,
+        sourceContext: clusterGraph,
         details: { sourceFiles: s.source.files, entryPoints: s.spec.source.entryPoints },
         previousError,
       },

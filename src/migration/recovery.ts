@@ -699,6 +699,7 @@ export async function replanUnit(
     return validated;
   };
 
+  const clusterGraph = JSON.stringify(await s.source.clusterGraph());
   const maxAttempts = 1 + s.spec.budgets.maxRepairAttempts;
   return retrySemanticPlan(maxAttempts, `Replan failed for ${unitId}`, signal, async (attempt, previousError) => {
     const { output } = await s.git.checkout(headRev, cwd => dispatchAttempt(s, {
@@ -716,7 +717,7 @@ export async function replanUnit(
         unit: toUnitRef(triggerUnit),
         scope: [],
         guidance,
-        sourceContext: s.source.overview,
+        sourceContext: clusterGraph,
         details: {
           triggerUnit: unitId,
           reason,

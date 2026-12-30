@@ -2,11 +2,12 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { indexCodebase } from '@jafreck/lore';
 import { describe, expect, it } from 'vitest';
 import { acquireAdvisoryLock } from '../../../src/advisory-lock.ts';
 import { createBackend, type ControlPlane, type ControlStatus } from '../../../src/backend.ts';
 import { parseConfig } from '../../../src/config.ts';
-import { DomainError } from '../../../src/contracts.ts';
+import { DomainError, type ClusterGraph } from '../../../src/contracts.ts';
 import { serve } from '../../../src/observability/server.ts';
 import { openLiveSession } from '../../../src/state/live.ts';
 import { claim, finish, open } from '../../../src/state/schema.ts';
@@ -572,6 +573,75 @@ describe('React Flow dashboard HTTP and SSE server', () => {
         });
         expect(cancelRes.status).toBe(200);
         expect((await cancelRes.json() as { status: ControlStatus }).status.managedActive).toBe(false);
+      } finally {
+        if (server.listening) {
+          await new Promise<void>(resolve => server.close(() => resolve()));
+        }
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('serves budgeted ClusterGraph with prefix drill-down, exact unitIds, and 400 on invalid prefixes', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-lore-api-'));
+    try {
+      const stateDir = join(root, 'state');
+      const srcDir = join(root, 'src');
+      await mkdir(join(srcDir, 'shared'), { recursive: true });
+      await mkdir(join(srcDir, 'other'), { recursive: true });
+      await mkdir(stateDir, { recursive: true });
+      await writeFile(join(srcDir, 'shared', 'a.ts'), 'export const a = 1;\n');
+      await writeFile(join(srcDir, 'shared', 'b.ts'), 'export const b = 2;\n');
+      await writeFile(join(srcDir, 'other', 'c.ts'), 'export const c = 3;\n');
+
+      const dbPath = join(stateDir, 'run.db');
+      const loreDbPath = join(stateDir, 'lore.db');
+      await indexCodebase({ rootDir: srcDir, dbPath: loreDbPath, runIndexers: false, languages: ['typescript'] });
+      const spec = makeSpec(root, { stateDir, source: { path: srcDir, languages: ['typescript'] } });
+
+      {
+        using db = open(dbPath);
+        const writer = claim(db, spec);
+        savePlan(writer, {
+          architecture: 'Two units sharing src/shared directory',
+          skippedSources: [],
+          units: [
+            {
+              id: 'unit-a',
+              root: 'out/a',
+              contract: 'A',
+              dependsOn: [],
+              tasks: [{ id: 't-a', description: 'A', sources: ['shared/a.ts'], paths: ['out/a/a.js'], dependsOn: [] }],
+            },
+            {
+              id: 'unit-b',
+              root: 'out/b',
+              contract: 'B',
+              dependsOn: [],
+              tasks: [{ id: 't-b', description: 'B', sources: ['shared/b.ts'], paths: ['out/b/b.js'], dependsOn: [] }],
+            },
+          ],
+        });
+        finish(writer, 'planned');
+      }
+
+      const server = await serve(dbPath, 0, { entryPoints: ['shared/a.ts'] });
+      try {
+        const addr = server.address();
+        const baseUrl = `http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}`;
+
+        const bad = await fetch(`${baseUrl}/api/lore?cluster=../etc`);
+        expect(bad.status).toBe(400);
+
+        const rootRes = await fetch(`${baseUrl}/api/lore`);
+        expect(rootRes.status).toBe(200);
+        const rootGraph = await rootRes.json() as ClusterGraph;
+        expect(rootGraph.totalFiles).toBe(3);
+        expect(rootGraph.scope).toEqual([]);
+        expect(rootGraph.clusters.find(c => c.sampleFiles.includes('shared/a.ts'))?.unitIds).toEqual(['unit-a']);
+        expect(rootGraph.clusters.find(c => c.sampleFiles.includes('shared/b.ts'))?.unitIds).toEqual(['unit-b']);
+        expect(rootGraph.clusters.find(c => c.sampleFiles.includes('other/c.ts'))?.unitIds).toEqual([]);
       } finally {
         if (server.listening) {
           await new Promise<void>(resolve => server.close(() => resolve()));

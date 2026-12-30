@@ -312,9 +312,9 @@ export async function runReviewLoop(
       : params.unit
         ? await (async () => {
             const files = [...new Set(params.unit!.tasks.flatMap(t => t.sources))];
-            return files.length ? s.source.context(files) : s.source.overview;
+            return files.length ? s.source.context(files) : JSON.stringify(await s.source.clusterGraph());
           })()
-        : s.source.overview;
+        : JSON.stringify(await s.source.clusterGraph());
     const guidance = activeGuidanceFor(s.writer.db, params.unit?.id, params.task?.id);
     const unitRef = params.unit ? toUnitRef(params.unit) : undefined;
     const taskRef = params.task ? toTaskRef(params.task) : undefined;

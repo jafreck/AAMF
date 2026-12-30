@@ -1,6 +1,6 @@
 import '@xyflow/react/dist/style.css';
 import { createRoot } from 'react-dom/client';
-import type { SourceOverview } from '../../contracts.ts';
+import type { ClusterGraph } from '../../contracts.ts';
 import type { ControlBootstrap, DashboardSnapshot } from '../model.ts';
 import { App } from './App.tsx';
 
@@ -16,7 +16,7 @@ function start() {
   if (!container || !embedded?.textContent) throw new Error('Missing dashboard mount point');
   const initialRun: DashboardSnapshot = JSON.parse(embedded.textContent);
   const embeddedLore = document.getElementById('lore');
-  const initialLore: SourceOverview | null = embeddedLore?.textContent ? JSON.parse(embeddedLore.textContent) : null;
+  const initialLore: ClusterGraph | null = embeddedLore?.textContent ? JSON.parse(embeddedLore.textContent) : null;
   const embeddedControl = document.getElementById('control');
   const initialControl: ControlBootstrap = embeddedControl?.textContent
     ? JSON.parse(embeddedControl.textContent)

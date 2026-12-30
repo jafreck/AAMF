@@ -2,7 +2,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { z } from 'zod';
 import { DomainError, id as idSchema, type DomainErrorCode } from '../contracts.ts';
-import { lorePathForRun, readLoreOverview } from '../knowledge/index.ts';
+import { lorePathForRun, readLoreClusterGraph } from '../knowledge/index.ts';
 import type {
   ConfigDocument,
   ConfigSummary,
@@ -97,11 +97,32 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   }
 }
 
-function safeLore(lorePath: string, entryPoints?: readonly string[]) {
+function parseClusterPath(
+  rawCluster: string | null,
+): { readonly ok: true; readonly clusterPath?: readonly string[] } | { readonly ok: false } {
+  if (rawCluster === null || rawCluster === '') {
+    return { ok: true, clusterPath: undefined };
+  }
+  if (rawCluster.trim() !== rawCluster || rawCluster.startsWith('/') || rawCluster.endsWith('/')) {
+    return { ok: false };
+  }
+  const parts = rawCluster.split('/');
+  if (!parts.length || parts.some(part => !idSchema.safeParse(part).success)) {
+    return { ok: false };
+  }
+  return { ok: true, clusterPath: parts };
+}
+
+function safeLore(
+  lorePath: string,
+  entryPoints?: readonly string[],
+  clusterPath?: readonly string[],
+  fileOwners?: ReadonlyMap<string, readonly string[]>,
+) {
   try {
-    return readLoreOverview(lorePath, entryPoints);
+    return readLoreClusterGraph(lorePath, { entryPoints, clusterPath, fileOwners });
   } catch (error) {
-    process.emitWarning(`Failed to read Lore overview: ${String(error)}`, { code: 'RAA_LORE_OVERVIEW' });
+    process.emitWarning(`Failed to read Lore cluster graph: ${String(error)}`, { code: 'RAA_LORE_CLUSTER_GRAPH' });
     return null;
   }
 }
@@ -238,7 +259,7 @@ export async function serve(
     if (method === 'GET') {
       if (pathname === '/') {
         const snapshot = observations.snapshot();
-        const lore = safeLore(lorePath, options.entryPoints);
+        const lore = safeLore(lorePath, options.entryPoints, undefined, observations.fileOwners());
         res.writeHead(200, {
           'content-type': 'text/html; charset=utf-8',
           'cache-control': 'no-store',
@@ -251,7 +272,12 @@ export async function serve(
         return;
       }
       if (pathname === '/api/lore') {
-        sendJson(res, 200, safeLore(lorePath, options.entryPoints));
+        const parsedCluster = parseClusterPath(url.searchParams.get('cluster'));
+        if (!parsedCluster.ok) {
+          sendJson(res, 400, { error: 'Invalid Lore cluster path' });
+          return;
+        }
+        sendJson(res, 200, safeLore(lorePath, options.entryPoints, parsedCluster.clusterPath, observations.fileOwners()));
         return;
       }
       if (pathname === '/api/control') {

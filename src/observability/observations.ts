@@ -80,6 +80,25 @@ export class RunObservations {
     return queryRun(this.dbPath, db => readAttemptById(db, id));
   }
 
+  fileOwners(): ReadonlyMap<string, readonly string[]> {
+    const availability = runAvailability(this.dbPath);
+    if (availability !== 'ready') return new Map();
+    const facts = queryRun(this.dbPath, readFacts);
+    if (!facts) return new Map();
+    const byFile = new Map<string, Set<string>>();
+    for (const task of facts.tasks) {
+      for (const file of task.sources) {
+        let owners = byFile.get(file);
+        if (!owners) {
+          owners = new Set<string>();
+          byFile.set(file, owners);
+        }
+        owners.add(task.unitId);
+      }
+    }
+    return new Map([...byFile.entries()].map(([file, owners]) => [file, [...owners].sort()]));
+  }
+
   inspect(view: InspectView): unknown {
     const facts = this.read();
     switch (view) {
