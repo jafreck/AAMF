@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { indexCodebase, openLore, resolveExecutable } from '@jafreck/lore';
@@ -18,11 +18,12 @@ import {
   releaseSource,
   reuseSource,
   sourceAssetFiles,
+  SourceIdentityChangedError,
   sourceManifest,
   sourceRetrieval,
 } from '../../../src/knowledge/index.ts';
 import { projectInputs } from '../../../src/knowledge/project.ts';
-import { containsPath } from '../../../src/platform.ts';
+import { containsPath, ensureDirectories, makeWritableRecursive, preservesPosixMode, removeTree } from '../../../src/platform.ts';
 
 const sha256 = (value: Buffer | string) => createHash('sha256').update(value).digest('hex');
 
@@ -153,15 +154,19 @@ describe('knowledge source management', () => {
       await mkdir(join(stateDir, 'source-orphan'), { recursive: true });
       await mkdir(join(stateDir, 'raa-input-orphan'), { recursive: true });
       await mkdir(join(stateDir, 'raa-stage-orphan'), { recursive: true });
+      await mkdir(join(stateDir, 'snapshots', 'stale-fingerprint'), { recursive: true });
+      await mkdir(join(stateDir, 'snapshots', 'active-fingerprint'), { recursive: true });
       await mkdir(join(stateDir, 'sandbox', 'agent-cache-orphan'), { recursive: true });
       await mkdir(join(stateDir, 'sandbox', 'shared-cache'), { recursive: true });
       await mkdir(join(stateDir, 'checks', 'check-orphan'), { recursive: true });
 
-      await cleanupOrphans(stateDir);
+      await cleanupOrphans(stateDir, 'active-fingerprint');
 
       expect(existsSync(join(stateDir, 'source-orphan'))).toBe(false);
       expect(existsSync(join(stateDir, 'raa-input-orphan'))).toBe(false);
       expect(existsSync(join(stateDir, 'raa-stage-orphan'))).toBe(false);
+      expect(existsSync(join(stateDir, 'snapshots', 'stale-fingerprint'))).toBe(false);
+      expect(existsSync(join(stateDir, 'snapshots', 'active-fingerprint'))).toBe(true);
       expect(existsSync(join(stateDir, 'sandbox', 'agent-cache-orphan'))).toBe(false);
       expect(existsSync(join(stateDir, 'sandbox', 'shared-cache'))).toBe(true);
       expect(existsSync(join(stateDir, 'checks', 'check-orphan'))).toBe(false);
@@ -398,6 +403,7 @@ describe('knowledge source management', () => {
       await writeFile(join(cSource, 'build/version'), '3.8.12\n', 'utf8');
       await writeFile(join(cSource, 'build/cmake/helpers.cmake'), 'set(HELPER 1)\n', 'utf8');
       await writeFile(join(cSource, 'builddir/out.o'), 'obj\n', 'utf8');
+      await writeFile(join(cSource, '.git'), 'gitdir: /nonexistent/worktree\n', 'utf8');
       await writeFile(join(cSource, '.hg/dirstate'), 'hg\n', 'utf8');
       await writeFile(join(cSource, '.lore/cache.db'), 'lore\n', 'utf8');
       await writeFile(join(cSource, 'state/lore.db'), 'state\n', 'utf8');
@@ -430,6 +436,7 @@ describe('knowledge source management', () => {
       expect(await readFile(join(mirrorDir, 'cat/test/CMakeLists.txt'), 'utf8')).toContain('ENABLE_TEST');
       expect(await readFile(join(mirrorDir, 'build/version'), 'utf8')).toBe('3.8.12\n');
       expect(await readFile(join(mirrorDir, 'build/cmake/helpers.cmake'), 'utf8')).toContain('HELPER');
+      expect(existsSync(join(mirrorDir, '.git'))).toBe(false);
       expect(existsSync(join(mirrorDir, '.hg/dirstate'))).toBe(false);
       expect(existsSync(join(mirrorDir, '.lore/cache.db'))).toBe(false);
       expect(existsSync(join(mirrorDir, 'state/lore.db'))).toBe(false);
@@ -737,6 +744,7 @@ describe('knowledge source management', () => {
 
       const source = await reuseSource(spec, binding, signal);
       expect(source).not.toBeNull();
+      const persistedRoot = source!.root;
       try {
         expect((await readBoundFile(source!, 'catalog/pg_type.dat', signal)).bytes.toString('utf8')).toBe(typeDat.toString('utf8'));
         expect((await readBoundFile(source!, 'catalog/pg_proc.dat', signal)).bytes.toString('utf8')).toBe(procDat.toString('utf8'));
@@ -746,7 +754,13 @@ describe('knowledge source management', () => {
       }
 
       await writeFile(join(sourceDir, 'catalog', 'pg_class.dat'), Buffer.from('new\n', 'utf8'));
-      expect(await reuseSource(spec, binding, signal)).toBeNull();
+      const pinned = await reuseSource(spec, binding, signal);
+      expect(pinned).not.toBeNull();
+      expect(pinned!.root).toBe(persistedRoot);
+      await releaseSource(pinned!);
+
+      await removeTree(persistedRoot);
+      await expect(reuseSource(spec, binding, signal)).rejects.toThrow(SourceIdentityChangedError);
 
       const missingGlobSpec = parseConfig({
         name: 'asset-globs-missing',
@@ -877,6 +891,21 @@ describe('knowledge source management', () => {
         await releaseSource(source!);
       }
 
+      const pinned = await reuseSource(spec, binding, signal);
+      expect(pinned).not.toBeNull();
+      try {
+        expect(deliverables(spec, sourceAssetFiles(pinned!))).toEqual([
+          { source: 'catalog/pg_proc.dat', target: 'assets/catalog/pg_proc.dat' },
+          { source: 'catalog/pg_type.dat', target: 'assets/catalog/pg_type.dat' },
+          { source: 'stopwords/en.stop', target: 'assets/stopwords/en.stop' },
+          { source: 'stopwords/extra/fr.stop', target: 'assets/stopwords/extra/fr.stop' },
+          { source: 'conf/postgresql.conf.sample', target: 'assets/conf/postgresql.conf.sample' },
+          { source: 'libpq/pg_hba.conf.sample', target: 'assets/conf/pg_hba.conf.sample' },
+        ]);
+      } finally {
+        await releaseSource(pinned!);
+      }
+
       await writeFile(join(sourceDir, 'conf', 'pg_hba.conf.sample'), Buffer.from('dup\n', 'utf8'));
       const collidingSpec = parseConfig({
         name: 'deliverable-globs-collision',
@@ -896,6 +925,268 @@ describe('knowledge source management', () => {
         /Asset conflicts with generated path: assets\/conf\/pg_hba\.conf\.sample/,
       );
     } finally {
+      await removeTree(root);
+    }
+  });
+
+  it('persists snapshots across resumes, pins against live edits, and fast-fails on fallback or re-index drift', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-parallel-snap-'));
+    try {
+      const sourceDir = join(root, 'source');
+      const stateDir = join(root, 'state');
+      const mirrorDir = join(root, 'mirror');
+      await mkdir(sourceDir, { recursive: true });
+      await mkdir(stateDir, { recursive: true });
+      await mkdir(mirrorDir, { recursive: true });
+
+      const files: string[] = [];
+      const inputs: Record<string, string> = {};
+      const lines: Record<string, number> = {};
+      const executable: string[] = [];
+
+      for (let i = 0; i < 40; i++) {
+        const rel = `pkg-${i % 5}/sub-${i % 3}/mod-${i}.ts`;
+        const body = `export const n${i} = ${i};\nexport function f${i}() { return n${i}; }\n`;
+        const full = join(sourceDir, rel);
+        await mkdir(join(sourceDir, `pkg-${i % 5}/sub-${i % 3}`), { recursive: true });
+        const mode = i % 10 === 0 ? 0o755 : 0o644;
+        await writeFile(full, body, { mode });
+        if (preservesPosixMode()) await chmod(full, mode);
+        files.push(rel);
+        inputs[rel] = sha256(body);
+        lines[rel] = 2;
+        if (preservesPosixMode() && (mode & 0o111) !== 0) executable.push(rel);
+      }
+      files.sort();
+      executable.sort();
+
+      await writeFile(join(sourceDir, '.git'), 'gitdir: /nonexistent/worktree\n', 'utf8');
+      await writeFile(join(sourceDir, 'package.json'), '{"name":"multi"}\n', { mode: 0o644 });
+      await writeFile(join(sourceDir, 'README.md'), 'context file\n', { mode: 0o644 });
+      const assetBody = 'fixture-data\n';
+      await writeFile(join(sourceDir, 'fixture.txt'), assetBody, { mode: 0o644 });
+      inputs['fixture.txt'] = sha256(assetBody);
+
+      const spec = parseConfig({
+        name: 'parallel-snap',
+        stateDir,
+        source: {
+          path: sourceDir,
+          languages: ['typescript'],
+          entryPoints: [files[0]!],
+          assets: [{ path: 'fixture.txt', role: 'reference' }],
+        },
+        target: { path: join(root, 'target'), language: 'javascript' },
+      }, root);
+
+      const dbPath = join(stateDir, 'lore.db');
+      const canonicalSource = await realpath(sourceDir);
+      await indexCodebase({
+        rootDir: canonicalSource,
+        dbPath,
+        exclude: ['fixture.txt'],
+        respectGitignore: false,
+        runIndexers: false,
+      });
+
+      const lore = openLore(dbPath);
+      const { structure } = loreStructuralDigest(lore, files, new Map(Object.entries(inputs)));
+      lore.close();
+
+      const manifest = canonical({
+        files,
+        inputs,
+        lines,
+        executable,
+        structure,
+      });
+      const binding = { manifest, fingerprint: sha256(manifest) };
+      const signal = new AbortController().signal;
+
+      const source = await reuseSource(spec, binding, signal);
+      expect(source).not.toBeNull();
+      expect(source!.lines.get(files[0]!)).toBe(2);
+      const persistedRoot = source!.root;
+      expect(existsSync(persistedRoot)).toBe(true);
+      expect((await readdir(stateDir)).filter(name => name.startsWith('source-'))).toEqual([]);
+
+      const sampleCode = join(sourceDir, files[0]!);
+      const sampleSnap = join(persistedRoot, files[0]!);
+      if (preservesPosixMode()) {
+        expect((await stat(sampleCode)).mode & 0o777).toBe(0o755);
+        expect((await stat(sampleSnap)).mode & 0o777).toBe(0o500);
+        const nonExec = files.find(f => !executable.includes(f))!;
+        expect((await stat(join(sourceDir, nonExec))).mode & 0o777).toBe(0o644);
+        expect((await stat(join(persistedRoot, nonExec))).mode & 0o777).toBe(0o400);
+      }
+
+      await projectInputs(
+        spec,
+        canonicalSource,
+        files,
+        ['typescript'],
+        signal,
+        { root: mirrorDir, snapshot: persistedRoot },
+        ['fixture.txt'],
+      );
+      expect(await readFile(join(mirrorDir, files[0]!), 'utf8')).toContain('export const');
+      expect(await readFile(join(mirrorDir, 'package.json'), 'utf8')).toBe('{"name":"multi"}\n');
+      expect(await readFile(join(mirrorDir, 'README.md'), 'utf8')).toBe('context file\n');
+      expect(existsSync(join(mirrorDir, '.git'))).toBe(false);
+
+      await releaseSource(source!);
+      expect(existsSync(persistedRoot)).toBe(true);
+
+      await writeFile(join(sourceDir, files[0]!), 'export const mutated = true;\n', 'utf8');
+      const pinned = await reuseSource(spec, binding, signal);
+      expect(pinned).not.toBeNull();
+      expect(pinned!.root).toBe(persistedRoot);
+      const bound = await readBoundFile(pinned!, files[0]!, signal);
+      expect(bound.bytes.toString('utf8')).not.toContain('mutated');
+      await releaseSource(pinned!);
+
+      await removeTree(persistedRoot);
+      await expect(reuseSource(spec, binding, signal)).rejects.toThrow(SourceIdentityChangedError);
+      expect((await readdir(stateDir)).filter(name => name.startsWith('source-'))).toEqual([]);
+
+      const markerPath = join(root, 'indexer-ran.flag');
+      const failFastSpec = parseConfig({
+        name: 'parallel-snap-fail-fast',
+        stateDir,
+        source: {
+          path: sourceDir,
+          languages: ['typescript'],
+          entryPoints: [files[0]!],
+          assets: [{ path: 'fixture.txt', role: 'reference' }],
+          indexing: {
+            indexers: {
+              typescript: {
+                command: process.execPath,
+                args: ['-e', `require('node:fs').writeFileSync(${JSON.stringify(markerPath)}, 'ran')`, '{output}'],
+              },
+            },
+          },
+        },
+        target: { path: join(root, 'target'), language: 'javascript' },
+      }, root);
+      await rm(dbPath, { force: true });
+      expect(await reuseSource(failFastSpec, binding, signal)).toBeNull();
+      await expect(indexSource(failFastSpec, signal, binding)).rejects.toThrow(SourceIdentityChangedError);
+      expect(existsSync(markerPath)).toBe(false);
+
+      if (preservesPosixMode()) {
+        const originalFirst = await readFile(join(mirrorDir, files[0]!), 'utf8');
+        await writeFile(join(sourceDir, files[0]!), originalFirst, 'utf8');
+        await chmod(join(sourceDir, files[0]!), 0o644);
+        await indexCodebase({
+          rootDir: canonicalSource,
+          dbPath,
+          exclude: ['fixture.txt'],
+          respectGitignore: false,
+          runIndexers: false,
+        });
+        await expect(reuseSource(spec, binding, signal)).rejects.toThrow(SourceIdentityChangedError);
+        expect((await readdir(stateDir)).filter(name => name.startsWith('source-'))).toEqual([]);
+      }
+    } finally {
+      await removeTree(root);
+    }
+  });
+
+  it('streams >1 MiB UTF-8 code and binary assets accurately and cleans up orphans on abort', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-stream-snap-'));
+    try {
+      const sourceDir = join(root, 'source');
+      const stateDir = join(root, 'state');
+      await mkdir(sourceDir, { recursive: true });
+      await mkdir(stateDir, { recursive: true });
+
+      const emojiLine = `export const msg = "${'🚀'.repeat(40)}";\n`;
+      const repeatCount = Math.ceil(1_150_000 / Buffer.byteLength(emojiLine, 'utf8'));
+      const largeCode = Buffer.from(emojiLine.repeat(repeatCount), 'utf8');
+      const largeAsset = Buffer.alloc(1_100_000, 0xfe);
+      await writeFile(join(sourceDir, 'large.ts'), largeCode);
+      await writeFile(join(sourceDir, 'blob.bin'), largeAsset);
+
+      const spec = parseConfig({
+        name: 'stream-snap',
+        stateDir,
+        source: {
+          path: sourceDir,
+          languages: ['typescript'],
+          entryPoints: ['large.ts'],
+          assets: [{ path: 'blob.bin', role: 'reference' }],
+        },
+        target: { path: join(root, 'target'), language: 'javascript' },
+      }, root);
+
+      const dbPath = join(stateDir, 'lore.db');
+      const canonicalSource = await realpath(sourceDir);
+      await indexCodebase({
+        rootDir: canonicalSource,
+        dbPath,
+        exclude: ['blob.bin'],
+        respectGitignore: false,
+        runIndexers: false,
+      });
+
+      const lore = openLore(dbPath);
+      const inputs = {
+        'blob.bin': sha256(largeAsset),
+        'large.ts': sha256(largeCode),
+      };
+      const { structure } = loreStructuralDigest(lore, ['large.ts'], new Map(Object.entries(inputs)));
+      lore.close();
+
+      const manifest = canonical({
+        files: ['large.ts'],
+        inputs,
+        lines: { 'large.ts': repeatCount },
+        executable: [],
+        structure,
+      });
+      const binding = { manifest, fingerprint: sha256(manifest) };
+      const signal = new AbortController().signal;
+
+      const source = await reuseSource(spec, binding, signal);
+      expect(source).not.toBeNull();
+      expect(source!.lines.get('large.ts')).toBe(repeatCount);
+      const boundAsset = await readBoundFile(source!, 'blob.bin', signal);
+      expect(boundAsset.bytes.length).toBe(largeAsset.length);
+      await releaseSource(source!);
+
+      const aborted = new AbortController();
+      aborted.abort(new Error('user-cancel'));
+      await expect(reuseSource(spec, binding, aborted.signal)).rejects.toThrow('user-cancel');
+      expect((await readdir(stateDir)).filter(name => name.startsWith('source-'))).toEqual([]);
+    } finally {
+      await removeTree(root);
+    }
+  });
+
+  it('creates deduplicated directories and removes writable and read-only trees', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-tree-'));
+    try {
+      const writableDir = join(root, 'writable/nested');
+      const destParent = join(root, 'dest/nested');
+      const destDir = join(destParent, 'deep');
+      await ensureDirectories([writableDir, join(root, 'dest'), destParent, destDir], 0o700);
+      await writeFile(join(writableDir, 'ok.txt'), 'ok\n', 'utf8');
+      await removeTree(join(root, 'writable'));
+      await expect(lstat(join(root, 'writable'))).rejects.toThrow();
+
+      const destFile = join(destDir, 'mod.ts');
+      await writeFile(destFile, 'export const v = 1;\n', { mode: 0o400 });
+      if (preservesPosixMode()) {
+        await chmod(destFile, 0o400);
+        await chmod(destDir, 0o500);
+        await chmod(destParent, 0o500);
+        await chmod(join(root, 'dest'), 0o500);
+      }
+      await removeTree(join(root, 'dest'));
+      await expect(lstat(join(root, 'dest'))).rejects.toThrow();
+    } finally {
+      await makeWritableRecursive(root);
       await rm(root, { recursive: true, force: true });
     }
   });

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync } from 'node:fs';
-import { mkdir, rm } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   AgentRunner,
@@ -21,7 +21,7 @@ import { Sandbox } from '@cadre-dev/framework/sandbox';
 import type { ModelRoute, Spec } from '../config.ts';
 import type { AgentAssignment, DispatchEnvironment } from '../contracts.ts';
 import { cacheEnvironment, language, sharedCacheEnvironment } from '../languages/index.ts';
-import { makeWritableRecursive, verifyConfinement } from '../platform.ts';
+import { removeTree, verifyConfinement } from '../platform.ts';
 import type { BuiltPrompt } from './prompt.ts';
 import { ROLES, type RoleGrants } from './roles.ts';
 
@@ -276,15 +276,7 @@ export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, 
     } finally {
       if (cacheRoot) {
         try {
-          await makeWritableRecursive(cacheRoot);
-        } catch (error) {
-          logger.warn('Failed to relax permissions before removing agent cache', {
-            cacheRoot,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
-        try {
-          await rm(cacheRoot, { recursive: true, force: true });
+          await removeTree(cacheRoot);
         } catch (error) {
           logger.warn('Failed to remove agent cache directory', {
             cacheRoot,
