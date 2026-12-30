@@ -6,7 +6,7 @@ import { indexCodebase } from '@jafreck/lore';
 import { createBackend, type ControlPlane, type ControlStatus } from '../src/backend.ts';
 import { parseConfig, type Spec } from '../src/config.ts';
 import { planSchema } from '../src/contracts.ts';
-import { readLoreOverview } from '../src/knowledge/index.ts';
+import { readLoreCommunityGraph } from '../src/knowledge/index.ts';
 import { serve } from '../src/observability/server.ts';
 import { claim, finish, open } from '../src/state/schema.ts';
 import {
@@ -543,7 +543,7 @@ async function main() {
   if (!values.setup) {
     await seedLoreDb(loreDbPath, demoSourceDir);
     await seedRunDb(runDbPath, spec);
-    const overview = readLoreOverview(loreDbPath, ENTRY_POINTS);
+    const overview = readLoreCommunityGraph(loreDbPath, { entryPoints: ENTRY_POINTS });
     if (!overview) throw new Error(`Failed to read seeded lore.db at ${loreDbPath}`);
   } else {
     writeDemoSources(demoSourceDir);

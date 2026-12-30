@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { GuidanceScope, SourceOverview, Stop } from '../../contracts.ts';
+import type { DashboardLoreGraph, GuidanceScope, Stop } from '../../contracts.ts';
 import type { ControlBootstrap, ControlStateResponse, DashboardSnapshot, RetryPreview } from '../model.ts';
 import { createControlClient } from './api.ts';
 import {
@@ -35,7 +35,7 @@ type View = 'graph' | 'lore' | 'timeline' | 'ledger';
 
 export interface AppProps {
   readonly initialRun: DashboardSnapshot;
-  readonly initialLore: SourceOverview | null;
+  readonly initialLore: DashboardLoreGraph | null;
   readonly initialControl: ControlBootstrap;
 }
 
@@ -104,16 +104,29 @@ function countGraphStatuses(snapshot: DashboardSnapshot): ReadonlyMap<string, nu
   return counts;
 }
 
+function loreScopeMembershipKey(snapshot: DashboardSnapshot): string {
+  const runId = snapshot.run?.id ?? '';
+  const unitKey = snapshot.units.map(u => `${u.id}:${u.root}`).join(',');
+  const mappedFlag = snapshot.tasks.length > 0 ? '1' : '0';
+  const passedReplans = snapshot.attempts.filter(a => a.kind === 'replan' && a.status === 'passed').length;
+  const skippedCount = snapshot.run?.skippedSources.length ?? 0;
+  return `${runId}|${unitKey}|${mappedFlag}|r${passedReplans}|s${skippedCount}`;
+}
+
 export function App({ initialRun, initialLore, initialControl }: AppProps) {
   const [snapshot, setSnapshot] = useState<DashboardSnapshot>(initialRun);
-  const [lore, setLore] = useState<SourceOverview | null>(initialLore);
+  const [lore, setLore] = useState<DashboardLoreGraph | null>(initialLore);
+  const [loreParentId, setLoreParentId] = useState<string | null>(null);
+  const [loreRetryTick, setLoreRetryTick] = useState(0);
   const [control, setControl] = useState<ControlStateResponse>({
     config: initialControl.config,
     status: initialControl.status,
   });
   const client = useMemo(() => createControlClient(initialControl.token), [initialControl.token]);
-  const loreRunIdRef = useRef<string | null>(initialLore ? (initialRun.run?.id ?? '') : null);
-  const loreLoadingRef = useRef(false);
+  const initialLoreKey = initialLore ? `${loreScopeMembershipKey(initialRun)}|root` : null;
+  const loadedLoreKeyRef = useRef<string | null>(initialLoreKey);
+  const loreFetchSeqRef = useRef(0);
+  const prevRunIdRef = useRef<string | null>(initialRun.run?.id ?? null);
   const mountedRef = useRef(true);
   const refreshSeqRef = useRef(0);
   const retryPreviewSeqRef = useRef(0);
@@ -169,6 +182,51 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
     }
   }, []);
 
+  const loreScopeKey = useMemo(() => loreScopeMembershipKey(snapshot), [snapshot]);
+
+  useEffect(() => {
+    const currentRunId = snapshot.run?.id ?? null;
+    let effectiveParentId = loreParentId;
+    if (prevRunIdRef.current !== currentRunId) {
+      prevRunIdRef.current = currentRunId;
+      effectiveParentId = null;
+      if (loreParentId !== null) setLoreParentId(null);
+    }
+    const requestKey = `${loreScopeKey}|${effectiveParentId ?? 'root'}`;
+    if (loadedLoreKeyRef.current === requestKey) return;
+    const controller = new AbortController();
+    const seq = ++loreFetchSeqRef.current;
+    const endpoint = effectiveParentId ? `/api/lore?parent=${encodeURIComponent(effectiveParentId)}` : '/api/lore';
+    void (async () => {
+      try {
+        const res = await fetch(endpoint, { signal: controller.signal });
+        if (controller.signal.aborted || seq !== loreFetchSeqRef.current) return;
+        if (res.status === 404 && effectiveParentId !== null) {
+          setLoreParentId(null);
+          return;
+        }
+        if (!res.ok) {
+          setBannerErrors(prev => setLoreBannerError(prev, `Failed to load Lore communities (HTTP ${res.status})`));
+          return;
+        }
+        const parsed: DashboardLoreGraph | null = await res.json();
+        if (controller.signal.aborted || seq !== loreFetchSeqRef.current) return;
+        setLore(parsed);
+        loadedLoreKeyRef.current = parsed === null ? null : requestKey;
+        setBannerErrors(prev => setLoreBannerError(prev, null));
+      } catch (error) {
+        if (controller.signal.aborted || seq !== loreFetchSeqRef.current) return;
+        setBannerErrors(prev => setLoreBannerError(
+          prev,
+          `Failed to load Lore communities: ${error instanceof Error ? error.message : String(error)}`,
+        ));
+      }
+    })();
+    return () => {
+      controller.abort();
+    };
+  }, [loreScopeKey, loreParentId, loreRetryTick, snapshot.run?.id]);
+
   useEffect(() => {
     mountedRef.current = true;
     let cancelled = false;
@@ -188,38 +246,6 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
         }
       }
     };
-    const loadLore = async (runId: string | null) => {
-      if (loreLoadingRef.current) return;
-      loreLoadingRef.current = true;
-      try {
-        const res = await fetch('/api/lore');
-        if (cancelled) return;
-        if (!res.ok) {
-          setBannerErrors(prev => setLoreBannerError(prev, `Failed to load Lore overview (HTTP ${res.status})`));
-          return;
-        }
-        const parsed: SourceOverview | null = await res.json();
-        if (cancelled) return;
-        if (parsed === null) {
-          setLore(null);
-          setBannerErrors(prev => setLoreBannerError(prev, null));
-          return;
-        }
-        loreRunIdRef.current = runId ?? '';
-        setLore(parsed);
-        setBannerErrors(prev => setLoreBannerError(prev, null));
-      } catch (error) {
-        if (!cancelled) {
-          setBannerErrors(prev => setLoreBannerError(
-            prev,
-            `Failed to load Lore overview: ${error instanceof Error ? error.message : String(error)}`,
-          ));
-        }
-      } finally {
-        loreLoadingRef.current = false;
-      }
-    };
-    if (loreRunIdRef.current === null) void loadLore(initialRun.run?.id ?? null);
     const events = new EventSource('/api/events');
     events.onopen = () => {
       if (cancelled) return;
@@ -235,15 +261,10 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
       setBannerErrors(prev => ({ ...prev, sseError: 'Live updates disconnected; retrying...' }));
     };
     events.addEventListener('invalidation', () => {
-      void refreshSnapshot().then(nextRunId => {
-        if (cancelled) return;
-        if (nextRunId !== null && loreRunIdRef.current !== nextRunId) {
-          loreRunIdRef.current = null;
-          void loadLore(nextRunId);
-        } else if (loreRunIdRef.current === null) {
-          void loadLore(nextRunId);
-        }
-      });
+      void refreshSnapshot();
+      if (loadedLoreKeyRef.current === null) {
+        setLoreRetryTick(prev => prev + 1);
+      }
     });
     events.addEventListener('control', event => {
       if (cancelled || !(event instanceof MessageEvent)) return;
@@ -262,7 +283,7 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
       cancelled = true;
       events.close();
     };
-  }, [applyControlState, initialRun.run?.id, refreshSnapshot]);
+  }, [applyControlState, refreshSnapshot]);
 
   const workers = useMemo(() => activeWorkers(snapshot), [snapshot]);
   const hasActiveCheck = snapshot.live.active && snapshot.live.check !== null;
@@ -758,6 +779,7 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
                     search={search}
                     selectedUnitId={selection?.kind === 'unit' ? selection.id : null}
                     onSelectUnit={id => setSelection({ kind: 'unit', id })}
+                    onDrillDown={setLoreParentId}
                   />
                 ) : null}
                 {view === 'timeline' ? (

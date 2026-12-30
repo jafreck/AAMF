@@ -1,45 +1,41 @@
 import { describe, expect, it } from 'vitest';
 import { parseConfig } from '../../../src/config.ts';
-import { buildModuleGraph } from '../../../src/knowledge/index.ts';
+import type { CommunityGraphNode } from '../../../src/contracts.ts';
+import { computeCommunityCycles } from '../../../src/knowledge/index.ts';
 import { indexerConfiguration } from '../../../src/knowledge/indexers.ts';
 
-describe('module graph clustering and cycle detection', () => {
-  it('groups multi-directory codebases by directory and detects strongly connected cycles', () => {
-    const files = ['src/a/one.ts', 'src/b/two.ts', 'src/c/three.ts'];
-    const lineCounts = { 'src/a/one.ts': 20, 'src/b/two.ts': 30, 'src/c/three.ts': 10 };
-    const declarations = {
-      'src/a/one.ts': [{ id: '1', name: 'alpha', kind: 'function', signature: null, startLine: 1, endLine: 5 }],
-      'src/b/two.ts': [{ id: '2', name: 'beta', kind: 'function', signature: null, startLine: 1, endLine: 5 }],
-      'src/c/three.ts': [{ id: '3', name: 'gamma', kind: 'function', signature: null, startLine: 1, endLine: 5 }],
-    };
+function fakeNode(id: string): CommunityGraphNode {
+  return {
+    id,
+    parentId: null,
+    label: id,
+    kind: 'community',
+    level: 0,
+    fileCount: 1,
+    symbolCount: 1,
+    totalLines: 10,
+    hubSymbols: [],
+    sampleFiles: [],
+    canDrillDown: false,
+  };
+}
+
+describe('computeCommunityCycles', () => {
+  it('detects strongly connected cycles deterministically and ignores acyclic edges', () => {
+    const nodes = ['c-a', 'c-b', 'c-c', 'c-d', 'c-e'].map(fakeNode);
     const edges = [
-      { from: 'src/a/one.ts', to: 'src/b/two.ts', kind: 'call', name: 'beta', line: 3 },
-      { from: 'src/b/two.ts', to: 'src/a/one.ts', kind: 'call', name: 'alpha', line: 4 },
-      { from: 'src/b/two.ts', to: 'src/c/three.ts', kind: 'call', name: 'gamma', line: 5 },
+      { from: 'c-b', to: 'c-a', weight: 2 },
+      { from: 'c-a', to: 'c-b', weight: 1 },
+      { from: 'c-b', to: 'c-c', weight: 1 },
+      { from: 'c-c', to: 'c-d', weight: 1 },
+      { from: 'c-d', to: 'c-e', weight: 1 },
+      { from: 'c-e', to: 'c-c', weight: 1 },
     ];
-
-    const { modules, cycles } = buildModuleGraph(files, lineCounts, declarations, edges);
-    expect(modules).toEqual([
-      { id: 0, files: ['src/a/one.ts'], symbolCount: 1, symbols: ['alpha'], totalLines: 20, dependsOn: [1], dependedOnBy: [1] },
-      { id: 1, files: ['src/b/two.ts'], symbolCount: 1, symbols: ['beta'], totalLines: 30, dependsOn: [0, 2], dependedOnBy: [0] },
-      { id: 2, files: ['src/c/three.ts'], symbolCount: 1, symbols: ['gamma'], totalLines: 10, dependsOn: [], dependedOnBy: [1] },
+    expect(computeCommunityCycles(nodes, edges)).toEqual([
+      ['c-a', 'c-b'],
+      ['c-c', 'c-d', 'c-e'],
     ]);
-    expect(cycles).toEqual([[0, 1]]);
-  });
-
-  it('groups flat single-directory repositories by file', () => {
-    const files = ['app.ts', 'math.ts'];
-    const { modules, cycles } = buildModuleGraph(
-      files,
-      { 'app.ts': 10, 'math.ts': 12 },
-      { 'app.ts': [], 'math.ts': [] },
-      [{ from: 'app.ts', to: 'math.ts', kind: 'call', name: 'add', line: 2 }],
-    );
-    expect(modules.map(m => ({ id: m.id, files: m.files, dependsOn: m.dependsOn, dependedOnBy: m.dependedOnBy }))).toEqual([
-      { id: 0, files: ['app.ts'], dependsOn: [1], dependedOnBy: [] },
-      { id: 1, files: ['math.ts'], dependsOn: [], dependedOnBy: [0] },
-    ]);
-    expect(cycles).toEqual([]);
+    expect(computeCommunityCycles(nodes, [{ from: 'c-a', to: 'c-b', weight: 1 }])).toEqual([]);
   });
 });
 
@@ -96,8 +92,7 @@ describe('indexer configuration', () => {
         id: 'raa:java+scala',
         languages: ['java', 'scala'],
         command: '/bin/sh',
-        args: ['-c', 'echo ok', 'sh', '{output}'],
-      },
+        args: ['-c', 'echo ok', 'sh', '{output}'] },
     ]);
   });
 });

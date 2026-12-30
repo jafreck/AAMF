@@ -1,12 +1,13 @@
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { indexCodebase } from '@jafreck/lore';
 import { describe, expect, it } from 'vitest';
 import { acquireAdvisoryLock } from '../../../src/advisory-lock.ts';
 import { createBackend, type ControlPlane, type ControlStatus } from '../../../src/backend.ts';
 import { parseConfig } from '../../../src/config.ts';
-import { DomainError } from '../../../src/contracts.ts';
+import { DomainError, type DashboardLoreGraph } from '../../../src/contracts.ts';
 import { serve } from '../../../src/observability/server.ts';
 import { openLiveSession } from '../../../src/state/live.ts';
 import { claim, finish, open } from '../../../src/state/schema.ts';
@@ -572,6 +573,143 @@ describe('React Flow dashboard HTTP and SSE server', () => {
         });
         expect(cancelRes.status).toBe(200);
         expect((await cancelRes.json() as { status: ControlStatus }).status.managedActive).toBe(false);
+      } finally {
+        if (server.listening) {
+          await new Promise<void>(resolve => server.close(() => resolve()));
+        }
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('serves cached multi-level Lore community drill-down (depth >= 2), validates parent IDs, and joins whole and split unit ownership', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-obs-lore-'));
+    const sourceDir = join(root, 'source');
+    const stateDir = join(root, 'state');
+    const dbPath = join(stateDir, 'run.db');
+    const lorePath = join(stateDir, 'lore.db');
+    try {
+      await mkdir(stateDir, { recursive: true });
+      const createdFiles: string[] = [];
+      for (let d = 0; d < 4; d++) {
+        for (let s = 0; s < 7; s++) {
+          for (let f = 0; f < 2; f++) {
+            const rel = `d${d}/s${s}/f${f}.ts`;
+            const abs = join(sourceDir, rel);
+            await mkdir(join(sourceDir, `d${d}`, `s${s}`), { recursive: true });
+            await writeFile(abs, `export const v_${d}_${s}_${f} = ${f};\nexport const w_${d}_${s}_${f} = ${f + 1};\n`, 'utf8');
+            createdFiles.push(rel);
+          }
+        }
+      }
+
+      await indexCodebase({
+        rootDir: await realpath(sourceDir),
+        dbPath: lorePath,
+        respectGitignore: false,
+        runIndexers: false,
+      });
+
+      const spec = parseConfig({
+        name: 'lore-drilldown',
+        stateDir,
+        source: { path: sourceDir, languages: ['typescript'], entryPoints: ['d0/s0/f0.ts'] },
+        target: { path: join(root, 'target'), language: 'javascript' },
+      }, root);
+
+      {
+        using db = open(dbPath);
+        const writer = claim(db, spec);
+        savePlan(writer, {
+          architecture: 'Multi-unit architecture with whole-file and split-file ownership',
+          skippedSources: [],
+          units: [
+            {
+              id: 'unit-alpha',
+              root: 'out/alpha',
+              contract: 'Owns d0/s0/f0.ts top half and d0/s0/f1.ts',
+              dependsOn: [],
+              tasks: [
+                {
+                  id: 'task-alpha-1',
+                  description: 'Migrate f0 top and f1',
+                  sources: ['d0/s0/f0.ts', 'd0/s0/f1.ts'],
+                  paths: ['out/alpha/a.js'],
+                  dependsOn: [],
+                  ranges: [{ path: 'd0/s0/f0.ts', start: 1, end: 1 }],
+                },
+              ],
+            },
+            {
+              id: 'unit-beta',
+              root: 'out/beta',
+              contract: 'Owns d0/s0/f0.ts bottom half and remaining files',
+              dependsOn: [],
+              tasks: [
+                {
+                  id: 'task-beta-1',
+                  description: 'Migrate f0 bottom and rest',
+                  sources: ['d0/s0/f0.ts', ...createdFiles.filter(f => f !== 'd0/s0/f0.ts' && f !== 'd0/s0/f1.ts')],
+                  paths: ['out/beta/b.js'],
+                  dependsOn: [],
+                  ranges: [{ path: 'd0/s0/f0.ts', start: 2, end: 2 }],
+                },
+              ],
+            },
+          ],
+        });
+        finish(writer, 'paused');
+      }
+
+      const server = await serve(dbPath, 0, { entryPoints: ['d0/s0/f0.ts'] });
+      try {
+        const addr = server.address();
+        if (!addr || typeof addr !== 'object') throw new Error('Expected TCP address');
+        const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+        const html = await (await fetch(`${baseUrl}/`)).text();
+        const loreTagMatch = /<script type="application\/json" id="lore">([\s\S]*?)<\/script>/.exec(html);
+        expect(loreTagMatch).not.toBeNull();
+        const embeddedLore = JSON.parse(loreTagMatch![1]!) as DashboardLoreGraph;
+        expect(embeddedLore.totals.files).toBe(56);
+        expect(embeddedLore.level).toBeGreaterThanOrEqual(2);
+
+        const rootRes = await fetch(`${baseUrl}/api/lore`);
+        expect(rootRes.status).toBe(200);
+        const rootGraph = await rootRes.json() as DashboardLoreGraph;
+        expect(rootGraph).toEqual(embeddedLore);
+        expect(rootGraph.nodes.some(node => node.hasEntryPoint)).toBe(true);
+        const entryRoot = rootGraph.nodes.find(node => node.hasEntryPoint)!;
+        expect(entryRoot.canDrillDown).toBe(true);
+        expect(entryRoot.unitIds).toContain('unit-alpha');
+        expect(entryRoot.unitIds).toContain('unit-beta');
+
+        const depth1Res = await fetch(`${baseUrl}/api/lore?parent=${encodeURIComponent(entryRoot.id)}`);
+        expect(depth1Res.status).toBe(200);
+        const depth1 = await depth1Res.json() as DashboardLoreGraph;
+        expect(depth1.parentId).toBe(entryRoot.id);
+        expect(depth1.scope).toEqual([{ id: entryRoot.id, label: entryRoot.label }]);
+        const midNode = depth1.nodes.find(node => node.canDrillDown)!;
+        expect(midNode).toBeDefined();
+
+        const depth2Res = await fetch(`${baseUrl}/api/lore?parent=${encodeURIComponent(midNode.id)}`);
+        expect(depth2Res.status).toBe(200);
+        const depth2 = await depth2Res.json() as DashboardLoreGraph;
+        expect(depth2.parentId).toBe(midNode.id);
+        expect(depth2.scope).toEqual([
+          { id: entryRoot.id, label: entryRoot.label },
+          { id: midNode.id, label: midNode.label },
+        ]);
+        expect(depth2.nodes.length).toBeGreaterThanOrEqual(2);
+
+        for (const invalidParent of ['', '../evil', 'bad/id', 'bad id', '-leading-dash']) {
+          const badRes = await fetch(`${baseUrl}/api/lore?parent=${encodeURIComponent(invalidParent)}`);
+          expect(badRes.status).toBe(400);
+        }
+
+        const missingRes = await fetch(`${baseUrl}/api/lore?parent=c-000000000000`);
+        expect(missingRes.status).toBe(404);
       } finally {
         if (server.listening) {
           await new Promise<void>(resolve => server.close(() => resolve()));

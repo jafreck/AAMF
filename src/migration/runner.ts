@@ -541,7 +541,7 @@ export async function planMigration(s: Services, signal: AbortSignal): Promise<v
         architecture: '',
         scope: [],
         guidance: activeGuidanceFor(s.writer.db),
-        sourceContext: s.source.overview,
+        sourceContext: JSON.stringify(s.source.communityGraph()),
         details: { sourceFiles: s.source.files, entryPoints: s.spec.source.entryPoints },
         previousError,
       },

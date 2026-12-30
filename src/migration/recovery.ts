@@ -716,7 +716,7 @@ export async function replanUnit(
         unit: toUnitRef(triggerUnit),
         scope: [],
         guidance,
-        sourceContext: s.source.overview,
+        sourceContext: JSON.stringify(s.source.communityGraph()),
         details: {
           triggerUnit: unitId,
           reason,

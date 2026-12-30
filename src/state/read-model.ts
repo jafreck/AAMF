@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { isSqliteBusyError, sqliteErrorCode } from '../advisory-lock.ts';
-import type { GuidanceRecord } from '../contracts.ts';
+import { sourceRange, type FileUnitOwnership, type GuidanceRecord, type SourceRange } from '../contracts.ts';
 import { readLiveObservation, type LiveObservation } from './live.ts';
 import { reopen, SCHEMA_VERSION, snapshot } from './schema.ts';
 import * as sql from './sql.generated.ts';
@@ -178,6 +178,44 @@ export function readTaskContext(db: Statements, taskId: string): TaskContext | n
       commitSha: task.commitSha,
     },
   };
+}
+
+const unitSourceRow = z.object({
+  unit_id: z.string(),
+  sources_json: z.string(),
+  ranges_json: z.string().nullable(),
+});
+const stringArraySchema = z.array(z.string());
+const sourceRangeArraySchema = z.array(sourceRange);
+
+export function readUnitSourceOwnership(db: Statements): FileUnitOwnership[] {
+  const byKey = new Map<string, { unitId: string; file: string; whole: boolean; ranges: { start: number; end: number }[] }>();
+  for (const raw of db.prepare(sql.READ_UNIT_SOURCES).all()) {
+    const row = unitSourceRow.parse(raw);
+    const sources = stringArraySchema.parse(JSON.parse(row.sources_json));
+    const ranges: SourceRange[] = row.ranges_json
+      ? sourceRangeArraySchema.parse(JSON.parse(row.ranges_json))
+      : [];
+    for (const file of sources) {
+      const key = `${row.unit_id}\0${file}`;
+      let entry = byKey.get(key);
+      if (!entry) {
+        entry = { unitId: row.unit_id, file, whole: false, ranges: [] };
+        byKey.set(key, entry);
+      }
+      const fileRanges = ranges.filter(range => range.path === file);
+      if (!fileRanges.length) {
+        entry.whole = true;
+      } else {
+        for (const r of fileRanges) entry.ranges.push({ start: r.start, end: r.end });
+      }
+    }
+  }
+  return [...byKey.values()].map(entry => ({
+    unitId: entry.unitId,
+    file: entry.file,
+    ranges: entry.whole ? null : entry.ranges,
+  }));
 }
 
 export function queryRun<T>(file: string, body: (db: DatabaseSync) => T): T {

@@ -343,4 +343,10 @@ html, body, #app { margin: 0; height: 100%; background: var(--bg-canvas); color:
 .diff-hunk { background: rgba(56, 139, 253, 0.14); color: var(--status-running-text); }
 .diff-meta { color: var(--text-muted); font-weight: 600; }
 .code-empty { display: flex; align-items: center; justify-content: center; flex: 1; padding: 24px; color: var(--text-muted); font-size: 12px; text-align: center; }
+.lore-pane { width: 100%; height: 100%; display: flex; flex-direction: column; min-height: 0; }
+.lore-canvas { flex: 1; min-height: 0; position: relative; }
+.lore-canvas > .flow-pane { position: absolute; inset: 0; }
+.lore-breadcrumbs { display: flex; align-items: center; gap: 6px; padding: 6px 12px; background: var(--bg-surface); border-bottom: 1px solid var(--border-subtle); font-size: 12px; flex-wrap: wrap; }
+.lore-crumb-item { display: inline-flex; align-items: center; gap: 6px; }
+.lore-crumb-sep { color: var(--text-muted); }
 `;

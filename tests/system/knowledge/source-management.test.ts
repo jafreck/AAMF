@@ -10,7 +10,9 @@ import { canonical } from '../../../src/contracts.ts';
 import {
   cleanupOrphans,
   indexSource,
+  loreStructuralDigest,
   readBoundFile,
+  readLoreCommunityGraph,
   releaseSource,
   reuseSource,
   sourceManifest,
@@ -60,14 +62,21 @@ async function seedReusableSource(root: string) {
     runIndexers: false,
   });
 
-  const structure = sha256(JSON.stringify(['index.ts', [], []]));
+  const inputs = {
+    'data.json': sha256(refAssetBytes),
+    'index.ts': sha256(codeBytes),
+    'schema.sql': sha256(delivAssetBytes),
+  };
+  const lore = openLore(dbPath);
+  let structure: string;
+  try {
+    structure = loreStructuralDigest(lore, ['index.ts'], new Map(Object.entries(inputs))).structure;
+  } finally {
+    lore.close();
+  }
   const manifest = canonical({
     files: ['index.ts'],
-    inputs: {
-      'data.json': sha256(refAssetBytes),
-      'index.ts': sha256(codeBytes),
-      'schema.sql': sha256(delivAssetBytes),
-    },
+    inputs,
     lines: { 'index.ts': 1 },
     executable: [],
     structure,
@@ -158,7 +167,7 @@ describe('knowledge source management', () => {
     }
   });
 
-  it('reuses Source.overview and bound assets on reuseSource without duplicating assets in overview', async () => {
+  it('reuses lazy Lore queries and bound assets on reuseSource', async () => {
     const root = await mkdtemp(join(tmpdir(), 'raa-sys-reuse-assets-'));
     try {
       const { spec, binding } = await seedReusableSource(root);
@@ -167,10 +176,12 @@ describe('knowledge source management', () => {
       const source = await reuseSource(spec, binding, signal);
       expect(source).not.toBeNull();
 
-      const parsedOverview = JSON.parse(source!.overview) as Record<string, unknown>;
-      expect('assets' in parsedOverview).toBe(false);
-      expect(parsedOverview.files).toEqual({ 'index.ts': 1 });
-      expect(parsedOverview.entryPoints).toEqual(['index.ts']);
+      expect(source!.lines.get('index.ts')).toBe(1);
+      const graph = source!.communityGraph();
+      expect(graph.totals.files).toBe(1);
+      expect(graph.nodes).toHaveLength(1);
+      const resolved = source!.resolveCommunity(graph.nodes[0]!.id);
+      expect(resolved.wholeFiles).toEqual(['index.ts']);
 
       expect(sourceManifest(source!)).toBe(binding.manifest);
       expect(sourceRetrieval(source!)).toBeDefined();
@@ -538,6 +549,112 @@ describe('knowledge source management', () => {
         } finally {
           lore.close();
         }
+      } finally {
+        await releaseSource(source);
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('exercises unitGraph, fileGraph, symbolEdgesFor, and range-aware partialFiles ownership over a SCIP-indexed split file', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-split-graph-'));
+    try {
+      const sourceDir = join(root, 'source');
+      const stateDir = join(root, 'state');
+      await mkdir(join(sourceDir, 'src'), { recursive: true });
+      await writeFile(join(sourceDir, 'tsconfig.json'), '{"include":["src/**/*.ts"]}\n', 'utf8');
+      await writeFile(
+        join(sourceDir, 'src/order-helper.ts'),
+        'export function tax(n: number): number { return n * 2; }\n',
+        'utf8',
+      );
+      await writeFile(
+        join(sourceDir, 'src/auth-helper.ts'),
+        'export function hash(s: string): string { return s + "!"; }\n',
+        'utf8',
+      );
+      await writeFile(
+        join(sourceDir, 'src/god.ts'),
+        [
+          'import { tax } from "./order-helper";',
+          'import { hash } from "./auth-helper";',
+          'export function orderTotal(x: number): number {',
+          '  return tax(x) + orderBonus(x);',
+          '}',
+          'export function orderBonus(x: number): number {',
+          '  return tax(x);',
+          '}',
+          'export function authToken(s: string): string {',
+          '  return hash(s) + authSalt(s);',
+          '}',
+          'export function authSalt(s: string): string {',
+          '  return hash(s);',
+          '}',
+        ].join('\n') + '\n',
+        'utf8',
+      );
+
+      const spec = parseConfig({
+        name: 'split-graph-test',
+        stateDir,
+        source: { path: sourceDir, languages: ['typescript'], entryPoints: ['src/god.ts'] },
+        target: { path: join(root, 'target'), language: 'javascript' },
+      }, root);
+
+      const source = await indexSource(spec, new AbortController().signal);
+      try {
+        const fg = source.fileGraph();
+        expect(fg.some(e => e.sourceFile === 'src/god.ts' && e.targetFile === 'src/order-helper.ts')).toBe(true);
+        expect(fg.some(e => e.sourceFile === 'src/god.ts' && e.targetFile === 'src/auth-helper.ts')).toBe(true);
+
+        const symEdges = source.symbolEdgesFor(['src/god.ts']);
+        expect(symEdges.some(e => e.fromFile === 'src/god.ts' && e.toFile === 'src/order-helper.ts' && e.name === 'tax')).toBe(true);
+        expect(symEdges.some(e => e.fromFile === 'src/god.ts' && e.toFile === 'src/auth-helper.ts' && e.name === 'hash')).toBe(true);
+        expect(symEdges.every(e => e.fromLine >= 1 && e.toStartLine >= 1 && e.toEndLine >= e.toStartLine)).toBe(true);
+
+        const orderUnitGraph = source.unitGraph(
+          ['src/god.ts', 'src/order-helper.ts'],
+          [{ path: 'src/god.ts', start: 3, end: 8 }],
+        );
+        const godNode = orderUnitGraph.files.find(f => f.file === 'src/god.ts');
+        expect(godNode?.declarations?.map(d => d.name).sort()).toEqual(['orderBonus', 'orderTotal']);
+        expect(orderUnitGraph.internalEdges.some(e => e.sourceFile === 'src/god.ts' && e.targetFile === 'src/order-helper.ts')).toBe(true);
+        expect(orderUnitGraph.boundaryEdges.some(e => e.sourceFile === 'src/god.ts' && e.targetFile === 'src/auth-helper.ts')).toBe(true);
+
+        const tinyBudgetGraph = source.unitGraph(
+          ['src/god.ts', 'src/order-helper.ts'],
+          undefined,
+          { maxDeclarationBytes: 180 },
+        );
+        expect(tinyBudgetGraph.files.find(f => f.file === 'src/god.ts')?.declarations).toBeUndefined();
+        expect(tinyBudgetGraph.files.find(f => f.file === 'src/order-helper.ts')?.declarations?.map(d => d.name)).toEqual(['tax']);
+
+        const unboundedGraph = source.unitGraph(['src/god.ts'], undefined, { maxDeclarationBytes: Number.POSITIVE_INFINITY });
+        expect(unboundedGraph.files[0]?.declarations?.map(d => d.name).sort()).toEqual([
+          'authSalt',
+          'authToken',
+          'orderBonus',
+          'orderTotal',
+        ]);
+
+        const dashboard = readLoreCommunityGraph(join(stateDir, 'lore.db'), {
+          entryPoints: ['src/god.ts'],
+          ownership: [
+            { unitId: 'unit-order', file: 'src/order-helper.ts', ranges: null },
+            { unitId: 'unit-order', file: 'src/god.ts', ranges: [{ start: 3, end: 8 }] },
+            { unitId: 'unit-auth', file: 'src/auth-helper.ts', ranges: null },
+            { unitId: 'unit-auth', file: 'src/god.ts', ranges: [{ start: 9, end: 14 }] },
+          ],
+        });
+        expect(dashboard).not.toBeNull();
+        expect(dashboard!.nodes.length).toBeGreaterThanOrEqual(2);
+        const orderCommunity = dashboard!.nodes.find(n => n.unitIds.includes('unit-order') && !n.unitIds.includes('unit-auth'));
+        const authCommunity = dashboard!.nodes.find(n => n.unitIds.includes('unit-auth') && !n.unitIds.includes('unit-order'));
+        expect(orderCommunity).toBeDefined();
+        expect(authCommunity).toBeDefined();
+        expect(orderCommunity!.hasEntryPoint).toBe(true);
+        expect(authCommunity!.hasEntryPoint).toBe(true);
       } finally {
         await releaseSource(source);
       }

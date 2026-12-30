@@ -1,5 +1,30 @@
 import { createHash } from 'node:crypto';
+import type {
+  CommunityGraphEdge,
+  CommunityGraphNode,
+  CommunityGraphOptions,
+  CommunityGraphResult,
+  CommunityNodeKind,
+  CommunityResolution,
+  CommunityScopeCrumb,
+  ResolveCommunityOptions,
+  ResolvedCommunityFile,
+  ResolvedCommunitySymbol,
+} from '@jafreck/lore';
 import { z } from 'zod';
+
+export type {
+  CommunityGraphEdge,
+  CommunityGraphNode,
+  CommunityGraphOptions,
+  CommunityGraphResult,
+  CommunityNodeKind,
+  CommunityResolution,
+  CommunityScopeCrumb,
+  ResolveCommunityOptions,
+  ResolvedCommunityFile,
+  ResolvedCommunitySymbol,
+};
 
 export const id = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/);
 export const packageName = z.string().regex(
@@ -21,47 +46,66 @@ export const sourceRange = z.strictObject({
 }).refine(range => range.end >= range.start, 'Source range ends before its first line');
 export type SourceRange = z.infer<typeof sourceRange>;
 
-export const sourceOverviewDeclaration = z.strictObject({
-  id: z.string(),
-  name: z.string(),
-  kind: z.string(),
-  signature: z.string().nullable(),
-  startLine: line,
-  endLine: line,
-});
-export type SourceOverviewDeclaration = z.infer<typeof sourceOverviewDeclaration>;
+export interface SourceFileGraphEdge {
+  readonly sourceFile: string;
+  readonly targetFile: string;
+  readonly weight: number;
+  readonly kinds: Readonly<Partial<Record<string, number>>>;
+}
 
-export const sourceOverviewModule = z.strictObject({
-  id: z.int().nonnegative(),
-  files: z.array(z.string()),
-  symbolCount: z.int().nonnegative(),
-  symbols: z.array(z.string()),
-  totalLines: z.int().nonnegative(),
-  dependsOn: z.array(z.int().nonnegative()),
-  dependedOnBy: z.array(z.int().nonnegative()),
-});
-export type SourceOverviewModule = z.infer<typeof sourceOverviewModule>;
+export interface SourceSymbolEdge {
+  readonly fromFile: string;
+  readonly fromSymbolId: string | null;
+  readonly fromLine: number;
+  readonly toFile: string;
+  readonly toSymbolId: string;
+  readonly toStartLine: number;
+  readonly toEndLine: number;
+  readonly kind: string;
+  readonly name: string;
+}
 
-export const sourceOverviewSeam = z.strictObject({
-  id: z.string(),
-  from: z.string(),
-  to: z.string(),
-  kind: z.string(),
-  name: z.string(),
-  lines: z.array(line),
-});
-export type SourceOverviewSeam = z.infer<typeof sourceOverviewSeam>;
+export interface UnitDeclaration {
+  readonly id: string;
+  readonly name: string;
+  readonly kind: string;
+  readonly signature: string | null;
+  readonly startLine: number;
+  readonly endLine: number;
+}
 
-export const sourceOverview = z.strictObject({
-  files: z.record(z.string(), z.int().nonnegative()),
-  entryPoints: z.array(z.string()),
-  declarations: z.record(z.string(), z.array(sourceOverviewDeclaration)),
-  modules: z.array(sourceOverviewModule),
-  cycles: z.array(z.array(z.int().nonnegative())),
-  seams: z.array(sourceOverviewSeam),
-  unresolved: z.array(z.tuple([z.string(), z.int().nonnegative()])),
-});
-export type SourceOverview = z.infer<typeof sourceOverview>;
+export interface UnitGraphFile {
+  readonly file: string;
+  readonly lines: number;
+  readonly ranges?: readonly { readonly start: number; readonly end: number }[];
+  readonly declarations?: readonly UnitDeclaration[];
+}
+
+export interface UnitGraphOptions {
+  readonly maxDeclarationBytes?: number;
+}
+
+export interface UnitGraphResult {
+  readonly files: readonly UnitGraphFile[];
+  readonly internalEdges: readonly SourceFileGraphEdge[];
+  readonly boundaryEdges: readonly SourceFileGraphEdge[];
+}
+
+export interface FileUnitOwnership {
+  readonly unitId: string;
+  readonly file: string;
+  readonly ranges: readonly { readonly start: number; readonly end: number }[] | null;
+}
+
+export interface DashboardLoreNode extends CommunityGraphNode {
+  readonly unitIds: readonly string[];
+  readonly hasEntryPoint: boolean;
+}
+
+export interface DashboardLoreGraph extends Omit<CommunityGraphResult, 'nodes'> {
+  readonly nodes: readonly DashboardLoreNode[];
+  readonly cycles: readonly (readonly string[])[];
+}
 
 export const issue = z.strictObject({
   id,
@@ -218,7 +262,12 @@ export interface Source {
   readonly fingerprint: string;
   readonly root: string;
   readonly files: readonly string[];
-  readonly overview: string;
+  readonly lines: ReadonlyMap<string, number>;
+  communityGraph(options?: CommunityGraphOptions): CommunityGraphResult;
+  resolveCommunity(communityId: string, options?: ResolveCommunityOptions): CommunityResolution;
+  unitGraph(files: readonly string[], ranges?: readonly SourceRange[], options?: UnitGraphOptions): UnitGraphResult;
+  fileGraph(): readonly SourceFileGraphEdge[];
+  symbolEdgesFor(files: readonly string[]): readonly SourceSymbolEdge[];
   context(files: readonly string[], ranges?: readonly SourceRange[]): Promise<string>;
 }
 
