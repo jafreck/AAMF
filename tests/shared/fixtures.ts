@@ -10,6 +10,7 @@ import {
   type SourceSymbolEdge,
   type UnitDeclaration,
 } from '../../src/contracts.ts';
+import { assignedSnippets } from '../../src/knowledge/snippets.ts';
 
 export function makeSpec(root: string, overrides: Record<string, unknown> = {}): Spec {
   return parseConfig({
@@ -150,8 +151,8 @@ export function makeSource(
       const set = new Set(requestedFiles);
       return symbolEdges.filter(edge => set.has(edge.fromFile) || set.has(edge.toFile));
     },
-    async context(requested) {
-      return JSON.stringify(requested.map(file => ({ file, text: files[file] ?? '' })));
+    async context(requested, ranges) {
+      return assignedSnippets(requested, ranges, lines, async file => files[file] ?? '');
     },
   };
 }

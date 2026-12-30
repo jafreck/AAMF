@@ -107,11 +107,12 @@ function countGraphStatuses(snapshot: DashboardSnapshot): ReadonlyMap<string, nu
 
 function loreScopeMembershipKey(snapshot: DashboardSnapshot): string {
   const runId = snapshot.run?.id ?? '';
-  const unitKey = snapshot.units.map(u => `${u.id}:${u.root}`).join(',');
-  const mappedFlag = snapshot.tasks.length > 0 ? '1' : '0';
+  const unitKey = snapshot.units
+    .map(u => `${u.id}:${u.root}:${u.sources.length}:${u.sourceLines}`)
+    .join(',');
   const passedReplans = snapshot.attempts.filter(a => a.kind === 'replan' && a.status === 'passed').length;
   const skippedCount = snapshot.run?.skippedSources.length ?? 0;
-  return `${runId}|${unitKey}|${mappedFlag}|r${passedReplans}|s${skippedCount}`;
+  return `${runId}|${unitKey}|r${passedReplans}|s${skippedCount}`;
 }
 
 export function App({ initialRun, initialLore, initialControl }: AppProps) {
@@ -668,9 +669,13 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
         </div>
       ) : null}
 
-      {hasRun && snapshot.run?.status === 'planned' && canResume ? (
+      {hasRun && snapshot.run?.status === 'planned' && canResume ? (() => {
+        const jitPendingUnits = snapshot.units.filter(u => u.jitPending).length;
+        return (
         <div className="plan-banner">
-          <span>Plan complete ({snapshot.units.length} units, {snapshot.tasks.length} tasks). Inspect the DAG or Index coverage, then continue.</span>
+          <span>
+            Plan complete ({snapshot.units.length} units, {snapshot.tasks.length} tasks{jitPendingUnits > 0 ? `, ${jitPendingUnits} JIT pending` : ''}). Inspect the DAG or Index coverage, then continue.
+          </span>
           <div className="plan-banner-actions">
             <button
               type="button"
@@ -686,7 +691,8 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
             <button type="button" className="btn-primary" onClick={() => void handleResume('final')}>Approve &amp; Run to Final</button>
           </div>
         </div>
-      ) : null}
+        );
+      })() : null}
 
       {hasRun ? (
         <nav className="toolbar">

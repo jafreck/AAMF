@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { invalidationKey } from '../../../src/observability/model.ts';
+import { invalidationKey, isUnitJitPending } from '../../../src/observability/model.ts';
 import { renderDashboardPage } from '../../../src/observability/page.ts';
 import { projectFacts } from '../../../src/observability/projection.ts';
 import { ReportGenerator } from '../../../src/reporting/index.ts';
@@ -516,5 +516,43 @@ describe('observability projection and reporting', () => {
     expect(retrySnap.finalization.status).toBe('pending');
     expect(retrySnap.finalization.oracleStatus).toBe('pending');
     expect(retrySnap.finalization.steps.find(s => s.id === 'fin:check:1')?.diagnostics).toBe('runner crashed after advisory lint');
+  });
+
+  it('surfaces derived JIT pending state for units with deferred Stage 3 task planning', () => {
+    using db = open(':memory:');
+    const spec = makeSpec('/tmp/jit-proj');
+    const writer = claim(db, spec);
+    const rev = { commit: '1'.repeat(40), tree: '2'.repeat(40) };
+    setRunHead(writer, rev, 'planned');
+    savePlan(writer, {
+      architecture: 'JIT architecture',
+      skippedSources: [],
+      units: [
+        {
+          id: 'core',
+          root: 'out/core',
+          contract: 'Core module',
+          dependsOn: [],
+          sources: ['src/a.ts', 'src/b.ts'],
+          sourceLines: 120,
+          tasks: [],
+        },
+      ],
+    });
+    recordCheckpoint(writer, { name: 'init', stage: 0, revision: rev });
+    recordCheckpoint(writer, { name: 'plan', stage: 1, revision: rev });
+
+    const snap = projectFacts(readFacts(db)!);
+    expect(snap.units[0]?.jitPending).toBe(true);
+    expect(snap.units[0]?.sources).toEqual(['src/a.ts', 'src/b.ts']);
+    expect(snap.units[0]?.sourceLines).toBe(120);
+    expect(snap.setup.steps.find(s => s.id === 'setup:plan')?.meta).toContain('1 JIT pending');
+
+    expect(isUnitJitPending(false, 'pending')).toBe(true);
+    expect(isUnitJitPending(false, 'running')).toBe(false);
+    expect(isUnitJitPending(false, 'paused')).toBe(false);
+    expect(isUnitJitPending(false, 'failed')).toBe(false);
+    expect(isUnitJitPending(false, 'done')).toBe(false);
+    expect(isUnitJitPending(true, 'pending')).toBe(false);
   });
 });

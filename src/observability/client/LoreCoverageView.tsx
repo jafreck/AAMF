@@ -166,6 +166,7 @@ export function LoreCoverageView({
                   isHighlighted ? 'highlighted' : '',
                   isOutOfScope ? 'out-of-scope' : '',
                 ].filter(Boolean).join(' ');
+                const statusLabel = unit.jitPending ? 'JIT pending' : unit.status;
                 return (
                   <div
                     key={unit.id}
@@ -184,13 +185,14 @@ export function LoreCoverageView({
                       <div className="coverage-row-top">
                         <strong className="coverage-row-title">{unit.id}</strong>
                         <div className="coverage-row-badges">
-                          <span className="pill" data-status={unit.status}>{unit.status}</span>
+                          <span className="pill" data-status={unit.status}>{statusLabel}</span>
                         </div>
                       </div>
                       <div className="coverage-row-meta tabular-nums">
                         <code className="coverage-unit-root">{unit.root}</code>
                         <span>
-                          {unit.taskDone}/{unit.taskTotal} tasks ·{' '}
+                          {unit.sources.length ? `${unit.sources.length}f · ${unit.sourceLines}L` : `${unit.taskDone}/${unit.taskTotal} tasks`}
+                          {' · '}
                           {row.communityIds.length > 0
                             ? `${row.communityIds.length} ${row.communityIds.length === 1 ? 'cluster' : 'clusters'}`
                             : '0 in scope'}

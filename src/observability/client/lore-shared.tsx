@@ -91,7 +91,7 @@ export function CommunityUnitChips({
             type="button"
             className="lore-unit-chip"
             data-status={status}
-            title={`${unitId} (${status})`}
+            title={unit?.jitPending ? `${unitId} (JIT pending)` : `${unitId} (${status})`}
             onClick={event => {
               event.stopPropagation();
               onSelectUnit(unitId);

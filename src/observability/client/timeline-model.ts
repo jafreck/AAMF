@@ -9,6 +9,7 @@ export const MIN_BAR_WIDTH = 8;
 
 const kindColors: Readonly<Record<string, string>> = {
   plan: 'var(--status-running-border)',
+  'plan-unit': 'var(--status-running-border)',
   replan: 'var(--status-reviewing-text)',
   scaffold: 'var(--status-running-border)',
   task: 'var(--status-done-border)',

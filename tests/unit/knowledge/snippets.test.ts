@@ -39,13 +39,17 @@ it('spills oversized assigned snippets into prompt attachments', async () => {
   expect(built.attachments[0].content).toBe(context);
 });
 
-it('refuses invalid assignments instead of falling back to a wider source selection', async () => {
+it('refuses invalid assignments and treats files omitted from ranges as whole files', async () => {
   const lines = new Map([['a', 2], ['b', 1]]);
-  const read = async () => 'first\nlast';
-  const range = { path: 'a', start: 1, end: 2 };
+  const read = async (file: string) => (file === 'a' ? 'first\nlast' : 'only');
+  const range = { path: 'a', start: 1, end: 1 };
   await expect(assignedSnippets(['b'], [range], lines, read)).rejects.toThrow('outside assigned source');
   await expect(assignedSnippets(['a'], [{ ...range, end: 3 }], lines, read)).rejects.toThrow('outside assigned source');
-  await expect(assignedSnippets(['a', 'b'], [range], lines, read)).rejects.toThrow('Missing assigned range');
+  const mixed = JSON.parse(await assignedSnippets(['a', 'b'], [range], lines, read));
+  expect(mixed).toEqual([
+    { file: 'a', lines: 2, ranges: [range], text: 'first\n' },
+    { file: 'b', lines: 1, ranges: [{ path: 'b', start: 1, end: 1 }], text: 'only' },
+  ]);
 });
 
 it('handles 0-line empty files without emitting invalid ranges', async () => {

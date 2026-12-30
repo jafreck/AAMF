@@ -89,6 +89,9 @@ export interface DashboardUnit {
   readonly root: string;
   readonly packageName: string | null;
   readonly contract: string;
+  readonly sources: readonly string[];
+  readonly sourceLines: number;
+  readonly jitPending: boolean;
   readonly status: NodeState;
   readonly dependsOn: readonly string[];
   readonly baseCommit: string | null;
@@ -167,6 +170,10 @@ export function invalidationKey(inv: RunInvalidation): string {
     inv.liveDetail,
     inv.liveCheck,
   ]);
+}
+
+export function isUnitJitPending(hasTasks: boolean, status: NodeState): boolean {
+  return !hasTasks && status === 'pending';
 }
 
 export function isBlockingFinding(finding: Pick<Issue, 'severity'>): boolean {

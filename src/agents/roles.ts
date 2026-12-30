@@ -5,6 +5,8 @@ import {
   issue,
   planPatchSchema,
   planSchema,
+  skippedSourceSchema,
+  taskSchema,
   type AgentAssignment,
   type AgentJob,
   type Role,
@@ -30,6 +32,18 @@ const planOutput = z.discriminatedUnion('status', [
   baseResult.extend({ status: z.literal('failed') }),
 ]);
 
+const planUnitOutput = z.discriminatedUnion('status', [
+  baseResult.extend({
+    status: z.literal('pass'),
+    tasks: z.array(taskSchema).min(1),
+    skippedSources: z.array(skippedSourceSchema).default([]),
+  }),
+  baseResult.extend({
+    status: z.literal('failed'),
+    replanReason: z.string().trim().min(1).optional(),
+  }),
+]);
+
 const replanOutput = z.discriminatedUnion('status', [
   baseResult.extend({ status: z.literal('pass'), planPatch: planPatchSchema }),
   baseResult.extend({ status: z.literal('failed') }),
@@ -52,9 +66,10 @@ export const ROLES: Record<Role, RoleDefinition> = {
     duties: [
       'Design a clear, modular migration plan with acyclic unit and task DAGs.',
       'Choose natural target architecture boundaries with strictly disjoint unit roots.',
+      'Declare unit source ownership via Lore community IDs (clusters), paths/globs (sources/excludeSources), explicit split-file ranges, or inline tasks.',
       'Keep every task path inside its unit root and ensure concurrent tasks do not overlap on target paths.',
-      'Account for every source file in at least one task or in skippedSources with a reason; never skip entry points.',
-      'Keep task sizes focused and cohesive so independent units and subdirectories can execute in parallel without conflicts.',
+      'Account for every source file (and every symbol/range of split files) or list legitimately unreferenced files in skippedSources; never skip entry points or referenced files.',
+      'Keep unit and task sizes focused and cohesive so independent units and subdirectories can execute in parallel without conflicts.',
     ].join('\n'),
   },
   worker: {
@@ -81,6 +96,7 @@ export const ROLES: Record<Role, RoleDefinition> = {
 
 export function outputSchemaFor(job: AgentJob) {
   if (job === 'plan') return planOutput;
+  if (job === 'plan-unit') return planUnitOutput;
   if (job === 'replan') return replanOutput;
   if (job === 'review') return reviewOutput;
   return workOutput;
@@ -90,6 +106,8 @@ export function jobInstruction(job: AgentJob): string {
   switch (job) {
     case 'plan':
       return 'Return the complete initial migration plan in "plan".';
+    case 'plan-unit':
+      return 'Decompose the assigned unit into an acyclic list of tasks in "tasks" covering all owned source files/ranges (and optional unreferenced skips in "skippedSources").';
     case 'replan':
       return 'Return a minimal "planPatch" updating only the affected unfinished units without altering completed units.';
     case 'scaffold':
