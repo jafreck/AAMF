@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
-import type { GuidanceScope, Stop } from '../../contracts.ts';
+import type { DashboardLoreCommunityDetail, DashboardLoreGraph, GuidanceScope, Stop } from '../../contracts.ts';
 import type { ConfigSummary, DashboardSnapshot, DashboardStageStep, RetryPreview } from '../model.ts';
+import { disambiguateCommunityLabels } from './lore-model.ts';
 import {
   attemptDurationMs,
   formatAttemptKind,
@@ -67,9 +68,14 @@ export interface InspectorProps {
   readonly snapshot: DashboardSnapshot;
   readonly selection: Selection;
   readonly config?: ConfigSummary | null;
+  readonly lore?: DashboardLoreGraph | null;
+  readonly communityDetail?: DashboardLoreCommunityDetail | null;
+  readonly communityDetailLoading?: boolean;
+  readonly communityDetailError?: string | null;
   readonly nowMs?: number;
   readonly actions?: InspectorActions;
   readonly onSelect: (selection: Selection) => void;
+  readonly onDrillDownCommunity?: (parentId: string | null) => void;
 }
 
 function RunOverviewInspector({
@@ -658,7 +664,238 @@ function AttemptInspector({
   );
 }
 
-function InspectorContent({ snapshot, selection, config, nowMs, actions, onSelect }: InspectorProps) {
+function formatLineRanges(ranges: readonly { readonly start: number; readonly end: number }[]): string {
+  return ranges.map(r => (r.start === r.end ? `${r.start}` : `${r.start}–${r.end}`)).join(', ');
+}
+
+function CommunityInspector({
+  snapshot,
+  lore,
+  communityId,
+  detail,
+  loading,
+  error,
+  onSelect,
+  onDrillDown,
+}: {
+  readonly snapshot: DashboardSnapshot;
+  readonly lore?: DashboardLoreGraph | null;
+  readonly communityId: string;
+  readonly detail?: DashboardLoreCommunityDetail | null;
+  readonly loading?: boolean;
+  readonly error?: string | null;
+  readonly onSelect: (selection: Selection) => void;
+  readonly onDrillDown?: (parentId: string | null) => void;
+}) {
+  const displayLabels = lore ? disambiguateCommunityLabels(lore.nodes) : new Map<string, string>();
+  const node = lore?.nodes.find(n => n.id === communityId) ?? null;
+  const matchedDetail = detail && detail.id === communityId ? detail : null;
+  const unitById = new Map(snapshot.units.map(u => [u.id, u]));
+  const inCycle = lore ? lore.cycles.some(cycle => cycle.includes(communityId)) : false;
+
+  const title = displayLabels.get(communityId) ?? matchedDetail?.label ?? communityId;
+  const canDrillDown = node?.canDrillDown ?? matchedDetail?.canDrillDown ?? false;
+  const fileCount = matchedDetail?.fileCount ?? node?.fileCount ?? 0;
+  const totalLines = matchedDetail?.totalLines ?? node?.totalLines ?? 0;
+  const symbolCount = matchedDetail?.symbolCount ?? node?.symbolCount ?? 0;
+  const kind = matchedDetail?.kind ?? node?.kind ?? 'community';
+  const level = matchedDetail?.level ?? node?.level ?? 0;
+  const hubSymbols = matchedDetail?.hubSymbols ?? node?.hubSymbols ?? [];
+  const hasEntryPoint = node?.hasEntryPoint ?? false;
+  const hasSplitFile = node?.hasSplitFile ?? Boolean(matchedDetail?.partialFiles.length);
+
+  const outgoing = lore
+    ? lore.edges.filter(edge => edge.from === communityId).sort((a, b) => b.weight - a.weight)
+    : [];
+  const incoming = lore
+    ? lore.edges.filter(edge => edge.to === communityId).sort((a, b) => b.weight - a.weight)
+    : [];
+
+  return (
+    <InspectorShell title={title} actionLabel="Close" onAction={() => onSelect(null)}>
+      {canDrillDown && onDrillDown ? (
+        <div className="inspector-action-bar">
+          <button type="button" className="btn-primary" onClick={() => onDrillDown(communityId)}>
+            Drill into children ▸
+          </button>
+        </div>
+      ) : null}
+
+      <div className="kv tabular-nums">
+        <span>ID</span><code>{communityId}</code>
+        <span>Kind</span><span>{kind} (level {level})</span>
+        <span>Size</span><strong>{fileCount} files · {totalLines} lines · {symbolCount} syms</strong>
+        {hasEntryPoint || hasSplitFile || inCycle ? (
+          <>
+            <span>Flags</span>
+            <span className="pill-row">
+              {hasEntryPoint ? <span className="lore-micro-badge lore-badge-entry">ENTRY</span> : null}
+              {hasSplitFile ? <span className="lore-micro-badge lore-badge-split">SPLIT</span> : null}
+              {inCycle ? <span className="lore-micro-badge lore-badge-cycle">CYCLE</span> : null}
+            </span>
+          </>
+        ) : null}
+      </div>
+
+      <h4>Target Unit Ownership</h4>
+      {loading && !matchedDetail ? (
+        <p className="prose">Loading community membership…</p>
+      ) : error ? (
+        <DiagnosticsBox title="Failed to load detail" text={error} />
+      ) : matchedDetail ? (
+        matchedDetail.unitOwnership.length === 0 ? (
+          <p className="prose">No target units own files in this community (skipped or unmapped).</p>
+        ) : (
+          <div className="community-owner-list">
+            {matchedDetail.unitOwnership.map(owner => {
+              const unit = unitById.get(owner.unitId);
+              const shownWhole = owner.wholeFiles.slice(0, 8);
+              const extraWhole = owner.wholeFiles.length - shownWhole.length;
+              return (
+                <div key={owner.unitId} className="community-owner-card">
+                  <div className="community-owner-head">
+                    <button
+                      type="button"
+                      className="pill-btn"
+                      onClick={() => onSelect({ kind: 'unit', id: owner.unitId })}
+                    >
+                      <span className="pill" data-status={unit?.status ?? 'pending'}>
+                        {owner.unitId}
+                        {unit?.jitPending ? ' · JIT' : ''}
+                      </span>
+                    </button>
+                    <span className="tabular-nums community-owner-count">
+                      {owner.wholeFiles.length > 0 ? `${owner.wholeFiles.length} whole` : ''}
+                      {owner.wholeFiles.length > 0 && owner.partialFiles.length > 0 ? ' · ' : ''}
+                      {owner.partialFiles.length > 0 ? `${owner.partialFiles.length} split` : ''}
+                    </span>
+                  </div>
+                  <ul className="compact-list community-owner-files">
+                    {owner.partialFiles.map(pf => (
+                      <li key={`${owner.unitId}:partial:${pf.filePath}`}>
+                        <code>{pf.filePath}:{formatLineRanges(pf.ranges)}</code>{' '}
+                        <span className="lore-micro-badge lore-badge-split">SPLIT</span>
+                      </li>
+                    ))}
+                    {shownWhole.map(file => (
+                      <li key={`${owner.unitId}:whole:${file}`}>
+                        <code>{file}</code>
+                      </li>
+                    ))}
+                    {extraWhole > 0 ? <li className="community-muted">+{extraWhole} more files</li> : null}
+                  </ul>
+                </div>
+              );
+            })}
+          </div>
+        )
+      ) : null}
+
+      {outgoing.length > 0 || incoming.length > 0 ? (
+        <>
+          <h4>Sibling Dependencies</h4>
+          <div className="community-dep-list">
+            {outgoing.map(edge => (
+              <button
+                key={`out:${edge.to}`}
+                type="button"
+                className="community-dep-row"
+                onClick={() => onSelect({ kind: 'community', id: edge.to })}
+              >
+                <span className="community-dep-dir">→</span>
+                <span className="community-dep-name">{displayLabels.get(edge.to) ?? edge.to}</span>
+                <span className="community-dep-weight tabular-nums">×{edge.weight}</span>
+              </button>
+            ))}
+            {incoming.map(edge => (
+              <button
+                key={`in:${edge.from}`}
+                type="button"
+                className="community-dep-row"
+                onClick={() => onSelect({ kind: 'community', id: edge.from })}
+              >
+                <span className="community-dep-dir">←</span>
+                <span className="community-dep-name">{displayLabels.get(edge.from) ?? edge.from}</span>
+                <span className="community-dep-weight tabular-nums">×{edge.weight}</span>
+              </button>
+            ))}
+          </div>
+        </>
+      ) : null}
+
+      {hubSymbols.length > 0 ? (
+        <>
+          <h4>Hub Symbols ({hubSymbols.length})</h4>
+          <ul className="compact-list">
+            {hubSymbols.map(sym => (
+              <li key={sym}><code>{sym}</code></li>
+            ))}
+          </ul>
+        </>
+      ) : null}
+
+      {matchedDetail ? (
+        <>
+          <h4>Constituent Files ({matchedDetail.wholeFiles.length + matchedDetail.partialFiles.length})</h4>
+          <ul className="compact-list">
+            {matchedDetail.partialFiles.map(pf => (
+              <li key={`pf:${pf.filePath}`}>
+                <code>{pf.filePath}:{formatLineRanges(pf.ranges)}</code>{' '}
+                <span className="community-muted tabular-nums">({pf.ownedLines}/{pf.totalLines}L)</span>
+              </li>
+            ))}
+            {matchedDetail.wholeFiles.slice(0, 20).map(file => (
+              <li key={`wf:${file}`}><code>{file}</code></li>
+            ))}
+            {matchedDetail.wholeFiles.length > 20 ? (
+              <li className="community-muted">+{matchedDetail.wholeFiles.length - 20} more files</li>
+            ) : null}
+          </ul>
+
+          {matchedDetail.symbols.length > 0 ? (
+            <>
+              <h4>
+                Top-Level Symbols ({matchedDetail.symbols.length}
+                {matchedDetail.truncatedSymbols ? '+' : ''})
+              </h4>
+              <ul className="compact-list community-symbol-list">
+                {matchedDetail.symbols.slice(0, 30).map(sym => (
+                  <li key={sym.id}>
+                    <code>{sym.name}</code>{' '}
+                    <span className="community-muted">
+                      ({sym.kind}) {sym.filePath}:{sym.startLine}–{sym.endLine}
+                    </span>
+                  </li>
+                ))}
+                {matchedDetail.symbols.length > 30 || matchedDetail.truncatedSymbols ? (
+                  <li className="community-muted">
+                    {matchedDetail.truncatedSymbols
+                      ? 'Showing first symbols (truncated at server limit)'
+                      : `+${matchedDetail.symbols.length - 30} more symbols`}
+                  </li>
+                ) : null}
+              </ul>
+            </>
+          ) : null}
+        </>
+      ) : null}
+    </InspectorShell>
+  );
+}
+
+function InspectorContent({
+  snapshot,
+  selection,
+  config,
+  lore,
+  communityDetail,
+  communityDetailLoading,
+  communityDetailError,
+  nowMs,
+  actions,
+  onSelect,
+  onDrillDownCommunity,
+}: InspectorProps) {
   if (!selection) {
     return <RunOverviewInspector snapshot={snapshot} config={config} actions={actions} onSelect={onSelect} />;
   }
@@ -687,6 +924,20 @@ function InspectorContent({ snapshot, selection, config, nowMs, actions, onSelec
       return <TaskInspector key={selection.id} snapshot={snapshot} taskId={selection.id} actions={actions} onSelect={onSelect} />;
     case 'attempt':
       return <AttemptInspector snapshot={snapshot} attemptId={selection.id} nowMs={nowMs} onSelect={onSelect} />;
+    case 'community':
+      return (
+        <CommunityInspector
+          key={selection.id}
+          snapshot={snapshot}
+          lore={lore}
+          communityId={selection.id}
+          detail={communityDetail}
+          loading={communityDetailLoading}
+          error={communityDetailError}
+          onSelect={onSelect}
+          onDrillDown={onDrillDownCommunity}
+        />
+      );
   }
 }
 

@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest';
 import { acquireAdvisoryLock } from '../../../src/advisory-lock.ts';
 import { createBackend, type ControlPlane, type ControlStatus } from '../../../src/backend.ts';
 import { parseConfig } from '../../../src/config.ts';
-import { DomainError, type DashboardLoreGraph } from '../../../src/contracts.ts';
+import { DomainError, type DashboardLoreCommunityDetail, type DashboardLoreGraph } from '../../../src/contracts.ts';
 import { serve } from '../../../src/observability/server.ts';
 import { openLiveSession } from '../../../src/state/live.ts';
 import { claim, finish, open } from '../../../src/state/schema.ts';
@@ -682,8 +682,28 @@ describe('React Flow dashboard HTTP and SSE server', () => {
         expect(rootGraph.nodes.some(node => node.hasEntryPoint)).toBe(true);
         const entryRoot = rootGraph.nodes.find(node => node.hasEntryPoint)!;
         expect(entryRoot.canDrillDown).toBe(true);
+        expect(entryRoot.hasSplitFile).toBe(true);
         expect(entryRoot.unitIds).toContain('unit-alpha');
         expect(entryRoot.unitIds).toContain('unit-beta');
+
+        const detailRes = await fetch(`${baseUrl}/api/lore/community?id=${encodeURIComponent(entryRoot.id)}`);
+        expect(detailRes.status).toBe(200);
+        const detail = await detailRes.json() as DashboardLoreCommunityDetail;
+        expect(detail.id).toBe(entryRoot.id);
+        expect(detail.unitIds).toEqual(['unit-alpha', 'unit-beta']);
+        const alphaOwner = detail.unitOwnership.find(o => o.unitId === 'unit-alpha');
+        const betaOwner = detail.unitOwnership.find(o => o.unitId === 'unit-beta');
+        expect(alphaOwner?.partialFiles).toEqual([{ filePath: 'd0/s0/f0.ts', ranges: [{ start: 1, end: 1 }] }]);
+        expect(betaOwner?.partialFiles).toEqual([{ filePath: 'd0/s0/f0.ts', ranges: [{ start: 2, end: 2 }] }]);
+        expect(detail.wholeFiles.length).toBeGreaterThan(0);
+        expect(detail.wholeFiles).toContain('d0/s0/f0.ts');
+
+        const missingDetailId = await fetch(`${baseUrl}/api/lore/community`);
+        expect(missingDetailId.status).toBe(400);
+        const invalidDetailId = await fetch(`${baseUrl}/api/lore/community?id=${encodeURIComponent('../evil')}`);
+        expect(invalidDetailId.status).toBe(400);
+        const unknownDetailId = await fetch(`${baseUrl}/api/lore/community?id=c-000000000000`);
+        expect(unknownDetailId.status).toBe(404);
 
         const depth1Res = await fetch(`${baseUrl}/api/lore?parent=${encodeURIComponent(entryRoot.id)}`);
         expect(depth1Res.status).toBe(200);

@@ -26,6 +26,8 @@ import {
   canonical,
   DomainError,
   path,
+  type DashboardLoreCommunityDetail,
+  type DashboardLoreCommunityUnitOwnership,
   type DashboardLoreGraph,
   type DashboardLoreNode,
   type FileUnitOwnership,
@@ -161,6 +163,37 @@ function rangesOverlap(
     }
   }
   return false;
+}
+
+function mergeRanges(
+  ranges: readonly { readonly start: number; readonly end: number }[],
+): { readonly start: number; readonly end: number }[] {
+  const sorted = [...ranges].sort((x, y) => x.start - y.start || x.end - y.end);
+  const merged: { start: number; end: number }[] = [];
+  for (const r of sorted) {
+    const prev = merged.at(-1);
+    if (prev && r.start <= prev.end + 1) {
+      prev.end = Math.max(prev.end, r.end);
+    } else {
+      merged.push({ start: r.start, end: r.end });
+    }
+  }
+  return merged;
+}
+
+function intersectRanges(
+  a: readonly { readonly start: number; readonly end: number }[],
+  b: readonly { readonly start: number; readonly end: number }[],
+): { readonly start: number; readonly end: number }[] {
+  const result: { start: number; end: number }[] = [];
+  for (const left of a) {
+    for (const right of b) {
+      const start = Math.max(left.start, right.start);
+      const end = Math.min(left.end, right.end);
+      if (start <= end) result.push({ start, end });
+    }
+  }
+  return mergeRanges(result);
 }
 
 export function loreStructuralDigest(
@@ -332,12 +365,15 @@ export function readLoreCommunityGraph(
   const nodes: DashboardLoreNode[] = entry.graph.nodes.map(node => {
     const units = new Set<string>();
     let hasEntryPoint = false;
+    let hasSplitFile = false;
     const members = entry.membersByNode.get(node.id);
     if (members) {
+      if (members.partialFiles.length > 0) hasSplitFile = true;
       for (const file of members.wholeFiles) {
         if (entrySet.has(file)) hasEntryPoint = true;
         for (const owner of ownershipByFile.get(file) ?? []) {
           units.add(owner.unitId);
+          if (owner.ranges !== null) hasSplitFile = true;
         }
       }
       for (const partial of members.partialFiles) {
@@ -349,10 +385,107 @@ export function readLoreCommunityGraph(
         }
       }
     }
-    return { ...node, unitIds: [...units].sort(), hasEntryPoint };
+    return { ...node, unitIds: [...units].sort(), hasEntryPoint, hasSplitFile };
   });
 
   return { ...entry.graph, nodes, cycles: entry.cycles };
+}
+
+export function readLoreCommunityDetail(
+  dbPath: string,
+  communityId: string,
+  options: {
+    readonly ownership?: readonly FileUnitOwnership[];
+    readonly maxSymbols?: number;
+  } = {},
+): DashboardLoreCommunityDetail | null {
+  try {
+    statSync(dbPath);
+  } catch (error) {
+    if (errnoCode(error) === 'ENOENT') return null;
+    throw error;
+  }
+
+  const lore = openLore(dbPath);
+  try {
+    if (!lore.status().rootDir) {
+      throw new Error(`Lore database missing recorded root_dir: ${dbPath}`);
+    }
+    const resolved = lore.resolveCommunity(communityId, {
+      includeSymbols: true,
+      maxSymbols: options.maxSymbols ?? 100,
+    });
+    const ownershipByFile = new Map<string, FileUnitOwnership[]>();
+    for (const item of options.ownership ?? []) {
+      const list = ownershipByFile.get(item.file);
+      if (list) list.push(item);
+      else ownershipByFile.set(item.file, [item]);
+    }
+    const byUnit = new Map<string, {
+      wholeFiles: Set<string>;
+      partialFiles: Map<string, { start: number; end: number }[]>;
+    }>();
+    const ensureUnit = (unitId: string) => {
+      let bucket = byUnit.get(unitId);
+      if (!bucket) {
+        bucket = { wholeFiles: new Set(), partialFiles: new Map() };
+        byUnit.set(unitId, bucket);
+      }
+      return bucket;
+    };
+
+    for (const file of resolved.wholeFiles) {
+      for (const owner of ownershipByFile.get(file) ?? []) {
+        const bucket = ensureUnit(owner.unitId);
+        if (owner.ranges === null) {
+          bucket.wholeFiles.add(file);
+        } else {
+          const existing = bucket.partialFiles.get(file) ?? [];
+          existing.push(...owner.ranges.map(r => ({ start: r.start, end: r.end })));
+          bucket.partialFiles.set(file, existing);
+        }
+      }
+    }
+
+    for (const partial of resolved.partialFiles) {
+      for (const owner of ownershipByFile.get(partial.filePath) ?? []) {
+        const ranges = owner.ranges === null
+          ? partial.ranges.map(r => ({ start: r.start, end: r.end }))
+          : intersectRanges(owner.ranges, partial.ranges).map(r => ({ start: r.start, end: r.end }));
+        if (!ranges.length) continue;
+        const bucket = ensureUnit(owner.unitId);
+        const existing = bucket.partialFiles.get(partial.filePath) ?? [];
+        existing.push(...ranges);
+        bucket.partialFiles.set(partial.filePath, existing);
+      }
+    }
+
+    const unitOwnership: DashboardLoreCommunityUnitOwnership[] = [...byUnit.entries()]
+      .sort(([a], [b]) => compareText(a, b))
+      .map(([unitId, bucket]) => ({
+        unitId,
+        wholeFiles: [...bucket.wholeFiles].sort(compareText),
+        partialFiles: [...bucket.partialFiles.entries()]
+          .sort(([a], [b]) => compareText(a, b))
+          .map(([filePath, rawRanges]) => ({
+            filePath,
+            ranges: mergeRanges(rawRanges),
+          })),
+      }));
+
+    return {
+      ...resolved,
+      unitIds: unitOwnership.map(item => item.unitId),
+      unitOwnership,
+    };
+  } catch (error) {
+    if (error instanceof CommunityNotFoundError) {
+      throw new DomainError('not_found', error.message, { cause: error });
+    }
+    throw error;
+  } finally {
+    lore.close();
+  }
 }
 
 export function validatePlan(spec: Spec, source: Source, plan: Plan, options?: ValidateOptions): Plan {

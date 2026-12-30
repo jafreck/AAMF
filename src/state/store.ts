@@ -557,7 +557,27 @@ function writePlan(
       const unitSources = unit.sources?.length
         ? [...new Set(unit.sources)].sort()
         : [...new Set(unit.tasks.flatMap(t => t.sources))].sort();
-      const unitRanges = unit.ranges?.length ? JSON.stringify(unit.ranges) : null;
+      let resolvedRanges = unit.ranges?.length ? unit.ranges : undefined;
+      if (!resolvedRanges && !unit.sources?.length && unit.tasks.length > 0) {
+        const derivedRanges: SourceRange[] = [];
+        for (const file of unitSources) {
+          const referencing = unit.tasks.filter(t => t.sources.includes(file));
+          if (!referencing.length) continue;
+          const fileRanges: SourceRange[] = [];
+          let allRanged = true;
+          for (const task of referencing) {
+            const matched = (task.ranges ?? []).filter(r => r.path === file);
+            if (!matched.length) {
+              allRanged = false;
+              break;
+            }
+            fileRanges.push(...matched);
+          }
+          if (allRanged) derivedRanges.push(...fileRanges);
+        }
+        if (derivedRanges.length) resolvedRanges = derivedRanges;
+      }
+      const unitRanges = resolvedRanges?.length ? JSON.stringify(resolvedRanges) : null;
       const sourceLines = unit.sourceLines ?? 0;
       insertUnit.run(
         unit.id, unit.root, unit.packageName ?? null, unit.contract,

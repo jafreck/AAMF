@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { DashboardLoreGraph, GuidanceScope, Stop } from '../../contracts.ts';
+import type { DashboardLoreCommunityDetail, DashboardLoreGraph, GuidanceScope, Stop } from '../../contracts.ts';
 import type { ControlBootstrap, ControlStateResponse, DashboardSnapshot, RetryPreview } from '../model.ts';
 import { createControlClient } from './api.ts';
 import {
@@ -22,6 +22,7 @@ import {
 import { Inspector, type InspectorActions } from './Inspector.tsx';
 import { Ledger } from './Ledger.tsx';
 import { LiveWorkersBar } from './LiveWorkersBar.tsx';
+import { LoreCoverageView } from './LoreCoverageView.tsx';
 import { LoreGraph } from './LoreGraph.tsx';
 import type { LoreViewMode } from './lore-model.ts';
 import type { GraphSelection, Selection } from './selection.ts';
@@ -133,7 +134,11 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
   const retryPreviewSeqRef = useRef(0);
   const [bannerErrors, setBannerErrors] = useState(() => createBannerErrorState(initialControl.status.lastError));
   const [view, setView] = useState<View>('graph');
-  const [loreMode, setLoreMode] = useState<LoreViewMode>('modules');
+  const [loreMode, setLoreMode] = useState<LoreViewMode>('architecture');
+  const [communityDetail, setCommunityDetail] = useState<DashboardLoreCommunityDetail | null>(null);
+  const [communityDetailLoading, setCommunityDetailLoading] = useState(false);
+  const [communityDetailError, setCommunityDetailError] = useState<string | null>(null);
+  const communityDetailSeqRef = useRef(0);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<ReadonlySet<string>>(new Set());
   const [selection, setSelection] = useState<Selection>(null);
@@ -227,6 +232,47 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
       controller.abort();
     };
   }, [loreScopeKey, loreParentId, loreRetryTick, snapshot.run?.id]);
+
+  const selectedCommunityId = selection?.kind === 'community' ? selection.id : null;
+
+  useEffect(() => {
+    if (!selectedCommunityId) {
+      setCommunityDetail(null);
+      setCommunityDetailLoading(false);
+      setCommunityDetailError(null);
+      return;
+    }
+    const controller = new AbortController();
+    const seq = ++communityDetailSeqRef.current;
+    setCommunityDetailLoading(true);
+    setCommunityDetailError(null);
+    void (async () => {
+      try {
+        const res = await fetch(`/api/lore/community?id=${encodeURIComponent(selectedCommunityId)}`, {
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted || seq !== communityDetailSeqRef.current) return;
+        if (!res.ok) {
+          setCommunityDetail(null);
+          setCommunityDetailError(`Failed to load community detail (HTTP ${res.status})`);
+          setCommunityDetailLoading(false);
+          return;
+        }
+        const parsed: DashboardLoreCommunityDetail | null = await res.json();
+        if (controller.signal.aborted || seq !== communityDetailSeqRef.current) return;
+        setCommunityDetail(parsed);
+        setCommunityDetailLoading(false);
+      } catch (error) {
+        if (controller.signal.aborted || seq !== communityDetailSeqRef.current) return;
+        setCommunityDetail(null);
+        setCommunityDetailError(error instanceof Error ? error.message : String(error));
+        setCommunityDetailLoading(false);
+      }
+    })();
+    return () => {
+      controller.abort();
+    };
+  }, [selectedCommunityId, loreScopeKey, loreRetryTick]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -646,17 +692,17 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
 
       {hasRun && snapshot.run?.status === 'planned' && canResume ? (
         <div className="plan-banner">
-          <span>Plan complete ({snapshot.units.length} units, {snapshot.tasks.length} tasks). Inspect the DAG or Index mapping, then continue.</span>
+          <span>Plan complete ({snapshot.units.length} units, {snapshot.tasks.length} tasks). Inspect the DAG or Index coverage, then continue.</span>
           <div className="plan-banner-actions">
             <button
               type="button"
               className="btn-secondary"
               onClick={() => {
-                setLoreMode('mapping');
+                setLoreMode('coverage');
                 setView('lore');
               }}
             >
-              View Index Mapping
+              View Index Coverage
             </button>
             <button type="button" className="btn-secondary" onClick={() => void handleResume('skeleton')}>Continue to Scaffold</button>
             <button type="button" className="btn-primary" onClick={() => void handleResume('final')}>Approve &amp; Run to Final</button>
@@ -692,11 +738,11 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
 
           {view === 'lore' ? (
             <div className="seg">
-              <button type="button" className={loreMode === 'modules' ? 'on' : ''} onClick={() => setLoreMode('modules')}>
-                Modules
+              <button type="button" className={loreMode === 'architecture' ? 'on' : ''} onClick={() => setLoreMode('architecture')}>
+                Architecture
               </button>
-              <button type="button" className={loreMode === 'mapping' ? 'on' : ''} onClick={() => setLoreMode('mapping')}>
-                Mapping
+              <button type="button" className={loreMode === 'coverage' ? 'on' : ''} onClick={() => setLoreMode('coverage')}>
+                Coverage
               </button>
             </div>
           ) : null}
@@ -764,7 +810,7 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
                     snapshot={snapshot}
                     statusFilter={statusFilter}
                     search={search}
-                    selected={selection && selection.kind !== 'attempt' ? selection : null}
+                    selected={selection && selection.kind !== 'attempt' && selection.kind !== 'community' ? selection : null}
                     expandedContainers={expansion.expanded}
                     retryPreview={retryState.preview}
                     onToggleContainer={toggleContainerExpanded}
@@ -772,13 +818,26 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
                     onOpenTaskCode={control.status.writable ? handleOpenTaskCodeSimple : undefined}
                   />
                 ) : null}
-                {view === 'lore' ? (
+                {view === 'lore' && loreMode === 'architecture' ? (
                   <LoreGraph
                     lore={lore}
                     snapshot={snapshot}
-                    mode={loreMode}
                     search={search}
+                    selectedCommunityId={selectedCommunityId}
                     selectedUnitId={selection?.kind === 'unit' ? selection.id : null}
+                    onSelectCommunity={id => setSelection({ kind: 'community', id })}
+                    onSelectUnit={id => setSelection({ kind: 'unit', id })}
+                    onDrillDown={setLoreParentId}
+                  />
+                ) : null}
+                {view === 'lore' && loreMode === 'coverage' ? (
+                  <LoreCoverageView
+                    lore={lore}
+                    snapshot={snapshot}
+                    search={search}
+                    selectedCommunityId={selectedCommunityId}
+                    selectedUnitId={selection?.kind === 'unit' ? selection.id : null}
+                    onSelectCommunity={id => setSelection({ kind: 'community', id })}
                     onSelectUnit={id => setSelection({ kind: 'unit', id })}
                     onDrillDown={setLoreParentId}
                   />
@@ -812,9 +871,17 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
               snapshot={snapshot}
               selection={selection}
               config={control.config}
+              lore={lore}
+              communityDetail={communityDetail}
+              communityDetailLoading={communityDetailLoading}
+              communityDetailError={communityDetailError}
               nowMs={isRunning ? nowMs : undefined}
               actions={inspectorActions}
               onSelect={setSelection}
+              onDrillDownCommunity={id => {
+                setView('lore');
+                setLoreParentId(id);
+              }}
             />
           </>
         )}

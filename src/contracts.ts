@@ -106,11 +106,26 @@ export interface FileUnitOwnership {
 export interface DashboardLoreNode extends CommunityGraphNode {
   readonly unitIds: readonly string[];
   readonly hasEntryPoint: boolean;
+  readonly hasSplitFile: boolean;
 }
 
 export interface DashboardLoreGraph extends Omit<CommunityGraphResult, 'nodes'> {
   readonly nodes: readonly DashboardLoreNode[];
   readonly cycles: readonly (readonly string[])[];
+}
+
+export interface DashboardLoreCommunityUnitOwnership {
+  readonly unitId: string;
+  readonly wholeFiles: readonly string[];
+  readonly partialFiles: readonly {
+    readonly filePath: string;
+    readonly ranges: readonly { readonly start: number; readonly end: number }[];
+  }[];
+}
+
+export interface DashboardLoreCommunityDetail extends CommunityResolution {
+  readonly unitIds: readonly string[];
+  readonly unitOwnership: readonly DashboardLoreCommunityUnitOwnership[];
 }
 
 export const issue = z.strictObject({

@@ -8,4 +8,5 @@ export type GraphSelection =
 export type Selection =
   | GraphSelection
   | { readonly kind: 'attempt'; readonly id: number }
+  | { readonly kind: 'community'; readonly id: string }
   | null;

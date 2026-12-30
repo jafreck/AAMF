@@ -68,6 +68,7 @@ export function buildOrthogonalEdges(
     source: edge.source,
     target: edge.target,
     type: 'orthogonal',
+    ...(edge.label ? { label: edge.label } : {}),
     data: { points: routes.get(edge.id) },
     ...(cfg.zIndex !== undefined ? { zIndex: cfg.zIndex } : {}),
     markerEnd: { type: MarkerType.ArrowClosed, color: cfg.marker, width: 14, height: 14 },
@@ -79,20 +80,65 @@ export function buildOrthogonalEdges(
   }));
 }
 
+function polylineMidpoint(points: readonly Point[]): Point {
+  let total = 0;
+  for (let i = 1; i < points.length; i++) {
+    total += Math.hypot(points[i]!.x - points[i - 1]!.x, points[i]!.y - points[i - 1]!.y);
+  }
+  const half = total / 2;
+  let walked = 0;
+  for (let i = 1; i < points.length; i++) {
+    const a = points[i - 1]!;
+    const b = points[i]!;
+    const seg = Math.hypot(b.x - a.x, b.y - a.y);
+    if (walked + seg >= half && seg > 0) {
+      const t = (half - walked) / seg;
+      return { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t };
+    }
+    walked += seg;
+  }
+  return points[Math.floor(points.length / 2)]!;
+}
+
 function OrthogonalEdge(props: EdgeProps<Edge<{ readonly points?: readonly Point[] }>>) {
   const points = props.data?.points;
-  const path = points && points.length >= 2
-    ? orthogonalPath(points)
-    : getSmoothStepPath({
-        sourceX: props.sourceX,
-        sourceY: props.sourceY,
-        targetX: props.targetX,
-        targetY: props.targetY,
-        sourcePosition: props.sourcePosition,
-        targetPosition: props.targetPosition,
-        borderRadius: 6,
-      })[0];
-  return <BaseEdge id={props.id} path={path} markerEnd={props.markerEnd} style={props.style} />;
+  let path: string;
+  let labelX: number;
+  let labelY: number;
+  if (points && points.length >= 2) {
+    path = orthogonalPath(points);
+    const mid = polylineMidpoint(points);
+    labelX = mid.x;
+    labelY = mid.y;
+  } else {
+    const [smoothPath, smoothX, smoothY] = getSmoothStepPath({
+      sourceX: props.sourceX,
+      sourceY: props.sourceY,
+      targetX: props.targetX,
+      targetY: props.targetY,
+      sourcePosition: props.sourcePosition,
+      targetPosition: props.targetPosition,
+      borderRadius: 6,
+    });
+    path = smoothPath;
+    labelX = smoothX;
+    labelY = smoothY;
+  }
+  return (
+    <BaseEdge
+      id={props.id}
+      path={path}
+      markerEnd={props.markerEnd}
+      style={props.style}
+      label={props.label}
+      labelX={labelX}
+      labelY={labelY}
+      labelStyle={{ fill: '#c9d1d9', fontSize: 10, fontWeight: 600 }}
+      labelBgStyle={{ fill: '#161b22', fillOpacity: 0.92, stroke: '#30363d', strokeWidth: 1 }}
+      labelBgPadding={[4, 2]}
+      labelBgBorderRadius={4}
+    />
+  );
 }
 
 const edgeTypes = { orthogonal: OrthogonalEdge };

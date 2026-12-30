@@ -2,7 +2,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { z } from 'zod';
 import { DomainError, id as idSchema, type DomainErrorCode, type FileUnitOwnership } from '../contracts.ts';
-import { lorePathForRun, readLoreCommunityGraph } from '../knowledge/index.ts';
+import { lorePathForRun, readLoreCommunityDetail, readLoreCommunityGraph } from '../knowledge/index.ts';
 import { queryRun, readUnitSourceOwnership, runAvailability } from '../state/read-model.ts';
 import type {
   ConfigDocument,
@@ -122,6 +122,18 @@ function safeLore(
   } catch (error) {
     if (error instanceof DomainError) throw error;
     process.emitWarning(`Failed to read Lore community graph: ${String(error)}`, { code: 'RAA_LORE_OVERVIEW' });
+    return null;
+  }
+}
+
+function safeLoreCommunityDetail(lorePath: string, dbPath: string, communityId: string) {
+  try {
+    return readLoreCommunityDetail(lorePath, communityId, {
+      ownership: loadUnitOwnership(dbPath),
+    });
+  } catch (error) {
+    if (error instanceof DomainError) throw error;
+    process.emitWarning(`Failed to read Lore community detail: ${String(error)}`, { code: 'RAA_LORE_OVERVIEW' });
     return null;
   }
 }
@@ -280,6 +292,15 @@ export async function serve(
           parentId: rawParent ?? undefined,
           entryPoints: options.entryPoints,
         }));
+        return;
+      }
+      if (pathname === '/api/lore/community') {
+        const rawId = url.searchParams.get('id');
+        if (!rawId || !idSchema.safeParse(rawId).success) {
+          sendJson(res, 400, { error: 'Invalid community id' });
+          return;
+        }
+        sendJson(res, 200, safeLoreCommunityDetail(lorePath, dbPath, rawId));
         return;
       }
       if (pathname === '/api/control') {
