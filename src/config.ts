@@ -82,18 +82,25 @@ const glob = text.refine(
   'Expected a relative POSIX glob',
 );
 
-const excludeSchema = z.array(glob).default(['.git']).transform(patterns => {
-  const entries = new Set<string>();
-  for (const pattern of patterns) {
-    const value = pattern.replace(/^\.\//, '').replace(/\/+$/, '');
-    if (/[*?[{]/.test(value)) entries.add(value);
-    else {
-      const directory = value.includes('/') ? value : `**/${value}`;
-      entries.add(directory);
-      entries.add(`${directory}/**`);
+function excludeGlobsSchema(defaultPatterns: readonly string[] = []) {
+  return z.array(glob).default([...defaultPatterns]).transform(patterns => {
+    const entries = new Set<string>();
+    for (const pattern of patterns) {
+      const value = pattern.replace(/^\.\//, '').replace(/\/+$/, '');
+      if (/[*?[{]/.test(value)) entries.add(value);
+      else {
+        const directory = value.includes('/') ? value : `**/${value}`;
+        entries.add(directory);
+        entries.add(`${directory}/**`);
+      }
     }
-  }
-  return [...entries].sort();
+    return [...entries].sort();
+  });
+}
+
+const sourceIndexingSchema = z.strictObject({
+  exclude: excludeGlobsSchema(),
+  indexers: z.record(z.string().regex(/^[a-z0-9][a-z0-9.+#_-]*$/), indexerSchema).default({}),
 });
 
 const sourceSchema = z.strictObject({
@@ -102,10 +109,10 @@ const sourceSchema = z.strictObject({
     value => [...new Set(Array.isArray(value) ? value : [value])],
   ),
   include: z.array(glob).min(1).default(['**/*']),
-  exclude: excludeSchema,
+  exclude: excludeGlobsSchema(['.git']),
   entryPoints: z.array(path).default([]),
   assets: z.array(assetSchema).default([]),
-  indexers: z.record(z.string().regex(/^[a-z0-9][a-z0-9.+#_-]*$/), indexerSchema).default({}),
+  indexing: sourceIndexingSchema.prefault({}),
 }).superRefine((value, ctx) => {
   unique(value.entryPoints, 'entry point', ctx);
   unique(value.assets.map(item => item.path), 'asset path', ctx);

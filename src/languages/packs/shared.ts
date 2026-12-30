@@ -23,7 +23,7 @@ export const defaultEnv = (overrides: Partial<LanguageEnv> = {}): LanguageEnv =>
   sharedCache: overrides.sharedCache ?? {},
   offline: overrides.offline ?? {},
   localBinDirs: overrides.localBinDirs ?? [],
-  hostPathVars: overrides.hostPathVars ?? [],
+  ...(overrides.resolveHostPaths ? { resolveHostPaths: overrides.resolveHostPaths } : {}),
 });
 
 export interface AdapterOptions {

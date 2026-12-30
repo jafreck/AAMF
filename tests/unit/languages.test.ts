@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { parseConfig } from '../../src/config.ts';
+import { resolveJvmHostPaths } from '../../src/languages/packs/jvm/index.ts';
 import {
   builtins,
   checkCapabilities,
@@ -283,5 +284,39 @@ describe('unified LanguageAdapter registry', () => {
     expect(isLockfile(adapter, 'Cargo.lock')).toBe(true);
     expect(isLockfile(adapter, 'sub/Cargo.lock')).toBe(true);
     expect(isLockfile(adapter, 'src/lib.rs')).toBe(false);
+  });
+
+  it('resolves JVM JAVA_HOME from env or macOS fallback without mutating process.env', async () => {
+    const spec = parseConfig({
+      name: 'jvm-host-paths',
+      source: { path: './src', languages: ['scala'] },
+      target: { path: './out', language: 'rust' },
+    }, '/workspace');
+    const scala = language(spec, 'scala');
+    expect(typeof scala.env.resolveHostPaths).toBe('function');
+    await expect(scala.env.resolveHostPaths!({ JAVA_HOME: '/opt/custom-jdk' })).resolves.toEqual({
+      JAVA_HOME: '/opt/custom-jdk',
+    });
+
+    let lookupCalls = 0;
+    const lookup = async () => {
+      lookupCalls += 1;
+      return '/Library/Java/JavaVirtualMachines/jdk-17.jdk/Contents/Home';
+    };
+
+    await expect(resolveJvmHostPaths({ JAVA_HOME: '/opt/custom-jdk' }, 'darwin', lookup)).resolves.toEqual({
+      JAVA_HOME: '/opt/custom-jdk',
+    });
+    expect(lookupCalls).toBe(0);
+
+    await expect(resolveJvmHostPaths({}, 'linux', lookup)).resolves.toEqual({});
+    expect(lookupCalls).toBe(0);
+
+    await expect(resolveJvmHostPaths({}, 'darwin', lookup)).resolves.toEqual({
+      JAVA_HOME: '/Library/Java/JavaVirtualMachines/jdk-17.jdk/Contents/Home',
+    });
+    expect(lookupCalls).toBe(1);
+
+    await expect(resolveJvmHostPaths({}, 'darwin', async () => undefined)).resolves.toEqual({});
   });
 });

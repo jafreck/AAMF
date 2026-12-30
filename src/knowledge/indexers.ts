@@ -59,7 +59,7 @@ export function indexerConfiguration(spec: Spec): IndexerConfiguration {
   }>();
   let timeoutMs: number | undefined;
 
-  for (const [lang, setting] of Object.entries(spec.source.indexers)) {
+  for (const [lang, setting] of Object.entries(spec.source.indexing.indexers)) {
     const prior = effective[lang];
     if (!prior) throw new Error(`Unknown SCIP indexer language: ${lang}`);
     const command = setting.command ?? prior.command;

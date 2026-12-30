@@ -50,7 +50,6 @@
     ],
     "exclude": [
       ".git",
-      "build",
       "include/geos/algorithm/CentralEndpointIntersector.h",
       "include/geos/algorithm/PointInRing.h",
       "include/geos/operation/valid/ConsistentAreaTester.h"
@@ -64,16 +63,21 @@
       "include/geos/operation/buffer/BufferOp.h",
       "include/geos/io/WKTReader.h"
     ],
-    "indexers": {
-      "cpp": {
-        "command": "/bin/sh",
-        "args": [
-          "-c",
-          "set -eu\nscip=\"${SCIP_CLANG:-}\"\nif [ -z \"$scip\" ]; then\n  if command -v scip-clang >/dev/null 2>&1; then scip=\"$(command -v scip-clang)\"; else scip=\"$HOME/.lore/bin/scip-clang\"; fi\nfi\nif [ ! -x \"$scip\" ]; then echo \"Missing scip-clang executable: $scip\" >&2; exit 1; fi\nout=\"$1\"\ntmp=\"${TMPDIR:-/tmp}/raa-geos-scip-$$\"\nmkdir -p \"$tmp/build\"\ntrap 'rm -rf \"$tmp\"' EXIT\nif command -v ninja >/dev/null 2>&1; then\n  cmake -S \"$PWD\" -B \"$tmp/build\" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-ffp-contract=off -DCMAKE_CXX_FLAGS=-ffp-contract=off -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTING=OFF -DBUILD_GEOSOP=OFF >/dev/null\nelse\n  cmake -S \"$PWD\" -B \"$tmp/build\" -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-ffp-contract=off -DCMAKE_CXX_FLAGS=-ffp-contract=off -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTING=OFF -DBUILD_GEOSOP=OFF >/dev/null\nfi\n\"$scip\" --compdb-path=\"$tmp/build/compile_commands.json\" --index-output-path=\"$out\"",
-          "sh",
-          "{output}"
-        ],
-        "timeoutMs": 1800000
+    "indexing": {
+      "exclude": [
+        "build"
+      ],
+      "indexers": {
+        "cpp": {
+          "command": "/bin/sh",
+          "args": [
+            "-c",
+            "set -eu\nscip=\"${SCIP_CLANG:-}\"\nif [ -z \"$scip\" ]; then\n  if command -v scip-clang >/dev/null 2>&1; then scip=\"$(command -v scip-clang)\"; else scip=\"$HOME/.lore/bin/scip-clang\"; fi\nfi\nif [ ! -x \"$scip\" ]; then echo \"Missing scip-clang executable: $scip\" >&2; exit 1; fi\nout=\"$1\"\ntmp=\"${TMPDIR:-/tmp}/raa-geos-scip-$$\"\nmkdir -p \"$tmp/build\"\ntrap 'rm -rf \"$tmp\"' EXIT\nif command -v ninja >/dev/null 2>&1; then\n  cmake -S \"$PWD\" -B \"$tmp/build\" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-ffp-contract=off -DCMAKE_CXX_FLAGS=-ffp-contract=off -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTING=OFF -DBUILD_GEOSOP=OFF >/dev/null\nelse\n  cmake -S \"$PWD\" -B \"$tmp/build\" -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-ffp-contract=off -DCMAKE_CXX_FLAGS=-ffp-contract=off -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTING=OFF -DBUILD_GEOSOP=OFF >/dev/null\nfi\n\"$scip\" --compdb-path=\"$tmp/build/compile_commands.json\" --index-output-path=\"$out\"",
+            "sh",
+            "{output}"
+          ],
+          "timeoutMs": 1800000
+        }
       }
     },
     "assets": [

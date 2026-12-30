@@ -41,16 +41,18 @@
       "cat/bsdcat.c",
       "unzip/bsdunzip.c"
     ],
-    "indexers": {
-      "c": {
-        "command": "/bin/sh",
-        "args": [
-          "-c",
-          "set -eu\nscip=\"${SCIP_CLANG:-}\"\nif [ -z \"$scip\" ]; then\n  if command -v scip-clang >/dev/null 2>&1; then scip=\"$(command -v scip-clang)\"; else scip=\"$HOME/.lore/bin/scip-clang\"; fi\nfi\nout=\"$1\"\ntmp=\"${TMPDIR:-/tmp}/raa-libarchive-scip-$$\"\nmkdir -p \"$tmp\"\ntrap 'rm -rf \"$tmp\"' EXIT\ncmake -S \"$PWD\" -B \"$tmp/build\" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DENABLE_TEST=OFF -DENABLE_WERROR=OFF -DENABLE_ACL=OFF\n\"$scip\" --compdb-path \"$tmp/build/compile_commands.json\" --index-output-path \"$out\"",
-          "sh",
-          "{output}"
-        ],
-        "timeoutMs": 2400000
+    "indexing": {
+      "indexers": {
+        "c": {
+          "command": "/bin/sh",
+          "args": [
+            "-c",
+            "set -eu\nscip=\"${SCIP_CLANG:-}\"\nif [ -z \"$scip\" ]; then\n  if command -v scip-clang >/dev/null 2>&1; then scip=\"$(command -v scip-clang)\"; else scip=\"$HOME/.lore/bin/scip-clang\"; fi\nfi\nout=\"$1\"\ntmp=\"${TMPDIR:-/tmp}/raa-libarchive-scip-$$\"\nmkdir -p \"$tmp\"\ntrap 'rm -rf \"$tmp\"' EXIT\ncmake -S \"$PWD\" -B \"$tmp/build\" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DENABLE_TEST=OFF -DENABLE_WERROR=OFF -DENABLE_ACL=OFF\n\"$scip\" --compdb-path \"$tmp/build/compile_commands.json\" --index-output-path \"$out\"",
+            "sh",
+            "{output}"
+          ],
+          "timeoutMs": 2400000
+        }
       }
     },
     "assets": [

@@ -425,14 +425,14 @@ async function walkSelectedFiles(
 async function selection(spec: Spec, skipIndex: boolean) {
   const { source } = spec;
   const rootDir = await realpath(source.path);
-  const excludeGlobs = [...source.exclude];
-  const projectExclude = [...source.exclude];
+  const excludeGlobs = [...source.exclude, ...source.indexing.exclude];
+  const mirrorExclude = [...source.indexing.exclude];
   for (const dir of [spec.stateDir, spec.target.path]) {
     const resolvedDir = absolute(process.cwd(), dir);
     const nested = relative(rootDir, resolvedDir).split(sep).join('/');
     if (path.safeParse(nested).success) {
-      excludeGlobs.push(`${nested}/**`);
-      projectExclude.push(`${nested}/**`);
+      excludeGlobs.push(nested, `${nested}/**`);
+      mirrorExclude.push(nested, `${nested}/**`);
     }
   }
   for (const asset of source.assets) excludeGlobs.push(asset.path.replace(/[\\*?[\]{}()!+@]/g, '\\$&'));
@@ -473,9 +473,9 @@ async function selection(spec: Spec, skipIndex: boolean) {
     files,
     languages,
     indexers: [...commands],
-    projectExclude,
+    mirrorExclude,
     indexerArgs: Object.fromEntries(languages.map(lang => [lang, indexer.effective[lang]!.args])),
-    explicitIndexing: Object.keys(spec.source.indexers).length > 0,
+    explicitIndexing: Object.keys(spec.source.indexing.indexers).length > 0,
   };
 }
 
@@ -730,7 +730,7 @@ export async function indexSource(spec: Spec, signal: AbortSignal, expectedFinge
         languages,
         signal,
         { root: rootDir, snapshot: root },
-        selected.projectExclude,
+        selected.mirrorExclude,
         { indexerArgs: selected.indexerArgs, explicitIndexing: selected.explicitIndexing },
       );
       await indexCodebase({

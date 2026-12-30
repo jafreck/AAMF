@@ -108,9 +108,11 @@ describe('CLI guidance, inspect, and report commands', () => {
         source: {
           path: './source',
           languages: ['typescript'],
-          indexers: {
-            typescript: {
-              env: { INDEX_SECRET: 'top-secret' },
+          indexing: {
+            indexers: {
+              typescript: {
+                env: { INDEX_SECRET: 'top-secret' },
+              },
             },
           },
         },
@@ -123,10 +125,10 @@ describe('CLI guidance, inspect, and report commands', () => {
       const spec = load(cfgPath);
       const sanitized = sanitizeSpecForDisplay(spec) as {
         agents: { env: Record<string, string> };
-        source: { indexers: { typescript: { env: Record<string, string> } } };
+        source: { indexing: { indexers: { typescript: { env: Record<string, string> } } } };
       };
       expect(sanitized.agents.env.API_TOKEN).toBe('[redacted]');
-      expect(sanitized.source.indexers.typescript.env.INDEX_SECRET).toBe('[redacted]');
+      expect(sanitized.source.indexing.indexers.typescript.env.INDEX_SECRET).toBe('[redacted]');
 
       const backend = createBackend();
       const processControl = createProcessControlPlane(cfgPath, spec, backend);
