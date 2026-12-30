@@ -361,6 +361,7 @@ export const FORMAT_SCENARIOS: readonly Scenario[] = [
           passphrase: item.passphrase,
           wrongPassphrase: item.wrongPassphrase,
           crossExtract: Boolean(item.crossExtract),
+          stripDiskTimes: true,
         });
         if (item.format === 'iso9660') {
           const jolietOpts: InspectOptions = { options: ['iso9660:!rockridge'] };
@@ -386,6 +387,7 @@ export const FORMAT_SCENARIOS: readonly Scenario[] = [
             format: 'iso9660',
             inspectOpts: jolietOpts,
             selfInspected: jolietNorm,
+            stripDiskTimes: true,
           });
         }
       }
@@ -434,6 +436,7 @@ export const FORMAT_SCENARIOS: readonly Scenario[] = [
         format: 'zip',
         inspectOpts: { noSeek: true },
         selfInspected: streamZipNorm,
+        stripDiskTimes: true,
       });
 
       return { result: results, producedArchives };

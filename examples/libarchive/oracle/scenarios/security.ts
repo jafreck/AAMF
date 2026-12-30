@@ -77,6 +77,9 @@ const MUTATION_ROUNDS = 3;
 interface MutFuzzEntry {
   status: string;
   entries: NormalizedInspectEntry[];
+  error?: string | null;
+  mutBytes?: number;
+  seedBytes?: number;
 }
 
 export function compareMutationalFuzz(refResult: unknown, candResult: unknown): string | null {
@@ -90,7 +93,14 @@ export function compareMutationalFuzz(refResult: unknown, candResult: unknown): 
     const refEntry = refMap[key];
     const candEntry = candMap[key];
     if (refEntry.status !== 'ok' && candEntry.status === 'ok') {
-      return `$.results[${key}].status: candidate accepted corrupted input rejected by reference`;
+      const details = [
+        refEntry.error ? `ref error=${JSON.stringify(refEntry.error)}` : null,
+        refEntry.mutBytes !== undefined ? `mutBytes=${refEntry.mutBytes}` : null,
+        refEntry.seedBytes !== undefined ? `seedBytes=${refEntry.seedBytes}` : null,
+      ]
+        .filter(Boolean)
+        .join(', ');
+      return `$.results[${key}].status: candidate accepted corrupted input rejected by reference${details ? ` (${details})` : ''}`;
     }
     if (refEntry.status === 'ok' && candEntry.status === 'ok') {
       const diff = firstDiff(refEntry.entries, candEntry.entries, `$.results[${key}].entries`);
@@ -261,7 +271,8 @@ export const SECURITY_SCENARIOS: readonly Scenario[] = [
           for (const kind of MUTATION_KINDS) {
             const mutName = `${seedItem.name}::r${round}::${kind}`;
             const mutPath = join(workDir, `${safeSeed}.r${round}.${kind}.mut`);
-            await writeFile(mutPath, mutateArchiveBuffer(seedBytes, rng, kind));
+            const mutated = mutateArchiveBuffer(seedBytes, rng, kind);
+            await writeFile(mutPath, mutated);
             const inspectOpts =
               round === 0 && allowNoSeek
                 ? { maxExpandBytes: 262144, noSeek: true, chunkSize: 13 }
@@ -278,6 +289,9 @@ export const SECURITY_SCENARIOS: readonly Scenario[] = [
             results[mutName] = {
               status: norm.status,
               entries: norm.status === 'ok' ? norm.entries : [],
+              ...(norm.status !== 'ok'
+                ? { error: inspected.parsed.error ?? null, mutBytes: mutated.length, seedBytes: seedBytes.length }
+                : {}),
             };
             if (round === 0 && CLI_EXTRACT_FUZZ_SEEDS.has(seedItem.name)) {
               const fuzzSandbox = join(workDir, `fuzz-ext-${safeSeed}-${kind}`);
