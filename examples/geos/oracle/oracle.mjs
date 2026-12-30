@@ -212,7 +212,7 @@ function resolveSpawnCommand(binary, args) {
 
 function verifyBinaryProtocol(binary, timeoutMs) {
   const { cmd, cmdArgs } = resolveSpawnCommand(binary, ['--version']);
-  const res = spawnSync(cmd, cmdArgs, { encoding: 'utf8', timeout: Math.min(timeoutMs, 30_000) });
+  const res = spawnSync(cmd, cmdArgs, { encoding: 'utf8', timeout: Math.min(Math.max(timeoutMs, 5_000), 30_000) });
   if (res.error) {
     if (res.error.code === 'ETIMEDOUT') {
       throw new Mismatch(`Candidate ${RUNNER_BIN_NAME} --version timed out`);
