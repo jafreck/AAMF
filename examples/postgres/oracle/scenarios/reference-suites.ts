@@ -1,0 +1,317 @@
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { MismatchError, SetupError } from '../errors.ts';
+import type { Scenario, ScenarioContext, ScenarioResult } from '../types.ts';
+import { asUtf8, fileExists, sha256 } from '../util.ts';
+import { withCandidateServer } from './helpers.ts';
+
+const C_ABI_REGRESS_EXCLUSIONS: ReadonlySet<string> = new Set([
+  'create_function_c',
+  'create_type',
+  'create_operator',
+  'create_aggregate',
+  'triggers',
+  'misc',
+  'sanity_check',
+  'spgist',
+  'event_trigger',
+  'event_trigger_login',
+  'fast_default',
+  'amutils',
+  'indexing',
+  'partition_prune',
+  'reloptions',
+  'subscription',
+  'publication',
+  'tablesample',
+]);
+
+const C_ABI_ISOLATION_EXCLUSIONS: ReadonlySet<string> = new Set([
+  'detach-partition-concurrently-1',
+  'detach-partition-concurrently-2',
+  'detach-partition-concurrently-3',
+  'detach-partition-concurrently-4',
+  'index-only-scan',
+  'inplace-inval',
+  'vacuum-reltuples',
+]);
+
+const TAP_SUITE_DIRS: readonly string[] = [
+  'src/bin/initdb/t',
+  'src/bin/pg_ctl/t',
+  'src/bin/pg_controldata/t',
+  'src/bin/pg_resetwal/t',
+  'src/bin/pg_checksums/t',
+  'src/bin/pg_waldump/t',
+  'src/test/authentication/t',
+  'src/test/recovery/t',
+  'src/test/ssl/t',
+];
+
+function requireSourceDir(ctx: ScenarioContext): string {
+  if (!ctx.sourceDir) {
+    throw new SetupError('PostgreSQL 19.0 source tree (--source / RAA_SOURCE_PATH) is required for reference suites');
+  }
+  return ctx.sourceDir;
+}
+
+function filterScheduleContent(raw: string, exclusions: ReadonlySet<string>): { content: string; testCount: number } {
+  const outLines: string[] = [];
+  let testCount = 0;
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) {
+      outLines.push(line);
+      continue;
+    }
+    if (trimmed.startsWith('test:')) {
+      const names = trimmed
+        .slice('test:'.length)
+        .trim()
+        .split(/\s+/)
+        .filter(name => name.length > 0 && !exclusions.has(name));
+      if (names.length > 0) {
+        testCount += names.length;
+        outLines.push(`test: ${names.join(' ')}`);
+      }
+      continue;
+    }
+    if (trimmed.startsWith('ignore:')) continue;
+    outLines.push(line);
+  }
+  return { content: `${outLines.join('\n')}\n`, testCount };
+}
+
+function extractPassedTestsDigest(stdout: string): string {
+  const names = stdout
+    .split('\n')
+    .map(line => {
+      const match = /^ok\s+\d+\s+-\s+([^\s]+)\s+/.exec(line.trim());
+      return match ? match[1] : null;
+    })
+    .filter((name): name is string => name !== null);
+  return sha256(names.join('\n'));
+}
+
+async function runRegressRunner(
+  caseId: string,
+  toolName: 'pg_regress' | 'pg_isolation_regress',
+  subDir: string,
+  scheduleName: string,
+  exclusions: ReadonlySet<string>,
+  extraServerArgs: readonly string[],
+  ctx: ScenarioContext,
+): Promise<ScenarioResult> {
+  const sourceDir = requireSourceDir(ctx);
+  const runner = ctx.reference[toolName];
+  const inputDir = join(sourceDir, subDir);
+  const schedulePath = join(inputDir, scheduleName);
+  if (!(await fileExists(schedulePath))) {
+    throw new SetupError(`Missing PostgreSQL 19.0 schedule file at ${schedulePath}`);
+  }
+  const rawSchedule = await readFile(schedulePath, 'utf8');
+  const filtered = filterScheduleContent(rawSchedule, exclusions);
+  if (filtered.testCount === 0) {
+    throw new SetupError(`Filtered schedule ${schedulePath} produced zero tests`);
+  }
+  const outDir = join(ctx.workDir, `${caseId}-out`);
+  await mkdir(join(outDir, 'testtablespace'), { recursive: true });
+  const filteredSchedulePath = join(outDir, `filtered_${scheduleName}`);
+  await writeFile(filteredSchedulePath, filtered.content, 'utf8');
+
+  return withCandidateServer(
+    ctx,
+    caseId,
+    async server => {
+      const ep = server.endpoint();
+      const refBinDir = dirname(ctx.reference.psql);
+      const args = [
+        '--use-existing',
+        `--bindir=${refBinDir}`,
+        `--host=${ep.host}`,
+        `--port=${ep.port}`,
+        '--user=postgres',
+        '--dbname=regression',
+        `--inputdir=${inputDir}`,
+        `--outputdir=${outDir}`,
+        `--schedule=${filteredSchedulePath}`,
+      ];
+      const result = ctx.exec(runner, args, {
+        env: { ...process.env, PATH: `${refBinDir}:${process.env.PATH ?? ''}` },
+        timeoutMs: ctx.suiteTimeoutMs,
+      });
+      const stdout = asUtf8(result.stdout);
+      if (result.status !== 0) {
+        let diffSnippet = '';
+        const diffFile = join(outDir, 'regression.diffs');
+        if (await fileExists(diffFile)) {
+          diffSnippet = (await readFile(diffFile, 'utf8')).slice(0, 4000);
+        }
+        throw new MismatchError(
+          `${toolName} reported failures (exit ${result.status}):\n${stdout.trim()}\n${asUtf8(result.stderr).trim()}\n${diffSnippet}`.trim(),
+          { caseId, phaseId: toolName },
+        );
+      }
+      return {
+        detail: `${toolName} schedule passed (${filtered.testCount} tests)`,
+        digest: extractPassedTestsDigest(stdout),
+      };
+    },
+    { extraArgs: extraServerArgs },
+  );
+}
+
+async function parsePlpgsqlTests(plpgsqlDir: string): Promise<string[]> {
+  const makefilePath = join(plpgsqlDir, 'Makefile');
+  if (!(await fileExists(makefilePath))) {
+    throw new SetupError(`Missing PL/pgSQL Makefile at ${makefilePath}`);
+  }
+  const content = await readFile(makefilePath, 'utf8');
+  const joined = content.replace(/\\\n/g, ' ');
+  const match = /REGRESS\s*=\s*([^\n]+)/.exec(joined);
+  if (!match) {
+    throw new SetupError(`Could not extract REGRESS test list from ${makefilePath}`);
+  }
+  return match[1].trim().split(/\s+/).filter(Boolean);
+}
+
+export const REFERENCE_SUITE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>([
+  {
+    id: 'ref-pg-regress',
+    category: 'reference-pg-suites',
+    unit: 'regress',
+    description: 'PostgreSQL 19.0 reference pg_regress parallel_schedule executed against candidate server',
+    async run(ctx) {
+      return runRegressRunner(
+        'ref-pg-regress',
+        'pg_regress',
+        'src/test/regress',
+        'parallel_schedule',
+        C_ABI_REGRESS_EXCLUSIONS,
+        [],
+        ctx,
+      );
+    },
+  },
+  {
+    id: 'ref-isolationtester',
+    category: 'reference-pg-suites',
+    unit: 'isolation',
+    description: 'PostgreSQL 19.0 reference pg_isolation_regress isolation_schedule executed against candidate server',
+    async run(ctx) {
+      return runRegressRunner(
+        'ref-isolationtester',
+        'pg_isolation_regress',
+        'src/test/isolation',
+        'isolation_schedule',
+        C_ABI_ISOLATION_EXCLUSIONS,
+        ['-c', 'max_prepared_transactions=100'],
+        ctx,
+      );
+    },
+  },
+  {
+    id: 'ref-plpgsql-regress',
+    category: 'reference-pg-suites',
+    unit: 'plpgsql',
+    description: 'PostgreSQL 19.0 PL/pgSQL regression suite executed via pg_regress against candidate server',
+    async run(ctx) {
+      const sourceDir = requireSourceDir(ctx);
+      const plpgsqlDir = join(sourceDir, 'src', 'pl', 'plpgsql', 'src');
+      const tests = await parsePlpgsqlTests(plpgsqlDir);
+      const outDir = join(ctx.workDir, 'ref-plpgsql-out');
+      await mkdir(outDir, { recursive: true });
+      return withCandidateServer(ctx, 'ref-plpgsql', async server => {
+        const ep = server.endpoint();
+        const refBinDir = dirname(ctx.reference.psql);
+        const result = ctx.exec(
+          ctx.reference.pg_regress,
+          [
+            '--use-existing',
+            `--bindir=${refBinDir}`,
+            `--host=${ep.host}`,
+            `--port=${ep.port}`,
+            '--user=postgres',
+            '--dbname=pl_regression',
+            `--inputdir=${plpgsqlDir}`,
+            `--outputdir=${outDir}`,
+            ...tests,
+          ],
+          {
+            env: { ...process.env, PATH: `${refBinDir}:${process.env.PATH ?? ''}` },
+            timeoutMs: ctx.suiteTimeoutMs,
+          },
+        );
+        const stdout = asUtf8(result.stdout);
+        if (result.status !== 0) {
+          let diffSnippet = '';
+          const diffFile = join(outDir, 'regression.diffs');
+          if (await fileExists(diffFile)) {
+            diffSnippet = (await readFile(diffFile, 'utf8')).slice(0, 4000);
+          }
+          throw new MismatchError(
+            `PL/pgSQL pg_regress failed (exit ${result.status}):\n${stdout.trim()}\n${asUtf8(result.stderr).trim()}\n${diffSnippet}`.trim(),
+            { caseId: 'ref-plpgsql-regress', phaseId: 'plpgsql' },
+          );
+        }
+        return {
+          detail: `PL/pgSQL pg_regress passed (${tests.length} tests)`,
+          digest: extractPassedTestsDigest(stdout),
+        };
+      });
+    },
+  },
+  {
+    id: 'ref-tap-suites',
+    category: 'reference-pg-suites',
+    unit: 'tap',
+    description: 'PostgreSQL 19.0 Perl TAP suites (initdb, pg_ctl, pg_controldata, pg_resetwal, pg_checksums, pg_waldump, auth, recovery, ssl)',
+    async run(ctx) {
+      const sourceDir = requireSourceDir(ctx);
+      const perlCheck = ctx.exec('perl', ['-MIPC::Run', '-e', '1'], { isSetup: true, timeoutMs: 10_000 });
+      if (perlCheck.status !== 0) {
+        throw new SetupError(`Perl IPC::Run is required for PostgreSQL TAP suites: ${asUtf8(perlCheck.stderr)}`);
+      }
+      const existingDirs: string[] = [];
+      for (const rel of TAP_SUITE_DIRS) {
+        const full = join(sourceDir, rel);
+        if (await fileExists(full)) existingDirs.push(rel);
+      }
+      if (existingDirs.length === 0) {
+        throw new SetupError(`No PostgreSQL TAP test directories found under ${sourceDir}`);
+      }
+      const candBinDir = dirname(ctx.candidate.postgres);
+      const refBinDir = dirname(ctx.reference.psql);
+      const perlLibDir = join(sourceDir, 'src', 'test', 'perl');
+      const tapResults: string[] = [];
+      for (const rel of existingDirs) {
+        const suiteDir = join(sourceDir, rel);
+        const testOutDir = join(ctx.workDir, 'tap', rel.replace(/\//g, '_'));
+        await mkdir(testOutDir, { recursive: true });
+        const proveRes = ctx.exec('prove', ['-I', perlLibDir, '-r', suiteDir], {
+          cwd: dirname(suiteDir),
+          env: {
+            ...process.env,
+            PATH: `${candBinDir}:${refBinDir}:${process.env.PATH ?? ''}`,
+            PG_REGRESS: ctx.reference.pg_regress,
+            TESTDIR: testOutDir,
+            top_builddir: dirname(refBinDir),
+            top_srcdir: sourceDir,
+          },
+          timeoutMs: ctx.suiteTimeoutMs,
+        });
+        if (proveRes.status !== 0) {
+          throw new MismatchError(
+            `PostgreSQL TAP suite ${rel} failed (exit ${proveRes.status}):\n${asUtf8(proveRes.stdout).slice(-3000)}\n${asUtf8(proveRes.stderr).slice(-2000)}`.trim(),
+            { caseId: 'ref-tap-suites', phaseId: rel },
+          );
+        }
+        tapResults.push(`${rel}:ok`);
+      }
+      return {
+        detail: `${existingDirs.length} PostgreSQL 19.0 TAP suites passed`,
+        digest: sha256(tapResults.join('\n')),
+      };
+    },
+  },
+]);

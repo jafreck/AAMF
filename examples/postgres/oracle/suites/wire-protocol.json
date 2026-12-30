@@ -1,0 +1,75 @@
+{
+  "version": 1,
+  "probes": [
+    {
+      "id": "malformed-startup-rejected",
+      "kind": "malformed-startup",
+      "hexBytes": "00000008deadbeef",
+      "expectClosedOrError": true
+    },
+    {
+      "id": "ssl-request-negotiation",
+      "kind": "ssl-request",
+      "allowedReplies": ["S", "N"]
+    },
+    {
+      "id": "gssenc-request-negotiation",
+      "kind": "gssenc-request",
+      "allowedReplies": ["G", "N"]
+    }
+  ],
+  "simpleQueries": [
+    {
+      "id": "simple-multi-statement",
+      "sql": "SELECT 1 AS a; SELECT 'hello'::text AS b, NULL::int AS c",
+      "expectTxStatus": "I",
+      "expectResults": [
+        { "commandTag": "SELECT 1", "rows": [["1"]] },
+        { "commandTag": "SELECT 1", "rows": [["hello", null]] }
+      ]
+    },
+    {
+      "id": "simple-error-tx-state",
+      "sql": "BEGIN; SELECT 1/0",
+      "expectErrorSqlstate": "22012",
+      "expectTxStatus": "E",
+      "cleanupSql": "ROLLBACK"
+    }
+  ],
+  "extendedQueries": [
+    {
+      "id": "extended-bind-describe-execute",
+      "sql": "SELECT $1::int + $2::int AS total, $3::text AS label",
+      "paramOids": [23, 23, 25],
+      "params": ["19", "23", "pg19"],
+      "expectColumns": [
+        { "name": "total", "typeOid": 23 },
+        { "name": "label", "typeOid": 25 }
+      ],
+      "expectRows": [["42", "pg19"]],
+      "expectCommandTag": "SELECT 1"
+    },
+    {
+      "id": "extended-portal-suspension",
+      "sql": "SELECT g AS n FROM generate_series(1, 5) AS g ORDER BY g",
+      "maxRows": 2,
+      "expectSuspended": true,
+      "expectRows": [["1"], ["2"]]
+    }
+  ],
+  "copyRoundTrip": {
+    "id": "copy-in-out",
+    "setupSql": "CREATE TEMP TABLE wire_copy (id INT, val TEXT)",
+    "copyInSql": "COPY wire_copy (id, val) FROM STDIN",
+    "copyInPayload": "1\talpha\n2\tbeta\n3\t\\N\n",
+    "copyOutSql": "COPY (SELECT id, val FROM wire_copy ORDER BY id) TO STDOUT",
+    "expectCopyOut": "1\talpha\n2\tbeta\n3\t\\N\n"
+  },
+  "listenNotify": {
+    "id": "listen-notify",
+    "channel": "raa_pg_channel",
+    "payload": "sync-event-19",
+    "listenSql": "LISTEN raa_pg_channel",
+    "notifySql": "NOTIFY raa_pg_channel, 'sync-event-19'"
+  }
+}

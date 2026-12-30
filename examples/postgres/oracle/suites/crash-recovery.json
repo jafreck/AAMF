@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "setup": [
+    "DROP TABLE IF EXISTS crash_ledger",
+    "CREATE TABLE crash_ledger (id INT PRIMARY KEY, phase TEXT NOT NULL, amount INT NOT NULL)",
+    "CREATE INDEX crash_ledger_phase_idx ON crash_ledger (phase)"
+  ],
+  "committedBatches": [
+    {
+      "id": "pre-checkpoint-commit",
+      "statements": [
+        "BEGIN",
+        "INSERT INTO crash_ledger VALUES (1, 'committed-pre-ckpt', 100)",
+        "INSERT INTO crash_ledger VALUES (2, 'committed-pre-ckpt', 200)",
+        "COMMIT",
+        "CHECKPOINT"
+      ]
+    },
+    {
+      "id": "post-checkpoint-wal-commit",
+      "statements": [
+        "BEGIN",
+        "INSERT INTO crash_ledger VALUES (3, 'committed-post-ckpt', 300)",
+        "UPDATE crash_ledger SET amount = 250 WHERE id = 2",
+        "COMMIT"
+      ]
+    }
+  ],
+  "uncommittedStatements": [
+    "BEGIN",
+    "INSERT INTO crash_ledger VALUES (99, 'uncommitted-inflight', 9999)",
+    "UPDATE crash_ledger SET amount = -1 WHERE id = 1"
+  ],
+  "verifySql": "SELECT id, phase, amount FROM crash_ledger ORDER BY id",
+  "expectRows": [
+    ["1", "committed-pre-ckpt", "100"],
+    ["2", "committed-pre-ckpt", "250"],
+    ["3", "committed-post-ckpt", "300"]
+  ]
+}

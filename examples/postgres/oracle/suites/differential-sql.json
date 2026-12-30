@@ -1,0 +1,70 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "transactional-ddl-rollback",
+      "ordered": true,
+      "statements": [
+        "DROP TABLE IF EXISTS diff_ddl_t",
+        "BEGIN",
+        "CREATE TABLE diff_ddl_t (id INT PRIMARY KEY, v TEXT NOT NULL)",
+        "INSERT INTO diff_ddl_t VALUES (1, 'ephemeral')",
+        "ROLLBACK",
+        "SELECT count(*)::int FROM pg_class WHERE relname = 'diff_ddl_t'"
+      ]
+    },
+    {
+      "id": "savepoint-partial-rollback",
+      "ordered": true,
+      "statements": [
+        "DROP TABLE IF EXISTS diff_sp_t",
+        "CREATE TABLE diff_sp_t (id INT PRIMARY KEY, v TEXT)",
+        "BEGIN",
+        "INSERT INTO diff_sp_t VALUES (1, 'keep')",
+        "SAVEPOINT sp1",
+        "INSERT INTO diff_sp_t VALUES (2, 'discard')",
+        "ROLLBACK TO SAVEPOINT sp1",
+        "INSERT INTO diff_sp_t VALUES (3, 'also-keep')",
+        "COMMIT",
+        "SELECT id, v FROM diff_sp_t ORDER BY id"
+      ]
+    },
+    {
+      "id": "three-valued-logic-and-nulls",
+      "ordered": true,
+      "statements": [
+        "SELECT (TRUE AND NULL) IS NULL AS a, (FALSE AND NULL) AS b, (TRUE OR NULL) AS c, (FALSE OR NULL) IS NULL AS d, (NULL = NULL) IS NULL AS e, (NULL IS NOT DISTINCT FROM NULL) AS f"
+      ]
+    },
+    {
+      "id": "recursive-cte-and-windows",
+      "ordered": true,
+      "statements": [
+        "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 5) SELECT n, SUM(n) OVER (ORDER BY n ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)::int AS running FROM seq ORDER BY n"
+      ]
+    },
+    {
+      "id": "jsonb-arrays-and-upsert",
+      "ordered": true,
+      "statements": [
+        "DROP TABLE IF EXISTS diff_kv",
+        "CREATE TABLE diff_kv (k TEXT PRIMARY KEY, doc JSONB, tags TEXT[])",
+        "INSERT INTO diff_kv VALUES ('a', '{\"x\": 1, \"y\": [2, 3]}'::jsonb, ARRAY['p', 'q'])",
+        "INSERT INTO diff_kv VALUES ('a', '{\"x\": 9}'::jsonb, ARRAY['r']) ON CONFLICT (k) DO UPDATE SET doc = diff_kv.doc || EXCLUDED.doc, tags = diff_kv.tags || EXCLUDED.tags",
+        "SELECT k, (doc->>'x')::int AS x, array_length(tags, 1) AS ntags FROM diff_kv ORDER BY k"
+      ]
+    },
+    {
+      "id": "sqlstate-constraint-and-division-errors",
+      "ordered": true,
+      "statements": [
+        "DROP TABLE IF EXISTS diff_err",
+        "CREATE TABLE diff_err (id INT PRIMARY KEY CHECK (id > 0))",
+        "INSERT INTO diff_err VALUES (1)",
+        "INSERT INTO diff_err VALUES (1)",
+        "INSERT INTO diff_err VALUES (-1)",
+        "SELECT 1 / 0"
+      ]
+    }
+  ]
+}

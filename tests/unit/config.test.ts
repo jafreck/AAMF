@@ -79,6 +79,11 @@ describe('config schema', () => {
     const celeborn = load(resolve('examples/celeborn-worker/migration.config.json'));
     expect(celeborn.name).toBe('celeborn-worker-rs');
     expect(celeborn.target.language).toBe('rust');
+    const postgres = load(resolve('examples/postgres/migration.config.json'));
+    expect(postgres.name).toBe('postgres-rs');
+    expect(postgres.source.languages).toEqual(['c']);
+    expect(postgres.target.language).toBe('rust');
+    expect(postgres.target.oracle?.network).toBe('loopback');
   });
 
   it('supports relative parent oracle.assetsPath and parseConfig(spec) round-trips', () => {
