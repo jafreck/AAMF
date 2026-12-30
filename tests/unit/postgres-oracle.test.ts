@@ -128,6 +128,8 @@ describe('postgres example config and oracle', () => {
     expect(assetPaths.has('src/backend/catalog/system_views.sql')).toBe(true);
     expect(assetPaths.has('src/backend/catalog/information_schema.sql')).toBe(true);
     expect(assetPaths.has('src/backend/utils/misc/guc_parameters.dat')).toBe(true);
+    expect(assetPaths.has('src/include/catalog/pg_*.dat')).toBe(true);
+    expect(assetPaths.has('src/backend/snowball/stopwords/*.stop')).toBe(true);
     expect(assetPaths.has('src/timezone/data/tzdata.zi')).toBe(true);
     const indexerCmd = spec.source.indexing.indexers.c?.args?.join(' ') ?? '';
     expect(indexerCmd).toContain('-Dssl=openssl');

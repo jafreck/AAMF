@@ -148,103 +148,7 @@
         "role": "reference"
       },
       {
-        "path": "src/include/catalog/pg_aggregate.dat",
-        "role": "reference"
-      },
-      {
-        "path": "src/include/catalog/pg_am.dat",
-        "role": "reference"
-      },
-      {
-        "path": "src/include/catalog/pg_amop.dat",
-        "role": "reference"
-      },
-      {
-        "path": "src/include/catalog/pg_amproc.dat",
-        "role": "reference"
-      },
-      {
-        "path": "src/include/catalog/pg_auth_members.dat",
-        "role": "reference"
-      },
-      {
-        "path": "src/include/catalog/pg_authid.dat",
-        "role": "reference"
-      },
-      {
-        "path": "src/include/catalog/pg_cast.dat",
-        "role": "reference"
-      },
-      {
-        "path": "src/include/catalog/pg_class.dat",
-        "role": "reference"
-      },
-      {
-        "path": "src/include/catalog/pg_collation.dat",
-        "role": "reference"
-      },
-      {
-        "path": "src/include/catalog/pg_conversion.dat",
-        "role": "reference"
-      },
-      {
-        "path": "src/include/catalog/pg_database.dat",
-        "role": "reference"
-      },
-      {
-        "path": "src/include/catalog/pg_language.dat",
-        "role": "reference"
-      },
-      {
-        "path": "src/include/catalog/pg_namespace.dat",
-        "role": "reference"
-      },
-      {
-        "path": "src/include/catalog/pg_opclass.dat",
-        "role": "reference"
-      },
-      {
-        "path": "src/include/catalog/pg_operator.dat",
-        "role": "reference"
-      },
-      {
-        "path": "src/include/catalog/pg_opfamily.dat",
-        "role": "reference"
-      },
-      {
-        "path": "src/include/catalog/pg_proc.dat",
-        "role": "reference"
-      },
-      {
-        "path": "src/include/catalog/pg_range.dat",
-        "role": "reference"
-      },
-      {
-        "path": "src/include/catalog/pg_tablespace.dat",
-        "role": "reference"
-      },
-      {
-        "path": "src/include/catalog/pg_ts_config.dat",
-        "role": "reference"
-      },
-      {
-        "path": "src/include/catalog/pg_ts_config_map.dat",
-        "role": "reference"
-      },
-      {
-        "path": "src/include/catalog/pg_ts_dict.dat",
-        "role": "reference"
-      },
-      {
-        "path": "src/include/catalog/pg_ts_parser.dat",
-        "role": "reference"
-      },
-      {
-        "path": "src/include/catalog/pg_ts_template.dat",
-        "role": "reference"
-      },
-      {
-        "path": "src/include/catalog/pg_type.dat",
+        "path": "src/include/catalog/pg_*.dat",
         "role": "reference"
       },
       {
@@ -252,15 +156,7 @@
         "role": "reference"
       },
       {
-        "path": "src/backend/libpq/pg_hba.conf.sample",
-        "role": "reference"
-      },
-      {
-        "path": "src/backend/libpq/pg_hosts.conf.sample",
-        "role": "reference"
-      },
-      {
-        "path": "src/backend/libpq/pg_ident.conf.sample",
+        "path": "src/backend/libpq/pg_*.conf.sample",
         "role": "reference"
       },
       {
@@ -268,63 +164,7 @@
         "role": "reference"
       },
       {
-        "path": "src/backend/snowball/stopwords/danish.stop",
-        "role": "reference"
-      },
-      {
-        "path": "src/backend/snowball/stopwords/dutch.stop",
-        "role": "reference"
-      },
-      {
-        "path": "src/backend/snowball/stopwords/english.stop",
-        "role": "reference"
-      },
-      {
-        "path": "src/backend/snowball/stopwords/finnish.stop",
-        "role": "reference"
-      },
-      {
-        "path": "src/backend/snowball/stopwords/french.stop",
-        "role": "reference"
-      },
-      {
-        "path": "src/backend/snowball/stopwords/german.stop",
-        "role": "reference"
-      },
-      {
-        "path": "src/backend/snowball/stopwords/hungarian.stop",
-        "role": "reference"
-      },
-      {
-        "path": "src/backend/snowball/stopwords/italian.stop",
-        "role": "reference"
-      },
-      {
-        "path": "src/backend/snowball/stopwords/nepali.stop",
-        "role": "reference"
-      },
-      {
-        "path": "src/backend/snowball/stopwords/norwegian.stop",
-        "role": "reference"
-      },
-      {
-        "path": "src/backend/snowball/stopwords/portuguese.stop",
-        "role": "reference"
-      },
-      {
-        "path": "src/backend/snowball/stopwords/russian.stop",
-        "role": "reference"
-      },
-      {
-        "path": "src/backend/snowball/stopwords/spanish.stop",
-        "role": "reference"
-      },
-      {
-        "path": "src/backend/snowball/stopwords/swedish.stop",
-        "role": "reference"
-      },
-      {
-        "path": "src/backend/snowball/stopwords/turkish.stop",
+        "path": "src/backend/snowball/stopwords/*.stop",
         "role": "reference"
       },
       {
