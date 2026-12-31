@@ -54,11 +54,6 @@ export async function checkPaths(spec: Spec) {
     await access(dir, writeMode);
     if (!(await statfs(dir)).bavail) throw new Error(`No disk space at ${dir}`);
   }
-  if (spec.target.oracle?.assetsPath) {
-    const dir = spec.target.oracle.assetsPath;
-    if (!(await stat(dir)).isDirectory()) throw new Error(`Missing oracle assets directory: ${dir}`);
-    await access(dir, readMode);
-  }
   if (spec.target.oracle?.readablePaths?.length) {
     for (const entry of spec.target.oracle.readablePaths) {
       const info = await stat(entry);

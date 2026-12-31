@@ -35,8 +35,10 @@ function gitSubcommand(args: readonly string[]): string {
   return args[0] ?? 'command';
 }
 
-function gitEnv(spec: Spec) {
-  const { authorName, authorEmail } = spec.target.git;
+const GIT_AUTHOR_NAME = 'RAA Migration Bot';
+const GIT_AUTHOR_EMAIL = 'raa@local.invalid';
+
+function gitEnv() {
   const sink = nullDevice();
   return {
     sink,
@@ -48,18 +50,18 @@ function gitEnv(spec: Spec) {
       GIT_NO_REPLACE_OBJECTS: '1',
       GIT_NO_LAZY_FETCH: '1',
       GIT_TERMINAL_PROMPT: '0',
-      GIT_AUTHOR_NAME: authorName,
-      GIT_AUTHOR_EMAIL: authorEmail,
+      GIT_AUTHOR_NAME,
+      GIT_AUTHOR_EMAIL,
       GIT_AUTHOR_DATE: '@946684800 +0000',
-      GIT_COMMITTER_NAME: authorName,
-      GIT_COMMITTER_EMAIL: authorEmail,
+      GIT_COMMITTER_NAME: GIT_AUTHOR_NAME,
+      GIT_COMMITTER_EMAIL: GIT_AUTHOR_EMAIL,
       GIT_COMMITTER_DATE: '@946684800 +0000',
     },
   };
 }
 
 export function runner(spec: Spec, defaultGitDir?: string, defaultCwd = spec.target.path): GitRun {
-  const { sink, env } = gitEnv(spec);
+  const { sink, env } = gitEnv();
   const baseOptions = [
     '-c', `core.hooksPath=${sink}`,
     '-c', 'gc.auto=0',

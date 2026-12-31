@@ -77,6 +77,34 @@ describe('unified LanguageAdapter registry', () => {
     expect(adapter.env.cache).toEqual({ XDG_CACHE_HOME: 'cache', DUNE_CACHE_DIR: 'dune' });
     expect(isIgnoredPath(adapter, '_build/default/main.exe')).toBe(true);
     expect(resolveCommands(spec).test?.workspace).toBe('dune runtest');
+
+    const customSourceWithIndexer = parseConfig({
+      name: 'ocaml-source',
+      source: {
+        path: './src',
+        languages: ['ocaml'],
+        indexing: {
+          indexers: {
+            ocaml: { command: 'scip-ocaml', args: ['--output', '{output}'] },
+          },
+        },
+      },
+      target: { path: './out', language: 'rust' },
+      languages: {
+        ocaml: { extensions: ['.ml', '.mli'] },
+      },
+    }, '/workspace');
+    expect(() => checkCapabilities(customSourceWithIndexer)).not.toThrow();
+
+    const customSourceWithoutIndexer = parseConfig({
+      name: 'ocaml-source-missing',
+      source: { path: './src', languages: ['ocaml'] },
+      target: { path: './out', language: 'rust' },
+      languages: {
+        ocaml: { extensions: ['.ml', '.mli'] },
+      },
+    }, '/workspace');
+    expect(() => checkCapabilities(customSourceWithoutIndexer)).toThrow(/Missing SCIP source support for ocaml/);
   });
 
   it('merges custom overrides keyed by built-in alias and rejects duplicate alias configurations', () => {

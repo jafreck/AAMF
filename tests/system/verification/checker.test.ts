@@ -361,11 +361,9 @@ describe('sandboxed invariant checks', () => {
     try {
       const sourceDir = join(root, 'source');
       const targetDir = join(root, 'target');
-      const assetsDir = join(root, 'assets');
       const markerPath = join(root, 'outside-marker.json');
       await mkdir(join(targetDir, 'src'), { recursive: true });
       await mkdir(sourceDir, { recursive: true });
-      await mkdir(assetsDir, { recursive: true });
       await writeFile(join(targetDir, 'package.json'), '{"name":"demo","type":"module"}\n', 'utf8');
       await writeFile(join(targetDir, 'src/index.js'), 'export const value = 1;\n', 'utf8');
       await writeFile(
@@ -374,7 +372,7 @@ describe('sandboxed invariant checks', () => {
           "import fs from 'node:fs';",
           "import path from 'node:path';",
           "const built = fs.readFileSync(path.join(process.env.RAA_TARGET_PATH, 'built.txt'), 'utf8');",
-          `fs.writeFileSync(${JSON.stringify(markerPath)}, JSON.stringify({ cwd: process.cwd(), built, sourcePath: process.env.RAA_SOURCE_PATH, targetPath: process.env.RAA_TARGET_PATH, assetsPath: process.env.RAA_ORACLE_ASSETS, scope: process.env.RAA_SCOPE, ci: process.env.CI }));`,
+          `fs.writeFileSync(${JSON.stringify(markerPath)}, JSON.stringify({ cwd: process.cwd(), built, sourcePath: process.env.RAA_SOURCE_PATH, targetPath: process.env.RAA_TARGET_PATH, scope: process.env.RAA_SCOPE, ci: process.env.CI }));`,
           "const src = fs.readFileSync(path.join(process.env.RAA_TARGET_PATH, 'src', 'index.js'), 'utf8');",
           "if (src.includes('FAIL_ORACLE')) { console.error('oracle-failed'); process.exit(2); }",
           "console.log('unconfined-oracle-ok');",
@@ -395,7 +393,6 @@ describe('sandboxed invariant checks', () => {
           },
           oracle: {
             command: process.platform === 'win32' ? 'node "%RAA_SOURCE_PATH%\\oracle.mjs"' : 'node "$RAA_SOURCE_PATH/oracle.mjs"',
-            assetsPath: assetsDir,
             confinement: 'none',
           },
         },
@@ -413,7 +410,6 @@ describe('sandboxed invariant checks', () => {
       expect(observed.built).toBe('fresh-artifact');
       expect(observed).toMatchObject({
         sourcePath: spec.source.path,
-        assetsPath: spec.target.oracle?.assetsPath,
         scope: 'workspace',
         ci: '1',
       });
@@ -626,17 +622,13 @@ describe('sandboxed invariant checks', () => {
           language: 'javascript',
           commands: { build: 'node --check src/index.js', test: 'node --check src/index.js' },
           oracle: {
-            command: process.platform === 'win32'
-              ? 'node "%RAA_ORACLE_ASSETS%\\oracle.mjs"'
-              : 'node "$RAA_ORACLE_ASSETS/oracle.mjs"',
-            assetsPath: assetsDir,
+            command: `node "${join(assetsDir, 'oracle.mjs')}"`,
+            readablePaths: [assetsDir],
             network: 'loopback',
             services: [
               {
                 name: 'echo',
-                command: process.platform === 'win32'
-                  ? 'node "%RAA_ORACLE_ASSETS%\\service.mjs"'
-                  : 'node "$RAA_ORACLE_ASSETS/service.mjs"',
+                command: `node "${join(assetsDir, 'service.mjs')}"`,
                 readyTimeoutMs: 10_000,
               },
             ],
@@ -887,10 +879,7 @@ describe('sandboxed invariant checks', () => {
         'utf8',
       );
 
-      const svcCmd = (name: string) =>
-        process.platform === 'win32'
-          ? `node "%RAA_ORACLE_ASSETS%\\service.mjs" ${name}`
-          : `node "$RAA_ORACLE_ASSETS/service.mjs" ${name}`;
+      const svcCmd = (name: string) => `node "${join(assetsDir, 'service.mjs')}" ${name}`;
 
       const spec = parseConfig({
         name: 'oracle-services-filter-sys',
@@ -901,10 +890,8 @@ describe('sandboxed invariant checks', () => {
           language: 'javascript',
           commands: { build: 'node --check src/index.js', test: 'node --check src/index.js' },
           oracle: {
-            command: process.platform === 'win32'
-              ? 'node "%RAA_ORACLE_ASSETS%\\oracle.mjs"'
-              : 'node "$RAA_ORACLE_ASSETS/oracle.mjs"',
-            assetsPath: assetsDir,
+            command: `node "${join(assetsDir, 'oracle.mjs')}"`,
+            readablePaths: [assetsDir],
             network: 'loopback',
             services: [
               { name: 'alpha', command: svcCmd('alpha'), matchFilters: ['alpha', 'alpha-*'], readyTimeoutMs: 10_000 },
@@ -987,10 +974,8 @@ describe('sandboxed invariant checks', () => {
           language: 'javascript',
           commands: { build: 'node --check src/index.js', test: 'node --check src/index.js' },
           oracle: {
-            command: process.platform === 'win32'
-              ? 'node "%RAA_ORACLE_ASSETS%\\oracle.mjs"'
-              : 'node "$RAA_ORACLE_ASSETS/oracle.mjs"',
-            assetsPath: assetsDir,
+            command: `node "${join(assetsDir, 'oracle.mjs')}"`,
+            readablePaths: [assetsDir],
           },
         },
         checks: { lint: 'off', autoFormat: false },
@@ -1019,10 +1004,8 @@ describe('sandboxed invariant checks', () => {
           language: 'javascript',
           commands: { build: 'node --check src/index.js', test: 'node --check src/index.js' },
           oracle: {
-            command: process.platform === 'win32'
-              ? 'node "%RAA_ORACLE_ASSETS%\\oracle.mjs"'
-              : 'node "$RAA_ORACLE_ASSETS/oracle.mjs"',
-            assetsPath: assetsDir,
+            command: `node "${join(assetsDir, 'oracle.mjs')}"`,
+            readablePaths: [assetsDir],
           },
         },
         checks: { lint: 'off', autoFormat: false },
@@ -1144,17 +1127,13 @@ describe('sandboxed invariant checks', () => {
           language: 'javascript',
           commands: { build: 'node --check src/index.js', test: 'node --check src/index.js' },
           oracle: {
-            command: process.platform === 'win32'
-              ? 'node "%RAA_ORACLE_ASSETS%\\oracle.mjs"'
-              : 'node "$RAA_ORACLE_ASSETS/oracle.mjs"',
-            assetsPath: assetsDir,
+            command: `node "${join(assetsDir, 'oracle.mjs')}"`,
+            readablePaths: [assetsDir],
             network: 'loopback',
             services: [
               {
                 name: 'flaky',
-                command: process.platform === 'win32'
-                  ? 'node "%RAA_ORACLE_ASSETS%\\crashing-service.mjs"'
-                  : 'node "$RAA_ORACLE_ASSETS/crashing-service.mjs"',
+                command: `node "${join(assetsDir, 'crashing-service.mjs')}"`,
                 readyTimeoutMs: 10_000,
               },
             ],

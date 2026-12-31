@@ -95,5 +95,38 @@ describe('indexer configuration', () => {
         args: ['-c', 'echo ok', 'sh', '{output}'],
       },
     ]);
+
+    const customLangSpec = parseConfig({
+      name: 'idx-custom',
+      source: {
+        path: 'source',
+        languages: ['ocaml'],
+        indexing: {
+          indexers: {
+            ocaml: { command: 'scip-ocaml', args: ['index', '--out', '{output}'] },
+          },
+        },
+      },
+      target: { path: 'target', language: 'rust' },
+      languages: {
+        ocaml: { extensions: ['.ml'] },
+      },
+    }, '/tmp/idx-unit');
+    const customLang = indexerConfiguration(customLangSpec);
+    expect(customLang.effective.ocaml).toEqual({
+      id: 'raa:ocaml',
+      command: 'scip-ocaml',
+      args: ['index', '--out', '{output}'],
+      requiresCompdb: false,
+      inferTsconfig: false,
+    });
+    expect(customLang.overrides).toEqual([
+      {
+        id: 'raa:ocaml',
+        languages: ['ocaml'],
+        command: 'scip-ocaml',
+        args: ['index', '--out', '{output}'],
+      },
+    ]);
   });
 });

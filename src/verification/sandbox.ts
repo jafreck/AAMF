@@ -15,7 +15,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { basename, delimiter, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
-import { Sandbox, type LoopbackListener, type NetworkPolicy, type SandboxExecResult } from '@cadre-dev/framework/sandbox';
+import { Sandbox, type NetworkPolicy, type SandboxExecResult } from '@cadre-dev/framework/sandbox';
 import { cloneDirCow } from '@cadre-dev/workspace';
 import type { OracleConfinement, OracleNetwork, Spec } from '../config.ts';
 import { path as relPath, type Environment } from '../contracts.ts';
@@ -253,18 +253,14 @@ export interface SandboxJob {
 
 function resolveSandboxNetwork(
   network: OracleNetwork | undefined,
-  loopbackListeners: readonly LoopbackListener[] | undefined,
   forwardHostPorts?: readonly number[],
 ): NetworkPolicy {
   if (network === 'loopback') {
-    if (loopbackListeners?.length) {
-      throw new Error('loopback network mode cannot be combined with explicit loopbackListeners');
-    }
     return forwardHostPorts?.length
       ? { mode: 'loopback', forwardHostPorts }
       : { mode: 'loopback' };
   }
-  return { mode: 'none', listeners: loopbackListeners };
+  return { mode: 'none' };
 }
 
 interface SandboxContext {
@@ -283,7 +279,6 @@ interface SandboxContext {
       readonly network?: OracleNetwork;
       readonly confinement?: OracleConfinement;
       readonly unixSocketDir?: string;
-      readonly loopbackListeners?: readonly LoopbackListener[];
       readonly forwardHostPorts?: readonly number[];
       readonly onOutput?: (chunk: string, stream: 'stdout' | 'stderr') => void;
       readonly maxBuffer?: number;
@@ -369,9 +364,6 @@ async function withSandbox<T>(
           ...execOptions.vars,
         };
         if (execOptions.confinement === 'none') {
-          if (execOptions.loopbackListeners?.length) {
-            throw new Error('loopbackListeners requires OS confinement');
-          }
           unconfinedSandbox ??= new Sandbox({ mode: 'disabled', scratchBaseDir: scratch });
           return unconfinedSandbox.exec({
             command: direct ? direct.command : command,
@@ -394,7 +386,6 @@ async function withSandbox<T>(
           signal: execSignal,
           network: resolveSandboxNetwork(
             execOptions.network,
-            execOptions.loopbackListeners,
             execOptions.forwardHostPorts,
           ),
           writableRoots: [
@@ -545,7 +536,6 @@ export async function runInSandbox<T>(
   env: Environment,
   fn: (job: SandboxJob) => Promise<T>,
 ): Promise<T> {
-  const oracleAssets = spec.target.oracle?.assetsPath;
   const oracleNetwork = spec.target.oracle?.network === 'unix-socket';
   let targetLanguageHostPaths: Awaited<ReturnType<typeof resolveLanguageHostPaths>> | undefined;
   let oracleLanguageHostPaths: Awaited<ReturnType<typeof resolveLanguageHostPaths>> | undefined;
@@ -609,7 +599,6 @@ export async function runInSandbox<T>(
                   ...languageHostPaths.env,
                   RAA_SOURCE_PATH: spec.source.path,
                   RAA_TARGET_PATH: ctx.cwd,
-                  RAA_ORACLE_ASSETS: oracleAssets,
                   RAA_ORACLE_LOG_DIR: oracleLogDir,
                 }),
                 signal: env.signal,
@@ -624,7 +613,6 @@ export async function runInSandbox<T>(
             ],
             readableRoots: [
               ...(options.oracle ? oracleReadableRoots : [env.sourceRoot]),
-              ...(options.oracle && oracleAssets ? [oracleAssets] : []),
               ...languageHostPaths.roots,
               ...(oracleLogDir ? [oracleLogDir] : []),
               ...(options.readableRoots ?? []),
@@ -633,7 +621,6 @@ export async function runInSandbox<T>(
             network: options.oracle ? spec.target.oracle?.network : undefined,
             confinement: options.oracle ? spec.target.oracle?.confinement : undefined,
             unixSocketDir: options.oracle ? oracleSocketDir : undefined,
-            loopbackListeners: options.oracle ? spec.target.oracle?.loopbackListeners : undefined,
             forwardHostPorts: options.oracle ? services?.ports : undefined,
             defaultVars: options.oracle ? services?.env : undefined,
             signal: options.oracle ? services?.signal : undefined,
@@ -648,7 +635,6 @@ export async function runInSandbox<T>(
               ...languageHostPaths.env,
               RAA_SOURCE_PATH: options.oracle ? spec.source.path : env.sourceRoot,
               RAA_TARGET_PATH: ctx.cwd,
-              RAA_ORACLE_ASSETS: options.oracle ? oracleAssets : undefined,
               RAA_ORACLE_SOCKET_DIR: options.oracle ? oracleSocketDir : undefined,
               RAA_ORACLE_LOG_DIR: oracleLogDir,
               ...vars,

@@ -6,8 +6,8 @@ import { parseConfig } from '../../src/config.ts';
 import { preservesPosixMode } from '../../src/platform.ts';
 import { checkPaths } from '../../src/preflight.ts';
 
-describe('preflight checkPaths oracle assetsPath validation', () => {
-  it('accepts a readable oracle assets directory and rejects missing or non-directory paths', async () => {
+describe('preflight checkPaths oracle readablePaths validation', () => {
+  it('accepts readable oracle directories and files and rejects missing paths', async () => {
     const root = await mkdtemp(join(tmpdir(), 'raa-sys-preflight-'));
     try {
       const sourceDir = join(root, 'source');
@@ -28,7 +28,7 @@ describe('preflight checkPaths oracle assetsPath validation', () => {
         target: {
           path: './target',
           language: 'javascript',
-          oracle: { command: 'node oracle.mjs', assetsPath: 'oracle-assets' },
+          oracle: { command: 'node oracle.mjs', readablePaths: ['oracle-assets', 'oracle-file.txt'] },
         },
       }, root);
       await expect(checkPaths(validSpec)).resolves.toMatchObject({ source: { existing: await realpath(sourceDir) } });
@@ -40,28 +40,16 @@ describe('preflight checkPaths oracle assetsPath validation', () => {
         target: {
           path: './target',
           language: 'javascript',
-          oracle: { command: 'node oracle.mjs', assetsPath: 'does-not-exist' },
+          oracle: { command: 'node oracle.mjs', readablePaths: ['does-not-exist'] },
         },
       }, root);
       await expect(checkPaths(missingSpec)).rejects.toMatchObject({ code: 'ENOENT' });
-
-      const fileSpec = parseConfig({
-        name: 'preflight-file',
-        stateDir: './state',
-        source: { path: './source', languages: ['typescript'] },
-        target: {
-          path: './target',
-          language: 'javascript',
-          oracle: { command: 'node oracle.mjs', assetsPath: 'oracle-file.txt' },
-        },
-      }, root);
-      await expect(checkPaths(fileSpec)).rejects.toThrow(/Missing oracle assets directory/);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
   });
 
-  it('rejects an unreadable oracle assets directory when POSIX modes are enforced', async () => {
+  it('rejects an unreadable oracle readablePaths directory when POSIX modes are enforced', async () => {
     if (!preservesPosixMode() || process.getuid?.() === 0) return;
     const root = await mkdtemp(join(tmpdir(), 'raa-sys-preflight-perm-'));
     const assetsDir = join(root, 'oracle-assets');
@@ -81,7 +69,7 @@ describe('preflight checkPaths oracle assetsPath validation', () => {
         target: {
           path: './target',
           language: 'javascript',
-          oracle: { command: 'node oracle.mjs', assetsPath: 'oracle-assets' },
+          oracle: { command: 'node oracle.mjs', readablePaths: ['oracle-assets'] },
         },
       }, root);
       await expect(checkPaths(unreadableSpec)).rejects.toMatchObject({ code: 'EACCES' });

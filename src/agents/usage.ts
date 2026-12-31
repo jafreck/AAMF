@@ -1,24 +1,10 @@
 import type { AgentResponse, TokenUsage } from '@cadre-dev/framework/agent';
-import type { Spec } from '../config.ts';
 import type { Usage, UsageCoverage } from '../contracts.ts';
 
 export interface Receipt extends Usage {
   coverage: UsageCoverage;
-  pricing?: Spec['agents']['costOverrides'];
   durationMs?: number;
   queueMs?: number;
-}
-
-function isZeroUsageRow(row: {
-  readonly input: number;
-  readonly output: number;
-  readonly cachedInput?: number;
-  readonly cacheWriteInput?: number;
-}): boolean {
-  return row.input === 0
-    && row.output === 0
-    && (row.cachedInput ?? 0) === 0
-    && (row.cacheWriteInput ?? 0) === 0;
 }
 
 function modelUsage(rows: NonNullable<TokenUsage['byModel']>): NonNullable<Receipt['byModel']> {
@@ -30,7 +16,7 @@ function modelUsage(rows: NonNullable<TokenUsage['byModel']>): NonNullable<Recei
   }]));
 }
 
-export function measured(response: AgentResponse, overrides: Spec['agents']['costOverrides']): Receipt {
+export function measured(response: AgentResponse): Receipt {
   const usage: Receipt = {
     durationMs: Math.max(0, response.durationMs),
     queueMs: Math.max(0, response.queueDelayMs ?? 0),
@@ -51,36 +37,8 @@ export function measured(response: AgentResponse, overrides: Spec['agents']['cos
       usage.cacheRead = tokens.cachedInput;
       usage.cacheWrite = tokens.cacheWriteInput;
     }
-    if (overrides && tokens.status === 'complete') {
-      let total = 0;
-      let pricedRows = 0;
-      const prices: NonNullable<typeof overrides> = {};
-      const fallbackModel = !Object.hasOwn(overrides, tokens.model) && response.model
-        ? response.model
-        : tokens.model;
-      for (const [name, row] of Object.entries(tokens.byModel ?? { [fallbackModel]: tokens })) {
-        if (name === 'unknown' && isZeroUsageRow(row)) continue;
-        if (!Object.hasOwn(overrides, name)) {
-          total = NaN;
-          break;
-        }
-        const price = overrides[name];
-        prices[name] = price;
-        pricedRows += 1;
-        const { cachedInput: read = 0, cacheWriteInput: write = 0 } = row;
-        total += Math.max(0, row.input - read - write) * price.input
-          + row.output * price.output
-          + read * (price.cacheRead ?? price.input)
-          + write * (price.cacheWrite ?? price.input);
-      }
-      if (pricedRows > 0 && Number.isFinite(total)) {
-        usage.cost = total / 1_000_000;
-        usage.costSource = 'estimated';
-        usage.pricing = prices;
-      }
-    }
   }
-  if (usage.cost === undefined && response.costUsd !== undefined) {
+  if (response.costUsd !== undefined) {
     usage.cost = response.costUsd;
     usage.costSource = 'provider';
   }

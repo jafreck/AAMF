@@ -37,7 +37,9 @@ export function defaultIndexers(): Record<string, Indexer> {
 
 export function indexerConfiguration(spec: Spec): IndexerConfiguration {
   const effective = defaultIndexers();
-  for (const adapter of sourceAdapters(spec)) {
+  const adapters = sourceAdapters(spec);
+  const sourceIds = new Set(adapters.map(adapter => adapter.id));
+  for (const adapter of adapters) {
     if (!effective[adapter.id] && adapter.scip?.command) {
       effective[adapter.id] = {
         id: `raa:${adapter.id}`,
@@ -61,19 +63,20 @@ export function indexerConfiguration(spec: Spec): IndexerConfiguration {
 
   for (const [lang, setting] of Object.entries(spec.source.indexing.indexers)) {
     const prior = effective[lang];
-    if (!prior) throw new Error(`Unknown SCIP indexer language: ${lang}`);
-    const command = setting.command ?? prior.command;
-    const args = setting.args ? [...setting.args] : [...prior.args];
+    if (!prior && !sourceIds.has(lang)) throw new Error(`Unknown SCIP indexer language: ${lang}`);
+    const command = setting.command ?? prior?.command;
+    if (!command) throw new Error(`Missing SCIP indexer command for ${lang}`);
+    const args = setting.args ? [...setting.args] : prior ? [...prior.args] : [];
     const requiresCompdb = setting.args
       ? args.some(arg => arg.includes('{compdb}'))
-      : prior.requiresCompdb;
-    const inferTsconfig = prior.inferTsconfig && command === prior.command;
+      : Boolean(prior?.requiresCompdb);
+    const inferTsconfig = Boolean(prior?.inferTsconfig && command === prior.command);
     const hasEnv = Object.keys(setting.env).length > 0;
     const env = hasEnv ? { ...setting.env } : undefined;
     const cwd = setting.cwd;
 
     effective[lang] = {
-      id: prior.id,
+      id: prior?.id ?? `raa:${lang}`,
       command,
       args,
       requiresCompdb,

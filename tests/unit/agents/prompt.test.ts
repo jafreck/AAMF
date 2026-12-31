@@ -47,10 +47,22 @@ describe('3-role agents and prompt builder', () => {
     expect(ROLES.worker.grants).toEqual({ write: true, shell: true });
   });
 
-  it('routes models by role and escalates on retry attempt threshold', () => {
+  it('routes models by role, preserves context tier overrides, and escalates on retry attempt threshold', () => {
     expect(resolveModelRoute(spec.agents, { role: 'planner', attempt: 1 }).model).toBe('opus');
     expect(resolveModelRoute(spec.agents, { role: 'worker', attempt: 1 }).model).toBe('sonnet');
     expect(resolveModelRoute(spec.agents, { role: 'worker', attempt: 2 }).model).toBe('opus');
+
+    const copilotSpec = makeSpec('/tmp/prompt-copilot', {
+      agents: {
+        runtime: 'copilot',
+        models: {
+          default: { model: 'gpt-5', context: 'long_context' },
+          reviewer: { context: null },
+        },
+      },
+    });
+    expect(resolveModelRoute(copilotSpec.agents, { role: 'worker', attempt: 1 }).context).toBe('long_context');
+    expect(resolveModelRoute(copilotSpec.agents, { role: 'reviewer', attempt: 1 }).context).toBeNull();
   });
 
   it('centralizes default CLI executables per runtime', () => {
@@ -184,52 +196,41 @@ describe('3-role agents and prompt builder', () => {
     }))).toThrow(/no output for 30s/);
   });
 
-  it('applies costOverrides when cache fields are omitted or byModel includes zero-token unknown rows', () => {
-    const overrides = {
-      sonnet: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
-    };
-    const withoutCacheFields = measured(fakeResponse({
+  it('records provider-reported cost and token usage in measured receipts', () => {
+    const withProviderCost = measured(fakeResponse({
       model: 'sonnet',
+      costUsd: 4.5,
       usage: {
         status: 'complete',
         model: 'sonnet',
         input: 1_000_000,
         output: 100_000,
+        cachedInput: 250_000,
+        cacheWriteInput: 50_000,
       },
-    }), overrides);
-    expect(withoutCacheFields.costSource).toBe('estimated');
-    expect(withoutCacheFields.cost).toBeCloseTo(4.5);
+    }));
+    expect(withProviderCost.costSource).toBe('provider');
+    expect(withProviderCost.cost).toBeCloseTo(4.5);
+    expect(withProviderCost.input).toBe(1_000_000);
+    expect(withProviderCost.output).toBe(100_000);
+    expect(withProviderCost.cacheRead).toBe(250_000);
+    expect(withProviderCost.cacheWrite).toBe(50_000);
 
-    const withZeroUnknown = measured(fakeResponse({
-      model: 'sonnet',
+    const withoutProviderCost = measured(fakeResponse({
       usage: {
         status: 'complete',
         model: 'sonnet',
-        input: 1_000_000,
-        output: 100_000,
+        input: 500_000,
+        output: 50_000,
         byModel: {
           unknown: { input: 0, output: 0 },
-          sonnet: { input: 1_000_000, output: 100_000 },
+          sonnet: { input: 500_000, output: 50_000 },
         },
       },
-    }), overrides);
-    expect(withZeroUnknown.costSource).toBe('estimated');
-    expect(withZeroUnknown.cost).toBeCloseTo(4.5);
-
-    const withNonZeroUnknown = measured(fakeResponse({
-      model: 'sonnet',
-      usage: {
-        status: 'complete',
-        model: 'sonnet',
-        input: 1_000_000,
-        output: 100_000,
-        byModel: {
-          unknown: { input: 500, output: 100 },
-          sonnet: { input: 1_000_000, output: 100_000 },
-        },
-      },
-    }), overrides);
-    expect(withNonZeroUnknown.cost).toBeUndefined();
+    }));
+    expect(withoutProviderCost.observedModel).toBe('sonnet');
+    expect(withoutProviderCost.cost).toBeUndefined();
+    expect(withoutProviderCost.costSource).toBeUndefined();
   });
 
   it('updates promptHash with schemaError when retrying ResponseCorrection in createDispatch', async () => {

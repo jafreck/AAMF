@@ -92,7 +92,7 @@ describe('config schema', () => {
     expect(loaded.stateDir).toBe(join(dir, 'state'));
   });
 
-  it('supports relative parent oracle.assetsPath and parseConfig(spec) round-trips', () => {
+  it('supports relative parent oracle.readablePaths and parseConfig(spec) round-trips', () => {
     const first = parseConfig({
       name: 'demo',
       source: { path: './src', languages: ['python'] },
@@ -101,18 +101,19 @@ describe('config schema', () => {
         language: 'rust',
         oracle: {
           command: 'run-oracle',
-          assetsPath: '../fixtures/oracle-data',
+          readablePaths: ['../fixtures/oracle-data'],
         },
       },
     }, '/workspace/project');
 
-    expect(first.target.oracle?.assetsPath).toBe('/workspace/fixtures/oracle-data');
+    expect(first.target.oracle?.readablePaths).toEqual(['/workspace/fixtures/oracle-data']);
     expect(first.target.oracle?.confinement).toBe('confined');
+    expect(first.target.git).toEqual({ autoInit: true });
     const roundTripped = parseConfig(first, '/workspace/project');
     expect(roundTripped).toEqual(first);
   });
 
-  it('supports oracle network loopback and confinement modes while rejecting invalid combinations', () => {
+  it('supports oracle network loopback and confinement modes and Copilot long_context model routing', () => {
     const parseOracle = (oracle: Record<string, unknown>) => parseConfig({
       name: 'demo',
       source: { path: './src', languages: ['python'] },
@@ -125,20 +126,63 @@ describe('config schema', () => {
     });
     expect(parseOracle({ confinement: 'none' }).target.oracle?.confinement).toBe('none');
 
-    for (const invalid of [
-      { network: 'loopback', loopbackListeners: [{ name: 'api' }] },
-      { confinement: 'none', loopbackListeners: [{ name: 'api' }] },
-    ]) {
-      let caught: unknown;
-      try {
-        parseOracle(invalid);
-      } catch (error) {
-        caught = error;
-      }
-      expect(caught).toBeInstanceOf(ConfigurationError);
-      expect((caught as ConfigurationError).issues).toContainEqual(
-        expect.objectContaining({ path: ['target', 'oracle', 'loopbackListeners'] }),
-      );
+    const withLongContext = parseConfig({
+      name: 'demo',
+      source: { path: './src', languages: ['python'] },
+      target: { path: './out', language: 'rust' },
+      agents: {
+        runtime: 'copilot',
+        models: {
+          default: { model: 'gpt-5', context: 'long_context' },
+          reviewer: { context: null },
+        },
+      },
+    }, '/workspace');
+    expect(withLongContext.agents.models.default?.context).toBe('long_context');
+    expect(withLongContext.agents.models.reviewer?.context).toBeNull();
+  });
+
+  it('rejects removed config knobs', () => {
+    const invalidConfigs: Record<string, unknown>[] = [
+      {
+        name: 'demo',
+        source: { path: './src', languages: ['python'] },
+        target: { path: './out', language: 'rust', oracle: { command: 'run-oracle', assetsPath: './oracle' } },
+      },
+      {
+        name: 'demo',
+        source: { path: './src', languages: ['python'] },
+        target: {
+          path: './out',
+          language: 'rust',
+          oracle: { command: 'run-oracle', loopbackListeners: [{ name: 'api' }] },
+        },
+      },
+      {
+        name: 'demo',
+        source: { path: './src', languages: ['python'] },
+        target: { path: './out', language: 'rust', git: { authorName: 'Custom Bot' } },
+      },
+      {
+        name: 'demo',
+        source: { path: './src', languages: ['python'] },
+        target: { path: './out', language: 'rust', git: { authorEmail: 'bot@example.invalid' } },
+      },
+      {
+        name: 'demo',
+        source: { path: './src', languages: ['python'] },
+        target: { path: './out', language: 'rust' },
+        agents: { costOverrides: { sonnet: { input: 3, output: 15 } } },
+      },
+      {
+        name: 'demo',
+        source: { path: './src', languages: ['python'] },
+        target: { path: './out', language: 'rust' },
+        languages: { ocaml: { extensions: ['.ml'], scipCommand: 'scip-ocaml' } },
+      },
+    ];
+    for (const input of invalidConfigs) {
+      expect(() => parseConfig(input, '/workspace')).toThrow(ConfigurationError);
     }
   });
 
@@ -249,7 +293,6 @@ describe('config schema', () => {
         language: 'rust',
         oracle: {
           command: 'run-oracle',
-          assetsPath: './oracle',
           readablePaths: ['../shared-deps', '../shared-deps', './fixtures'],
         },
       },

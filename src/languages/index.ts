@@ -118,9 +118,7 @@ function buildRegistry(customLanguages: Spec['languages']): Map<string, Language
       test: mergeScoped(base?.test, custom.test),
       lint: mergeScoped(base?.lint, custom.lint),
       format: mergeFormat(base?.format, custom.format),
-      scip: custom.scipCommand
-        ? { ...base?.scip, command: custom.scipCommand }
-        : base?.scip,
+      scip: base?.scip,
       lockfile: custom.lockfiles
         ? { ...base?.lockfile, files: custom.lockfiles }
         : base?.lockfile,
@@ -207,7 +205,9 @@ export function isMetadataFile(adapters: readonly LanguageAdapter[], fileName: s
 export function checkCapabilities(spec: Spec): void {
   const sources = sourceAdapters(spec);
   for (const adapter of sources) {
-    if (!adapter.scip?.command) throw new Error(`Missing SCIP source support for ${adapter.id}`);
+    if (!adapter.scip?.command && !spec.source.indexing.indexers[adapter.id]?.command) {
+      throw new Error(`Missing SCIP source support for ${adapter.id}`);
+    }
   }
   for (const name of Object.keys(spec.source.indexing.indexers)) {
     if (!sources.some(adapter => adapter.id === name)) {
