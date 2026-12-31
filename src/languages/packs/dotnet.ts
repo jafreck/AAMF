@@ -17,5 +17,8 @@ export const csharpAdapter = defineAdapter({
     matches: file => file.endsWith('.csproj'),
     parse: text => parseProjectXml(text, true),
   },
-  env: { cache: { NUGET_PACKAGES: 'nuget', DOTNET_CLI_HOME: 'dotnet' } },
+  env: {
+    cache: { NUGET_PACKAGES: 'nuget', DOTNET_CLI_HOME: 'dotnet' },
+    sharedCache: { NUGET_PACKAGES: 'nuget' },
+  },
 });

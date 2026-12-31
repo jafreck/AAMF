@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import type { ConfinementCheckResult } from '@cadre-dev/framework/sandbox';
 import { describe, expect, it, vi } from 'vitest';
 import { parseConfig } from '../../../src/config.ts';
+import { language } from '../../../src/languages/index.ts';
 import {
   containsPath,
   makeWritableRecursive,
@@ -12,7 +13,13 @@ import {
 } from '../../../src/platform.ts';
 import { targetTools } from '../../../src/preflight.ts';
 import { trimOutput } from '../../../src/verification/index.ts';
-import { cloneDirectory, directCommand, resolveLanguageHostPaths } from '../../../src/verification/sandbox.ts';
+import {
+  cloneDirectory,
+  directCommand,
+  formatInSandbox,
+  openExclusiveLogStream,
+  resolveLanguageHostPaths,
+} from '../../../src/verification/sandbox.ts';
 
 describe('sandbox directCommand parser', () => {
   it('parses simple commands without invoking a shell', () => {
@@ -23,6 +30,20 @@ describe('sandbox directCommand parser', () => {
     expect(directCommand('pytest "tests/unit"')).toEqual({
       command: 'pytest',
       args: ['tests/unit'],
+    });
+    const rSpec = parseConfig({
+      name: 'r-direct',
+      source: { path: './src', languages: ['typescript'] },
+      target: { path: './out', language: 'r' },
+    }, '/workspace');
+    const rAdapter = language(rSpec, 'r');
+    expect(directCommand(rAdapter.build!.workspace)).toEqual({
+      command: 'Rscript',
+      args: ['-e', "invisible(lapply(list.files('R', full.names=TRUE), parse))"],
+    });
+    expect(directCommand(rAdapter.test!.workspace)).toEqual({
+      command: 'Rscript',
+      args: ['-e', "testthat::test_dir('tests/testthat')"],
     });
   });
 
@@ -337,5 +358,49 @@ describe('sandbox directCommand parser', () => {
       verifyConfinement(fakeSandbox, baseDir, 'evict-on-fail'),
     ).resolves.toEqual(okResult);
     expect(verify).toHaveBeenCalledTimes(5);
+  });
+
+  it('caps openExclusiveLogStream output once maxBytes is exceeded', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-log-cap-unit-'));
+    try {
+      const logPath = join(root, 'oracle.stdout.log');
+      const log = await openExclusiveLogStream(logPath, 16);
+      log.write('1234567890');
+      log.write('abcdef');
+      log.write('overflow-chunk');
+      log.write('ignored-after-truncation');
+      await log.close();
+
+      const written = await readFile(logPath, 'utf8');
+      expect(written).toBe('1234567890abcdef\n... [oracle log truncated at 16B limit] ...\n');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects escaping paths and skips .git paths in formatInSandbox before spawning', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-fmt-paths-unit-'));
+    try {
+      const spec = parseConfig({
+        name: 'fmt-paths-unit',
+        stateDir: join(root, 'state'),
+        source: { path: join(root, 'src'), languages: ['typescript'] },
+        target: { path: join(root, 'out'), language: 'javascript' },
+      }, root);
+      const signal = new AbortController().signal;
+
+      await expect(formatInSandbox(spec, root, ['../escape.js'], 'true', signal)).rejects.toThrow(
+        /Expected a relative POSIX path/,
+      );
+      await expect(formatInSandbox(spec, root, ['.git/../escape.js'], 'true', signal)).rejects.toThrow(
+        /Expected a relative POSIX path/,
+      );
+      await expect(formatInSandbox(spec, root, ['.', '../escape.js'], 'true', signal)).rejects.toThrow(
+        /Expected a relative POSIX path/,
+      );
+      await expect(formatInSandbox(spec, root, ['.git/config', '.git'], 'false', signal)).resolves.toBeUndefined();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

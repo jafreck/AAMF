@@ -19,7 +19,10 @@ export const elixirAdapter = defineAdapter({
   test: { workspace: 'mix test' },
   format: { fix: 'mix format', check: 'mix format --check-formatted' },
   lockfile: { files: ['mix.lock'] },
-  env: { cache: { MIX_HOME: 'mix', HEX_HOME: 'hex' } },
+  env: {
+    cache: { MIX_HOME: 'mix', HEX_HOME: 'hex' },
+    sharedCache: { HEX_HOME: 'hex' },
+  },
 });
 
 export const haskellAdapter = defineAdapter({
@@ -41,7 +44,10 @@ export const dartAdapter = defineAdapter({
   format: { fix: 'dart format .', check: 'dart format --output=none --set-exit-if-changed .' },
   lockfile: { files: ['pubspec.lock'] },
   scip: { command: 'scip-dart', metadataFiles: ['pubspec.yaml'] },
-  env: { cache: { PUB_CACHE: 'pub' } },
+  env: {
+    cache: { PUB_CACHE: 'pub' },
+    sharedCache: { PUB_CACHE: 'pub' },
+  },
 });
 
 export const swiftAdapter = defineAdapter({
@@ -73,7 +79,7 @@ export const rAdapter = defineAdapter({
   extensions: 'R r',
   aliases: 'rscript',
   ignorePatterns: ['.Rproj.user/'],
-  build: { workspace: 'Rscript -e \'invisible(lapply(list.files("R", full.names=TRUE), parse))\'' },
-  test: { workspace: 'Rscript -e \'testthat::test_dir("tests/testthat")\'' },
+  build: { workspace: 'Rscript -e "invisible(lapply(list.files(\'R\', full.names=TRUE), parse))"' },
+  test: { workspace: 'Rscript -e "testthat::test_dir(\'tests/testthat\')"' },
   lockfile: { files: ['renv.lock'] },
 });

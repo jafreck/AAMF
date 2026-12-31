@@ -64,7 +64,11 @@ for (const item of builtins) {
   }
 }
 
+const registryCache = new WeakMap<Spec['languages'], Map<string, LanguageAdapter>>();
+
 function buildRegistry(customLanguages: Spec['languages']): Map<string, LanguageAdapter> {
+  const cached = registryCache.get(customLanguages);
+  if (cached) return cached;
   const entries = Object.entries(customLanguages);
   if (!entries.length) return builtinByName;
 
@@ -97,6 +101,12 @@ function buildRegistry(customLanguages: Spec['languages']): Map<string, Language
       ...(base?.aliases ?? []),
       ...custom.aliases.map(alias => alias.toLowerCase()),
     ])].filter(alias => alias !== key);
+    const customCacheKeys = new Set(Object.keys(custom.cacheEnv ?? {}));
+    const sharedCache = base?.env.sharedCache
+      ? Object.fromEntries(
+          Object.entries(base.env.sharedCache).filter(([variable]) => !customCacheKeys.has(variable)),
+        )
+      : undefined;
     const merged: LanguageAdapter = {
       id: key,
       aliases,
@@ -118,6 +128,7 @@ function buildRegistry(customLanguages: Spec['languages']): Map<string, Language
       env: defaultEnv({
         ...base?.env,
         cache,
+        ...(sharedCache ? { sharedCache } : {}),
       }),
     };
     adapters.set(key, merged);
@@ -131,6 +142,7 @@ function buildRegistry(customLanguages: Spec['languages']): Map<string, Language
       byName.set(key, item);
     }
   }
+  registryCache.set(customLanguages, byName);
   return byName;
 }
 
@@ -233,6 +245,24 @@ function normalizeLocalDir(manifestFile: string, localPath: string): string | un
   return joined.length > 1 ? joined.replace(/\/+$/, '') : joined;
 }
 
+function matchesWorkspaceMember(relDir: string, patterns: readonly string[]): boolean {
+  let matched = false;
+  for (const raw of patterns) {
+    const negated = raw.startsWith('!');
+    const body = (negated ? raw.slice(1) : raw).replace(/^\.\//, '').replace(/\/+$/, '');
+    if (!body) continue;
+    if (matchesGlob(relDir, body)) {
+      matched = !negated;
+    }
+  }
+  return matched;
+}
+
+interface WorkspaceMemberScope {
+  readonly names: Set<string>;
+  readonly memberDirs: Set<string>;
+}
+
 function findEnclosingWorkspaceLocalDeps(
   manifestFile: string,
   workspaceLocalDepsByDir: ReadonlyMap<string, ReadonlySet<string>>,
@@ -241,6 +271,23 @@ function findEnclosingWorkspaceLocalDeps(
   for (;;) {
     const found = workspaceLocalDepsByDir.get(dir);
     if (found) return found;
+    const parent = dirname(dir);
+    if (parent === dir) return undefined;
+    dir = parent;
+  }
+}
+
+function findEnclosingWorkspaceMembers(
+  manifestFile: string,
+  workspaceMembersByDir: ReadonlyMap<string, WorkspaceMemberScope>,
+): ReadonlySet<string> | undefined {
+  const manifestDir = dirname(manifestFile);
+  let dir = manifestDir;
+  for (;;) {
+    const found = workspaceMembersByDir.get(dir);
+    if (found && (manifestDir === dir || found.memberDirs.has(manifestDir))) {
+      return found.names;
+    }
     const parent = dirname(dir);
     if (parent === dir) return undefined;
     dir = parent;
@@ -295,15 +342,35 @@ export async function checkDependencyPolicy(
     return packageNamesByDir.get(targetDir)?.has(normalizeDep(dep.name)) ?? false;
   };
   const workspaceLocalDepsByDir = new Map<string, Set<string>>();
+  const workspaceMembersByDir = new Map<string, WorkspaceMemberScope>();
   for (const [manifestFile, manifest] of parsed) {
-    if (!manifest.workspaceDependencies) continue;
-    const verified = new Set<string>();
-    for (const dep of manifest.workspaceDependencies) {
-      if (isVerifiedLocalPath(manifestFile, dep)) {
-        verified.add(normalizeDep(dep.alias ?? dep.name));
+    const wsDir = dirname(manifestFile);
+    if (manifest.workspaceDependencies) {
+      const verified = new Set<string>();
+      for (const dep of manifest.workspaceDependencies) {
+        if (isVerifiedLocalPath(manifestFile, dep)) {
+          verified.add(normalizeDep(dep.alias ?? dep.name));
+        }
       }
+      workspaceLocalDepsByDir.set(wsDir, verified);
     }
-    workspaceLocalDepsByDir.set(dirname(manifestFile), verified);
+    if (manifest.workspaceMembers?.length) {
+      const names = new Set<string>();
+      const memberDirs = new Set<string>();
+      for (const [memberDir, memberNames] of packageNamesByDir) {
+        const relDir = wsDir === '.'
+          ? memberDir
+          : memberDir === wsDir
+            ? '.'
+            : memberDir.startsWith(`${wsDir}/`)
+              ? memberDir.slice(wsDir.length + 1)
+              : undefined;
+        if (!relDir || !matchesWorkspaceMember(relDir, manifest.workspaceMembers)) continue;
+        memberDirs.add(memberDir);
+        for (const name of memberNames) names.add(name);
+      }
+      workspaceMembersByDir.set(wsDir, { names, memberDirs });
+    }
   }
   const violations: string[] = [];
   const checkEntry = (manifestFile: string, dep: DependencyEntry, allowWorkspaceInheritance: boolean): void => {
@@ -311,8 +378,12 @@ export async function checkDependencyPolicy(
     const workspaceLocalDeps = allowWorkspaceInheritance && dep.workspace
       ? findEnclosingWorkspaceLocalDeps(manifestFile, workspaceLocalDepsByDir)
       : undefined;
+    const workspaceMemberNames = allowWorkspaceInheritance && dep.workspace
+      ? findEnclosingWorkspaceMembers(manifestFile, workspaceMembersByDir)
+      : undefined;
     const isLocal = isVerifiedLocalPath(manifestFile, dep)
-      || Boolean(workspaceLocalDeps?.has(normalizeDep(dep.alias ?? dep.name)));
+      || Boolean(workspaceLocalDeps?.has(normalizeDep(dep.alias ?? dep.name)))
+      || Boolean(workspaceMemberNames?.has(key));
     if (!isLocal && forbidden.has(key)) {
       violations.push(`${manifestFile}: prohibited dependency ${dep.name}`);
     } else if (!isLocal && !allowExternalDependencies && !allowed.has(key)) {
