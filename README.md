@@ -45,7 +45,7 @@
 - **Tokens spent:** 558.4M total (552.0M input [519.7M cached, 32.4M uncached] / 6.4M output across 114 agent calls)
 - **Migration time:** 14h 22m 46s active (9 units, 48 tasks, 3 passing finalization repairs)
 - **Scale &amp; safety:** 362 Java/Scala files (61.4k lines) ported to 9 crates and 64 Rust files (~170.1k lines) of 100% safe Rust (`unsafe_code = "forbid"`).
-- **Verification:** 334 Rust unit tests and 53/53 live interoperability oracle scenarios against Apache Celeborn 0.7.0 JVM Master/Worker/ShuffleClient, Hadoop HDFS, and Garage S3 (including TLS, SASL, Ratis HA, bidirectional JVM↔Rust replication, and `SIGKILL` `redb` crash recovery). [Example config &amp; oracle](examples/celeborn-worker)
+- **Verification:** 334 Rust unit tests and 53/53 live interoperability oracle scenarios against Apache Celeborn 0.7.0 JVM Master/Worker/ShuffleClient, Hadoop HDFS, and Garage S3 (including TLS, SASL, Ratis HA, bidirectional JVM↔Rust replication, and `SIGKILL` `redb` crash recovery). [Example config &amp; oracle](https://github.com/jafreck/RewriteAlmostAnything-examples/tree/main/celeborn-worker)
 
 </details>
 
@@ -56,7 +56,7 @@
 - **Tokens spent:** 500.4M total (494.0M input [464.6M cached, 29.4M uncached] / 6.4M output across 108 agent calls)
 - **Migration time:** 8h 37m 54s (18 units, 70 tasks, 1 finalization repair)
 - **Scale &amp; safety:** 974 C++ files (173.2k lines) ported to ~190k lines of 100% safe Rust (`#![forbid(unsafe_code)]`), zero external dependencies, `wasm32`-compatible.
-- **Verification:** 991 Rust unit tests and 19/19 differential oracle suites (12,305/12,305 checks against C++ GEOS 3.15.1). [Example config &amp; oracle](examples/geos)
+- **Verification:** 991 Rust unit tests and 19/19 differential oracle suites (12,305/12,305 checks against C++ GEOS 3.15.1). [Example config &amp; oracle](https://github.com/jafreck/RewriteAlmostAnything-examples/tree/main/geos)
 
 </details>
 
@@ -111,7 +111,7 @@ npm run build
 npm link   # optional: installs the `raa` binary on PATH (or run via `node dist/index.js`)
 ```
 
-Create a `migration.config.json` (simplified from [examples/weekday/migration.config.json](examples/weekday/migration.config.json), a full TypeScript-to-Rust example):
+Create a `migration.config.json` (simplified from [weekday/migration.config.json](https://github.com/jafreck/RewriteAlmostAnything-examples/blob/main/weekday/migration.config.json) in the [companion examples repository](https://github.com/jafreck/RewriteAlmostAnything-examples), a full TypeScript-to-Rust example):
 
 ```json
 {
@@ -175,7 +175,7 @@ raa ui -c migration.config.json --open
 raa export head --ref refs/heads/migrated -c migration.config.json
 ```
 
-More full-scale examples with verification oracles live under [examples/](examples/) (`weekday`, `geos`, `libarchive`, and `celeborn-worker`).
+More full-scale examples with verification oracles live in [RewriteAlmostAnything-examples](https://github.com/jafreck/RewriteAlmostAnything-examples) (`weekday`, `geos`, `libarchive`, and `celeborn-worker`).
 
 ## CLI Reference
 

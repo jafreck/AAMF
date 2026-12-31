@@ -170,7 +170,6 @@ function main() {
     if (
       !/\.[cm]?[jt]sx?$/.test(path)
       || path.startsWith('tests/fixtures/')
-      || /^examples\/[^/]+\/source\//.test(path)
       || !lstatSync(path, { throwIfNoEntry: false })?.isFile()
     ) continue;
     const before = previousPath && revision ? git('show', `${revision}:${previousPath}`) : '';
