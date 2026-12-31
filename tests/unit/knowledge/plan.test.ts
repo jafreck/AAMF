@@ -249,7 +249,7 @@ describe('plan validator, Lore deps, and unit task validation', () => {
     const unlocked = validate(spec, depSource, plan);
     expect(unlocked.units.find(u => u.id === 'alpha')?.dependsOn).toEqual(['beta']);
 
-    const locked = validate(spec, depSource, plan, undefined, { lockedUnitIds: new Set(['alpha']) });
+    const locked = validate(spec, depSource, plan, { lockedUnitIds: new Set(['alpha']) });
     expect(locked.units.find(u => u.id === 'alpha')?.dependsOn).toEqual([]);
   });
 

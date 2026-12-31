@@ -13,14 +13,10 @@ import {
   indexSource,
   loreStructuralDigest,
   probeSource,
-  readBoundFile,
   readLoreCommunityGraph,
-  releaseSource,
   reuseSource,
-  sourceAssetFiles,
   SourceIdentityChangedError,
-  sourceManifest,
-  sourceRetrieval,
+  validatePlan,
 } from '../../../src/knowledge/index.ts';
 import { projectInputs } from '../../../src/knowledge/project.ts';
 import { containsPath, ensureDirectories, makeWritableRecursive, removeTree } from '../../../src/fs.ts';
@@ -192,14 +188,19 @@ describe('knowledge source management', () => {
       const resolved = source!.resolveCommunity(graph.nodes[0]!.id);
       expect(resolved.wholeFiles).toEqual(['index.ts']);
 
-      expect(sourceManifest(source!)).toBe(binding.manifest);
-      expect(sourceRetrieval(source!)).toBeDefined();
-      const asset = await readBoundFile(source!, 'schema.sql', signal);
+      expect(source!.active).toBe(true);
+      expect(source!.manifest).toBe(binding.manifest);
+      expect(source!.retrieval).toBeDefined();
+      const asset = await source!.readFile('schema.sql', signal);
       expect(asset.bytes.toString('utf8')).toBe('CREATE TABLE t (id INT);\n');
 
-      await releaseSource(source!);
-      expect(sourceManifest(source!)).toBeUndefined();
-      expect(sourceRetrieval(source!)).toBeUndefined();
+      await source!.release();
+      expect(source!.active).toBe(false);
+      await expect(source!.readFile('schema.sql', signal)).rejects.toThrow(/Source snapshot released/);
+      expect(() => source!.communityGraph()).toThrow(/Source snapshot released/);
+      expect(() => validatePlan(spec, source!, { architecture: 'a', units: [], skippedSources: [] })).toThrow(
+        /Source snapshot released/,
+      );
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -369,7 +370,7 @@ describe('knowledge source management', () => {
           lore.close();
         }
       } finally {
-        await releaseSource(source);
+        await source.release();
       }
     } finally {
       await rm(root, { recursive: true, force: true });
@@ -561,7 +562,7 @@ describe('knowledge source management', () => {
           lore.close();
         }
       } finally {
-        await releaseSource(source);
+        await source.release();
       }
     } finally {
       await rm(root, { recursive: true, force: true });
@@ -667,7 +668,7 @@ describe('knowledge source management', () => {
         expect(orderCommunity!.hasEntryPoint).toBe(true);
         expect(authCommunity!.hasEntryPoint).toBe(true);
       } finally {
-        await releaseSource(source);
+        await source.release();
       }
     } finally {
       await rm(root, { recursive: true, force: true });
@@ -747,18 +748,18 @@ describe('knowledge source management', () => {
       expect(source).not.toBeNull();
       const persistedRoot = source!.root;
       try {
-        expect((await readBoundFile(source!, 'catalog/pg_type.dat', signal)).bytes.toString('utf8')).toBe(typeDat.toString('utf8'));
-        expect((await readBoundFile(source!, 'catalog/pg_proc.dat', signal)).bytes.toString('utf8')).toBe(procDat.toString('utf8'));
-        expect((await readBoundFile(source!, 'stopwords/extra/en.stop', signal)).bytes.toString('utf8')).toBe(stopEn.toString('utf8'));
+        expect((await source!.readFile('catalog/pg_type.dat', signal)).bytes.toString('utf8')).toBe(typeDat.toString('utf8'));
+        expect((await source!.readFile('catalog/pg_proc.dat', signal)).bytes.toString('utf8')).toBe(procDat.toString('utf8'));
+        expect((await source!.readFile('stopwords/extra/en.stop', signal)).bytes.toString('utf8')).toBe(stopEn.toString('utf8'));
       } finally {
-        await releaseSource(source!);
+        await source!.release();
       }
 
       await writeFile(join(sourceDir, 'catalog', 'pg_class.dat'), Buffer.from('new\n', 'utf8'));
       const pinned = await reuseSource(spec, binding, signal);
       expect(pinned).not.toBeNull();
       expect(pinned!.root).toBe(persistedRoot);
-      await releaseSource(pinned!);
+      await pinned!.release();
 
       await removeTree(persistedRoot);
       await expect(reuseSource(spec, binding, signal)).rejects.toThrow(SourceIdentityChangedError);
@@ -869,7 +870,7 @@ describe('knowledge source management', () => {
       const source = await reuseSource(spec, binding, signal);
       expect(source).not.toBeNull();
       try {
-        const expanded = deliverables(spec, sourceAssetFiles(source!));
+        const expanded = deliverables(spec, source!.assetFiles);
         expect(expanded).toEqual([
           { source: 'catalog/pg_proc.dat', target: 'assets/catalog/pg_proc.dat' },
           { source: 'catalog/pg_type.dat', target: 'assets/catalog/pg_type.dat' },
@@ -879,7 +880,7 @@ describe('knowledge source management', () => {
           { source: 'libpq/pg_hba.conf.sample', target: 'assets/conf/pg_hba.conf.sample' },
         ]);
 
-        await copyAssets((file, sig) => readBoundFile(source!, file, sig), expanded, targetDir, signal);
+        await copyAssets((file, sig) => source!.readFile(file, sig), expanded, targetDir, signal);
         expect(await readFile(join(targetDir, 'assets/catalog/pg_proc.dat'))).toEqual(procDat);
         expect(await readFile(join(targetDir, 'assets/catalog/pg_type.dat'))).toEqual(typeDat);
         expect(await readFile(join(targetDir, 'assets/stopwords/en.stop'))).toEqual(stopEn);
@@ -887,15 +888,15 @@ describe('knowledge source management', () => {
         expect(await readFile(join(targetDir, 'assets/conf/postgresql.conf.sample'))).toEqual(pgConf);
         expect(await readFile(join(targetDir, 'assets/conf/pg_hba.conf.sample'))).toEqual(hbaConf);
 
-        await copyAssets((file, sig) => readBoundFile(source!, file, sig), expanded, targetDir, signal);
+        await copyAssets((file, sig) => source!.readFile(file, sig), expanded, targetDir, signal);
       } finally {
-        await releaseSource(source!);
+        await source!.release();
       }
 
       const pinned = await reuseSource(spec, binding, signal);
       expect(pinned).not.toBeNull();
       try {
-        expect(deliverables(spec, sourceAssetFiles(pinned!))).toEqual([
+        expect(deliverables(spec, pinned!.assetFiles)).toEqual([
           { source: 'catalog/pg_proc.dat', target: 'assets/catalog/pg_proc.dat' },
           { source: 'catalog/pg_type.dat', target: 'assets/catalog/pg_type.dat' },
           { source: 'stopwords/en.stop', target: 'assets/stopwords/en.stop' },
@@ -904,7 +905,7 @@ describe('knowledge source management', () => {
           { source: 'libpq/pg_hba.conf.sample', target: 'assets/conf/pg_hba.conf.sample' },
         ]);
       } finally {
-        await releaseSource(pinned!);
+        await pinned!.release();
       }
 
       await writeFile(join(sourceDir, 'conf', 'pg_hba.conf.sample'), Buffer.from('dup\n', 'utf8'));
@@ -1035,16 +1036,16 @@ describe('knowledge source management', () => {
       expect(await readFile(join(mirrorDir, 'README.md'), 'utf8')).toBe('context file\n');
       expect(existsSync(join(mirrorDir, '.git'))).toBe(false);
 
-      await releaseSource(source!);
+      await source!.release();
       expect(existsSync(persistedRoot)).toBe(true);
 
       await writeFile(join(sourceDir, files[0]!), 'export const mutated = true;\n', 'utf8');
       const pinned = await reuseSource(spec, binding, signal);
       expect(pinned).not.toBeNull();
       expect(pinned!.root).toBe(persistedRoot);
-      const bound = await readBoundFile(pinned!, files[0]!, signal);
+      const bound = await pinned!.readFile(files[0]!, signal);
       expect(bound.bytes.toString('utf8')).not.toContain('mutated');
-      await releaseSource(pinned!);
+      await pinned!.release();
 
       await removeTree(persistedRoot);
       await expect(reuseSource(spec, binding, signal)).rejects.toThrow(SourceIdentityChangedError);
@@ -1152,9 +1153,9 @@ describe('knowledge source management', () => {
       const source = await reuseSource(spec, binding, signal);
       expect(source).not.toBeNull();
       expect(source!.lines.get('large.ts')).toBe(repeatCount);
-      const boundAsset = await readBoundFile(source!, 'blob.bin', signal);
+      const boundAsset = await source!.readFile('blob.bin', signal);
       expect(boundAsset.bytes.length).toBe(largeAsset.length);
-      await releaseSource(source!);
+      await source!.release();
 
       const aborted = new AbortController();
       aborted.abort(new Error('user-cancel'));

@@ -12,6 +12,7 @@ import {
   type GuidanceScope,
   type Plan,
   type Revision,
+  type Source,
   type Stop,
   type UndoPreview,
   type VerifyMcpOptions,
@@ -26,11 +27,12 @@ import type {
 import {
   cleanupOrphans,
   indexSource,
+  isBoundSource,
   probeSource,
-  releaseSource,
   reuseSource,
   SourceIdentityChangedError,
   validatePlan,
+  type SourceBinding,
 } from './knowledge/index.ts';
 import { checkCapabilities } from './languages/index.ts';
 import { migrationLanes } from './migration/graph.ts';
@@ -69,7 +71,7 @@ export type Action =
   | { readonly retry: string; readonly model?: string; readonly guidance?: readonly string[] };
 
 export interface Adapters {
-  readonly index?: typeof indexSource;
+  readonly index?: (spec: Spec, signal: AbortSignal, expected?: string | SourceBinding) => Promise<Source>;
   readonly dispatch?: Dispatch;
   readonly check?: CheckRunner;
   readonly validatePlan?: typeof validatePlan;
@@ -321,7 +323,7 @@ async function withExecutionServices<T>(
       };
       return await body(services, db);
     } finally {
-      await releaseSource(source);
+      if (isBoundSource(source)) await source.release();
     }
   });
 }
