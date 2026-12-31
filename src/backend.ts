@@ -28,7 +28,7 @@ import type { CheckpointRecord } from './state/store.ts';
 
 export { database } from './run.ts';
 export type { Action, DryRunPreview } from './run.ts';
-export { inspectViews, RunObservations, type InspectView } from './observability/observations.ts';
+export { inspectViews, RunObservations, type InspectView, type InspectViewEntry, type InspectViewMap } from './observability/observations.ts';
 export type { DashboardCapabilities, DashboardSnapshot, RunInvalidation } from './observability/model.ts';
 export { generateReport, type ReportJson } from './reporting/index.ts';
 export { runAvailability, type CostTotals, type RunAvailability, type RunFacts, type RunMarker } from './state/read-model.ts';
@@ -45,6 +45,7 @@ export type {
   RetryPreview,
   TaskCodeFileResponse,
   TaskCodePayload,
+  TaskCodeReader,
   TaskTargetEntry,
 } from './observability/model.ts';
 

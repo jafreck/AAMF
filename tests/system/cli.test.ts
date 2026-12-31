@@ -1,13 +1,15 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { createBackend } from '../../src/backend.ts';
 import { load } from '../../src/config.ts';
-import { createProcessControlPlane, main, sanitizeSpecForDisplay } from '../../src/index.ts';
+import { main } from '../../src/index.ts';
+import { createProcessControlPlane, sanitizeSpecForDisplay } from '../../src/observability/control.ts';
 import { database } from '../../src/run.ts';
 import { claim, finish, open } from '../../src/state/schema.ts';
-import { savePlan } from '../../src/state/store.ts';
+import { recordCheckpoint, savePlan, setRunHead } from '../../src/state/store.ts';
+import { openGit } from '../../src/workspace/index.ts';
 import { makeMultiUnitPlan } from '../shared/fixtures.ts';
 
 describe('CLI guidance, inspect, and report commands', () => {
@@ -73,6 +75,12 @@ describe('CLI guidance, inspect, and report commands', () => {
           expect(errors.at(-1)).toContain('Run exists; use resume');
           expect(await main(['-c', cfgPath, 'export', 'safe:plan', '--ref', 'refs/heads/out'])).toBe(1);
           expect(errors.at(-1)).toContain('Unknown export source: safe:plan');
+          expect(await main(['-c', cfgPath, 'export', 'head'])).toBe(1);
+          expect(errors.at(-1)).toContain('Specify either --ref or --tag');
+          expect(await main(['-c', cfgPath, 'export', 'head', '--ref', 'out', '--tag', 'v1'])).toBe(1);
+          expect(errors.at(-1)).toContain('Specify either --ref or --tag, not both');
+          expect(await main(['-c', cfgPath, 'export', 'head', '--tag', 'refs/heads/bad'])).toBe(1);
+          expect(errors.at(-1)).toContain('Invalid tag name: refs/heads/bad');
         } finally {
           console.error = origError;
         }
@@ -138,7 +146,7 @@ describe('CLI guidance, inspect, and report commands', () => {
       expect(sanitized.planning).toEqual({ maxUnitFiles: 100, maxUnitLines: 25_000 });
 
       const backend = createBackend();
-      const processControl = createProcessControlPlane(cfgPath, spec, backend);
+      const processControl = createProcessControlPlane(cfgPath, spec, backend, resolve('src/index.ts'));
       expect(processControl.configDocument().path).toBe(cfgPath);
       expect(processControl.configDocument().config.agents.env.API_TOKEN).toBe('[redacted]');
     } finally {
@@ -187,6 +195,69 @@ describe('CLI guidance, inspect, and report commands', () => {
         if (origTty) Object.defineProperty(process.stdout, 'isTTY', origTty);
         else Reflect.deleteProperty(process.stdout, 'isTTY');
       }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('normalizes short branch names and --tag in raa export', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-cli-export-'));
+    try {
+      await mkdir(join(root, 'source'), { recursive: true });
+      await mkdir(join(root, 'target'), { recursive: true });
+      const cfgPath = join(root, 'migration.config.json');
+      await writeFile(cfgPath, JSON.stringify({
+        name: 'cli-export-test',
+        stateDir: './state',
+        source: { path: './source', languages: ['typescript'] },
+        target: { path: './target', language: 'javascript' },
+      }), 'utf8');
+
+      const spec = load(cfgPath);
+      await mkdir(spec.stateDir, { recursive: true });
+      let expectedCommit: string;
+      let runId: string;
+      {
+        using db = open(database(spec));
+        const writer = claim(db, spec);
+        runId = writer.runId;
+        await using git = await openGit(spec, runId);
+        const initRev = await git.initial();
+        expectedCommit = initRev.commit;
+        setRunHead(writer, initRev, 'paused');
+        recordCheckpoint(writer, { name: 'init', stage: 0, revision: initRev });
+        finish(writer, 'paused');
+      }
+
+      const logs: string[] = [];
+      const errors: string[] = [];
+      const origLog = console.log;
+      const origError = console.error;
+      console.log = (msg?: unknown) => logs.push(typeof msg === 'string' ? msg : JSON.stringify(msg ?? ''));
+      console.error = (msg?: unknown) => errors.push(typeof msg === 'string' ? msg : JSON.stringify(msg ?? ''));
+      try {
+        expect(await main(['--json', '-c', cfgPath, 'export', 'head', '--ref', 'migrated'])).toBe(0);
+        expect(JSON.parse(logs.at(-1)!).commit).toBe(expectedCommit);
+
+        expect(await main(['--json', '-c', cfgPath, 'export', 'head', '--tag', 'v1.0.0'])).toBe(0);
+        expect(JSON.parse(logs.at(-1)!).commit).toBe(expectedCommit);
+
+        expect(await main(['--json', '-c', cfgPath, 'export', 'head', '--ref', 'refs/evil/foo'])).toBe(1);
+        expect(await main(['--json', '-c', cfgPath, 'export', 'head', '--ref', 'refs/heads/'])).toBe(1);
+        expect(await main(['--json', '-c', cfgPath, 'export', 'head', '--tag', 'refs/tags/'])).toBe(1);
+
+        errors.length = 0;
+        expect(await main(['--json', '-c', cfgPath, 'resume', '--ui', '--until', 'bogus'])).toBe(1);
+        expect(await main(['--json', '-c', cfgPath, 'retry', 'unit:alpha', '--ui', '--until', 'bogus'])).toBe(1);
+        expect(errors.join('\n')).not.toContain('Dashboard:');
+      } finally {
+        console.log = origLog;
+        console.error = origError;
+      }
+
+      await using git = await openGit(spec, runId, { readOnly: true });
+      expect(await git.observeRef('refs/heads/migrated')).toBe(expectedCommit);
+      expect(await git.observeRef('refs/tags/v1.0.0')).toBe(expectedCommit);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

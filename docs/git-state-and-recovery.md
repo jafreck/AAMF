@@ -37,7 +37,7 @@ Supported `RAA-Kind` values: `init`, `scaffold`, `task`, `check`, `repair`, `con
 
 ### Safe Export (`raa export`)
 
-`raa export [source] --ref <ref> [--expect <oid>]` writes `head` or a recorded checkpoint (`init`, `plan`, `skeleton`, `unit:<id>`, `final`) to a destination under `refs/heads/` or `refs/tags/` using compare-and-swap (`git update-ref --no-deref <ref> <new> <old>`). It refuses symbolic refs and branches currently checked out in any worktree, and logs an `export` event in SQLite.
+`raa export [source] (--ref <branch|refs/...> | --tag <name>) [--expect <oid>]` writes `head` or a recorded checkpoint (`init`, `plan`, `skeleton`, `unit:<id>`, `final`) to a destination under `refs/heads/` or `refs/tags/` using compare-and-swap (`git update-ref --no-deref <ref> <new> <old>`). Short branch names passed to `--ref` normalize to `refs/heads/<name>`, and `--tag <name>` normalizes to `refs/tags/<name>`. It refuses symbolic refs and branches currently checked out in any worktree, and logs an `export` event in SQLite.
 
 ## Relational SQLite Ledger (`run.db`)
 

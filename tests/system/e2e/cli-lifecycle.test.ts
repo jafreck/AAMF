@@ -129,8 +129,10 @@ describe('compiled CLI full lifecycle', () => {
       expect(dryRunOut.executed).toBe(false);
       expect(dryRunOut.runtime).toBe('antigravity');
 
-      const planOut = JSON.parse((await runCli(['-c', cfgPath, 'run', '--until', 'plan'])).stdout) as { name: string };
+      const planRun = await runCli(['-c', cfgPath, 'run', '--until', 'plan', '--ui']);
+      const planOut = JSON.parse(planRun.stdout) as { name: string };
       expect(planOut.name).toBe('plan');
+      expect(planRun.stderr).toMatch(/Dashboard: http:\/\/127\.0\.0\.1:\d+/);
 
       const finalOut = JSON.parse((await runCli(['-c', cfgPath, 'resume', '--until', 'final'])).stdout) as { name: string };
       expect(finalOut.name).toBe('final');
@@ -141,8 +143,11 @@ describe('compiled CLI full lifecycle', () => {
       const retryOut = JSON.parse((await runCli(['-c', cfgPath, 'retry', 'unit:calc', '--guidance', 'Keep pure ESM'])).stdout) as { name: string };
       expect(retryOut.name).toBe('final');
 
-      const exportOut = JSON.parse((await runCli(['-c', cfgPath, 'export', 'head', '--ref', 'refs/heads/cli-exported'])).stdout) as { commit: string };
+      const exportOut = JSON.parse((await runCli(['-c', cfgPath, 'export', 'head', '--ref', 'cli-exported'])).stdout) as { commit: string };
       expect(exportOut.commit).toMatch(/^[a-f0-9]{40}$/);
+
+      const tagOut = JSON.parse((await runCli(['-c', cfgPath, 'export', 'head', '--tag', 'v1-cli'])).stdout) as { commit: string };
+      expect(tagOut.commit).toBe(exportOut.commit);
 
       const { stdout: exportedTree } = await execFile('git', ['ls-tree', '-r', '--name-only', 'refs/heads/cli-exported'], { cwd: targetDir });
       expect(exportedTree.trim().split('\n').sort()).toEqual([
@@ -150,6 +155,9 @@ describe('compiled CLI full lifecycle', () => {
         'src/calc/calc.js',
         'src/calc/calc.test.js',
       ]);
+
+      const { stdout: tagCommit } = await execFile('git', ['rev-parse', 'refs/tags/v1-cli'], { cwd: targetDir });
+      expect(tagCommit.trim()).toBe(exportOut.commit);
 
       const rewindOut = JSON.parse((await runCli(['-c', cfgPath, 'rewind', 'skeleton'])).stdout) as { target: string };
       expect(rewindOut.target).toBe('skeleton');

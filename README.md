@@ -172,7 +172,7 @@ raa run -c migration.config.json
 raa ui -c migration.config.json --open
 
 # 5. Export the verified result to a target branch or tag
-raa export head --ref refs/heads/migrated -c migration.config.json
+raa export head --ref migrated -c migration.config.json
 ```
 
 More full-scale examples with verification oracles live in [RewriteAlmostAnything-examples](https://github.com/jafreck/RewriteAlmostAnything-examples) (`weekday`, `geos`, `libarchive`, and `celeborn-worker`).
@@ -193,7 +193,7 @@ All commands accept `-c, --config <path>` (default `migration.config.json`) and 
 | `raa guidance add <text>` | Add persistent active guidance to `run.db` | `--unit <id>` or `--task <id>` (omit for global) |
 | `raa guidance list` | List stored guidance entries | `--active` |
 | `raa guidance enable\|disable <id>` | Toggle a guidance entry without deleting it | - |
-| `raa export [source]` | Compare-and-swap export `head` or a recorded checkpoint (`init`, `plan`, `skeleton`, `unit:<id>`, `final`) to a Git ref | `--ref <refs/heads/...\|refs/tags/...>`, `--expect <oid>` |
+| `raa export [source]` | Compare-and-swap export `head` or a recorded checkpoint (`init`, `plan`, `skeleton`, `unit:<id>`, `final`) to a Git ref | `--ref <branch\|refs/...>` or `--tag <name>`, `--expect <oid>` |
 | `raa inspect [view] [id]` | Print dashboard snapshot, named view (`units\|tasks\|guidance\|checkpoints\|cost\|failures\|events\|attempts`), or single `attempt <id>` | - |
 | `raa report` | Render run summary as Markdown (or JSON with `--json`) | - |
 | `raa ui` | Serve the live React Flow workbench and control plane on `127.0.0.1` | `--port <port>`, `--open`, `--read-only` |

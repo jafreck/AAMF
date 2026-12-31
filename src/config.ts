@@ -1,5 +1,5 @@
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
-import { basename, dirname, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { digest, globPath, id, immutable, isGlobPath, path, scope } from './contracts.ts';
 import { containsPath, errorCode } from './platform.ts';
@@ -330,6 +330,8 @@ export function parseConfig(input: unknown, baseDir = process.cwd()): Spec {
   }
   return immutable(spec);
 }
+
+export const database = (spec: Pick<Spec, 'stateDir'>) => join(spec.stateDir, 'run.db');
 
 export function load(file: string): Spec {
   const content = readFileSync(file, 'utf8');
