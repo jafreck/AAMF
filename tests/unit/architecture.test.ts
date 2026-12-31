@@ -24,7 +24,7 @@ type Layer =
   | 'backend'
   | 'entry';
 
-const sharedFiles = new Set(['config.ts', 'contracts.ts', 'fs.ts', 'platform.ts', 'advisory-lock.ts']);
+const sharedFiles = new Set(['config.ts', 'contracts.ts', 'fs.ts', 'http.ts', 'platform.ts', 'advisory-lock.ts']);
 const runFiles = new Set(['run.ts', 'preflight.ts']);
 
 const dirLayers: Readonly<Record<string, Layer>> = {
@@ -83,9 +83,19 @@ const allowedCrossLayerTargets: Partial<Readonly<Record<Layer, ReadonlySet<strin
 const serverPackages = new Set([
   'zod',
   'commander',
+  'hono',
+  'hono/body-limit',
+  'hono/http-exception',
   'saxes',
   'smol-toml',
+  '@hono/node-server',
+  '@hono/node-server/utils/response',
   '@jafreck/lore',
+  '@modelcontextprotocol/sdk',
+  '@modelcontextprotocol/sdk/inMemory.js',
+  '@modelcontextprotocol/sdk/server/mcp.js',
+  '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js',
+  '@modelcontextprotocol/sdk/types.js',
   '@cadre-dev/workspace',
   '@cadre-dev/framework/agent',
   '@cadre-dev/framework/graph',

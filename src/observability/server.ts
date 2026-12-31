@@ -1,7 +1,18 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { randomBytes } from 'node:crypto';
+import type { IncomingMessage, Server } from 'node:http';
+import type { HttpBindings } from '@hono/node-server';
+import { RESPONSE_ALREADY_SENT } from '@hono/node-server/utils/response';
+import { Hono, type Context } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
+import { HTTPException } from 'hono/http-exception';
 import { z } from 'zod';
 import { DomainError, id as idSchema, stopSchema, type DomainErrorCode } from '../contracts.ts';
+import {
+  DEFAULT_MAX_JSON_BODY_BYTES,
+  checkBearerAuth,
+  listenLoopbackServer,
+  tokensMatch,
+} from '../http.ts';
 import { lorePathForRun, readLoreCommunityDetail, readLoreCommunityGraph } from '../knowledge/index.ts';
 import type { LoreRunState } from '../state/read-model.ts';
 import type {
@@ -19,7 +30,7 @@ import { createEventStreamHub } from './sse.ts';
 
 const POSITIVE_INT = /^[1-9]\d*$/;
 const NON_NEGATIVE_INT = /^(?:0|[1-9]\d*)$/;
-const MAX_BODY_BYTES = 256 * 1024;
+const NO_STORE_HEADERS = { 'cache-control': 'no-store' } as const;
 
 const READ_ONLY_STATUS: ControlStatus = {
   writable: false,
@@ -83,17 +94,11 @@ const exportBodySchema = z.strictObject({
   expected: z.string().trim().min(1).optional(),
 });
 
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
-  if (!res.headersSent) {
-    res.writeHead(status, {
-      'content-type': 'application/json; charset=utf-8',
-      'cache-control': 'no-store',
-    });
-  }
-  if (!res.writableEnded) {
-    res.end(JSON.stringify(body));
-  }
-}
+const domainErrorStatus = {
+  bad_request: 400,
+  not_found: 404,
+  conflict: 409,
+} as const satisfies Record<DomainErrorCode, 400 | 404 | 409>;
 
 function safeLoreRead<T>(label: string, fn: () => T | null): T | null {
   try {
@@ -143,17 +148,9 @@ function safeLoreCommunityDetail(
   );
 }
 
-function tokensMatch(expected: string, actual: string | undefined): boolean {
-  if (!actual) return false;
-  const a = Buffer.from(expected, 'utf8');
-  const b = Buffer.from(actual, 'utf8');
-  return a.length === b.length && timingSafeEqual(a, b);
-}
-
-function isAllowedOrigin(req: IncomingMessage, server: Server): boolean {
-  const address = server.address();
-  const localPort = address && typeof address === 'object' ? address.port : null;
-  if (localPort === null) return false;
+function isAllowedOrigin(req: IncomingMessage): boolean {
+  const localPort = req.socket.localPort;
+  if (typeof localPort !== 'number') return false;
   const host = req.headers.host;
   const suffix = localPort === 80 ? '' : `:${localPort}`;
   if (host !== `127.0.0.1${suffix}` && host !== `localhost${suffix}`) return false;
@@ -162,79 +159,67 @@ function isAllowedOrigin(req: IncomingMessage, server: Server): boolean {
   return true;
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<unknown> {
-  const chunks: Buffer[] = [];
-  let total = 0;
-  for await (const chunk of req) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
-    total += buf.length;
-    if (total > MAX_BODY_BYTES) {
-      throw new HttpError(413, 'Request body too large');
-    }
-    chunks.push(buf);
-  }
-  if (!total) return {};
-  try {
-    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
-  } catch {
-    throw new HttpError(400, 'Invalid JSON body');
-  }
-}
-
-function parsePagination(url: URL): { readonly limit?: number; readonly offset?: number } | null {
-  const rawLimit = url.searchParams.get('limit');
-  const rawOffset = url.searchParams.get('offset');
+function parsePagination(c: Context): { readonly limit?: number; readonly offset?: number } {
+  const rawLimit = c.req.query('limit');
+  const rawOffset = c.req.query('offset');
   let limit: number | undefined;
-  if (rawLimit !== null) {
-    if (!POSITIVE_INT.test(rawLimit)) return null;
+  if (rawLimit !== undefined) {
+    if (!POSITIVE_INT.test(rawLimit)) {
+      throw new HTTPException(400, { message: 'Invalid pagination parameters' });
+    }
     limit = Number(rawLimit);
-    if (!Number.isSafeInteger(limit)) return null;
+    if (!Number.isSafeInteger(limit)) {
+      throw new HTTPException(400, { message: 'Invalid pagination parameters' });
+    }
   }
   let offset: number | undefined;
-  if (rawOffset !== null) {
-    if (!NON_NEGATIVE_INT.test(rawOffset)) return null;
+  if (rawOffset !== undefined) {
+    if (!NON_NEGATIVE_INT.test(rawOffset)) {
+      throw new HTTPException(400, { message: 'Invalid pagination parameters' });
+    }
     offset = Number(rawOffset);
-    if (!Number.isSafeInteger(offset)) return null;
+    if (!Number.isSafeInteger(offset)) {
+      throw new HTTPException(400, { message: 'Invalid pagination parameters' });
+    }
   }
   return { limit, offset };
 }
 
-function optionalQueryParam(url: URL, name: string): string | undefined {
-  const value = url.searchParams.get(name);
+function optionalQueryParam(c: Context, name: string): string | undefined {
+  const value = c.req.query(name);
   return value && value.length > 0 ? value : undefined;
 }
 
-function decodeTaskId(rawTaskId: string): string {
-  let taskId: string;
-  try {
-    taskId = decodeURIComponent(rawTaskId);
-  } catch {
-    throw new HttpError(400, 'Invalid task id');
+function parsePositiveIntId(rawId: string, errorMessage: string): number {
+  const parsed = POSITIVE_INT.test(rawId) ? Number(rawId) : Number.NaN;
+  if (!Number.isSafeInteger(parsed)) {
+    throw new HTTPException(400, { message: errorMessage });
   }
-  if (!idSchema.safeParse(taskId).success) {
-    throw new HttpError(400, 'Invalid task id');
-  }
-  return taskId;
+  return parsed;
 }
 
-const domainErrorStatus: Readonly<Record<DomainErrorCode, number>> = {
-  bad_request: 400,
-  not_found: 404,
-  conflict: 409,
-};
-
-class HttpError extends Error {
-  readonly status: number;
-  constructor(status: number, message: string) {
-    super(message);
-    this.status = status;
+function parseTaskId(rawTaskId: string): string {
+  if (!idSchema.safeParse(rawTaskId).success) {
+    throw new HTTPException(400, { message: 'Invalid task id' });
   }
+  return rawTaskId;
 }
 
-function parseBody<T>(schema: z.ZodType<T>, raw: unknown): T {
+async function parseJsonBody<T>(c: Context, schema: z.ZodType<T>): Promise<T> {
+  const text = await c.req.text();
+  let raw: unknown = {};
+  if (text.length > 0) {
+    try {
+      raw = JSON.parse(text);
+    } catch {
+      throw new HTTPException(400, { message: 'Invalid JSON body' });
+    }
+  }
   const parsed = schema.safeParse(raw);
   if (!parsed.success) {
-    throw new HttpError(400, parsed.error.issues.map(i => `${i.path.join('.') || 'body'}: ${i.message}`).join('; '));
+    throw new HTTPException(400, {
+      message: parsed.error.issues.map(i => `${i.path.join('.') || 'body'}: ${i.message}`).join('; '),
+    });
   }
   return parsed.data;
 }
@@ -295,268 +280,249 @@ export async function serve(
     return result;
   };
 
-  const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-    if (!isAllowedOrigin(req, server)) {
-      sendJson(res, 403, { error: 'Forbidden origin or host' });
-      return;
+  const requireControl = (): ControlPlane => {
+    if (!control) {
+      throw new HTTPException(501, { message: 'Dashboard is running in read-only mode' });
     }
-
-    const method = req.method ?? 'GET';
-    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
-    const { pathname } = url;
-
-    if (method === 'GET') {
-      if (pathname === '/') {
-        const { snapshot, loreState } = observations.snapshotWithLoreState();
-        const lore = safeLore(lorePath, loreState, { entryPoints: options.entryPoints });
-        res.writeHead(200, {
-          'content-type': 'text/html; charset=utf-8',
-          'cache-control': 'no-store',
-        });
-        res.end(renderDashboardPage(snapshot, lore, { ...currentControlState(), token }));
-        return;
-      }
-      if (pathname === '/app.js') {
-        if (req.headers['if-none-match'] === clientBundleEtag) {
-          res.writeHead(304, { etag: clientBundleEtag, 'cache-control': 'no-cache' });
-          res.end();
-          return;
-        }
-        res.writeHead(200, {
-          'content-type': 'application/javascript; charset=utf-8',
-          'cache-control': 'no-cache',
-          etag: clientBundleEtag,
-        });
-        res.end(clientBundleJs);
-        return;
-      }
-      if (pathname === '/api/summary') {
-        sendJson(res, 200, observations.summary());
-        return;
-      }
-      if (pathname === '/api/units') {
-        const pagination = parsePagination(url);
-        if (!pagination) {
-          sendJson(res, 400, { error: 'Invalid pagination parameters' });
-          return;
-        }
-        const status = optionalQueryParam(url, 'status');
-        sendJson(res, 200, observations.unitsPage({ status, ...pagination }));
-        return;
-      }
-      if (pathname === '/api/attempts') {
-        const pagination = parsePagination(url);
-        if (!pagination) {
-          sendJson(res, 400, { error: 'Invalid pagination parameters' });
-          return;
-        }
-        const unitId = optionalQueryParam(url, 'unit');
-        const taskId = optionalQueryParam(url, 'task');
-        const status = optionalQueryParam(url, 'status');
-        sendJson(res, 200, observations.attemptsPage({ unitId, taskId, status, ...pagination }));
-        return;
-      }
-      if (pathname === '/api/snapshot') {
-        sendJson(res, 200, observations.snapshot());
-        return;
-      }
-      if (pathname === '/api/lore') {
-        const rawParent = url.searchParams.get('parent');
-        if (rawParent !== null && !idSchema.safeParse(rawParent).success) {
-          sendJson(res, 400, { error: 'Invalid parent community id' });
-          return;
-        }
-        sendJson(res, 200, safeLore(lorePath, loadLoreRunState(() => observations.loreRunState()), {
-          parentId: rawParent ?? undefined,
-          entryPoints: options.entryPoints,
-        }));
-        return;
-      }
-      if (pathname === '/api/lore/community') {
-        const rawId = url.searchParams.get('id');
-        if (!rawId || !idSchema.safeParse(rawId).success) {
-          sendJson(res, 400, { error: 'Invalid community id' });
-          return;
-        }
-        sendJson(
-          res,
-          200,
-          safeLoreCommunityDetail(lorePath, loadLoreRunState(() => observations.loreRunState()), rawId, options.entryPoints),
-        );
-        return;
-      }
-      if (pathname === '/api/control') {
-        sendJson(res, 200, currentControlState());
-        return;
-      }
-      if (pathname === '/api/config') {
-        const doc = resolvedConfigDocument();
-        if (!doc) {
-          sendJson(res, 404, { error: 'Configuration document is unavailable' });
-          return;
-        }
-        sendJson(res, 200, doc);
-        return;
-      }
-      if (pathname === '/api/events') {
-        eventStreams.attach(res);
-        return;
-      }
-      if (pathname.startsWith('/api/attempt/')) {
-        const rawId = pathname.slice('/api/attempt/'.length);
-        const attemptId = POSITIVE_INT.test(rawId) ? Number(rawId) : Number.NaN;
-        if (!Number.isSafeInteger(attemptId)) {
-          sendJson(res, 400, { error: 'Invalid attempt id' });
-          return;
-        }
-        const attempt = observations.attempt(attemptId);
-        if (!attempt) {
-          sendJson(res, 404, { error: 'Attempt not found' });
-          return;
-        }
-        sendJson(res, 200, attempt);
-        return;
-      }
-      if (pathname.startsWith('/api/task/') && pathname.endsWith('/code')) {
-        if (!codeReader) {
-          sendJson(res, 501, { error: 'Task code inspection is unavailable' });
-          return;
-        }
-        const taskId = decodeTaskId(pathname.slice('/api/task/'.length, -'/code'.length));
-        const payload = await codeReader.taskCode(taskId);
-        sendJson(res, 200, payload);
-        return;
-      }
-      if (pathname.startsWith('/api/task/') && pathname.endsWith('/file')) {
-        if (!codeReader) {
-          sendJson(res, 501, { error: 'Task code inspection is unavailable' });
-          return;
-        }
-        const taskId = decodeTaskId(pathname.slice('/api/task/'.length, -'/file'.length));
-        const side = url.searchParams.get('side');
-        const filePath = url.searchParams.get('path');
-        if ((side !== 'source' && side !== 'target') || !filePath) {
-          sendJson(res, 400, { error: 'Expected side (source|target) and path query parameters' });
-          return;
-        }
-        const payload = await codeReader.taskCodeFile(taskId, side, filePath);
-        sendJson(res, 200, payload);
-        return;
-      }
-      sendJson(res, 404, { error: 'Not found' });
-      return;
-    }
-
-    if (method === 'POST') {
-      const headerToken = typeof req.headers['x-raa-token'] === 'string' ? req.headers['x-raa-token'] : undefined;
-      if (!tokensMatch(token, headerToken)) {
-        sendJson(res, 403, { error: 'Invalid session token' });
-        return;
-      }
-      if (!control) {
-        sendJson(res, 501, { error: 'Dashboard is running in read-only mode' });
-        return;
-      }
-
-      const rawBody = await readJsonBody(req);
-
-      if (pathname === '/api/preflight') {
-        const body = parseBody(preflightBodySchema, rawBody);
-        sendJson(res, 200, await control.preflight(body.skipIndex));
-        return;
-      }
-      if (pathname === '/api/run') {
-        const body = parseBody(startBodySchema, rawBody);
-        const status = await runControlMutation(() => control.start(body));
-        sendJson(res, 202, controlResponse(status));
-        return;
-      }
-      if (pathname === '/api/resume') {
-        const body = parseBody(startBodySchema, rawBody);
-        const status = await runControlMutation(() => control.resume(body));
-        sendJson(res, 202, controlResponse(status));
-        return;
-      }
-      if (pathname === '/api/cancel') {
-        const status = await runControlMutation(() => control.cancel());
-        sendJson(res, 200, controlResponse(status));
-        return;
-      }
-      if (pathname === '/api/retry/preview') {
-        const body = parseBody(retryPreviewBodySchema, rawBody);
-        sendJson(res, 200, control.previewRetry(body.target));
-        return;
-      }
-      if (pathname === '/api/retry') {
-        const body = parseBody(retryBodySchema, rawBody);
-        const status = await runControlMutation(() => control.retry(body.target, {
-          until: body.until,
-          model: body.model,
-          guidance: body.guidance,
-        }));
-        sendJson(res, 202, controlResponse(status));
-        return;
-      }
-      if (pathname === '/api/replan') {
-        const body = parseBody(replanBodySchema, rawBody);
-        const status = await runControlMutation(() => control.replan(body.unitId, {
-          reason: body.reason,
-          guidance: body.guidance,
-        }));
-        sendJson(res, 202, controlResponse(status));
-        return;
-      }
-      if (pathname === '/api/guidance') {
-        const body = parseBody(guidanceBodySchema, rawBody);
-        const record = await runControlMutation(() => control.addGuidance(body));
-        sendJson(res, 201, record);
-        return;
-      }
-      if (pathname.startsWith('/api/guidance/') && pathname.endsWith('/toggle')) {
-        const rawId = pathname.slice('/api/guidance/'.length, -'/toggle'.length);
-        const guidanceId = POSITIVE_INT.test(rawId) ? Number(rawId) : Number.NaN;
-        if (!Number.isSafeInteger(guidanceId)) {
-          sendJson(res, 400, { error: 'Invalid guidance id' });
-          return;
-        }
-        const body = parseBody(guidanceToggleBodySchema, rawBody);
-        const record = await runControlMutation(() => control.setGuidanceActive(guidanceId, body.active));
-        sendJson(res, 200, record);
-        return;
-      }
-      if (pathname === '/api/export') {
-        const body = parseBody(exportBodySchema, rawBody);
-        try {
-          const record = await runControlMutation(() => control.exportRef(body.source, { ref: body.ref, expected: body.expected }));
-          sendJson(res, 200, record);
-        } catch (error) {
-          if (error instanceof DomainError) throw error;
-          sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) });
-        }
-        return;
-      }
-      sendJson(res, 404, { error: 'Not found' });
-      return;
-    }
-
-    res.writeHead(405, { allow: 'GET, POST', 'cache-control': 'no-store' });
-    res.end();
+    return control;
   };
 
-  const server = createServer((req, res) => {
-    void handleRequest(req, res).catch(error => {
-      if (error instanceof HttpError) {
-        sendJson(res, error.status, { error: error.message });
-        return;
+  const requireCodeReader = (): TaskCodeReader => {
+    if (!codeReader) {
+      throw new HTTPException(501, { message: 'Task code inspection is unavailable' });
+    }
+    return codeReader;
+  };
+
+  const app = new Hono<{ Bindings: HttpBindings }>();
+
+  app.use('*', async (c, next) => {
+    if (!isAllowedOrigin(c.env.incoming)) {
+      return c.json({ error: 'Forbidden origin or host' }, 403, NO_STORE_HEADERS);
+    }
+    if (c.req.method !== 'GET' && c.req.method !== 'POST') {
+      return c.body(null, 405, { allow: 'GET, POST', ...NO_STORE_HEADERS });
+    }
+    await next();
+  });
+
+  app.post(
+    '*',
+    async (c, next) => {
+      const authorized = tokensMatch(token, c.req.header('x-raa-token'))
+        || checkBearerAuth(c.req.header('authorization'), token);
+      if (!authorized) {
+        return c.json({ error: 'Invalid session token' }, 403, NO_STORE_HEADERS);
       }
-      if (error instanceof DomainError) {
-        sendJson(res, domainErrorStatus[error.code], { error: error.message });
-        return;
+      if (!control) {
+        return c.json({ error: 'Dashboard is running in read-only mode' }, 501, NO_STORE_HEADERS);
       }
-      const message = error instanceof Error ? error.message : String(error);
-      sendJson(res, 500, { error: message });
+      await next();
+    },
+    bodyLimit({
+      maxSize: DEFAULT_MAX_JSON_BODY_BYTES,
+      onError: c => c.json({ error: 'Request body too large' }, 413, NO_STORE_HEADERS),
+    }),
+  );
+
+  app.get('/', c => {
+    const { snapshot, loreState } = observations.snapshotWithLoreState();
+    const lore = safeLore(lorePath, loreState, { entryPoints: options.entryPoints });
+    return c.html(renderDashboardPage(snapshot, lore, { ...currentControlState(), token }), 200, NO_STORE_HEADERS);
+  });
+
+  app.get('/app.js', c => {
+    if (c.req.header('if-none-match') === clientBundleEtag) {
+      return c.body(null, 304, { etag: clientBundleEtag, 'cache-control': 'no-cache' });
+    }
+    return c.body(clientBundleJs, 200, {
+      'content-type': 'application/javascript; charset=utf-8',
+      'cache-control': 'no-cache',
+      etag: clientBundleEtag,
     });
   });
+
+  app.get('/api/summary', c => c.json(observations.summary(), 200, NO_STORE_HEADERS));
+
+  app.get('/api/units', c => {
+    const pagination = parsePagination(c);
+    const status = optionalQueryParam(c, 'status');
+    return c.json(observations.unitsPage({ status, ...pagination }), 200, NO_STORE_HEADERS);
+  });
+
+  app.get('/api/attempts', c => {
+    const pagination = parsePagination(c);
+    const unitId = optionalQueryParam(c, 'unit');
+    const taskId = optionalQueryParam(c, 'task');
+    const status = optionalQueryParam(c, 'status');
+    return c.json(observations.attemptsPage({ unitId, taskId, status, ...pagination }), 200, NO_STORE_HEADERS);
+  });
+
+  app.get('/api/snapshot', c => c.json(observations.snapshot(), 200, NO_STORE_HEADERS));
+
+  app.get('/api/lore', c => {
+    const rawParent = c.req.query('parent');
+    if (rawParent !== undefined && !idSchema.safeParse(rawParent).success) {
+      throw new HTTPException(400, { message: 'Invalid parent community id' });
+    }
+    return c.json(
+      safeLore(lorePath, loadLoreRunState(() => observations.loreRunState()), {
+        parentId: rawParent,
+        entryPoints: options.entryPoints,
+      }),
+      200,
+      NO_STORE_HEADERS,
+    );
+  });
+
+  app.get('/api/lore/community', c => {
+    const rawId = c.req.query('id');
+    if (!rawId || !idSchema.safeParse(rawId).success) {
+      throw new HTTPException(400, { message: 'Invalid community id' });
+    }
+    return c.json(
+      safeLoreCommunityDetail(lorePath, loadLoreRunState(() => observations.loreRunState()), rawId, options.entryPoints),
+      200,
+      NO_STORE_HEADERS,
+    );
+  });
+
+  app.get('/api/control', c => c.json(currentControlState(), 200, NO_STORE_HEADERS));
+
+  app.get('/api/config', c => {
+    const doc = resolvedConfigDocument();
+    if (!doc) {
+      throw new HTTPException(404, { message: 'Configuration document is unavailable' });
+    }
+    return c.json(doc, 200, NO_STORE_HEADERS);
+  });
+
+  app.get('/api/events', c => {
+    eventStreams.attach(c.env.outgoing);
+    return RESPONSE_ALREADY_SENT;
+  });
+
+  app.get('/api/attempt/', c => c.json({ error: 'Invalid attempt id' }, 400, NO_STORE_HEADERS));
+
+  app.get('/api/attempt/:id', c => {
+    const attemptId = parsePositiveIntId(c.req.param('id'), 'Invalid attempt id');
+    const attempt = observations.attempt(attemptId);
+    if (!attempt) {
+      throw new HTTPException(404, { message: 'Attempt not found' });
+    }
+    return c.json(attempt, 200, NO_STORE_HEADERS);
+  });
+
+  app.get('/api/task/:taskId/code', async c => {
+    const reader = requireCodeReader();
+    const taskId = parseTaskId(c.req.param('taskId'));
+    return c.json(await reader.taskCode(taskId), 200, NO_STORE_HEADERS);
+  });
+
+  app.get('/api/task/:taskId/file', async c => {
+    const reader = requireCodeReader();
+    const taskId = parseTaskId(c.req.param('taskId'));
+    const side = c.req.query('side');
+    const filePath = c.req.query('path');
+    if ((side !== 'source' && side !== 'target') || !filePath) {
+      throw new HTTPException(400, { message: 'Expected side (source|target) and path query parameters' });
+    }
+    return c.json(await reader.taskCodeFile(taskId, side, filePath), 200, NO_STORE_HEADERS);
+  });
+
+  app.post('/api/preflight', async c => {
+    const body = await parseJsonBody(c, preflightBodySchema);
+    return c.json(await requireControl().preflight(body.skipIndex), 200, NO_STORE_HEADERS);
+  });
+
+  app.post('/api/run', async c => {
+    const body = await parseJsonBody(c, startBodySchema);
+    const status = await runControlMutation(() => requireControl().start(body));
+    return c.json(controlResponse(status), 202, NO_STORE_HEADERS);
+  });
+
+  app.post('/api/resume', async c => {
+    const body = await parseJsonBody(c, startBodySchema);
+    const status = await runControlMutation(() => requireControl().resume(body));
+    return c.json(controlResponse(status), 202, NO_STORE_HEADERS);
+  });
+
+  app.post('/api/cancel', async c => {
+    await parseJsonBody(c, z.unknown());
+    const status = await runControlMutation(() => requireControl().cancel());
+    return c.json(controlResponse(status), 200, NO_STORE_HEADERS);
+  });
+
+  app.post('/api/retry/preview', async c => {
+    const body = await parseJsonBody(c, retryPreviewBodySchema);
+    return c.json(requireControl().previewRetry(body.target), 200, NO_STORE_HEADERS);
+  });
+
+  app.post('/api/retry', async c => {
+    const body = await parseJsonBody(c, retryBodySchema);
+    const status = await runControlMutation(() => requireControl().retry(body.target, {
+      until: body.until,
+      model: body.model,
+      guidance: body.guidance,
+    }));
+    return c.json(controlResponse(status), 202, NO_STORE_HEADERS);
+  });
+
+  app.post('/api/replan', async c => {
+    const body = await parseJsonBody(c, replanBodySchema);
+    const status = await runControlMutation(() => requireControl().replan(body.unitId, {
+      reason: body.reason,
+      guidance: body.guidance,
+    }));
+    return c.json(controlResponse(status), 202, NO_STORE_HEADERS);
+  });
+
+  app.post('/api/guidance', async c => {
+    const body = await parseJsonBody(c, guidanceBodySchema);
+    const record = await runControlMutation(() => requireControl().addGuidance(body));
+    return c.json(record, 201, NO_STORE_HEADERS);
+  });
+
+  app.post('/api/guidance/:id/toggle', async c => {
+    const guidanceId = parsePositiveIntId(c.req.param('id'), 'Invalid guidance id');
+    const body = await parseJsonBody(c, guidanceToggleBodySchema);
+    const record = await runControlMutation(() => requireControl().setGuidanceActive(guidanceId, body.active));
+    return c.json(record, 200, NO_STORE_HEADERS);
+  });
+
+  app.post('/api/export', async c => {
+    const body = await parseJsonBody(c, exportBodySchema);
+    try {
+      const record = await runControlMutation(() =>
+        requireControl().exportRef(body.source, { ref: body.ref, expected: body.expected }),
+      );
+      return c.json(record, 200, NO_STORE_HEADERS);
+    } catch (error) {
+      if (error instanceof DomainError) throw error;
+      throw new HTTPException(400, { message: error instanceof Error ? error.message : String(error) });
+    }
+  });
+
+  app.notFound(c => c.json({ error: 'Not found' }, 404, NO_STORE_HEADERS));
+
+  app.onError((error, c) => {
+    if (error instanceof HTTPException) {
+      return c.json({ error: error.message }, error.status, NO_STORE_HEADERS);
+    }
+    if (error instanceof DomainError) {
+      return c.json({ error: error.message }, domainErrorStatus[error.code], NO_STORE_HEADERS);
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    return c.json({ error: message }, 500, NO_STORE_HEADERS);
+  });
+
+  let server: Server;
+  try {
+    server = await listenLoopbackServer(app.fetch, { port });
+  } catch (error) {
+    unsubscribeControl?.();
+    throw error;
+  }
 
   const originalClose = server.close.bind(server);
   server.close = function close(callback?: (err?: Error) => void) {
@@ -568,16 +534,5 @@ export async function serve(
     return result;
   };
 
-  await new Promise<void>((resolveListen, rejectListen) => {
-    const onError = (error: Error) => {
-      unsubscribeControl?.();
-      rejectListen(error);
-    };
-    server.once('error', onError);
-    server.listen(port, '127.0.0.1', () => {
-      server.off('error', onError);
-      resolveListen();
-    });
-  });
   return server;
 }

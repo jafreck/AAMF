@@ -1,3 +1,4 @@
+import { formatSseEvent, SSE_KEEPALIVE_FRAME } from '../http.ts';
 import { invalidationKey, type RunInvalidation } from './model.ts';
 import type { RunObservations } from './observations.ts';
 
@@ -87,7 +88,7 @@ export function createEventStreamHub(
       return false;
     }
     if (client.lastKey === key) return false;
-    if (writeFrame(client, `event: invalidation\ndata: ${JSON.stringify(inv)}\n\n`)) {
+    if (writeFrame(client, formatSseEvent(inv, 'invalidation'))) {
       client.lastKey = key;
       return true;
     }
@@ -112,7 +113,7 @@ export function createEventStreamHub(
     const current = readCurrent();
     for (const client of clients) {
       const wrote = current ? pushTo(client, current.inv, current.key) : false;
-      if (sendKeepalive && !wrote) writeFrame(client, ': keepalive\n\n');
+      if (sendKeepalive && !wrote) writeFrame(client, SSE_KEEPALIVE_FRAME);
     }
   };
 
@@ -150,7 +151,7 @@ export function createEventStreamHub(
       return client.close;
     },
     notifyControl(payload) {
-      const frame = `event: control\ndata: ${JSON.stringify(payload)}\n\n`;
+      const frame = formatSseEvent(payload, 'control');
       for (const client of clients) {
         if (!writeFrame(client, frame) && client.backpressured) {
           client.pendingControlFrame = frame;

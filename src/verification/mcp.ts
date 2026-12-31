@@ -1,8 +1,19 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { randomBytes } from 'node:crypto';
 import type { Socket } from 'node:net';
 import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import type { HttpBindings } from '@hono/node-server';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
+import {
+  JSONRPCMessageSchema,
+  isJSONRPCErrorResponse,
+  isJSONRPCRequest,
+  isJSONRPCResultResponse,
+  type JSONRPCMessage,
+} from '@modelcontextprotocol/sdk/types.js';
+import { Hono } from 'hono';
 import { z } from 'zod';
 import type { CheckResult, VerifyMcpOptions, VerifyMcpServer } from '../contracts.ts';
 import {
@@ -11,12 +22,14 @@ import {
   openConfinedRead,
   resolveCanonicalPath,
 } from '../fs.ts';
+import {
+  DEFAULT_MAX_JSON_BODY_BYTES,
+  checkBearerAuth,
+  listenLoopbackServer,
+} from '../http.ts';
 import { errorCode } from '../platform.ts';
 import { sliceHeadUtf8 } from './index.ts';
 
-const PROTOCOL_VERSION = '2025-03-26';
-const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2024-11-05', '2025-03-26', '2025-06-18']);
-const MAX_BODY_BYTES = 256 * 1024;
 const MAX_READ_BYTES = 64 * 1024;
 const DEFAULT_LIMIT_LINES = 200;
 const MAX_LIMIT_LINES = 500;
@@ -33,20 +46,6 @@ interface JsonRpcResponse {
   readonly result?: unknown;
   readonly error?: { readonly code: number; readonly message: string };
 }
-
-class PayloadTooLargeError extends Error {
-  constructor() {
-    super('Request body too large');
-    this.name = 'PayloadTooLargeError';
-  }
-}
-
-const jsonRpcRequestSchema = z.object({
-  jsonrpc: z.literal('2.0'),
-  id: z.union([z.string(), z.number(), z.null()]).optional(),
-  method: z.string().min(1),
-  params: z.record(z.string(), z.unknown()).optional(),
-});
 
 const verifyWorkspaceArgsSchema = z.strictObject({
   includeTest: z.boolean().optional().describe('Run target unit tests (default: true)'),
@@ -69,32 +68,9 @@ const readOracleLogArgsSchema = z.strictObject({
   contains: z.string().optional().describe('Optional case-sensitive substring filter'),
 });
 
-function toolInputSchema(schema: z.ZodType): Record<string, unknown> {
-  const { $schema: _schema, ...json } = z.toJSONSchema(schema);
-  return json;
-}
-
-const TOOL_DEFINITIONS = [
-  {
-    name: 'verify_workspace',
-    description: 'Run host-managed workspace verification checks (build, test, lint, and oracle) against the current target checkout.',
-    inputSchema: toolInputSchema(verifyWorkspaceArgsSchema),
-  },
-  {
-    name: 'list_oracle_logs',
-    description: 'List files stored in the latest or specified oracle log directory.',
-    inputSchema: toolInputSchema(listOracleLogsArgsSchema),
-  },
-  {
-    name: 'read_oracle_log',
-    description: 'Read a line slice or filtered lines from a file in an oracle log directory. When truncated is true, totalLines and matchedLines are null because reading stopped early.',
-    inputSchema: toolInputSchema(readOracleLogArgsSchema),
-  },
-] as const;
-
 function toolTextResult(payload: unknown, isError = false) {
   return {
-    content: [{ type: 'text', text: JSON.stringify(payload) }],
+    content: [{ type: 'text' as const, text: JSON.stringify(payload) }],
     ...(isError ? { isError: true } : {}),
   };
 }
@@ -186,12 +162,23 @@ async function readSafeLogSlice(
   };
 }
 
-function createVerifyMcpRuntime(
-  options: VerifyMcpOptions,
-): {
-  readonly handleRpc: (rawRequest: unknown, requestSignal?: AbortSignal) => Promise<JsonRpcResponse | null>;
+interface VerifyMcpRuntime {
+  readonly allowedLogDirs: readonly string[];
+  readonly defaultIncludeOracle: boolean;
+  readonly progressIntervalMs: number;
+  readonly runSerializedVerify: (
+    verifyOptions: {
+      readonly includeTest: boolean;
+      readonly includeOracle: boolean;
+      readonly includeLint: boolean;
+      readonly oracleFilter?: string;
+    },
+    requestSignal?: AbortSignal,
+  ) => Promise<CheckResult[]>;
   readonly waitIdle: () => Promise<void>;
-} {
+}
+
+function createVerifyMcpRuntime(options: VerifyMcpOptions): VerifyMcpRuntime {
   const allowedLogDirs: string[] = [];
   const rememberLogDir = (dir: string | undefined): void => {
     if (!dir) return;
@@ -214,6 +201,7 @@ function createVerifyMcpRuntime(
       });
     });
   };
+
   const runSerializedVerify = async (
     verifyOptions: {
       readonly includeTest: boolean;
@@ -254,11 +242,146 @@ function createVerifyMcpRuntime(
     }
   };
 
-  const handleRpc = async (
-    rawRequest: unknown,
-    requestSignal?: AbortSignal,
-  ): Promise<JsonRpcResponse | null> => {
-    const parsed = jsonRpcRequestSchema.safeParse(rawRequest);
+  return {
+    allowedLogDirs,
+    defaultIncludeOracle: options.includeOracle ?? true,
+    progressIntervalMs: Math.max(10, options.progressIntervalMs ?? DEFAULT_PROGRESS_INTERVAL_MS),
+    runSerializedVerify,
+    waitIdle: async () => {
+      while (activeVerify) await activeVerify;
+    },
+  };
+}
+
+function createVerifyMcpServer(runtime: VerifyMcpRuntime, requestSignal?: AbortSignal): McpServer {
+  const server = new McpServer(
+    { name: 'raa-verify', version: '0.1.0' },
+    { capabilities: { tools: {} } },
+  );
+
+  server.registerTool(
+    'verify_workspace',
+    {
+      description: 'Run host-managed workspace verification checks (build, test, lint, and oracle) against the current target checkout.',
+      inputSchema: verifyWorkspaceArgsSchema,
+    },
+    async (args, extra) => {
+      const effectiveSignal = requestSignal
+        ? AbortSignal.any([extra.signal, requestSignal])
+        : extra.signal;
+      const progressToken = extra._meta?.progressToken;
+      let timer: ReturnType<typeof setInterval> | null = null;
+      if (progressToken !== undefined) {
+        let step = 0;
+        const emitProgress = (message: string): void => {
+          if (effectiveSignal.aborted) return;
+          step += 1;
+          void extra.sendNotification({
+            method: 'notifications/progress',
+            params: { progressToken, progress: step, message },
+          }).catch((error: unknown) => {
+            if (!effectiveSignal.aborted) {
+              process.emitWarning(`Verify MCP progress notification failed: ${String(error)}`, {
+                code: 'RAA_VERIFY_MCP_PROGRESS',
+              });
+            }
+          });
+        };
+        emitProgress('Verification started');
+        timer = setInterval(() => {
+          emitProgress('Verification in progress');
+        }, runtime.progressIntervalMs);
+        timer.unref();
+      }
+      try {
+        const checks = await runtime.runSerializedVerify({
+          includeTest: args.includeTest ?? true,
+          includeOracle: args.includeOracle ?? runtime.defaultIncludeOracle,
+          includeLint: args.includeLint ?? true,
+          oracleFilter: args.oracleFilter,
+        }, effectiveSignal);
+        const passed = checks.every(item => item.passed || item.severity !== 'hard');
+        return toolTextResult({ passed, checks });
+      } catch (error) {
+        return toolTextResult(
+          { error: error instanceof Error ? error.message : String(error) },
+          true,
+        );
+      } finally {
+        if (timer !== null) clearInterval(timer);
+      }
+    },
+  );
+
+  server.registerTool(
+    'list_oracle_logs',
+    {
+      description: 'List files stored in the latest or specified oracle log directory.',
+      inputSchema: listOracleLogsArgsSchema,
+    },
+    async args => {
+      const dir = await resolveAllowedLogDir(runtime.allowedLogDirs, args.logDir);
+      if (!dir) {
+        return toolTextResult(
+          { error: 'No permitted oracle log directory available', allowedLogDirs: runtime.allowedLogDirs },
+          true,
+        );
+      }
+      try {
+        const files = await listFilesWithSize(dir, {
+          maxDepth: MAX_LIST_DEPTH,
+          maxEntries: MAX_LIST_ENTRIES,
+        });
+        return toolTextResult({ logDir: dir, files });
+      } catch (error) {
+        const code = errorCode(error);
+        return toolTextResult(
+          { error: code === 'ENOENT' ? `Oracle log directory not found: ${dir}` : (error instanceof Error ? error.message : String(error)) },
+          true,
+        );
+      }
+    },
+  );
+
+  server.registerTool(
+    'read_oracle_log',
+    {
+      description: 'Read a line slice or filtered lines from a file in an oracle log directory. When truncated is true, totalLines and matchedLines are null because reading stopped early.',
+      inputSchema: readOracleLogArgsSchema,
+    },
+    async args => {
+      const dir = await resolveAllowedLogDir(runtime.allowedLogDirs, args.logDir);
+      if (!dir) {
+        return toolTextResult(
+          { error: 'No permitted oracle log directory available', allowedLogDirs: runtime.allowedLogDirs },
+          true,
+        );
+      }
+      try {
+        const sliced = await readSafeLogSlice(dir, args.file, {
+          offsetLine: args.offsetLine ?? 1,
+          limitLines: args.limitLines ?? DEFAULT_LIMIT_LINES,
+          contains: args.contains,
+        });
+        return toolTextResult({ logDir: dir, file: args.file, ...sliced });
+      } catch (error) {
+        return toolTextResult(
+          { error: error instanceof Error ? error.message : String(error) },
+          true,
+        );
+      }
+    },
+  );
+
+  return server;
+}
+
+export function createVerifyMcpHandler(
+  options: VerifyMcpOptions,
+): (rawRequest: unknown, requestSignal?: AbortSignal) => Promise<JsonRpcResponse | null> {
+  const runtime = createVerifyMcpRuntime(options);
+  return async (rawRequest, requestSignal) => {
+    const parsed = JSONRPCMessageSchema.safeParse(rawRequest);
     if (!parsed.success) {
       return {
         jsonrpc: '2.0',
@@ -266,256 +389,37 @@ function createVerifyMcpRuntime(
         error: { code: -32600, message: 'Invalid JSON-RPC request' },
       };
     }
-    const req = parsed.data;
-    if (req.id === undefined) {
-      return null;
-    }
-    const id = req.id;
-
-    if (req.method === 'initialize') {
-      const requestedVersion = typeof req.params?.protocolVersion === 'string'
-        && SUPPORTED_PROTOCOL_VERSIONS.has(req.params.protocolVersion)
-        ? req.params.protocolVersion
-        : PROTOCOL_VERSION;
-      return {
-        jsonrpc: '2.0',
-        id,
-        result: {
-          protocolVersion: requestedVersion,
-          capabilities: { tools: {} },
-          serverInfo: { name: 'raa-verify', version: '0.1.0' },
-        },
-      };
-    }
-
-    if (req.method === 'ping') {
-      return { jsonrpc: '2.0', id, result: {} };
-    }
-
-    if (req.method === 'tools/list') {
-      return { jsonrpc: '2.0', id, result: { tools: TOOL_DEFINITIONS } };
-    }
-
-    if (req.method === 'tools/call') {
-      const toolName = typeof req.params?.name === 'string' ? req.params.name : '';
-      const rawArgs = req.params?.arguments ?? {};
-
-      if (toolName === 'verify_workspace') {
-        const args = verifyWorkspaceArgsSchema.safeParse(rawArgs);
-        if (!args.success) {
-          return {
-            jsonrpc: '2.0',
-            id,
-            result: toolTextResult({ error: args.error.message }, true),
-          };
-        }
-        try {
-          const checks = await runSerializedVerify({
-            includeTest: args.data.includeTest ?? true,
-            includeOracle: args.data.includeOracle ?? options.includeOracle ?? true,
-            includeLint: args.data.includeLint ?? true,
-            oracleFilter: args.data.oracleFilter,
-          }, requestSignal);
-          const passed = checks.every(item => item.passed || item.severity !== 'hard');
-          return {
-            jsonrpc: '2.0',
-            id,
-            result: toolTextResult({ passed, checks }),
-          };
-        } catch (error) {
-          return {
-            jsonrpc: '2.0',
-            id,
-            result: toolTextResult(
-              { error: error instanceof Error ? error.message : String(error) },
-              true,
-            ),
-          };
-        }
+    const message: JSONRPCMessage = parsed.data;
+    const mcpServer = createVerifyMcpServer(runtime, requestSignal);
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    try {
+      await mcpServer.connect(serverTransport);
+      if (!isJSONRPCRequest(message)) {
+        await clientTransport.start();
+        await clientTransport.send(message);
+        return null;
       }
-
-      if (toolName === 'list_oracle_logs') {
-        const args = listOracleLogsArgsSchema.safeParse(rawArgs);
-        if (!args.success) {
-          return {
-            jsonrpc: '2.0',
-            id,
-            result: toolTextResult({ error: args.error.message }, true),
-          };
-        }
-        const dir = await resolveAllowedLogDir(allowedLogDirs, args.data.logDir);
-        if (!dir) {
-          return {
-            jsonrpc: '2.0',
-            id,
-            result: toolTextResult({ error: 'No permitted oracle log directory available', allowedLogDirs }, true),
-          };
-        }
-        try {
-          const files = await listFilesWithSize(dir, {
-            maxDepth: MAX_LIST_DEPTH,
-            maxEntries: MAX_LIST_ENTRIES,
-          });
-          return {
-            jsonrpc: '2.0',
-            id,
-            result: toolTextResult({ logDir: dir, files }),
-          };
-        } catch (error) {
-          const code = errorCode(error);
-          return {
-            jsonrpc: '2.0',
-            id,
-            result: toolTextResult(
-              { error: code === 'ENOENT' ? `Oracle log directory not found: ${dir}` : (error instanceof Error ? error.message : String(error)) },
-              true,
-            ),
-          };
-        }
-      }
-
-      if (toolName === 'read_oracle_log') {
-        const args = readOracleLogArgsSchema.safeParse(rawArgs);
-        if (!args.success) {
-          return {
-            jsonrpc: '2.0',
-            id,
-            result: toolTextResult({ error: args.error.message }, true),
-          };
-        }
-        const dir = await resolveAllowedLogDir(allowedLogDirs, args.data.logDir);
-        if (!dir) {
-          return {
-            jsonrpc: '2.0',
-            id,
-            result: toolTextResult({ error: 'No permitted oracle log directory available', allowedLogDirs }, true),
-          };
-        }
-        try {
-          const sliced = await readSafeLogSlice(dir, args.data.file, {
-            offsetLine: args.data.offsetLine ?? 1,
-            limitLines: args.data.limitLines ?? DEFAULT_LIMIT_LINES,
-            contains: args.data.contains,
-          });
-          return {
-            jsonrpc: '2.0',
-            id,
-            result: toolTextResult({ logDir: dir, file: args.data.file, ...sliced }),
-          };
-        } catch (error) {
-          return {
-            jsonrpc: '2.0',
-            id,
-            result: toolTextResult(
-              { error: error instanceof Error ? error.message : String(error) },
-              true,
-            ),
-          };
-        }
-      }
-
-      return {
-        jsonrpc: '2.0',
-        id,
-        error: { code: -32601, message: `Unknown tool: ${toolName}` },
-      };
+      const responsePromise = new Promise<JsonRpcResponse>((resolveResponse, rejectResponse) => {
+        clientTransport.onmessage = response => {
+          if (isJSONRPCResultResponse(response) && response.id === message.id) {
+            resolveResponse({ jsonrpc: '2.0', id: response.id, result: response.result });
+          } else if (isJSONRPCErrorResponse(response) && response.id === message.id) {
+            resolveResponse({
+              jsonrpc: '2.0',
+              id: response.id,
+              error: { code: response.error.code, message: response.error.message },
+            });
+          }
+        };
+        clientTransport.onerror = rejectResponse;
+      });
+      await clientTransport.start();
+      await clientTransport.send(message);
+      return await responsePromise;
+    } finally {
+      await Promise.allSettled([clientTransport.close(), mcpServer.close()]);
     }
-
-    return {
-      jsonrpc: '2.0',
-      id,
-      error: { code: -32601, message: `Method not found: ${req.method}` },
-    };
   };
-
-  return {
-    handleRpc,
-    waitIdle: async () => {
-      while (activeVerify) await activeVerify;
-    },
-  };
-}
-
-export function createVerifyMcpHandler(
-  options: VerifyMcpOptions,
-): (rawRequest: unknown, requestSignal?: AbortSignal) => Promise<JsonRpcResponse | null> {
-  return createVerifyMcpRuntime(options).handleRpc;
-}
-
-function checkBearerAuth(header: string | undefined, expectedToken: Buffer): boolean {
-  if (!header || !header.startsWith('Bearer ')) return false;
-  const candidate = Buffer.from(header.slice('Bearer '.length), 'utf8');
-  return candidate.length === expectedToken.length && timingSafeEqual(candidate, expectedToken);
-}
-
-function readJsonBody(req: IncomingMessage): Promise<unknown> {
-  return new Promise((resolveBody, rejectBody) => {
-    const chunks: Buffer[] = [];
-    let total = 0;
-    let rejected = false;
-    req.on('data', (chunk: Buffer) => {
-      if (rejected) return;
-      total += chunk.length;
-      if (total > MAX_BODY_BYTES) {
-        rejected = true;
-        chunks.length = 0;
-        req.pause();
-        rejectBody(new PayloadTooLargeError());
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.on('end', () => {
-      if (rejected) return;
-      try {
-        resolveBody(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-      } catch {
-        rejectBody(new Error('Invalid JSON body'));
-      }
-    });
-    req.on('error', error => {
-      if (!rejected) rejectBody(error);
-    });
-  });
-}
-
-function writeJson(res: ServerResponse, status: number, payload: unknown): void {
-  if (res.writableEnded || res.destroyed) return;
-  const body = JSON.stringify(payload);
-  res.writeHead(status, {
-    'content-type': 'application/json',
-    'content-length': String(Buffer.byteLength(body, 'utf8')),
-  });
-  res.end(body);
-}
-
-function extractProgressToken(body: unknown): string | number | undefined {
-  if (typeof body !== 'object' || body === null) return undefined;
-  const params = 'params' in body ? (body as { params?: unknown }).params : undefined;
-  if (typeof params !== 'object' || params === null) return undefined;
-  const meta = '_meta' in params ? (params as { _meta?: unknown })._meta : undefined;
-  if (typeof meta !== 'object' || meta === null) return undefined;
-  const token = 'progressToken' in meta ? (meta as { progressToken?: unknown }).progressToken : undefined;
-  return typeof token === 'string' || typeof token === 'number' ? token : undefined;
-}
-
-function isVerifyWorkspaceCall(body: unknown): boolean {
-  if (typeof body !== 'object' || body === null) return false;
-  const record = body as { jsonrpc?: unknown; id?: unknown; method?: unknown; params?: unknown };
-  if (record.jsonrpc !== '2.0' || record.id === undefined || record.method !== 'tools/call') return false;
-  return typeof record.params === 'object'
-    && record.params !== null
-    && (record.params as { name?: unknown }).name === 'verify_workspace';
-}
-
-function writeSseEvent(res: ServerResponse, payload: unknown): void {
-  if (res.writableEnded || res.destroyed) return;
-  res.write(`event: message\ndata: ${JSON.stringify(payload)}\n\n`);
-}
-
-function writeSseKeepalive(res: ServerResponse): void {
-  if (res.writableEnded || res.destroyed) return;
-  res.write(': keepalive\n\n');
 }
 
 export async function startVerifyMcpServer(options: VerifyMcpOptions): Promise<VerifyMcpServer> {
@@ -530,117 +434,74 @@ export async function startVerifyMcpServer(options: VerifyMcpOptions): Promise<V
   } else {
     options.signal.addEventListener('abort', onParentAbort, { once: true });
   }
-  const { handleRpc, waitIdle } = createVerifyMcpRuntime({ ...options, signal: mcpAbort.signal });
-  const progressIntervalMs = Math.max(10, options.progressIntervalMs ?? DEFAULT_PROGRESS_INTERVAL_MS);
+  const runtime = createVerifyMcpRuntime({ ...options, signal: mcpAbort.signal });
   const sockets = new Set<Socket>();
 
-  const server = createServer((req, res) => {
-    const urlPath = (req.url ?? '').split('?')[0];
-    if (urlPath !== '/mcp') {
-      res.writeHead(404).end();
-      return;
+  const app = new Hono<{ Bindings: HttpBindings }>();
+
+  app.use('/mcp', async (c, next) => {
+    if (!checkBearerAuth(c.req.header('authorization'), expectedToken)) {
+      return c.body(null, 401);
     }
-    if (!checkBearerAuth(req.headers.authorization, expectedToken)) {
-      res.writeHead(401).end();
-      return;
-    }
-    if (req.method === 'DELETE') {
-      res.writeHead(204).end();
-      return;
-    }
-    if (req.method !== 'POST') {
-      res.writeHead(405, { allow: 'POST, DELETE' }).end();
-      return;
-    }
-    const acceptsSse = String(req.headers.accept ?? '').toLowerCase().includes('text/event-stream');
-    void readJsonBody(req)
-      .then(async body => {
-        if (acceptsSse && isVerifyWorkspaceCall(body)) {
-          const progressToken = extractProgressToken(body);
-          const requestAbort = new AbortController();
-          res.writeHead(200, {
-            'content-type': 'text/event-stream',
-            'cache-control': 'no-cache',
-            connection: 'keep-alive',
-          });
-          let step = 0;
-          const sendHeartbeat = (message: string): void => {
-            if (progressToken === undefined) {
-              writeSseKeepalive(res);
-              return;
-            }
-            step += 1;
-            writeSseEvent(res, {
-              jsonrpc: '2.0',
-              method: 'notifications/progress',
-              params: { progressToken, progress: step, message },
-            });
-          };
-          sendHeartbeat('Verification started');
-          const timer = setInterval(() => {
-            sendHeartbeat('Verification in progress');
-          }, progressIntervalMs);
-          timer.unref();
-          const onDisconnect = (): void => {
-            clearInterval(timer);
-            if (!res.writableEnded) {
-              requestAbort.abort(new Error('Verify MCP client disconnected'));
-            }
-          };
-          res.once('close', onDisconnect);
-          try {
-            const response = await handleRpc(body, requestAbort.signal);
-            if (response !== null) writeSseEvent(res, response);
-          } finally {
-            res.off('close', onDisconnect);
-            clearInterval(timer);
-            if (!res.writableEnded && !res.destroyed) res.end();
-          }
-          return;
-        }
-        const requestAbort = new AbortController();
-        const onDisconnect = (): void => {
-          if (!res.writableEnded) {
-            requestAbort.abort(new Error('Verify MCP client disconnected'));
-          }
-        };
-        res.once('close', onDisconnect);
-        try {
-          const response = await handleRpc(body, requestAbort.signal);
-          if (response === null) {
-            res.writeHead(202).end();
-            return;
-          }
-          writeJson(res, 200, response);
-        } finally {
-          res.off('close', onDisconnect);
-        }
-      })
-      .catch(error => {
-        if (res.headersSent) {
-          if (!res.writableEnded && !res.destroyed) res.end();
-          return;
-        }
-        const status = error instanceof PayloadTooLargeError ? 413 : 400;
-        writeJson(res, status, {
-          jsonrpc: '2.0',
-          id: null,
-          error: { code: -32700, message: error instanceof Error ? error.message : String(error) },
-        });
-      });
+    await next();
   });
+
+  app.delete('/mcp', c => c.body(null, 204));
+
+  app.post('/mcp', async c => {
+    const acceptsSse = (c.req.header('accept') ?? '').toLowerCase().includes('text/event-stream');
+    const headers = new Headers(c.req.raw.headers);
+    headers.set('accept', 'application/json, text/event-stream');
+    if (!headers.has('content-type')) {
+      headers.set('content-type', 'application/json');
+    }
+    const normalizedReq = new Request(c.req.raw, { headers });
+    const requestAbort = new AbortController();
+    const mcpServer = createVerifyMcpServer(runtime, requestAbort.signal);
+    const transport = new WebStandardStreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+      enableJsonResponse: !acceptsSse,
+      maxRequestBodySize: DEFAULT_MAX_JSON_BODY_BYTES,
+      keepAliveMs: runtime.progressIntervalMs,
+    });
+    const outgoing = c.env.outgoing;
+    let cleanedUp = false;
+    const cleanup = (): void => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      outgoing.off('close', onClose);
+      void Promise.allSettled([transport.close(), mcpServer.close()]);
+    };
+    const onClose = (): void => {
+      if (!outgoing.writableEnded) {
+        requestAbort.abort(new Error('Verify MCP client disconnected'));
+      }
+      cleanup();
+    };
+    outgoing.once('close', onClose);
+    try {
+      await mcpServer.connect(transport);
+      return await transport.handleRequest(normalizedReq);
+    } catch (error) {
+      cleanup();
+      throw error;
+    }
+  });
+
+  app.all('/mcp', c => c.body(null, 405, { allow: 'POST, DELETE' }));
+  app.notFound(c => c.body(null, 404));
+
+  let server;
+  try {
+    server = await listenLoopbackServer(app.fetch);
+  } catch (error) {
+    options.signal.removeEventListener('abort', onParentAbort);
+    throw error;
+  }
 
   server.on('connection', socket => {
     sockets.add(socket);
     socket.on('close', () => sockets.delete(socket));
-  });
-
-  await new Promise<void>((resolveListen, rejectListen) => {
-    server.once('error', rejectListen);
-    server.listen(0, '127.0.0.1', () => {
-      server.off('error', rejectListen);
-      resolveListen();
-    });
   });
 
   const addr = server.address();
@@ -666,7 +527,7 @@ export async function startVerifyMcpServer(options: VerifyMcpOptions): Promise<V
       server.closeAllConnections();
       for (const socket of sockets) socket.destroy();
       sockets.clear();
-      await Promise.all([serverClosed, waitIdle()]);
+      await Promise.all([serverClosed, runtime.waitIdle()]);
     },
   };
 }

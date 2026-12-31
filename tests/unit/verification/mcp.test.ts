@@ -22,11 +22,16 @@ describe('verify MCP JSON-RPC handler', () => {
       check: async () => [],
     });
 
+    const initClient = {
+      capabilities: {},
+      clientInfo: { name: 'test-client', version: '0.1.0' },
+    };
+
     const init = await handler({
       jsonrpc: '2.0',
       id: 1,
       method: 'initialize',
-      params: { protocolVersion: '2025-03-26' },
+      params: { protocolVersion: '2025-03-26', ...initClient },
     });
     expect(init?.result).toMatchObject({
       protocolVersion: '2025-03-26',
@@ -50,7 +55,6 @@ describe('verify MCP JSON-RPC handler', () => {
       'read_oracle_log',
     ]);
     for (const tool of tools) {
-      expect(tool.inputSchema).not.toHaveProperty('$schema');
       expect(tool.inputSchema.additionalProperties).toBe(false);
     }
     const verifyTool = tools.find(tool => tool.name === 'verify_workspace')!;
@@ -80,7 +84,7 @@ describe('verify MCP JSON-RPC handler', () => {
       jsonrpc: '2.0',
       id: 6,
       method: 'initialize',
-      params: { protocolVersion: '2024-11-05' },
+      params: { protocolVersion: '2024-11-05', ...initClient },
     });
     expect(olderSupportedInit?.result).toMatchObject({
       protocolVersion: '2024-11-05',
@@ -90,7 +94,7 @@ describe('verify MCP JSON-RPC handler', () => {
       jsonrpc: '2.0',
       id: 7,
       method: 'initialize',
-      params: { protocolVersion: '2025-06-18' },
+      params: { protocolVersion: '2025-06-18', ...initClient },
     });
     expect(newerSupportedInit?.result).toMatchObject({
       protocolVersion: '2025-06-18',
@@ -100,10 +104,10 @@ describe('verify MCP JSON-RPC handler', () => {
       jsonrpc: '2.0',
       id: 5,
       method: 'initialize',
-      params: { protocolVersion: '1999-01-01' },
+      params: { protocolVersion: '1999-01-01', ...initClient },
     });
     expect(unsupportedInit?.result).toMatchObject({
-      protocolVersion: '2025-03-26',
+      protocolVersion: '2025-11-25',
     });
 
     const missingVersionInit = await handler({
@@ -112,9 +116,7 @@ describe('verify MCP JSON-RPC handler', () => {
       method: 'initialize',
       params: {},
     });
-    expect(missingVersionInit?.result).toMatchObject({
-      protocolVersion: '2025-03-26',
-    });
+    expect(missingVersionInit?.error).toBeDefined();
 
     const unknown = await handler({ jsonrpc: '2.0', id: 4, method: 'resources/list' });
     expect(unknown?.error?.code).toBe(-32601);
@@ -330,7 +332,7 @@ describe('verify MCP JSON-RPC handler', () => {
         oracleFilter: 'hdfs-reduce-push-commit-read',
       }]);
 
-      const badFilter = parseToolPayload(await handler({
+      const badFilter = await handler({
         jsonrpc: '2.0',
         id: 2,
         method: 'tools/call',
@@ -338,8 +340,8 @@ describe('verify MCP JSON-RPC handler', () => {
           name: 'verify_workspace',
           arguments: { oracleFilter: 'bad; rm -rf /' },
         },
-      }));
-      expect(badFilter.isError).toBe(true);
+      });
+      expect((badFilter?.result as { isError?: boolean } | undefined)?.isError).toBe(true);
 
       const readRes = parseToolPayload(await handler({
         jsonrpc: '2.0',
