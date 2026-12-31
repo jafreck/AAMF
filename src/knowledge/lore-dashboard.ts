@@ -21,6 +21,7 @@ import {
   type FileUnitOwnership,
   type LineRange,
 } from '../contracts.ts';
+import { errorCode } from '../platform.ts';
 
 const COMMUNITY_CACHE_LIMIT = 128;
 
@@ -39,12 +40,6 @@ const latestFileKeyByPath = new Map<string, string>();
 
 function compareText(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
-}
-
-function errnoCode(error: unknown): string | undefined {
-  return error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
-    ? error.code
-    : undefined;
 }
 
 function evictStaleDbEntries(dbPath: string, fileKey: string | null): void {
@@ -89,7 +84,7 @@ function statCacheKey(dbPath: string): string | null {
     evictStaleDbEntries(dbPath, fileKey);
     return fileKey;
   } catch (error) {
-    if (errnoCode(error) === 'ENOENT') {
+    if (errorCode(error) === 'ENOENT') {
       evictStaleDbEntries(dbPath, null);
       return null;
     }

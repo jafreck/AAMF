@@ -5,6 +5,7 @@ import type { GuidanceRecord, GuidanceScope, Plan, Stop } from './contracts.ts';
 import type { RewindResult, UndoResult } from './migration/recovery.ts';
 import type { DashboardCapabilities, RetryPreview, TaskCodeFileResponse, TaskCodePayload } from './observability/model.ts';
 import { createObservations, type RunObservations } from './observability/observations.ts';
+import { errorCode } from './platform.ts';
 import { preflight as runPreflight } from './preflight.ts';
 import {
   addRunGuidance,
@@ -107,7 +108,7 @@ function observationPath(target: string): string {
   try {
     return statSync(target).isDirectory() ? join(target, 'run.db') : target;
   } catch (error) {
-    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return target;
+    if (errorCode(error) === 'ENOENT') return target;
     throw error;
   }
 }

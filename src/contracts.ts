@@ -220,7 +220,11 @@ export const agentResultSchema = z.strictObject({
 });
 export type AgentResult = z.infer<typeof agentResultSchema>;
 
-export type Stop = 'init' | 'plan' | 'skeleton' | `unit:${string}` | 'final';
+export const stopSchema = z.union([
+  z.enum(['init', 'plan', 'skeleton', 'final']),
+  z.templateLiteral(['unit:', id]),
+]);
+export type Stop = z.infer<typeof stopSchema>;
 
 export interface Revision {
   readonly commit: string;

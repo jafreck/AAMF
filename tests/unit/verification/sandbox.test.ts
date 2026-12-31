@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { parseConfig } from '../../../src/config.ts';
 import {
   containsPath,
+  errorCode,
   makeWritableRecursive,
   resolveExecutable,
 } from '../../../src/platform.ts';
@@ -134,6 +135,12 @@ describe('sandbox directCommand parser', () => {
       expect(containsPath('C:\\Repo', 'C:\\RepoOther\\a.ts', 'win32')).toBe(false);
       expect(containsPath('/repo', '/repo/src/a.ts', 'linux')).toBe(true);
       expect(containsPath('/repo', '/repo-other/a.ts', 'linux')).toBe(false);
+
+      expect(errorCode(Object.assign(new Error('missing'), { code: 'ENOENT' }))).toBe('ENOENT');
+      expect(errorCode({ code: 'EACCES' })).toBe('EACCES');
+      expect(errorCode({ code: 42 })).toBeUndefined();
+      expect(errorCode(null)).toBeUndefined();
+      expect(errorCode('ENOENT')).toBeUndefined();
 
       await expect(makeWritableRecursive(join(root, 'does-not-exist'))).resolves.toBeUndefined();
     } finally {

@@ -1,9 +1,10 @@
 import { lstatSync } from 'node:fs';
 import { mkdir, readFile, realpath, unlink, writeFile } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import type { Spec } from '../config.ts';
 import { path, type Environment } from '../contracts.ts';
+import { containsPath } from '../platform.ts';
 
 const count = z.int().nonnegative().optional();
 const fixtureSchema = z.strictObject({
@@ -22,11 +23,6 @@ export async function loadReplay(dir: string, key: string) {
   return fixtureSchema.parse(JSON.parse(await readFile(join(dir, `${key}.json`), 'utf8')));
 }
 
-function contains(root: string, candidate: string): boolean {
-  const rel = relative(root, candidate);
-  return !isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`);
-}
-
 export async function applyReplay(
   env: Environment,
   spec: Spec,
@@ -39,11 +35,11 @@ export async function applyReplay(
     const canonicalPath = lstatSync(protectedPath, { throwIfNoEntry: false })
       ? await realpath(protectedPath)
       : resolve(protectedPath);
-    if (contains(root, canonicalPath) || contains(canonicalPath, root)) {
+    if (containsPath(root, canonicalPath) || containsPath(canonicalPath, root)) {
       throw new Error('Replay workspace overlaps protected inputs');
     }
   }
-  if (contains(root, resolve(spec.stateDir))) throw new Error('Replay workspace contains run state');
+  if (containsPath(root, resolve(spec.stateDir))) throw new Error('Replay workspace contains run state');
   for (const [name, contents] of Object.entries(files)) {
     env.signal.throwIfAborted();
     const file = join(root, name);

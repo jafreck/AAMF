@@ -34,7 +34,7 @@ import {
   type UnitGraphResult,
 } from '../contracts.ts';
 import { sourceAdapters } from '../languages/index.ts';
-import { makeWritableRecursive, preservesPosixMode } from '../platform.ts';
+import { errorCode, makeWritableRecursive, preservesPosixMode } from '../platform.ts';
 import { deliverables } from './assets.ts';
 import { indexerConfiguration } from './indexers.ts';
 import { validate, validateUnitTasks, type Evidence, type ValidateOptions } from './plan.ts';
@@ -97,17 +97,11 @@ export function lorePathForRun(runDbFile: string): string {
   return join(dirname(runDbFile), 'lore.db');
 }
 
-function errnoCode(error: unknown): string | undefined {
-  return error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
-    ? error.code
-    : undefined;
-}
-
 function isRecoverableLoreError(error: unknown): boolean {
   if (error instanceof LoreSchemaError || error instanceof LoreSnapshotMismatchError) {
     return true;
   }
-  const code = errnoCode(error);
+  const code = errorCode(error);
   if (code === 'ENOENT') return true;
   if (code && recoverableSqliteCodePrefixes.some(prefix => code === prefix || code.startsWith(`${prefix}_`))) {
     return true;

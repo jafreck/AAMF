@@ -5,7 +5,7 @@ import { matchesGlob } from 'node:path/posix';
 import type { Spec } from '../config.ts';
 import { path } from '../contracts.ts';
 import { isMetadataFile, language, sourceAdapters, type LanguageAdapter } from '../languages/index.ts';
-import { normalizeComparablePath, preservesPosixMode, toPosixPath } from '../platform.ts';
+import { errorCode, normalizeComparablePath, preservesPosixMode, toPosixPath } from '../platform.ts';
 import { defaultIndexers } from './indexers.ts';
 
 interface CompilationEntry {
@@ -25,9 +25,7 @@ function resolveAdapters(spec: Pick<Spec, 'languages'>, languages: readonly stri
 }
 
 function isMissingFsError(error: unknown): boolean {
-  const code = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
-    ? error.code
-    : undefined;
+  const code = errorCode(error);
   return code === 'ENOENT' || code === 'ENOTDIR';
 }
 
