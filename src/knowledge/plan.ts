@@ -6,6 +6,7 @@ import type { Spec } from '../config.ts';
 import {
   countScopedLines,
   deriveUnitScopeFromTasks,
+  findOverlappingPaths,
   inScope,
   isGlobPath,
   lineRangeCoveredBy,
@@ -444,21 +445,30 @@ function validateTasksAgainstUnitScope(
   }
 }
 
-function canReach(deps: ReadonlyMap<string, ReadonlySet<string>>, start: string, target: string): boolean {
-  if (start === target) return true;
-  const visited = new Set<string>([start]);
-  const stack = [start];
-  while (stack.length) {
-    const cur = stack.pop()!;
-    for (const next of deps.get(cur) ?? []) {
-      if (next === target) return true;
-      if (!visited.has(next)) {
-        visited.add(next);
-        stack.push(next);
+function buildReachability(deps: ReadonlyMap<string, ReadonlySet<string>>): {
+  readonly descendants: Map<string, Set<string>>;
+  readonly ancestors: Map<string, Set<string>>;
+} {
+  const descendants = new Map<string, Set<string>>();
+  const ancestors = new Map<string, Set<string>>();
+  for (const node of deps.keys()) {
+    descendants.set(node, new Set([node]));
+    ancestors.set(node, new Set([node]));
+  }
+  for (const start of deps.keys()) {
+    const visited = descendants.get(start)!;
+    const stack = [...(deps.get(start) ?? [])];
+    while (stack.length) {
+      const cur = stack.pop()!;
+      if (visited.has(cur)) continue;
+      visited.add(cur);
+      ancestors.get(cur)?.add(start);
+      for (const next of deps.get(cur) ?? []) {
+        if (!visited.has(next)) stack.push(next);
       }
     }
   }
-  return false;
+  return { descendants, ancestors };
 }
 
 function deriveLoreDependencies(
@@ -505,6 +515,7 @@ function deriveLoreDependencies(
   }
 
   const deps = new Map<string, Set<string>>(units.map(unit => [unit.id, new Set(unit.dependsOn)]));
+  const { descendants, ancestors } = buildReachability(deps);
   const candidates = [...pairWeights.values()].sort(
     (a, b) => b.weight - a.weight || a.from.localeCompare(b.from) || a.to.localeCompare(b.to),
   );
@@ -513,8 +524,19 @@ function deriveLoreDependencies(
     if (lockedUnitIds.has(from)) continue;
     const current = deps.get(from);
     if (!current || current.has(to)) continue;
-    if (canReach(deps, to, from)) continue;
+    if (descendants.get(to)?.has(from)) continue;
     current.add(to);
+    const toDesc = descendants.get(to)!;
+    const fromAnc = ancestors.get(from)!;
+    for (const anc of fromAnc) {
+      const ancDesc = descendants.get(anc)!;
+      for (const desc of toDesc) {
+        if (!ancDesc.has(desc)) {
+          ancDesc.add(desc);
+          ancestors.get(desc)!.add(anc);
+        }
+      }
+    }
   }
 
   for (const unit of units) {
@@ -539,12 +561,10 @@ export function validate(
     problems,
   );
 
-  const roots: string[] = [];
+  for (const overlap of findOverlappingPaths(plan.units.map(unit => unit.root))) {
+    problems.push(`Overlapping unit root: ${overlap}`);
+  }
   for (const unit of plan.units) {
-    if (roots.some(other => pathsOverlap(unit.root, other))) {
-      problems.push(`Overlapping unit root: ${unit.root}`);
-    }
-    roots.push(unit.root);
     assertUnique(unit.dependsOn, `dependency in unit ${unit.id}`, problems);
     checkTaskDagAndPaths(spec, unit.id, unit.root, unit.tasks, problems);
   }

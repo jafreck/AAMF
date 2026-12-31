@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import type { Revision } from '../../src/contracts.ts';
+import { path, type Revision } from '../../src/contracts.ts';
 import type {
   CommitRecord,
   CommitTrailers,
@@ -265,8 +265,15 @@ export class FakeGit implements Git {
     return [...new Set([...a.keys(), ...b.keys()])].filter(file => a.get(file) !== b.get(file)).sort();
   }
 
-  async listFiles(rev: Revision): Promise<string[]> {
-    return [...this.commits.get(rev.commit)!.files.keys()].sort();
+  async listFiles(rev: Revision, prefix?: string): Promise<string[]> {
+    const files = [...this.commits.get(rev.commit)!.files.keys()].sort();
+    if (!prefix || prefix === '.') return files;
+    const normalized = path.parse(prefix);
+    return files.filter(file => file === normalized || file.startsWith(`${normalized}/`));
+  }
+
+  async listRootFiles(rev: Revision): Promise<string[]> {
+    return [...this.commits.get(rev.commit)!.files.keys()].filter(file => !file.includes('/')).sort();
   }
 
   async readFile(rev: Revision, filePath: string): Promise<Buffer | null> {

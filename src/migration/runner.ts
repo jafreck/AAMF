@@ -251,7 +251,15 @@ async function reverifyUnit(
   }, signal);
 }
 
-async function mergeUnitToHead(
+const MAX_OPTIMISTIC_MERGE_RETRIES = 2;
+
+function mergeAttemptErrorStatus(error: unknown, signal: AbortSignal): 'cancelled' | 'paused' | 'failed' {
+  if (signal.aborted) return 'cancelled';
+  if (error instanceof MigrationPausedError) return 'paused';
+  return 'failed';
+}
+
+export async function mergeUnitToHead(
   s: Services,
   plan: Plan,
   unit: Unit,
@@ -260,92 +268,163 @@ async function mergeUnitToHead(
   priority: number,
   signal: AbortSignal,
 ): Promise<void> {
-  await s.mainQueue.run(async () => {
-    signal.throwIfAborted();
-    const latestRun = getRun(s.writer.db);
-    if (!latestRun?.headCommit) throw new Error(`Missing head commit while merging ${unit.id}`);
-    const latestHead = await s.git.resolveCommit(latestRun.headCommit);
-    const mergeAttemptId = startAttempt(s.writer, {
-      unitId: unit.id,
-      kind: 'merge',
-      baseCommit: latestHead.commit,
+  let currentBase = forkBase;
+  let currentTip = branchTip;
+  const upstreamRoots = plan.units
+    .filter(candidate => unit.dependsOn.includes(candidate.id))
+    .map(candidate => candidate.root);
+  const otherUnitRoots = plan.units
+    .filter(candidate => candidate.id !== unit.id && !unit.dependsOn.includes(candidate.id) && candidate.root !== '.')
+    .map(candidate => candidate.root);
+
+  const finalizeMergedUnit = async (mergeAttemptId: number, baseHead: Revision, finalRev: Revision) => {
+    await s.git.setRef(`${s.git.runPrefix}/head`, finalRev);
+    await s.git.setRef(`${s.git.runPrefix}/checkpoints/unit/${unit.id}`, finalRev);
+    setRunHead(s.writer, finalRev, 'running');
+    recordCheckpoint(s.writer, { name: `unit:${unit.id}`, stage: 3, revision: finalRev, unitId: unit.id });
+    updateUnit(s.writer, unit.id, {
+      status: 'done',
+      mergedCommit: finalRev.tree === baseHead.tree ? null : finalRev.commit,
+      needsReverify: false,
     });
-    try {
-      const concurrentChanges = latestHead.tree === forkBase.tree
-        ? []
-        : await s.git.changed(forkBase, latestHead);
-      let mergedRev = await mergeWithConflictRecovery(s, {
-        base: forkBase,
-        ours: latestHead,
-        theirs: branchTip,
-        unit,
+    finishAttempt(s.writer, mergeAttemptId, {
+      status: 'passed',
+      resultCommit: finalRev.commit,
+      summary: `Merged unit ${unit.id}`,
+    });
+  };
+
+  for (let optimisticRetry = 0; ; optimisticRetry++) {
+    signal.throwIfAborted();
+    const allowOptimistic = optimisticRetry < MAX_OPTIMISTIC_MERGE_RETRIES;
+    const pendingPostMerge = await s.mainQueue.run(async () => {
+      signal.throwIfAborted();
+      const latestRun = getRun(s.writer.db);
+      if (!latestRun?.headCommit) throw new Error(`Missing head commit while merging ${unit.id}`);
+      const latestHead = await s.git.resolveCommit(latestRun.headCommit);
+      const mergeAttemptId = startAttempt(s.writer, {
         unitId: unit.id,
-        plan,
-        message: `unit(${unit.id}): merge verified unit`,
         kind: 'merge',
-        priority,
-        signal,
+        baseCommit: latestHead.commit,
       });
-      const changedOnMain = await s.git.changed(latestHead, mergedRev);
-      if (s.reconcile && changedOnMain.length) {
-        mergedRev = await formatAndReconcile(s, mergedRev, [], `reconcile:${unit.id}`, signal, unit.id, 'check');
-      }
-
-      const upstreamRoots = plan.units
-        .filter(candidate => unit.dependsOn.includes(candidate.id))
-        .map(candidate => candidate.root);
-      const otherUnitRoots = plan.units
-        .filter(candidate => candidate.id !== unit.id && !unit.dependsOn.includes(candidate.id) && candidate.root !== '.')
-        .map(candidate => candidate.root);
-      const concurrentOverlap = concurrentChanges.some(
-        file => pathsOverlap(unit.root, file)
-          || changedOnMain.includes(file)
-          || upstreamRoots.some(root => pathsOverlap(root, file))
-          || !otherUnitRoots.some(root => pathsOverlap(root, file)),
-      );
-      if (concurrentOverlap) {
-        const postMerge = await runCheckAndRepair(
-          s,
-          {
-            scope: 'unit',
-            name: `post-merge:${unit.id}`,
-            base: latestHead,
-            subject: mergedRev,
-            plan,
-            unit,
-            priority,
-            pauseMode: 'post-merge',
-          },
+      let attemptFinished = false;
+      try {
+        const concurrentChanges = latestHead.tree === currentBase.tree
+          ? []
+          : await s.git.changed(currentBase, latestHead);
+        let mergedRev = await mergeWithConflictRecovery(s, {
+          base: currentBase,
+          ours: latestHead,
+          theirs: currentTip,
+          unit,
+          unitId: unit.id,
+          plan,
+          message: `unit(${unit.id}): merge verified unit`,
+          kind: 'merge',
+          priority,
           signal,
-        );
-        if (!postMerge.passed) {
-          throw new Error(`Post-merge verification failed for unit ${unit.id}`);
+        });
+        const changedOnMain = await s.git.changed(latestHead, mergedRev);
+        if (s.reconcile && changedOnMain.length) {
+          mergedRev = await formatAndReconcile(s, mergedRev, [], `reconcile:${unit.id}`, signal, unit.id, 'check');
         }
-        mergedRev = postMerge.revision;
+
+        const concurrentOverlap = concurrentChanges.some(
+          file => pathsOverlap(unit.root, file)
+            || changedOnMain.includes(file)
+            || upstreamRoots.some(root => pathsOverlap(root, file))
+            || !otherUnitRoots.some(root => pathsOverlap(root, file)),
+        );
+        if (concurrentOverlap) {
+          if (allowOptimistic) {
+            return { mergeAttemptId, latestHead, mergedRev };
+          }
+          const postMerge = await runCheckAndRepair(
+            s,
+            {
+              scope: 'unit',
+              name: `post-merge:${unit.id}`,
+              base: latestHead,
+              subject: mergedRev,
+              plan,
+              unit,
+              priority,
+              pauseMode: 'post-merge',
+            },
+            signal,
+          );
+          if (!postMerge.passed) {
+            throw new Error(`Post-merge verification failed for unit ${unit.id}`);
+          }
+          mergedRev = postMerge.revision;
+        }
+
+        await finalizeMergedUnit(mergeAttemptId, latestHead, mergedRev);
+        attemptFinished = true;
+        return null;
+      } catch (error) {
+        if (!attemptFinished) {
+          finishAttempt(s.writer, mergeAttemptId, {
+            status: mergeAttemptErrorStatus(error, signal),
+            diagnostics: error instanceof Error ? error.message : String(error),
+          });
+        }
+        throw error;
+      }
+    }, signal);
+
+    if (!pendingPostMerge) return;
+
+    let attemptFinished = false;
+    try {
+      const postMerge = await runCheckAndRepair(
+        s,
+        {
+          scope: 'unit',
+          name: `post-merge:${unit.id}`,
+          base: pendingPostMerge.latestHead,
+          subject: pendingPostMerge.mergedRev,
+          plan,
+          unit,
+          priority,
+          pauseMode: 'post-merge',
+        },
+        signal,
+      );
+      if (!postMerge.passed) {
+        throw new Error(`Post-merge verification failed for unit ${unit.id}`);
       }
 
-      await s.git.setRef(`${s.git.runPrefix}/head`, mergedRev);
-      await s.git.setRef(`${s.git.runPrefix}/checkpoints/unit/${unit.id}`, mergedRev);
-      setRunHead(s.writer, mergedRev, 'running');
-      finishAttempt(s.writer, mergeAttemptId, {
-        status: 'passed',
-        resultCommit: mergedRev.commit,
-        summary: `Merged unit ${unit.id}`,
-      });
-      recordCheckpoint(s.writer, { name: `unit:${unit.id}`, stage: 3, revision: mergedRev, unitId: unit.id });
-      updateUnit(s.writer, unit.id, {
-        status: 'done',
-        mergedCommit: mergedRev.tree === latestHead.tree ? null : mergedRev.commit,
-        needsReverify: false,
-      });
+      const committed = await s.mainQueue.run(async () => {
+        signal.throwIfAborted();
+        const latestRun = getRun(s.writer.db);
+        if (!latestRun?.headCommit) throw new Error(`Missing head commit while finalizing merge for ${unit.id}`);
+        if (latestRun.headCommit !== pendingPostMerge.latestHead.commit) {
+          finishAttempt(s.writer, pendingPostMerge.mergeAttemptId, {
+            status: 'cancelled',
+            summary: `Superseded by concurrent head update while verifying unit ${unit.id}`,
+          });
+          attemptFinished = true;
+          return false;
+        }
+        await finalizeMergedUnit(pendingPostMerge.mergeAttemptId, pendingPostMerge.latestHead, postMerge.revision);
+        attemptFinished = true;
+        return true;
+      }, signal);
+
+      if (committed) return;
+      currentBase = pendingPostMerge.latestHead;
+      currentTip = postMerge.revision;
     } catch (error) {
-      finishAttempt(s.writer, mergeAttemptId, {
-        status: signal.aborted ? 'cancelled' : 'failed',
-        diagnostics: error instanceof Error ? error.message : String(error),
-      });
+      if (!attemptFinished) {
+        finishAttempt(s.writer, pendingPostMerge.mergeAttemptId, {
+          status: mergeAttemptErrorStatus(error, signal),
+          diagnostics: error instanceof Error ? error.message : String(error),
+        });
+      }
       throw error;
     }
-  }, signal);
+  }
 }
 
 async function runUnit(

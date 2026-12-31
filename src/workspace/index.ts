@@ -87,7 +87,8 @@ export interface Git extends AsyncDisposable {
   ): Promise<ReplayOutcome>;
   listCommits(base: string, tip: string): Promise<CommitRecord[]>;
   changed(base: Revision, head: Revision): Promise<string[]>;
-  listFiles(rev: Revision): Promise<string[]>;
+  listFiles(rev: Revision, prefix?: string): Promise<string[]>;
+  listRootFiles(rev: Revision): Promise<string[]>;
   readFile(rev: Revision, filePath: string): Promise<Buffer | null>;
   diff(base: Revision, head: Revision, paths?: readonly string[]): Promise<string>;
   diffStat(base: Revision, head: Revision, paths?: readonly string[]): Promise<DiffStatEntry[]>;
@@ -285,9 +286,24 @@ export async function openGit(
     return out.split('\0').filter(Boolean).sort();
   }
 
-  async function listFiles(rev: Revision): Promise<string[]> {
-    const out = (await run(['ls-tree', '-r', '-z', '--name-only', rev.tree])).stdout.toString('utf8');
+  async function listFiles(rev: Revision, prefix?: string): Promise<string[]> {
+    const args = ['ls-tree', '-r', '-z', '--name-only', rev.tree];
+    if (prefix && prefix !== '.') args.push('--', path.parse(prefix));
+    const out = (await run(args)).stdout.toString('utf8');
     return out.split('\0').filter(Boolean).sort();
+  }
+
+  async function listRootFiles(rev: Revision): Promise<string[]> {
+    const out = (await run(['ls-tree', '-z', rev.tree])).stdout.toString('utf8');
+    const files: string[] = [];
+    for (const entry of out.split('\0')) {
+      if (!entry) continue;
+      const tab = entry.indexOf('\t');
+      if (tab === -1) continue;
+      const type = entry.slice(0, tab).split(' ')[1];
+      if (type === 'blob') files.push(entry.slice(tab + 1));
+    }
+    return files.sort();
   }
 
   async function readFile(rev: Revision, filePath: string): Promise<Buffer | null> {
@@ -574,6 +590,7 @@ export async function openGit(
     listCommits,
     changed,
     listFiles,
+    listRootFiles,
     readFile,
     diff,
     diffStat,

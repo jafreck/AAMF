@@ -1,6 +1,7 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { SaxesParser } from 'saxes';
+import { errorCode } from '../../../platform.ts';
 
 function mavenProfiles(text: string) {
   const parser = new SaxesParser({ xmlns: false });
@@ -37,7 +38,7 @@ async function hasRootPom(root: string) {
     await readFile(join(root, 'pom.xml'));
     return true;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    if (errorCode(error) === 'ENOENT') return false;
     throw error;
   }
 }
@@ -52,14 +53,22 @@ export async function prepareJvmMirror(root: string, mirrorRoot: string, files: 
   try {
     text = await readFile(join(root, 'pom.xml'), 'utf8');
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    if (errorCode(error) === 'ENOENT') return;
     throw error;
   }
-  const selected = new Set(files);
+  const selectedPrefixes = new Set<string>();
+  for (const file of files) {
+    selectedPrefixes.add(file);
+    let slash = file.indexOf('/');
+    while (slash >= 0) {
+      selectedPrefixes.add(file.slice(0, slash));
+      slash = file.indexOf('/', slash + 1);
+    }
+  }
   const profiles = [...mavenProfiles(text)].filter(([, modules]) => modules.some(module => {
     if (!module || module.includes('${') || module.startsWith('/') || module.split('/').includes('..')) return false;
     const target = module.replace(/\/+$/u, '');
-    return [...selected].some(file => file === target || file.startsWith(`${target}/`));
+    return selectedPrefixes.has(target);
   })).map(([id]) => id);
   if (!profiles.length) return;
   const directory = join(mirrorRoot, '.mvn');
@@ -69,7 +78,7 @@ export async function prepareJvmMirror(root: string, mirrorRoot: string, files: 
   try {
     prior = await readFile(file, 'utf8');
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    if (errorCode(error) !== 'ENOENT') throw error;
   }
   const line = `-P${profiles.join(',')}`;
   if (prior.split(/\r?\n/u).some(entry => entry.trim() === line)) return;

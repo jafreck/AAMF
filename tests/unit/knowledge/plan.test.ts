@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { lineRangeCoveredBy, path as pathSchema, type CommunityResolution, type Plan, type Source } from '../../../src/contracts.ts';
+import {
+  findOverlappingPaths,
+  lineRangeCoveredBy,
+  path as pathSchema,
+  type CommunityResolution,
+  type Plan,
+  type Source,
+} from '../../../src/contracts.ts';
 import { mergePlanPatch, validate, validateUnitTasks } from '../../../src/knowledge/plan.ts';
 import { makeMultiUnitPlan, makeSource, makeSpec } from '../../shared/fixtures.ts';
 
@@ -600,5 +607,106 @@ describe('plan validator, Lore deps, and unit task validation', () => {
     expect(validated.units[0]?.sources).toEqual(['src/god.ts', 'src/helper.ts']);
     expect(validated.units[0]?.ranges).toBeUndefined();
     expect(validated.units[0]?.sourceLines).toBe(22);
+  });
+
+  it('detects overlapping paths across ASCII separator ordering, root dot, and duplicates', () => {
+    expect(findOverlappingPaths(['pkg', 'pkg-core', 'pkg/sub'])).toEqual(['pkg/sub']);
+    expect(findOverlappingPaths(['pkg', 'pkg.ts', 'pkg/sub'])).toEqual(['pkg/sub']);
+    expect(findOverlappingPaths(['-misc', '.'])).toEqual(['-misc']);
+    expect(findOverlappingPaths(['pkg/a', 'pkg/b', 'pkg/a'])).toEqual(['pkg/a']);
+    expect(findOverlappingPaths(['.', '.'])).toEqual(['.']);
+    expect(findOverlappingPaths(['pkg', 'pkg-core', 'pkg.ts', '-misc'])).toEqual([]);
+
+    const threeFiles = makeSource('/tmp/overlap-roots', {
+      'a.ts': 'export const a = 1;\n',
+      'b.ts': 'export const b = 2;\n',
+      'c.ts': 'export const c = 3;\n',
+    });
+    const planWithRoots = (roots: readonly [string, string, string]): Plan => ({
+      architecture: 'Root overlap check',
+      skippedSources: [],
+      units: [
+        { id: 'u1', root: roots[0], contract: 'U1', dependsOn: [], sources: ['a.ts'], tasks: [] },
+        { id: 'u2', root: roots[1], contract: 'U2', dependsOn: [], sources: ['b.ts'], tasks: [] },
+        { id: 'u3', root: roots[2], contract: 'U3', dependsOn: [], sources: ['c.ts'], tasks: [] },
+      ],
+    });
+
+    expect(() => validate(spec, threeFiles, planWithRoots(['pkg', 'pkg-core', 'pkg/sub']))).toThrow(
+      /Overlapping unit root: pkg\/sub/,
+    );
+    expect(() => validate(spec, threeFiles, planWithRoots(['pkg', 'pkg.ts', 'pkg/sub']))).toThrow(
+      /Overlapping unit root: pkg\/sub/,
+    );
+    expect(() => validate(spec, threeFiles, planWithRoots(['-misc', '.', 'other']))).toThrow(
+      /Overlapping unit root: -misc/,
+    );
+    expect(() => validate(spec, threeFiles, planWithRoots(['pkg/a', 'pkg/b', 'pkg/a']))).toThrow(
+      /Overlapping unit root: pkg\/a/,
+    );
+    expect(validate(spec, threeFiles, planWithRoots(['pkg', 'pkg-core', 'pkg.ts'])).units).toHaveLength(3);
+  });
+
+  it('maintains transitive reachability incrementally when deriving Lore dependencies without creating cycles', () => {
+    const chainSource = makeSource(
+      '/tmp/lore-reachability',
+      {
+        'a.ts': 'export const a = 1;\n',
+        'b.ts': 'export const b = 2;\n',
+        'c.ts': 'export const c = 3;\n',
+        'd.ts': 'export const d = 4;\n',
+      },
+      {
+        fileGraph: [
+          { sourceFile: 'a.ts', targetFile: 'b.ts', weight: 10, kinds: { call: 10 } },
+          { sourceFile: 'b.ts', targetFile: 'c.ts', weight: 9, kinds: { call: 9 } },
+          { sourceFile: 'c.ts', targetFile: 'd.ts', weight: 8, kinds: { call: 8 } },
+          { sourceFile: 'd.ts', targetFile: 'a.ts', weight: 7, kinds: { call: 7 } },
+          { sourceFile: 'd.ts', targetFile: 'b.ts', weight: 6, kinds: { call: 6 } },
+          { sourceFile: 'a.ts', targetFile: 'd.ts', weight: 5, kinds: { call: 5 } },
+        ],
+      },
+    );
+    const validated = validate(spec, chainSource, {
+      architecture: 'Incremental reachability test',
+      skippedSources: [],
+      units: [
+        { id: 'ua', root: 'out/a', contract: 'A', dependsOn: [], sources: ['a.ts'], tasks: [] },
+        { id: 'ub', root: 'out/b', contract: 'B', dependsOn: [], sources: ['b.ts'], tasks: [] },
+        { id: 'uc', root: 'out/c', contract: 'C', dependsOn: [], sources: ['c.ts'], tasks: [] },
+        { id: 'ud', root: 'out/d', contract: 'D', dependsOn: [], sources: ['d.ts'], tasks: [] },
+      ],
+    });
+    expect(validated.units.find(u => u.id === 'ua')?.dependsOn).toEqual(['ub', 'ud']);
+    expect(validated.units.find(u => u.id === 'ub')?.dependsOn).toEqual(['uc']);
+    expect(validated.units.find(u => u.id === 'uc')?.dependsOn).toEqual(['ud']);
+    expect(validated.units.find(u => u.id === 'ud')?.dependsOn).toEqual([]);
+
+    const manualEdgeSource = makeSource(
+      '/tmp/lore-reachability-manual',
+      {
+        'a.ts': 'export const a = 1;\n',
+        'b.ts': 'export const b = 2;\n',
+        'c.ts': 'export const c = 3;\n',
+      },
+      {
+        fileGraph: [
+          { sourceFile: 'a.ts', targetFile: 'b.ts', weight: 10, kinds: { call: 10 } },
+          { sourceFile: 'b.ts', targetFile: 'c.ts', weight: 5, kinds: { call: 5 } },
+        ],
+      },
+    );
+    const withManual = validate(spec, manualEdgeSource, {
+      architecture: 'Manual edge combined with incremental Lore edge',
+      skippedSources: [],
+      units: [
+        { id: 'ua', root: 'out/a', contract: 'A', dependsOn: [], sources: ['a.ts'], tasks: [] },
+        { id: 'ub', root: 'out/b', contract: 'B', dependsOn: [], sources: ['b.ts'], tasks: [] },
+        { id: 'uc', root: 'out/c', contract: 'C', dependsOn: ['ua'], sources: ['c.ts'], tasks: [] },
+      ],
+    });
+    expect(withManual.units.find(u => u.id === 'ua')?.dependsOn).toEqual(['ub']);
+    expect(withManual.units.find(u => u.id === 'ub')?.dependsOn).toEqual([]);
+    expect(withManual.units.find(u => u.id === 'uc')?.dependsOn).toEqual(['ua']);
   });
 });

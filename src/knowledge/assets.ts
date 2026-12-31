@@ -2,7 +2,7 @@ import { lstat, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { matchesGlob } from 'node:path/posix';
 import type { Spec } from '../config.ts';
-import { isGlobPath, path, pathsOverlap } from '../contracts.ts';
+import { findOverlappingPaths, isGlobPath, path } from '../contracts.ts';
 import { preservesPosixMode } from '../platform.ts';
 
 export interface DeliverableAsset {
@@ -41,20 +41,17 @@ export function deliverables(
   spec: Pick<Spec, 'source'>,
   assetFiles?: readonly string[],
 ): DeliverableAsset[] {
-  const targets: string[] = [];
   const result: DeliverableAsset[] = [];
   for (const asset of spec.source.assets) {
     if (asset.role !== 'deliverable' || !asset.targetPath) continue;
     const entries = isGlobPath(asset.path)
       ? expandGlobDeliverable(asset.path, asset.targetPath, assetFiles)
       : [{ source: asset.path, target: path.parse(asset.targetPath) }];
-    for (const entry of entries) {
-      if (targets.some(other => pathsOverlap(entry.target, other))) {
-        throw new Error(`Asset conflicts with generated path: ${entry.target}`);
-      }
-      targets.push(entry.target);
-      result.push(entry);
-    }
+    result.push(...entries);
+  }
+  const [conflict] = findOverlappingPaths(result.map(entry => entry.target));
+  if (conflict) {
+    throw new Error(`Asset conflicts with generated path: ${conflict}`);
   }
   return result;
 }
