@@ -32,7 +32,7 @@
 
 | Project | Source | Target | Repository |
 |---------|--------|--------|------------|
-| [Apache Celeborn Worker](https://celeborn.apache.org/) 0.7.0 | Java / Scala | Rust (100% safe) | - |
+| [Apache Celeborn Worker](https://celeborn.apache.org/) 0.7.0 | Java / Scala | Rust (100% safe) | [jafreck/celeborn-worker-rs](https://github.com/jafreck/celeborn-worker-rs) |
 | [GEOS](https://libgeos.org/) 3.15.1 | C++ | Rust (100% safe) | [jafreck/geos-rs](https://github.com/jafreck/geos-rs) |
 | [SQLite](https://www.sqlite.org/) 3.55.0 | C | Rust | [jafreck/sqlite-rs](https://github.com/jafreck/sqlite-rs) |
 | [zstd](https://github.com/facebook/zstd) 1.5.7 | C | Rust (100% safe) | [jafreck/zstdr](https://github.com/jafreck/zstdr) |
