@@ -1,6 +1,6 @@
 import { forEach, planDag, Scheduler, task } from '@cadre-dev/framework/graph';
 import { expect, it } from 'vitest';
-import { runGraph, taskSubgraphWeights } from '../../../src/migration/graph.ts';
+import { runGraph, taskSubgraphWeights, transitiveDependents } from '../../../src/migration/graph.ts';
 
 function context(capacity: number) {
   return { scheduler: new Scheduler({ concurrency: capacity }), spec: { agents: { concurrency: capacity } } };
@@ -165,4 +165,14 @@ it('preserves cross-unit critical-path priority on the shared task lane without 
   await Promise.all([blocker, runBeta, runAlpha]);
 
   expect(started).toEqual(['a1', 'a2', 'b1']);
+});
+
+it('computes transitive dependents across DAG edges', () => {
+  const edges = new Map<string, readonly string[]>([
+    ['alpha', []],
+    ['beta', ['alpha']],
+    ['gamma', ['beta']],
+    ['unrelated', []],
+  ]);
+  expect([...transitiveDependents(edges, ['alpha'])].sort()).toEqual(['alpha', 'beta', 'gamma']);
 });

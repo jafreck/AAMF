@@ -2,13 +2,13 @@ import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { runIdentityDigest, type Spec } from '../config.ts';
+import type { RunStatus } from './records.ts';
 import * as sql from './sql.generated.ts';
 import { atomic, write, type Writer } from './transaction.ts';
 
-export { atomic, write, type Writer } from './transaction.ts';
+export { write, type Writer } from './transaction.ts';
 
 export const SCHEMA_VERSION = 302;
-export type RunStatus = 'init' | 'planned' | 'scaffolded' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled';
 
 const layout = `${sql.SCHEMA}\nPRAGMA user_version=${SCHEMA_VERSION};\n`;
 
