@@ -6,7 +6,6 @@ import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
 import { createDispatch } from '../../../src/agents/index.ts';
 import { buildPrompt } from '../../../src/agents/prompt.ts';
-import { applyReplay } from '../../../src/agents/replay.ts';
 import { parseConfig, type Spec } from '../../../src/config.ts';
 import type { Plan } from '../../../src/contracts.ts';
 import { lorePathForRun, readLoreCommunityGraph } from '../../../src/knowledge/index.ts';
@@ -15,6 +14,7 @@ import { preflight } from '../../../src/preflight.ts';
 import { database, deliver, migrate, preview, rewind, undo } from '../../../src/run.ts';
 import { queryRun, readFacts } from '../../../src/state/read-model.ts';
 import { createFakeCliAgent, type FakeCliScenario } from '../../shared/fake-cli-agent.ts';
+import { applyReplay, createReplayDispatch } from '../../shared/replay.ts';
 import { createRecordingDispatch } from '../../shared/replay-recorder.ts';
 
 const execFile = promisify(execFileCb);
@@ -498,8 +498,8 @@ describe('end-to-end real-subsystem migrations', () => {
       expect(replayFiles.every(name => name.endsWith('.json'))).toBe(true);
 
       const replaySpec = jsSpec(root, sourceDir, 'replay', {
-        runtime: 'replay',
-        replayDir,
+        runtime: 'antigravity',
+        cliCommand,
         concurrency: 1,
         models: { default: { model: 'fake-antigravity-model' } },
       });
@@ -507,7 +507,9 @@ describe('end-to-end real-subsystem migrations', () => {
       const replayHealth = await preflight(replaySpec, false, signal);
       expect(replayHealth.ok).toBe(true);
 
-      const replayedHead = await migrate(replaySpec, 'run', 'final', signal);
+      const replayedHead = await migrate(replaySpec, 'run', 'final', signal, {
+        dispatch: createReplayDispatch(replaySpec, replayDir),
+      });
       expect(replayedHead.name).toBe('final');
 
       const replayedFacts = queryRun(database(replaySpec), readFacts)!;
@@ -565,12 +567,13 @@ describe('end-to-end real-subsystem migrations', () => {
       expect(cliHead.name).toBe('final');
 
       const replaySpec = makeRustSpec('replay', {
-        runtime: 'replay',
-        replayDir,
+        runtime: 'antigravity',
         concurrency: 1,
         models: { default: { model: 'fake-antigravity-model' } },
       });
-      const replayHead = await migrate(replaySpec, 'run', 'final', signal);
+      const replayHead = await migrate(replaySpec, 'run', 'final', signal, {
+        dispatch: createReplayDispatch(replaySpec, replayDir),
+      });
       expect(replayHead.name).toBe('final');
 
       await deliver(replaySpec, 'head', 'refs/heads/rust-migrated', undefined, signal);
@@ -637,12 +640,13 @@ describe('end-to-end real-subsystem migrations', () => {
       expect(cliHead.name).toBe('final');
 
       const replaySpec = makePythonSpec('replay', {
-        runtime: 'replay',
-        replayDir,
+        runtime: 'antigravity',
         concurrency: 1,
         models: { default: { model: 'fake-antigravity-model' } },
       });
-      const replayHead = await migrate(replaySpec, 'run', 'final', signal);
+      const replayHead = await migrate(replaySpec, 'run', 'final', signal, {
+        dispatch: createReplayDispatch(replaySpec, replayDir),
+      });
       expect(replayHead.name).toBe('final');
 
       await deliver(replaySpec, 'head', 'refs/heads/python-migrated', undefined, signal);
@@ -806,7 +810,6 @@ describe('end-to-end real-subsystem migrations', () => {
         stateDir: join(root, 'state'),
         source: { path: sourceDir, languages: ['typescript'] },
         target: { path: targetDir, language: 'javascript' },
-        agents: { runtime: 'replay', replayDir },
       }, root);
 
       const assignment = {
@@ -828,7 +831,7 @@ describe('end-to-end real-subsystem migrations', () => {
         'utf8',
       );
 
-      const dispatch = createDispatch(spec);
+      const dispatch = createReplayDispatch(spec, replayDir);
       const accounting = {
         start: () => 'inv-1',
         finish: () => undefined,
@@ -841,6 +844,7 @@ describe('end-to-end real-subsystem migrations', () => {
         applyReplay(
           { cwd: sourceDir, sourceRoot: sourceDir, signal: new AbortController().signal },
           spec,
+          replayDir,
           { 'leak.js': 'nope' },
         ),
       ).rejects.toThrow(/Replay workspace overlaps protected inputs/);

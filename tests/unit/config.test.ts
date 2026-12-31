@@ -324,4 +324,20 @@ describe('config schema', () => {
       target: { path: './out', language: 'rust' },
     }, '/workspace')).toThrow(ConfigurationError);
   });
+
+  it('rejects removed replay runtime and replayDir fields', () => {
+    expect(() => parseConfig({
+      name: 'demo',
+      source: { path: './src', languages: ['typescript'] },
+      target: { path: './out', language: 'javascript' },
+      agents: { runtime: 'replay' },
+    }, '/workspace')).toThrow(ConfigurationError);
+
+    expect(() => parseConfig({
+      name: 'demo',
+      source: { path: './src', languages: ['typescript'] },
+      target: { path: './out', language: 'javascript' },
+      agents: { runtime: 'antigravity', replayDir: './replay' },
+    }, '/workspace')).toThrow(ConfigurationError);
+  });
 });

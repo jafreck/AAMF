@@ -106,7 +106,7 @@ function summarizePreflight(report: PreflightReport): PreflightSummary {
     commands: report.commands,
     confinement: report.confinement.mechanism,
     agentRuntime: report.agent.runtime,
-    agentVersion: 'version' in report.agent ? report.agent.version : undefined,
+    agentVersion: report.agent.version,
   };
 }
 

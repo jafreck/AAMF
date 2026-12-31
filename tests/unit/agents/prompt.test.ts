@@ -1,7 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { isProgressAgentEvent, type AgentResponse } from '@cadre-dev/framework/agent';
+import { isProgressAgentEvent, type AgentResponse, type PhysicalExecContext } from '@cadre-dev/framework/agent';
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { createDispatch, parseJsonResponse } from '../../../src/agents/index.ts';
@@ -235,76 +232,67 @@ describe('3-role agents and prompt builder', () => {
     expect(withNonZeroUnknown.cost).toBeUndefined();
   });
 
-  it('updates promptHash with schemaError when retrying ResponseCorrection in replay mode', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'raa-replay-retry-'));
-    try {
-      const replayDir = join(root, 'replay');
-      const sourceDir = join(root, 'source');
-      const targetDir = join(root, 'target');
-      const workDir = join(root, 'work');
-      await Promise.all([
-        mkdir(replayDir, { recursive: true }),
-        mkdir(sourceDir, { recursive: true }),
-        mkdir(targetDir, { recursive: true }),
-        mkdir(workDir, { recursive: true }),
-      ]);
-      const replaySpec = parseConfig({
-        name: 'replay-retry',
-        stateDir: join(root, 'state'),
-        source: { path: sourceDir, languages: ['typescript'] },
-        target: { path: targetDir, language: 'javascript' },
-        agents: { runtime: 'replay', replayDir, schemaRetries: 1 },
-      }, root);
-      const assignment = {
-        role: 'worker' as const,
-        job: 'task' as const,
-        workId: 'task:alpha',
-        attempt: 1,
-        architecture: 'Simple',
-        scope: ['src/a.js'],
-        guidance: [],
-      };
-      const firstPrompt = buildPrompt(replaySpec, assignment);
-      const retryPrompt = buildPrompt(replaySpec, assignment, 'Missing required file');
-      expect(retryPrompt.promptHash).not.toBe(firstPrompt.promptHash);
+  it('updates promptHash with schemaError when retrying ResponseCorrection in createDispatch', async () => {
+    const retrySpec = parseConfig({
+      name: 'dispatch-retry',
+      stateDir: '/tmp/dispatch-retry/state',
+      source: { path: '/tmp/dispatch-retry/source', languages: ['typescript'] },
+      target: { path: '/tmp/dispatch-retry/target', language: 'javascript' },
+      agents: { schemaRetries: 1 },
+    }, '/tmp/dispatch-retry');
+    const assignment = {
+      role: 'worker' as const,
+      job: 'task' as const,
+      workId: 'task:alpha',
+      attempt: 1,
+      architecture: 'Simple',
+      scope: ['src/a.js'],
+      guidance: [],
+    };
+    const firstPrompt = buildPrompt(retrySpec, assignment);
+    const retryPrompt = buildPrompt(retrySpec, assignment, 'Missing required file');
+    expect(retryPrompt.promptHash).not.toBe(firstPrompt.promptHash);
 
-      await writeFile(
-        join(replayDir, `${firstPrompt.promptHash}.json`),
-        JSON.stringify({ result: { status: 'pass', summary: 'first' }, files: {} }),
-        'utf8',
-      );
-      await writeFile(
-        join(replayDir, `${retryPrompt.promptHash}.json`),
-        JSON.stringify({ result: { status: 'pass', summary: 'second' }, files: { 'src/a.js': 'export const a = 1;\n' } }),
-        'utf8',
-      );
+    const responsesByHash = new Map<string, string>([
+      [firstPrompt.promptHash, JSON.stringify({ status: 'pass', summary: 'first' })],
+      [retryPrompt.promptHash, JSON.stringify({ status: 'pass', summary: 'second' })],
+    ]);
 
-      const seenHashes: string[] = [];
-      const accounting: Accounting = {
-        start(_model, promptHash) {
-          seenHashes.push(promptHash);
-          return `inv-${seenHashes.length}`;
-        },
-        finish() {},
-      };
-      const dispatch = createDispatch(replaySpec, { sleep: async () => {} });
-      let calls = 0;
-      const result = await dispatch(assignment, {
-        cwd: workDir,
-        sourceRoot: sourceDir,
-        signal: new AbortController().signal,
-        validateResponse() {
-          calls += 1;
-          if (calls === 1) throw new ResponseCorrection('Missing required file');
-        },
-      }, accounting);
+    const seenHashes: string[] = [];
+    const accounting: Accounting = {
+      start(_model, promptHash) {
+        seenHashes.push(promptHash);
+        return `inv-${seenHashes.length}`;
+      },
+      finish() {},
+    };
+    const dispatch = createDispatch(retrySpec, {
+      sleep: async () => {},
+      launch: (_assignment, built, _route, env, wrapExec, _inputRoot, invocationId) => {
+        const execCtx: PhysicalExecContext = {
+          invocationId: invocationId ?? 'inv-test',
+          adapter: 'claude',
+          attempt: 1,
+          request: { prompt: built.prompt, cwd: env.cwd },
+          command: 'claude',
+          args: [],
+        };
+        return wrapExec(execCtx, async () => fakeResponse({ text: responsesByHash.get(built.promptHash) ?? '' }));
+      },
+    });
+    let calls = 0;
+    const result = await dispatch(assignment, {
+      cwd: '/tmp/dispatch-retry/work',
+      sourceRoot: '/tmp/dispatch-retry/source',
+      signal: new AbortController().signal,
+      validateResponse() {
+        calls += 1;
+        if (calls === 1) throw new ResponseCorrection('Missing required file');
+      },
+    }, accounting);
 
-      expect(result.summary).toBe('second');
-      expect(seenHashes).toEqual([firstPrompt.promptHash, retryPrompt.promptHash]);
-      expect(await readFile(join(workDir, 'src/a.js'), 'utf8')).toBe('export const a = 1;\n');
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
+    expect(result.summary).toBe('second');
+    expect(seenHashes).toEqual([firstPrompt.promptHash, retryPrompt.promptHash]);
   });
 
   it('classifies unified AgentEvents for progress timeout tracking', () => {

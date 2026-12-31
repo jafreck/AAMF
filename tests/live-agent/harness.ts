@@ -4,8 +4,6 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { z } from 'zod';
-import { createDispatch } from '../../src/agents/index.ts';
-import { parseConfig } from '../../src/config.ts';
 import { agentJobSchema, roleSchema, type Stop } from '../../src/contracts.ts';
 import { database, deliver } from '../../src/run.ts';
 import { queryRun, readFacts } from '../../src/state/read-model.ts';
@@ -26,6 +24,7 @@ import {
   type LiveSession,
   type LiveTargetLanguage,
 } from '../shared/live-session.ts';
+import { createReplayDispatch } from '../shared/replay.ts';
 
 export {
   createLiveSession,
@@ -118,10 +117,7 @@ async function main() {
   const root = await mkdtemp(join(tmpdir(), `raa-live-${target}-`));
   const workspace = await createLiveWorkspace(root, target, runtime);
   const fallback = values['replay-dir']
-    ? createDispatch(parseConfig({
-        ...structuredClone(workspace.spec),
-        agents: { runtime: 'replay', replayDir: resolve(values['replay-dir']), concurrency: 1 },
-      }, workspace.stateDir))
+    ? createReplayDispatch(workspace.spec, resolve(values['replay-dir']))
     : undefined;
 
   const session = createLiveSession(workspace.spec, {

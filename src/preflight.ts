@@ -69,11 +69,6 @@ export async function checkPaths(spec: Spec) {
       await access(canonical, info.isDirectory() ? readMode : constants.R_OK);
     }
   }
-  if (spec.agents.runtime === 'replay') {
-    const dir = spec.agents.replayDir;
-    if (!dir || !(await stat(dir)).isDirectory()) throw new Error('Missing replay directory');
-    await access(dir, readMode);
-  }
   return { source, target, state };
 }
 
@@ -143,7 +138,6 @@ export function targetTools(spec: Spec): string[] {
 
 async function probeRuntime(spec: Spec, sandbox: Sandbox, cwd: string, signal: AbortSignal) {
   const { runtime, cliCommand } = spec.agents;
-  if (runtime === 'replay') return { runtime };
   const command = cliCommand ?? defaultCliForRuntime(runtime);
   const resolved = resolveExecutable(command);
   if (!resolved) {

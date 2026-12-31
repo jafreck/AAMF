@@ -99,7 +99,7 @@
 - **OS sandbox confinement** (verified during `preflight` and agent/check execution via Cadre `SandboxService`)
 - **Source SCIP indexer** installed for each language in `source.languages` (e.g., `scip-typescript`, `scip-python`, `scip-java`, `scip-go`, `rust-analyzer`, `scip-clang`, `scip-dotnet`, `scip-php`, `scip-ruby`, `scip-dart`)
 - **Target toolchain** matching `target.language` or `target.commands`
-- **Agent runtime CLI** (`copilot`, `claude`, `dsh`, or `agy`), or `"runtime": "replay"` for deterministic offline replay
+- **Agent runtime CLI** (`copilot`, `claude`, `dsh`, or `agy`)
 
 ## Quick Start
 
@@ -212,7 +212,7 @@ Only `name`, `source.path`, `target.path`, and `stateDir` are bound to run ident
 | `policy` | `allowExternalDependencies` (`true`), `allowedDependencies`, `prohibitedDependencies` |
 | `checks` | `lint` (`"advisory"` \| `"hard"` \| `"off"`), `autoFormat` (`true`), `review` (`"unit"` \| `"task"` \| `"none"`), `offline` (`false`), `timeoutMs` (`300000`) |
 | `budgets` | `maxRepairAttempts` (`3`), `maxReviewRounds` (`2`), `maxReplans` (`5`), `maxUnitFiles` (`100`), `maxUnitLines` (`25000`), `onExhausted` (`"pause"` \| `"continue"`), `tokenBudget` (optional) |
-| `agents` | `runtime` (`"copilot"` \| `"claude-code"` \| `"deepseek"` \| `"antigravity"` \| `"replay"`), `cliCommand`, `replayDir`, `extraArgs`, `env`, `concurrency` (`4`), `timeoutMs` (`600000`), `inactivityTimeoutMs`, `progressTimeoutMs`, `transportRetries` (`1`), `schemaRetries` (`2`), `models` (`default`, `planner`, `worker`, `reviewer`, `escalate: { onAttempt, ... }`), `costOverrides` |
+| `agents` | `runtime` (`"copilot"` \| `"claude-code"` \| `"deepseek"` \| `"antigravity"`), `cliCommand`, `extraArgs`, `env`, `concurrency` (`4`), `timeoutMs` (`600000`), `inactivityTimeoutMs`, `progressTimeoutMs`, `transportRetries` (`1`), `schemaRetries` (`2`), `models` (`default`, `planner`, `worker`, `reviewer`, `escalate: { onAttempt, ... }`), `costOverrides` |
 | `languages` | Custom or overridden `LanguageAdapter` definitions (`aliases`, `extensions`, `ignorePatterns`, `build`, `test`, `lint`, `format`, `scipCommand`, `lockfiles`, `cacheEnv`) |
 
 ## Programmatic API
@@ -246,7 +246,7 @@ flowchart LR
   end
 
   Runner --> Pipeline
-  Pipeline --> Agents["Agent Runtimes\ncopilot | claude-code | deepseek | antigravity | replay"]
+  Pipeline --> Agents["Agent Runtimes\ncopilot | claude-code | deepseek | antigravity"]
   Pipeline --> Sandbox["Confined Sandbox\nbuild / test / lint / format / oracle / deps"]
   Pipeline <--> Git["Target Git Repo\nrefs/raa/{runId}/*"]
   Pipeline <--> DB["SQLite Ledger\nrun.db (9 STRICT tables)"]

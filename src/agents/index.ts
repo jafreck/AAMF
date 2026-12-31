@@ -22,12 +22,12 @@ import {
   extractTerminalContent,
   TransportFailure,
 } from './provider.ts';
-import { applyReplay, loadReplay } from './replay.ts';
-import { resolveModelRoute, ROLES } from './roles.ts';
-import { measured, simulated, type Receipt } from './usage.ts';
+import { resolveModelRoute } from './roles.ts';
+import { measured, type Receipt } from './usage.ts';
 
 export interface DispatchOptions {
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  readonly launch?: ReturnType<typeof createRuntimeLauncher>;
 }
 
 async function withAttachments<T>(
@@ -237,12 +237,9 @@ function invocationDiagnostics(result: AgentResponse): InvocationDiagnostics {
 
 export function createDispatch(spec: Spec, options?: DispatchOptions): Dispatch {
   const { agents } = spec;
-  let launch: ReturnType<typeof createRuntimeLauncher> | undefined;
-  if (agents.runtime !== 'replay') {
-    const eventLogger = createEventLogger(join(spec.stateDir, '.raa-agent-logs'));
-    const gate = new RateLimitGate({ logger: eventLogger, sleep: options?.sleep });
-    launch = createRuntimeLauncher(spec, gate, eventLogger);
-  }
+  const eventLogger = createEventLogger(join(spec.stateDir, '.raa-agent-logs'));
+  const gate = new RateLimitGate({ logger: eventLogger, sleep: options?.sleep });
+  const launch = options?.launch ?? createRuntimeLauncher(spec, gate, eventLogger);
 
   return async (
     assignment: AgentAssignment,
@@ -280,27 +277,6 @@ export function createDispatch(spec: Spec, options?: DispatchOptions): Dispatch 
       };
 
       try {
-        if (!launch) {
-          if (!agents.replayDir) throw new Error('Missing replay directory');
-          activeId = accounting.start(modelLabel, built.promptHash);
-          const fixture = await loadReplay(agents.replayDir, built.promptHash);
-          usage = simulated(fixture.usage);
-          if (!ROLES[assignment.role].grants.write && Object.keys(fixture.files).length > 0) {
-            throw new Error(`Read-only role ${assignment.role} cannot write replay files`);
-          }
-          let parsed: AgentResult;
-          try {
-            parsed = built.schema.parse(fixture.result);
-            await env.validateResponse?.(parsed);
-          } catch (error) {
-            const corr = asCorrection(error);
-            schemaError = corr.message;
-            throw corr;
-          }
-          await applyReplay(env, spec, fixture.files);
-          return parsed;
-        }
-
         const result = await withAttachments(spec.stateDir, built.attachments, inputDir => {
           const materialized = materializePrompt(built, {
             inputDir,
@@ -338,7 +314,7 @@ export function createDispatch(spec: Spec, options?: DispatchOptions): Dispatch 
     const outcome = await executeWithRetry(runAttempt, {
       maxAttempts: 1 + agents.schemaRetries,
       maxInfraRetries: agents.transportRetries,
-      isTransient: cause => Boolean(launch) && cause instanceof TransportFailure,
+      isTransient: cause => cause instanceof TransportFailure,
       retryAfterMs: cause => cause instanceof TransportFailure ? cause.retryAfterMs : undefined,
       shouldRetry: cause => cause instanceof ResponseCorrection && !(cause instanceof SemanticCorrection),
       onRetry: event => {
