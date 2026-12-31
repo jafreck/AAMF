@@ -218,9 +218,8 @@ const modelRouteSchema = z.strictObject({
 export type ModelRoute = z.infer<typeof modelRouteSchema>;
 
 const agentsSchema = z.strictObject({
-  runtime: z.enum(['copilot', 'claude-code', 'deepseek', 'antigravity', 'replay']).default('antigravity'),
+  runtime: z.enum(['copilot', 'claude-code', 'deepseek', 'antigravity']).default('antigravity'),
   cliCommand: text.optional(),
-  replayDir: text.optional(),
   extraArgs: z.array(text).default([]),
   env: envMap,
   concurrency: positive.default(4),
@@ -242,16 +241,6 @@ const agentsSchema = z.strictObject({
     cacheRead: price.optional(),
     cacheWrite: price.optional(),
   })).optional(),
-}).superRefine((value, ctx) => {
-  if (value.runtime === 'replay' && !value.replayDir) {
-    ctx.addIssue({ code: 'custom', path: ['replayDir'], message: 'Replay requires replayDir' });
-  }
-  if (value.runtime === 'replay' && value.cliCommand) {
-    ctx.addIssue({ code: 'custom', path: ['cliCommand'], message: 'Replay does not launch a CLI' });
-  }
-  if (value.runtime !== 'replay' && value.replayDir) {
-    ctx.addIssue({ code: 'custom', path: ['replayDir'], message: 'replayDir is only supported for replay' });
-  }
 });
 
 export const schema = z.strictObject({
@@ -349,9 +338,6 @@ export function parseConfig(input: unknown, baseDir = process.cwd()): Spec {
       }
     }
     spec.target.oracle.readablePaths = resolved;
-  }
-  if (spec.agents.replayDir) {
-    spec.agents.replayDir = absolute(baseDir, spec.agents.replayDir);
   }
   return immutable(spec);
 }

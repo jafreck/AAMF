@@ -83,7 +83,7 @@ describe('CLI guidance, inspect, and report commands', () => {
           stateDir: './empty-state',
           source: { path: './source', languages: ['typescript'] },
           target: { path: './target', language: 'javascript' },
-          agents: { runtime: 'replay', replayDir: './missing-replay' },
+          agents: { runtime: 'antigravity', cliCommand: 'nonexistent-raa-cli-for-test' },
         }), 'utf8');
         await mkdir(join(root, 'empty-state'), { recursive: true });
         await writeFile(join(root, 'empty-state', 'run.db'), '');

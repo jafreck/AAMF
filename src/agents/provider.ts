@@ -25,8 +25,6 @@ import { removeTree, verifyConfinement } from '../platform.ts';
 import type { BuiltPrompt } from './prompt.ts';
 import { ROLES, type RoleGrants } from './roles.ts';
 
-export type CliRuntime = Exclude<Spec['agents']['runtime'], 'replay'>;
-
 export class ProviderFailure extends Error {}
 export class TransportFailure extends ProviderFailure {
   readonly retryAfterMs?: number;
@@ -79,7 +77,7 @@ function baseToolPolicy(grants: RoleGrants): ToolPolicy {
   return { shell: grants.shell, write: grants.write, delegate: false };
 }
 
-const RUNTIMES: Record<CliRuntime, RuntimeDescriptor> = {
+const RUNTIMES: Record<Spec['agents']['runtime'], RuntimeDescriptor> = {
   'claude-code': {
     defaultCli: 'claude',
     perWriteModeAdapter: false,
@@ -145,14 +143,13 @@ const RUNTIMES: Record<CliRuntime, RuntimeDescriptor> = {
   },
 };
 
-export function defaultCliForRuntime(runtime: CliRuntime): string {
+export function defaultCliForRuntime(runtime: Spec['agents']['runtime']): string {
   return RUNTIMES[runtime].defaultCli;
 }
 
 export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, logger: LoggerLike) {
   const { agents, stateDir } = spec;
   const { runtime, env: agentEnv, timeoutMs, inactivityTimeoutMs, progressTimeoutMs } = agents;
-  if (runtime === 'replay') throw new Error('Cannot create CLI launcher for replay runtime');
   const descriptor = RUNTIMES[runtime];
   const adapters = new Map<boolean, AgentAdapter>();
   const readyByAdapter = new WeakMap<AgentAdapter, Promise<void>>();

@@ -310,7 +310,7 @@ async function withExecutionServices<T>(
         format: adapters.format ?? (adapters.check ? undefined : createFormatter(spec)),
         reconcile: adapters.reconcile ?? (adapters.check ? undefined : createReconciler(spec)),
         startVerifyMcp: adapters.startVerifyMcp
-          ?? (adapters.dispatch || spec.agents.runtime === 'replay' ? undefined : startVerifyMcpServer),
+          ?? (adapters.dispatch ? undefined : startVerifyMcpServer),
         validatePlan: adapters.validatePlan,
         dispatch: adapters.dispatch ?? createDispatch(spec),
         scheduler: new Scheduler(migrationLanes(spec.agents.concurrency)),

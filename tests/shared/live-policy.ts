@@ -2,7 +2,7 @@ import { z } from 'zod';
 import type { Spec } from '../../src/config.ts';
 import type { AgentAssignment, AgentJob, Role } from '../../src/contracts.ts';
 
-export type LiveRuntime = Exclude<Spec['agents']['runtime'], 'replay'>;
+export type LiveRuntime = Spec['agents']['runtime'];
 
 export const PRIMARY_LIVE_RUNTIME: LiveRuntime = 'antigravity';
 

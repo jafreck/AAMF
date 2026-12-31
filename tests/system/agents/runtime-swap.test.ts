@@ -11,6 +11,7 @@ import { queryRun, readFacts } from '../../../src/state/read-model.ts';
 import { createFakeCliAgent, type FakeCliRuntime, type FakeCliScenario } from '../../shared/fake-cli-agent.ts';
 import { LiveBudgetExceededError } from '../../shared/live-policy.ts';
 import { createLiveSession, createLiveWorkspace, runLiveMigration } from '../../shared/live-session.ts';
+import { createReplayDispatch } from '../../shared/replay.ts';
 
 function jsScenario(): FakeCliScenario {
   const plan: Plan = {
@@ -159,8 +160,7 @@ describe('runtime-swappable guarded dispatch and replay', () => {
         const replayFallbackSpec = parseConfig({
           ...structuredClone(hybridWorkspace.spec),
           agents: {
-            runtime: 'replay',
-            replayDir,
+            runtime,
             concurrency: 1,
             models: { default: { model } },
           },
@@ -172,7 +172,7 @@ describe('runtime-swappable guarded dispatch and replay', () => {
           cliCommand,
           maxCalls: 1,
           selector: { role: 'worker', job: 'task', unitId: 'math' },
-          fallback: createDispatch(replayFallbackSpec),
+          fallback: createReplayDispatch(replayFallbackSpec, replayDir),
         });
 
         const hybridHead = await runLiveMigration(hybridSession, 'run', 'final', signal);
@@ -184,13 +184,14 @@ describe('runtime-swappable guarded dispatch and replay', () => {
         const pureReplaySpec = parseConfig({
           ...structuredClone(pureReplayWorkspace.spec),
           agents: {
-            runtime: 'replay',
-            replayDir,
+            runtime,
             concurrency: 1,
             models: { default: { model } },
           },
         }, pureReplayWorkspace.stateDir);
-        const replayedHead = await migrate(pureReplaySpec, 'run', 'final', signal);
+        const replayedHead = await migrate(pureReplaySpec, 'run', 'final', signal, {
+          dispatch: createReplayDispatch(pureReplaySpec, replayDir),
+        });
         expect(replayedHead.name).toBe('final');
       } finally {
         await rm(root, { recursive: true, force: true });

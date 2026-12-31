@@ -4,7 +4,7 @@ import type { Spec } from '../../src/config.ts';
 import type { Plan, PlanPatch } from '../../src/contracts.ts';
 import { preservesPosixMode } from '../../src/platform.ts';
 
-export type FakeCliRuntime = Exclude<Spec['agents']['runtime'], 'replay'>;
+export type FakeCliRuntime = Spec['agents']['runtime'];
 
 export interface FakeCliStep {
   readonly result: Record<string, unknown>;

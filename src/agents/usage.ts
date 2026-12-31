@@ -4,23 +4,9 @@ import type { Usage, UsageCoverage } from '../contracts.ts';
 
 export interface Receipt extends Usage {
   coverage: UsageCoverage;
-  simulated?: boolean;
   pricing?: Spec['agents']['costOverrides'];
   durationMs?: number;
   queueMs?: number;
-}
-
-export function simulated(usage: Usage): Receipt {
-  return {
-    ...usage,
-    simulated: true,
-    coverage: usage.input !== undefined && usage.output !== undefined
-      ? 'complete'
-      : usage.input !== undefined || usage.output !== undefined
-        ? 'partial'
-        : 'unknown',
-    ...(usage.cost !== undefined && { costSource: 'simulated' }),
-  };
 }
 
 function isZeroUsageRow(row: {

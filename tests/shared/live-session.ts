@@ -181,7 +181,6 @@ export function buildLiveSpec(base: Spec, options: LiveOptions): Spec {
   const agents = structuredClone(base.agents) as Record<string, unknown>;
   agents.runtime = options.runtime;
   agents.concurrency = options.concurrency ?? 1;
-  delete agents.replayDir;
   if (options.cliCommand !== undefined) agents.cliCommand = options.cliCommand;
   if (options.extraArgs !== undefined) agents.extraArgs = [...options.extraArgs];
   if (options.env !== undefined) agents.env = { ...options.env };
