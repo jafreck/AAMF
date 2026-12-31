@@ -5,13 +5,14 @@ import {
   attemptBarColor,
   attemptBarMetrics,
   attemptBarSegments,
-  buildTimelineModel,
   buildTimelineTicks,
   clampZoom,
   computeAnchoredScrollLeft,
+  groupTimelineAttempts,
   isAttemptRunning,
   MAX_ZOOM,
   MIN_ZOOM,
+  resolveTimelineModel,
   TIMELINE_LEGEND,
   timelineNowX,
 } from './timeline-model.ts';
@@ -30,6 +31,7 @@ export interface TimelineViewProps {
 const ROW_HEIGHT = 28;
 const LABEL_WIDTH = 210;
 const CHART_RIGHT_PAD = 24;
+const TIMELINE_LANE_PAGE_SIZE = 100;
 
 export function TimelineView({
   attempts,
@@ -45,12 +47,29 @@ export function TimelineView({
   const pendingScrollRef = useRef<number | null>(null);
   const [zoom, setZoom] = useState(1);
   const [paneWidth, setPaneWidth] = useState(900);
+  const [lanePage, setLanePage] = useState(0);
 
-  const model = useMemo(
-    () => buildTimelineModel(attempts, search, { nowMs, isRunning }),
-    [attempts, search, nowMs, isRunning],
+  useEffect(() => {
+    setLanePage(0);
+  }, [search]);
+
+  const grouped = useMemo(
+    () => groupTimelineAttempts(attempts, search),
+    [attempts, search],
   );
-  const hasVisibleLanes = model.lanes.length > 0;
+  const model = useMemo(
+    () => resolveTimelineModel(grouped, { nowMs, isRunning }),
+    [grouped, nowMs, isRunning],
+  );
+  const hasVisibleLanes = grouped.lanes.length > 0;
+  const maxLanePage = Math.max(0, Math.ceil(grouped.lanes.length / TIMELINE_LANE_PAGE_SIZE) - 1);
+  const safeLanePage = Math.min(lanePage, maxLanePage);
+  const laneStart = safeLanePage * TIMELINE_LANE_PAGE_SIZE;
+  const visibleLanes = useMemo(
+    () => grouped.lanes.slice(laneStart, laneStart + TIMELINE_LANE_PAGE_SIZE),
+    [grouped.lanes, laneStart],
+  );
+  const totalFilteredAttempts = grouped.count;
 
   useEffect(() => {
     if (!hasVisibleLanes) return;
@@ -68,7 +87,7 @@ export function TimelineView({
   const baseChartWidth = Math.max(360, paneWidth - LABEL_WIDTH - CHART_RIGHT_PAD);
   const chartWidth = Math.round(baseChartWidth * zoom);
   const trackWidth = chartWidth + CHART_RIGHT_PAD;
-  const bodyHeight = Math.max(180, model.lanes.length * ROW_HEIGHT + 16);
+  const bodyHeight = Math.max(180, visibleLanes.length * ROW_HEIGHT + 16);
 
   const ticks = useMemo(() => buildTimelineTicks(chartWidth, model.span), [chartWidth, model.span]);
 
@@ -134,14 +153,37 @@ export function TimelineView({
     return <div className="empty-pane">No timeline lanes match the current filter.</div>;
   }
 
-  const visibleAttempts = [...model.byLane.values()].reduce((sum, list) => sum + list.length, 0);
   const nowX = timelineNowX(model, chartWidth);
+  const pageCount = Math.ceil(model.lanes.length / TIMELINE_LANE_PAGE_SIZE);
 
   return (
     <div className="timeline-pane">
       <div className="timeline-toolbar">
         <div className="timeline-toolbar-left">
-          <span className="tabular-nums">{visibleAttempts} attempts across {model.lanes.length} lanes</span>
+          <span className="tabular-nums">{totalFilteredAttempts} attempts across {model.lanes.length} lanes</span>
+          {model.lanes.length > TIMELINE_LANE_PAGE_SIZE ? (
+            <div className="pager-actions tabular-nums">
+              <button
+                type="button"
+                className="inspector-action"
+                disabled={safeLanePage <= 0}
+                onClick={() => setLanePage(safeLanePage - 1)}
+              >
+                Prev
+              </button>
+              <span>
+                Lanes {laneStart + 1}-{Math.min(model.lanes.length, laneStart + visibleLanes.length)} ({safeLanePage + 1}/{pageCount})
+              </span>
+              <button
+                type="button"
+                className="inspector-action"
+                disabled={safeLanePage + 1 >= pageCount}
+                onClick={() => setLanePage(safeLanePage + 1)}
+              >
+                Next
+              </button>
+            </div>
+          ) : null}
           {model.isLive ? (
             <span className="pill" data-status="running">
               <span className="status-dot" aria-hidden="true" />{' '}
@@ -207,7 +249,7 @@ export function TimelineView({
           </div>
           <div className="timeline-body">
             <div className="timeline-labels" style={{ width: LABEL_WIDTH, height: bodyHeight }}>
-              {model.lanes.map((lane, rowIndex) => {
+              {visibleLanes.map((lane, rowIndex) => {
                 const laneRunning = model.isLive && model.runningLanes.has(lane);
                 const classes = [
                   'timeline-label',
@@ -229,7 +271,7 @@ export function TimelineView({
               {nowX !== null ? (
                 <div className="timeline-now-line" style={{ left: nowX }} aria-hidden="true" />
               ) : null}
-              {model.lanes.map((lane, rowIndex) => (
+              {visibleLanes.map((lane, rowIndex) => (
                 <div
                   key={lane}
                   className={rowIndex % 2 === 1 ? 'timeline-row alt' : 'timeline-row'}

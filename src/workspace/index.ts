@@ -87,7 +87,8 @@ export interface Git extends AsyncDisposable {
   ): Promise<ReplayOutcome>;
   listCommits(base: string, tip: string): Promise<CommitRecord[]>;
   changed(base: Revision, head: Revision): Promise<string[]>;
-  listFiles(rev: Revision, prefix?: string): Promise<string[]>;
+  changedStatus(base: Revision, head: Revision): Promise<Map<string, 'added' | 'modified' | 'deleted'>>;
+  listFiles(rev: Revision, paths?: string | readonly string[]): Promise<string[]>;
   listRootFiles(rev: Revision): Promise<string[]>;
   readFile(rev: Revision, filePath: string): Promise<Buffer | null>;
   diff(base: Revision, head: Revision, paths?: readonly string[]): Promise<string>;
@@ -286,9 +287,30 @@ export async function openGit(
     return out.split('\0').filter(Boolean).sort();
   }
 
-  async function listFiles(rev: Revision, prefix?: string): Promise<string[]> {
+  async function changedStatus(base: Revision, head: Revision): Promise<Map<string, 'added' | 'modified' | 'deleted'>> {
+    const result = new Map<string, 'added' | 'modified' | 'deleted'>();
+    if (base.tree === head.tree) return result;
+    const out = (await run(['diff-tree', '-r', '-z', '--name-status', '--no-renames', base.tree, head.tree])).stdout
+      .toString('utf8');
+    const tokens = out.split('\0');
+    for (let i = 0; i + 1 < tokens.length; i += 2) {
+      const status = tokens[i];
+      const filePath = tokens[i + 1];
+      if (!status || !filePath) continue;
+      if (status.startsWith('A')) result.set(filePath, 'added');
+      else if (status.startsWith('D')) result.set(filePath, 'deleted');
+      else result.set(filePath, 'modified');
+    }
+    return result;
+  }
+
+  async function listFiles(rev: Revision, paths?: string | readonly string[]): Promise<string[]> {
+    if (Array.isArray(paths) && paths.length === 0) return [];
     const args = ['ls-tree', '-r', '-z', '--name-only', rev.tree];
-    if (prefix && prefix !== '.') args.push('--', path.parse(prefix));
+    const filters = typeof paths === 'string'
+      ? (paths && paths !== '.' ? [paths] : [])
+      : (paths && !paths.includes('.') ? paths.filter(Boolean) : []);
+    if (filters.length) args.push('--', ...filters.map(item => path.parse(item)));
     const out = (await run(args)).stdout.toString('utf8');
     return out.split('\0').filter(Boolean).sort();
   }
@@ -589,6 +611,7 @@ export async function openGit(
     replayExcluding,
     listCommits,
     changed,
+    changedStatus,
     listFiles,
     listRootFiles,
     readFile,

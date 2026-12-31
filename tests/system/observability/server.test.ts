@@ -803,4 +803,95 @@ describe('React Flow dashboard HTTP and SSE server', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it('classifies modified, deleted, added, and planned target files in readTaskCode', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-task-code-'));
+    const sourceDir = join(root, 'source');
+    const targetDir = join(root, 'target');
+    const stateDir = join(root, 'state');
+    const dbPath = join(stateDir, 'run.db');
+    try {
+      await mkdir(sourceDir, { recursive: true });
+      await mkdir(targetDir, { recursive: true });
+      await mkdir(stateDir, { recursive: true });
+      await writeFile(join(sourceDir, 'a.ts'), 'export const a = 1;\n', 'utf8');
+
+      const spec = parseConfig({
+        name: 'task-code-changes',
+        stateDir,
+        source: { path: sourceDir, languages: ['typescript'] },
+        target: { path: targetDir, language: 'javascript' },
+      }, root);
+
+      {
+        using db = open(dbPath);
+        const writer = claim(db, spec);
+        savePlan(writer, {
+          architecture: 'Single-unit change-status test',
+          skippedSources: [],
+          units: [
+            {
+              id: 'core',
+              root: 'src',
+              contract: 'Core module',
+              dependsOn: [],
+              tasks: [
+                {
+                  id: 'core-1',
+                  description: 'Modify, delete, add, and leave planned',
+                  sources: ['a.ts'],
+                  paths: ['src/mod.js', 'src/untouched.js', 'src/uncreated.js'],
+                  dependsOn: [],
+                },
+                {
+                  id: 'core-2',
+                  description: 'Pending task with only planned paths',
+                  sources: ['a.ts'],
+                  paths: ['src/future.js'],
+                  dependsOn: ['core-1'],
+                },
+              ],
+            },
+          ],
+        });
+
+        await using git = await openGit(spec, writer.runId);
+        const initRev = await git.initial();
+        const seeded = await git.checkout(initRev, async cwd => {
+          await mkdir(join(cwd, 'src'), { recursive: true });
+          await writeFile(join(cwd, 'src/mod.js'), 'export const mod = 1;\n', 'utf8');
+          await writeFile(join(cwd, 'src/del.js'), 'export const del = 1;\n', 'utf8');
+          await writeFile(join(cwd, 'src/untouched.js'), 'export const untouched = 1;\n', 'utf8');
+          return (await git.commitWorktree(cwd, initRev, 'seed base', { unitId: 'core', kind: 'scaffold' })).revision;
+        });
+        const taskCommit = await git.checkout(seeded, async cwd => {
+          await writeFile(join(cwd, 'src/mod.js'), 'export const mod = 2;\n', 'utf8');
+          await rm(join(cwd, 'src/del.js'));
+          await writeFile(join(cwd, 'src/added.js'), 'export const added = 3;\n', 'utf8');
+          return (await git.commitWorktree(cwd, seeded, 'task changes', { unitId: 'core', taskId: 'core-1', kind: 'task' })).revision;
+        });
+
+        setRunHead(writer, taskCommit, 'paused');
+        updateTask(writer, 'core-1', { status: 'done', baseCommit: seeded.commit, commitSha: taskCommit.commit });
+        updateTask(writer, 'core-2', { status: 'pending' });
+        finish(writer, 'paused');
+      }
+
+      const backend = createBackend();
+      const doneCode = await backend.open(spec).readTaskCode('core-1');
+      expect(doneCode.targets).toEqual([
+        { path: 'src/added.js', change: 'added' },
+        { path: 'src/del.js', change: 'deleted' },
+        { path: 'src/mod.js', change: 'modified' },
+        { path: 'src/uncreated.js', change: 'planned' },
+        { path: 'src/untouched.js', change: 'modified' },
+      ]);
+
+      const pendingCode = await backend.open(spec).readTaskCode('core-2');
+      expect(pendingCode.commitSha).toBeNull();
+      expect(pendingCode.targets).toEqual([{ path: 'src/future.js', change: 'planned' }]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

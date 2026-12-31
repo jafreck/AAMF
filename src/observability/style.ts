@@ -126,9 +126,6 @@ html, body, #app { margin: 0; height: 100%; background: var(--bg-canvas); color:
 
 .rf-card { width: 100%; height: 100%; padding: 9px 10px; border-radius: 8px; background: var(--status-bg); border: 1.5px solid var(--status-border); color: var(--text-primary); box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28); transition: box-shadow 140ms ease, filter 140ms ease; }
 .rf-card:hover { filter: brightness(1.08); }
-.rf-card-neutral { background: var(--bg-surface); }
-.rf-static { cursor: default; }
-.rf-static:hover { filter: none; }
 .rf-oracle-card { box-shadow: inset 3px 0 0 var(--status-border), 0 2px 8px rgba(0, 0, 0, 0.28); }
 .rf-group { width: 100%; height: 100%; border-radius: 10px; background: rgba(22, 27, 34, 0.78); border: 1.5px solid var(--status-border); color: var(--text-primary); display: flex; align-items: flex-start; justify-content: flex-start; text-align: left; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.26); transition: box-shadow 140ms ease; }
 .rf-stage-dashed { border-style: dashed; }
@@ -146,7 +143,6 @@ html, body, #app { margin: 0; height: 100%; background: var(--bg-canvas); color:
 .rf-node-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
 .rf-node-meta { display: flex; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--text-muted); }
 .rf-node-meta > :last-child { flex-shrink: 0; white-space: nowrap; }
-.rf-node-detail { font-size: 10px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rf-node-flags { display: flex; align-items: center; gap: 6px; font-size: 10px; color: var(--status-paused-text); flex-wrap: wrap; }
 .rf-flag-warn { color: var(--status-paused-text); }
 .rf-flag-review { color: var(--status-reviewing-text); }
@@ -231,6 +227,9 @@ html, body, #app { margin: 0; height: 100%; background: var(--bg-canvas); color:
 .timeline-bar.selected { outline: 2px solid #ffffff; z-index: 2; }
 
 .ledger-pane { display: flex; flex-direction: column; height: 100%; overflow: auto; padding: 12px; gap: 10px; }
+.pager { display: flex; justify-content: space-between; align-items: center; gap: 10px; font-size: 12px; color: var(--text-muted); flex-wrap: wrap; }
+.pager-actions { display: inline-flex; align-items: center; gap: 8px; }
+.graph-scale-banner { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px 12px; border-radius: 6px; background: var(--bg-surface); border: 1px solid var(--status-verifying-border); color: var(--text-secondary); font-size: 12px; }
 .ledger-tabs { display: flex; gap: 6px; }
 .ledger-tabs button { background: var(--bg-surface); color: var(--text-secondary); border: 1px solid var(--border-default); border-radius: 6px; padding: 5px 10px; font-size: 12px; cursor: pointer; }
 .ledger-tabs button.on { background: var(--accent); color: #ffffff; border-color: var(--status-running-border); }
@@ -294,8 +293,6 @@ html, body, #app { margin: 0; height: 100%; background: var(--bg-canvas); color:
 .config-modal { width: min(760px, 95vw); max-height: min(86vh, 840px); background: var(--bg-surface); border: 1px solid var(--border-default); border-radius: 10px; display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 16px 48px rgba(0, 0, 0, 0.55); }
 .config-path-bar { padding: 7px 16px; border-bottom: 1px solid var(--border-subtle); background: var(--bg-subtle); font-size: 11px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .config-modal-body { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px 18px; font-size: 12px; display: flex; flex-direction: column; gap: 10px; }
-.config-modal-body h4 { margin: 8px 0 2px; font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; }
-.config-modal-body h4:first-child { margin-top: 0; }
 .config-json-pre { margin: 0; padding: 12px; border-radius: 6px; background: var(--bg-canvas); border: 1px solid var(--border-default); font-family: var(--font-mono); font-size: 11.5px; line-height: 1.5; color: var(--text-secondary); overflow: auto; white-space: pre; }
 .modal-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--border-default); }
 .modal-head h3 { margin: 0; font-size: 15px; }

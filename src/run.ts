@@ -506,26 +506,20 @@ export async function readTaskCode(spec: Spec, taskId: string, adapters: Adapter
   await using git = adapters.git ?? await openGit(spec, data.runId, { readOnly: true });
   const headRev = await git.resolveCommit(commitSha);
   const baseRev = await git.parentCommit(headRev.commit);
-  const [changedPaths, headFiles, baseFiles] = await Promise.all([
-    baseRev ? git.changed(baseRev, headRev) : Promise.resolve<string[]>([]),
-    git.listFiles(headRev),
-    baseRev ? git.listFiles(baseRev) : Promise.resolve<string[]>([]),
-  ]);
-  const headSet = new Set(headFiles);
-  const baseSet = new Set(baseFiles);
-  const changedSet = new Set(changedPaths);
+  const changedMap = baseRev
+    ? await git.changedStatus(baseRev, headRev)
+    : new Map<string, 'added' | 'modified' | 'deleted'>();
+  const unchangedPlanned = data.task.paths.filter(filePath => !changedMap.has(filePath));
+  const existingPlanned = unchangedPlanned.length
+    ? new Set(await git.listFiles(headRev, unchangedPlanned))
+    : new Set<string>();
   const targetPathSet = new Set<string>(data.task.paths);
-  for (const item of changedPaths) targetPathSet.add(item);
+  for (const item of changedMap.keys()) targetPathSet.add(item);
 
   const targets: TaskTargetEntry[] = [...targetPathSet].sort().map(filePath => {
-    const inHead = headSet.has(filePath);
-    const inBase = baseSet.has(filePath);
-    if (changedSet.has(filePath)) {
-      if (inHead && !inBase) return { path: filePath, change: 'added' };
-      if (!inHead && inBase) return { path: filePath, change: 'deleted' };
-      return { path: filePath, change: 'modified' };
-    }
-    return { path: filePath, change: inHead ? 'modified' : 'planned' };
+    const status = changedMap.get(filePath);
+    if (status) return { path: filePath, change: status };
+    return { path: filePath, change: existingPlanned.has(filePath) ? 'modified' : 'planned' };
   });
 
   return {

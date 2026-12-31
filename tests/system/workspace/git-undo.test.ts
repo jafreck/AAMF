@@ -356,6 +356,58 @@ describe('real Git state store and selective replay undo', () => {
     }
   });
 
+  it('reports changedStatus for added, modified, deleted, and unchanged files and filters listFiles across path arrays', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-git-status-'));
+    try {
+      await mkdir(join(root, 'source'), { recursive: true });
+      const spec = parseConfig({
+        name: 'git-status',
+        stateDir: join(root, 'state'),
+        source: { path: join(root, 'source'), languages: ['typescript'] },
+        target: { path: join(root, 'target'), language: 'javascript' },
+      }, root);
+
+      await using git = await openGit(spec, 'run-status');
+      const init = await git.initial();
+
+      const c1 = await git.checkout(init, async cwd => {
+        await mkdir(join(cwd, 'src'), { recursive: true });
+        await mkdir(join(cwd, 'lib'), { recursive: true });
+        await writeFile(join(cwd, 'src/keep.js'), 'export const keep = 1;\n', 'utf8');
+        await writeFile(join(cwd, 'src/edit.js'), 'export const edit = 1;\n', 'utf8');
+        await writeFile(join(cwd, 'src/remove.js'), 'export const remove = 1;\n', 'utf8');
+        await writeFile(join(cwd, 'lib/util.js'), 'export const util = 1;\n', 'utf8');
+        return (await git.commitWorktree(cwd, init, 'seed files', { kind: 'task' })).revision;
+      });
+
+      const c2 = await git.checkout(c1, async cwd => {
+        await writeFile(join(cwd, 'src/edit.js'), 'export const edit = 2;\n', 'utf8');
+        await rm(join(cwd, 'src/remove.js'));
+        await writeFile(join(cwd, 'src/added.js'), 'export const added = 3;\n', 'utf8');
+        return (await git.commitWorktree(cwd, c1, 'modify delete add', { kind: 'task' })).revision;
+      });
+
+      const status = await git.changedStatus(c1, c2);
+      expect(status).toEqual(new Map([
+        ['src/added.js', 'added'],
+        ['src/edit.js', 'modified'],
+        ['src/remove.js', 'deleted'],
+      ]));
+      expect(status.has('src/keep.js')).toBe(false);
+      expect(status.has('lib/util.js')).toBe(false);
+      expect((await git.changedStatus(c2, c2)).size).toBe(0);
+
+      expect(await git.listFiles(c2, [])).toEqual([]);
+      expect(await git.listFiles(c2, ['.'])).toEqual(['lib/util.js', 'src/added.js', 'src/edit.js', 'src/keep.js']);
+      expect(await git.listFiles(c2, ['.', 'src/added.js'])).toEqual(['lib/util.js', 'src/added.js', 'src/edit.js', 'src/keep.js']);
+      expect(await git.listFiles(c2, ['src/added.js', 'lib/util.js'])).toEqual(['lib/util.js', 'src/added.js']);
+      expect(await git.listFiles(c2, ['does/not/exist.js'])).toEqual([]);
+      expect(await git.listFiles(c2, ['src/edit.js', 'does/not/exist.js'])).toEqual(['src/edit.js']);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('anchors target lock directory to user home independent of TMPDIR and enforces private permissions', async () => {
     const root = await mkdtemp(join(tmpdir(), 'raa-sys-lock-dir-'));
     const roHome = join(root, 'ro-home');

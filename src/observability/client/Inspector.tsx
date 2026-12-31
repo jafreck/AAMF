@@ -182,11 +182,14 @@ function RunOverviewInspector({
         <>
           <h4>Skipped Sources ({skipped.length})</h4>
           <ul className="compact-list">
-            {skipped.map(item => (
+            {skipped.slice(0, 100).map(item => (
               <li key={item.path}>
                 <code>{item.path}</code> - {item.reason}
               </li>
             ))}
+            {skipped.length > 100 ? (
+              <li className="modal-meta">...and {skipped.length - 100} more skipped files</li>
+            ) : null}
           </ul>
         </>
       ) : null}
@@ -722,7 +725,10 @@ export function Inspector(props: InspectorProps) {
   );
   const [resizing, setResizing] = useState(false);
   const widthRef = useRef(width);
-  widthRef.current = width;
+
+  useEffect(() => {
+    widthRef.current = width;
+  }, [width]);
 
   useEffect(() => {
     const onWindowResize = () => {

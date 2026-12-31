@@ -265,11 +265,29 @@ export class FakeGit implements Git {
     return [...new Set([...a.keys(), ...b.keys()])].filter(file => a.get(file) !== b.get(file)).sort();
   }
 
-  async listFiles(rev: Revision, prefix?: string): Promise<string[]> {
+  async changedStatus(base: Revision, head: Revision): Promise<Map<string, 'added' | 'modified' | 'deleted'>> {
+    const a = this.commits.get(base.commit)!.files;
+    const b = this.commits.get(head.commit)!.files;
+    const result = new Map<string, 'added' | 'modified' | 'deleted'>();
+    for (const file of new Set([...a.keys(), ...b.keys()])) {
+      const inBase = a.has(file);
+      const inHead = b.has(file);
+      if (inHead && !inBase) result.set(file, 'added');
+      else if (!inHead && inBase) result.set(file, 'deleted');
+      else if (a.get(file) !== b.get(file)) result.set(file, 'modified');
+    }
+    return result;
+  }
+
+  async listFiles(rev: Revision, paths?: string | readonly string[]): Promise<string[]> {
+    if (Array.isArray(paths) && paths.length === 0) return [];
     const files = [...this.commits.get(rev.commit)!.files.keys()].sort();
-    if (!prefix || prefix === '.') return files;
-    const normalized = path.parse(prefix);
-    return files.filter(file => file === normalized || file.startsWith(`${normalized}/`));
+    const rawFilters = typeof paths === 'string'
+      ? (paths && paths !== '.' ? [paths] : [])
+      : (paths && !paths.includes('.') ? paths.filter(Boolean) : []);
+    if (!rawFilters.length) return files;
+    const filters = rawFilters.map(prefix => path.parse(prefix));
+    return files.filter(file => filters.some(prefix => file === prefix || file.startsWith(`${prefix}/`)));
   }
 
   async listRootFiles(rev: Revision): Promise<string[]> {

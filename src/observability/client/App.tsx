@@ -66,6 +66,7 @@ const searchPlaceholders: Record<View, string> = {
   ledger: 'Filter ledger',
 };
 
+const MAX_EXPAND_ALL_TASKS = 500;
 const resumableRunStatuses = new Set(['init', 'planned', 'scaffolded', 'paused', 'failed', 'cancelled']);
 const resumeStops: readonly { readonly value: Stop; readonly label: string }[] = [
   { value: 'final', label: 'until final' },
@@ -326,13 +327,16 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
 
   const hasRun = snapshot.availability === 'ready' && snapshot.run !== null;
   const telemetry = useMemo(() => computeRunTelemetry(snapshot, nowMs), [snapshot, nowMs]);
-  const unitsDone = snapshot.units.filter(u => u.status === 'done').length;
-  const tasksDone = snapshot.tasks.filter(t => t.status === 'done').length;
+  const unitsDone = useMemo(() => snapshot.units.filter(u => u.status === 'done').length, [snapshot.units]);
+  const tasksDone = useMemo(() => snapshot.tasks.filter(t => t.status === 'done').length, [snapshot.tasks]);
+  const jitPendingUnits = useMemo(() => snapshot.units.filter(u => u.jitPending).length, [snapshot.units]);
   const totalTokens = snapshot.totals.inputTokens + snapshot.totals.outputTokens;
   const statusCounts = useMemo(() => countGraphStatuses(snapshot), [snapshot]);
   const expandableIds = useMemo(() => expandableContainerIds(snapshot), [snapshot]);
   const expandedCount = expandableIds.filter(id => expansion.expanded.has(id)).length;
   const allExpanded = expandableIds.length > 0 && expandedCount === expandableIds.length;
+  const collapseDetails = allExpanded || (expandedCount > 0 && snapshot.tasks.length > MAX_EXPAND_ALL_TASKS);
+  const canToggleDetails = expandableIds.length > 0 && (expandedCount > 0 || snapshot.tasks.length <= MAX_EXPAND_ALL_TASKS);
   const hasActiveFilters = statusFilter.size > 0 || search.trim().length > 0;
 
   const canMutate = control.status.writable && !isRunning && !controlBusy;
@@ -347,6 +351,9 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
   const setExpandedSet = useCallback((next: ReadonlySet<string>) => {
     setExpansion(prev => ({ ...prev, expanded: next }));
   }, []);
+  const handleCollapseAllContainers = useCallback(() => {
+    setExpandedSet(new Set());
+  }, [setExpandedSet]);
   const toggleContainerExpanded = useCallback((containerId: string) => {
     setExpansion(prev => ({ ...prev, expanded: toggleSetItem(prev.expanded, containerId) }));
   }, []);
@@ -680,9 +687,7 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
         </div>
       ) : null}
 
-      {hasRun && snapshot.run?.status === 'planned' && canResume ? (() => {
-        const jitPendingUnits = snapshot.units.filter(u => u.jitPending).length;
-        return (
+      {hasRun && snapshot.run?.status === 'planned' && canResume ? (
         <div className="plan-banner">
           <span>
             Plan complete ({snapshot.units.length} units, {snapshot.tasks.length} tasks{jitPendingUnits > 0 ? `, ${jitPendingUnits} JIT pending` : ''}). Inspect the DAG or Index coverage, then continue.
@@ -702,8 +707,7 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
             <button type="button" className="btn-primary" onClick={() => void handleResume('final')}>Approve &amp; Run to Final</button>
           </div>
         </div>
-        );
-      })() : null}
+      ) : null}
 
       {hasRun ? (
         <nav className="toolbar">
@@ -719,10 +723,15 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
             <button
               type="button"
               role="switch"
-              aria-checked={allExpanded}
-              className={`view-toggle${allExpanded ? ' on' : ''}`}
-              disabled={expandableIds.length === 0}
-              onClick={() => setExpandedSet(allExpanded ? new Set() : new Set(expandableIds))}
+              aria-checked={collapseDetails}
+              className={`view-toggle${collapseDetails ? ' on' : ''}`}
+              disabled={!canToggleDetails}
+              title={!canToggleDetails && expandableIds.length > 0
+                ? `Too many tasks (${snapshot.tasks.length}) to expand all at once; expand individual units instead`
+                : collapseDetails && !allExpanded
+                  ? 'Collapse all expanded units'
+                  : undefined}
+              onClick={() => setExpandedSet(collapseDetails ? new Set() : new Set(expandableIds))}
             >
               <span className="view-toggle-label">Details</span>
               <span className="view-toggle-track" aria-hidden="true">
@@ -809,6 +818,7 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
                     expandedContainers={expansion.expanded}
                     retryPreview={retryState.preview}
                     onToggleContainer={toggleContainerExpanded}
+                    onCollapseAll={handleCollapseAllContainers}
                     onSelect={handleGraphSelect}
                     onOpenTaskCode={control.status.writable ? handleOpenTaskCodeSimple : undefined}
                   />
