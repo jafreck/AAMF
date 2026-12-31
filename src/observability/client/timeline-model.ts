@@ -132,11 +132,20 @@ export function isAttemptRunning(attempt: Pick<AttemptRecord, 'status' | 'endedA
   return attempt.status === 'running' && attempt.endedAt === null;
 }
 
-export function buildTimelineModel(
+export interface TimelineGroups {
+  readonly count: number;
+  readonly lanes: readonly string[];
+  readonly minT: number;
+  readonly staticMaxT: number;
+  readonly byLane: ReadonlyMap<string, readonly AttemptRecord[]>;
+  readonly runningCount: number;
+  readonly runningLanes: ReadonlySet<string>;
+}
+
+export function groupTimelineAttempts(
   attempts: readonly AttemptRecord[],
   search = '',
-  options: TimelineModelOptions = {},
-): TimelineModel {
+): TimelineGroups {
   const query = normalizeSearchQuery(search);
   const filtered = query
     ? attempts.filter(attempt => {
@@ -153,21 +162,23 @@ export function buildTimelineModel(
 
   if (!filtered.length) {
     return {
+      count: 0,
       lanes: [],
       minT: 0,
-      maxT: 1,
-      span: 1,
+      staticMaxT: 1,
       byLane: new Map(),
-      isLive: false,
-      nowMs: null,
       runningCount: 0,
       runningLanes: new Set(),
     };
   }
+
   const lanes: string[] = [];
   const byLane = new Map<string, AttemptRecord[]>();
   const runningLanes = new Set<string>();
   let runningCount = 0;
+  let minT = Number.POSITIVE_INFINITY;
+  let staticMaxT = Number.NEGATIVE_INFINITY;
+
   for (const attempt of filtered) {
     const lane = formatAttemptTarget(attempt, attempt.kind);
     const bucket = byLane.get(lane);
@@ -180,33 +191,62 @@ export function buildTimelineModel(
       runningCount++;
       runningLanes.add(lane);
     }
+    if (attempt.startedAt < minT) minT = attempt.startedAt;
+    const end = attempt.startedAt + (attemptDurationMs(attempt) ?? 0);
+    if (end > staticMaxT) staticMaxT = end;
   }
 
-  const isLive = options.nowMs !== undefined && (Boolean(options.isRunning) || runningCount > 0);
-  const effectiveNow = isLive ? options.nowMs! : null;
-  let minT = Number.POSITIVE_INFINITY;
-  let maxT = Number.NEGATIVE_INFINITY;
-  for (const attempt of filtered) {
-    if (attempt.startedAt < minT) minT = attempt.startedAt;
-    const duration = attemptDurationMs(attempt, effectiveNow ?? undefined);
-    const end = attempt.startedAt + (duration ?? 0);
-    if (end > maxT) maxT = end;
-  }
-  if (effectiveNow !== null && effectiveNow > maxT) {
-    maxT = effectiveNow;
-  }
-  const clampedMaxT = Math.max(maxT, minT + 1000);
   return {
+    count: filtered.length,
     lanes,
     minT,
-    maxT: clampedMaxT,
-    span: Math.max(1, clampedMaxT - minT),
+    staticMaxT,
     byLane,
-    isLive,
-    nowMs: effectiveNow,
     runningCount,
     runningLanes,
   };
+}
+
+export function resolveTimelineModel(
+  groups: TimelineGroups,
+  options: TimelineModelOptions = {},
+): TimelineModel {
+  if (!groups.count) {
+    return {
+      lanes: groups.lanes,
+      minT: 0,
+      maxT: 1,
+      span: 1,
+      byLane: groups.byLane,
+      isLive: false,
+      nowMs: null,
+      runningCount: 0,
+      runningLanes: groups.runningLanes,
+    };
+  }
+  const isLive = options.nowMs !== undefined && (Boolean(options.isRunning) || groups.runningCount > 0);
+  const effectiveNow = isLive ? options.nowMs! : null;
+  const maxT = effectiveNow !== null && effectiveNow > groups.staticMaxT ? effectiveNow : groups.staticMaxT;
+  const clampedMaxT = Math.max(maxT, groups.minT + 1000);
+  return {
+    lanes: groups.lanes,
+    minT: groups.minT,
+    maxT: clampedMaxT,
+    span: Math.max(1, clampedMaxT - groups.minT),
+    byLane: groups.byLane,
+    isLive,
+    nowMs: effectiveNow,
+    runningCount: groups.runningCount,
+    runningLanes: groups.runningLanes,
+  };
+}
+
+export function buildTimelineModel(
+  attempts: readonly AttemptRecord[],
+  search = '',
+  options: TimelineModelOptions = {},
+): TimelineModel {
+  return resolveTimelineModel(groupTimelineAttempts(attempts, search), options);
 }
 
 export function timelineNowX(

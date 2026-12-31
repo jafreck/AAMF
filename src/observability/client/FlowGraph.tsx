@@ -1,4 +1,4 @@
-import { createContext, useContext, useMemo } from 'react';
+import { createContext, useContext, useEffect, useMemo, useState } from 'react';
 import { Handle, Position, type Edge, type Node, type NodeProps, type NodeTypes } from '@xyflow/react';
 import type {
   DashboardSnapshot,
@@ -25,7 +25,7 @@ import {
   useAsyncLayout,
   type EdgeStyleConfig,
 } from './graph-shared.tsx';
-import { layoutGraph, type NodeLayout, type Point } from './layout.ts';
+import { EMPTY_GRAPH_LAYOUT, layoutGraph, type NodeLayout, type Point } from './layout.ts';
 import type { GraphSelection } from './selection.ts';
 
 export interface FlowGraphProps {
@@ -36,9 +36,14 @@ export interface FlowGraphProps {
   readonly expandedContainers: ReadonlySet<string>;
   readonly retryPreview?: RetryPreview | null;
   readonly onToggleContainer: (containerId: string) => void;
+  readonly onCollapseAll?: () => void;
   readonly onSelect: (selection: GraphSelection) => void;
   readonly onOpenTaskCode?: (taskId: string) => void;
 }
+
+const MAX_GRAPH_CONTAINERS = 150;
+const MAX_GRAPH_TOTAL_NODES = 400;
+const LARGE_GRAPH_PAGE_SIZE = 100;
 
 const edgeStyles = {
   stage: { color: '#8b949e', marker: '#8b949e', strokeWidth: 1.75, zIndex: 1, dash: '5 4' },
@@ -272,9 +277,12 @@ export function FlowGraph({
   expandedContainers,
   retryPreview,
   onToggleContainer,
+  onCollapseAll,
   onSelect,
   onOpenTaskCode,
 }: FlowGraphProps) {
+  const [listPage, setListPage] = useState(0);
+
   const unitById = useMemo(() => new Map<string, DashboardUnit>(snapshot.units.map(u => [u.id, u])), [snapshot.units]);
   const taskById = useMemo(() => new Map<string, DashboardTask>(snapshot.tasks.map(t => [t.id, t])), [snapshot.tasks]);
   const setupStepById = useMemo(() => new Map<string, DashboardStageStep>(snapshot.setup.steps.map(s => [s.id, s])), [snapshot.setup.steps]);
@@ -285,17 +293,35 @@ export function FlowGraph({
     [snapshot, expandedContainers, statusFilter, search],
   );
 
-  const committed = useAsyncLayout(model.topologyKey, model, current =>
-    layoutGraph(
-      current.layoutInputs,
-      [...current.stageEdges, ...current.unitEdges, ...current.crossTaskEdges],
-      GRAPH_GEOMETRY.outerLayout,
-    ),
+  const totalGraphNodes = useMemo(() => {
+    let count = model.layoutInputs.length;
+    for (const input of model.layoutInputs) {
+      if ('children' in input) count += input.children.length;
+    }
+    return count;
+  }, [model.layoutInputs]);
+
+  const overScaleLimit = model.layoutInputs.length > MAX_GRAPH_CONTAINERS || totalGraphNodes > MAX_GRAPH_TOTAL_NODES;
+
+  useEffect(() => {
+    setListPage(0);
+  }, [search, statusFilter, overScaleLimit]);
+
+  const committed = useAsyncLayout(
+    overScaleLimit ? '__scale_fallback__' : model.topologyKey,
+    model,
+    current => (overScaleLimit
+      ? Promise.resolve(EMPTY_GRAPH_LAYOUT)
+      : layoutGraph(
+          current.layoutInputs,
+          [...current.stageEdges, ...current.unitEdges, ...current.crossTaskEdges],
+          GRAPH_GEOMETRY.outerLayout,
+        )),
   );
 
   const { nodes, edges } = useMemo(() => {
     const activeModel = committed.model;
-    if (!activeModel) return { nodes: [], edges: [] };
+    if (overScaleLimit || !activeModel) return { nodes: [], edges: [] };
 
     const { searchActive, matchedNodeIds, ancestorMatchCounts } = model;
     const containerSearchRole = (nodeId: string): SearchRole => {
@@ -469,6 +495,7 @@ export function FlowGraph({
     ];
     return { nodes: computedNodes, edges: computedEdges };
   }, [
+    overScaleLimit,
     committed,
     model.searchActive,
     model.matchedNodeIds,
@@ -483,8 +510,90 @@ export function FlowGraph({
     retryPreview,
   ]);
 
+  const fallbackEntries = useMemo(() => {
+    if (!overScaleLimit) return [];
+    if (!model.searchActive) return model.entries;
+    return model.entries.filter(entry => {
+      const uNodeId = unitNodeId(entry.unit.id);
+      return model.matchedNodeIds.has(uNodeId) || (model.ancestorMatchCounts.get(uNodeId) ?? 0) > 0;
+    });
+  }, [overScaleLimit, model.searchActive, model.entries, model.matchedNodeIds, model.ancestorMatchCounts]);
+
   if (!model.setupEntry && !model.entries.length && !model.finalizationEntry) {
     return <div className="empty-pane">No stages, units, or tasks match the current view.</div>;
+  }
+
+  if (overScaleLimit) {
+    const pageCount = Math.max(1, Math.ceil(fallbackEntries.length / LARGE_GRAPH_PAGE_SIZE));
+    const safePage = Math.min(listPage, pageCount - 1);
+    const start = safePage * LARGE_GRAPH_PAGE_SIZE;
+    const pageEntries = fallbackEntries.slice(start, start + LARGE_GRAPH_PAGE_SIZE);
+    return (
+      <div className="ledger-pane">
+        <div className="graph-scale-banner tabular-nums" role="status">
+          <span>
+            DAG layout paused for {model.entries.length} units ({totalGraphNodes} visible nodes, limit {MAX_GRAPH_CONTAINERS} containers / {MAX_GRAPH_TOTAL_NODES} nodes). Filter by status or collapse units to return to graph view.
+          </span>
+          {expandedContainers.size > 0 && onCollapseAll ? (
+            <button type="button" className="inspector-action" onClick={onCollapseAll}>
+              Collapse all
+            </button>
+          ) : null}
+        </div>
+        {fallbackEntries.length === 0 ? (
+          <div className="empty-pane">No units match the current filter.</div>
+        ) : (
+          <>
+            {fallbackEntries.length > LARGE_GRAPH_PAGE_SIZE ? (
+              <div className="pager tabular-nums">
+                <span>Showing {start + 1}-{Math.min(fallbackEntries.length, start + pageEntries.length)} of {fallbackEntries.length} units</span>
+                <div className="pager-actions">
+                  <button type="button" className="inspector-action" disabled={safePage <= 0} onClick={() => setListPage(safePage - 1)}>
+                    Prev
+                  </button>
+                  <span>Page {safePage + 1} / {pageCount}</span>
+                  <button type="button" className="inspector-action" disabled={safePage + 1 >= pageCount} onClick={() => setListPage(safePage + 1)}>
+                    Next
+                  </button>
+                </div>
+              </div>
+            ) : null}
+            <table className="ledger-table tabular-nums">
+              <thead>
+                <tr>
+                  <th>Unit</th>
+                  <th>Root</th>
+                  <th>Status</th>
+                  <th>Tasks</th>
+                  <th>Repairs / Reviews</th>
+                  <th>Depends On</th>
+                </tr>
+              </thead>
+              <tbody>
+                {pageEntries.map(entry => {
+                  const unit = entry.unit;
+                  const isSelected = selected?.kind === 'unit' && selected.id === unit.id;
+                  return (
+                    <tr
+                      key={unit.id}
+                      className={`clickable${isSelected ? ' selected' : ''}`}
+                      onClick={() => onSelect({ kind: 'unit', id: unit.id })}
+                    >
+                      <td><strong>{unit.id}</strong></td>
+                      <td><code>{unit.root}</code></td>
+                      <td><span className="pill" data-status={unit.status}>{unit.status}</span></td>
+                      <td>{unit.jitPending ? 'JIT pending' : `${unit.taskDone}/${unit.taskTotal}`}</td>
+                      <td>{unit.repairAttempts} / {unit.reviewRounds}</td>
+                      <td className="truncate">{unit.dependsOn.join(', ') || '-'}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </>
+        )}
+      </div>
+    );
   }
 
   return (
