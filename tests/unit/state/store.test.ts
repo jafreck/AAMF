@@ -8,23 +8,29 @@ import {
   applyPlanUpdate,
   finishAttempt,
   getRun,
+  getSourceManifest,
   getTask,
   getUnit,
   listAttempts,
   listEvents,
+  listTasks,
+  listUnits,
   loadPlan,
   recordCheckpoint,
   recordEvent,
+  resetUnitAndTasks,
   resolveSelector,
   savePlan,
   saveUnitTasks,
   setGuidanceActive,
+  setSourceBinding,
   startAttempt,
   syncConfigGuidance,
   totalTokensUsed,
   transitiveDependents,
   updateAttemptChecks,
   updateTask,
+  updateTaskCommitsBatch,
   updateUnit,
 } from '../../../src/state/store.ts';
 import { atomic } from '../../../src/state/transaction.ts';
@@ -328,5 +334,258 @@ describe('relational SQLite plan and guidance store', () => {
       ['unrelated', []],
     ]);
     expect([...transitiveDependents(edges, ['alpha'])].sort()).toEqual(['alpha', 'beta', 'gamma']);
+  });
+
+  it('preserves unit_deps across ON DELETE CASCADE, removes units, reorders units, and updates metadata on differential applyPlanUpdate', () => {
+    const spec = makeSpec('/tmp/store-diff-plan');
+    using db = open(':memory:');
+    const writer = claim(db, spec);
+    const plan = makeMultiUnitPlan();
+    savePlan(writer, plan);
+    const rev = { commit: 'e'.repeat(40), tree: 'f'.repeat(40) };
+
+    addGuidance(db, { scope: 'unit', targetId: 'beta', body: 'beta rule' });
+    addGuidance(db, { scope: 'task', targetId: 'beta-c', body: 'beta-c rule' });
+    addGuidance(db, { scope: 'unit', targetId: 'app', body: 'app rule' });
+
+    updateUnit(writer, 'app', {
+      status: 'done',
+      baseCommit: rev.commit,
+      branch: rev,
+      mergedCommit: rev.commit,
+      repairAttempts: 1,
+      reviewRounds: 2,
+    });
+    updateTask(writer, 'app-main', { status: 'done', baseCommit: rev.commit, commitSha: rev.commit, attempts: 2 });
+    updateUnit(writer, 'alpha', { status: 'running', baseCommit: rev.commit });
+
+    const nextPlan = {
+      architecture: 'updated arch',
+      skippedSources: [],
+      units: [
+        {
+          ...plan.units[2]!,
+          contract: 'updated app contract',
+          dependsOn: ['alpha'],
+        },
+        {
+          ...plan.units[0]!,
+          contract: 'replanned alpha contract',
+          tasks: [
+            {
+              id: 'alpha-v2',
+              description: 'Replanned alpha task',
+              sources: ['a.ts', 'b.ts'],
+              paths: ['src/alpha.rs'],
+              dependsOn: [],
+            },
+          ],
+        },
+      ],
+    };
+
+    applyPlanUpdate(writer, nextPlan, new Set(['app']));
+
+    expect(listUnits(db).map(u => u.id)).toEqual(['app', 'alpha']);
+    expect(getUnit(db, 'beta')).toBeUndefined();
+
+    const appUnit = getUnit(db, 'app')!;
+    expect(appUnit.status).toBe('done');
+    expect(appUnit.repairAttempts).toBe(1);
+    expect(appUnit.reviewRounds).toBe(2);
+    expect(appUnit.orderIndex).toBe(0);
+    expect(appUnit.contract).toBe('updated app contract');
+    expect(appUnit.dependsOn).toEqual(['alpha']);
+    expect(getTask(db, 'app-main')?.status).toBe('done');
+    expect(getTask(db, 'app-main')?.attempts).toBe(2);
+
+    const alphaUnit = getUnit(db, 'alpha')!;
+    expect(alphaUnit.status).toBe('pending');
+    expect(alphaUnit.orderIndex).toBe(1);
+    expect(alphaUnit.contract).toBe('replanned alpha contract');
+    expect(listTasks(db, 'alpha').map(t => t.id)).toEqual(['alpha-v2']);
+
+    expect(activeGuidanceFor(db, 'app')).toEqual(['app rule']);
+    expect(activeGuidanceFor(db, 'beta', 'beta-c')).toEqual([]);
+
+    const prunedDepsPlan = {
+      ...nextPlan,
+      units: [
+        { ...nextPlan.units[0]!, dependsOn: [] },
+        nextPlan.units[1]!,
+      ],
+    };
+    applyPlanUpdate(writer, prunedDepsPlan, new Set(['app', 'alpha']));
+    expect(getUnit(db, 'app')?.dependsOn).toEqual([]);
+  });
+
+  it('fetches source_manifest lazily via getSourceManifest while omitting it from readRun', () => {
+    const spec = makeSpec('/tmp/store-manifest');
+    using db = open(':memory:');
+    const writer = claim(db, spec);
+
+    expect(getSourceManifest(db)).toBeNull();
+    setSourceBinding(writer, { fingerprint: 'fp-1', manifest: '{"files":["a.ts"]}' });
+    expect(getSourceManifest(db)).toBe('{"files":["a.ts"]}');
+
+    const run = getRun(db)!;
+    expect(run.sourceFingerprint).toBe('fp-1');
+    expect('sourceManifest' in run).toBe(false);
+    expect('sourceManifest' in readFacts(db)!.run).toBe(false);
+  });
+
+  it('resets unit and all its tasks atomically via resetUnitAndTasks without affecting other units', () => {
+    const spec = makeSpec('/tmp/store-reset-unit');
+    using db = open(':memory:');
+    const writer = claim(db, spec);
+    savePlan(writer, makeMultiUnitPlan());
+    const rev = { commit: 'a'.repeat(40), tree: 'b'.repeat(40) };
+
+    updateUnit(writer, 'alpha', {
+      status: 'failed',
+      baseCommit: rev.commit,
+      branch: rev,
+      mergedCommit: rev.commit,
+      needsReverify: true,
+      repairAttempts: 2,
+      reviewRounds: 1,
+    });
+    updateTask(writer, 'alpha-a', { status: 'done', baseCommit: rev.commit, commitSha: rev.commit, attempts: 2 });
+    updateTask(writer, 'alpha-b', { status: 'failed', baseCommit: rev.commit, attempts: 1 });
+    updateUnit(writer, 'beta', { status: 'done', mergedCommit: rev.commit });
+    updateTask(writer, 'beta-c', { status: 'done', commitSha: rev.commit, attempts: 1 });
+
+    const resetIds = resetUnitAndTasks(writer, 'alpha');
+    expect(resetIds).toEqual(['alpha-a', 'alpha-b']);
+
+    const alpha = getUnit(db, 'alpha')!;
+    expect(alpha.status).toBe('pending');
+    expect(alpha.baseCommit).toBeNull();
+    expect(alpha.branchCommit).toBeNull();
+    expect(alpha.mergedCommit).toBeNull();
+    expect(alpha.needsReverify).toBe(false);
+    expect(alpha.repairAttempts).toBe(0);
+    expect(alpha.reviewRounds).toBe(0);
+
+    for (const task of listTasks(db, 'alpha')) {
+      expect(task.status).toBe('pending');
+      expect(task.baseCommit).toBeNull();
+      expect(task.commitSha).toBeNull();
+      expect(task.attempts).toBe(0);
+    }
+
+    expect(getUnit(db, 'beta')?.status).toBe('done');
+    expect(getTask(db, 'beta-c')?.status).toBe('done');
+    expect(() => resetUnitAndTasks(writer, 'unknown-unit')).toThrow('Unknown unit: unknown-unit');
+  });
+
+  it('updates task commits in batch and rolls back on unknown task ID', () => {
+    const spec = makeSpec('/tmp/store-batch-commits');
+    using db = open(':memory:');
+    const writer = claim(db, spec);
+    savePlan(writer, makeMultiUnitPlan());
+
+    const revBefore = getRun(db)!.revision;
+    updateTaskCommitsBatch(writer, []);
+    expect(getRun(db)!.revision).toBe(revBefore);
+
+    updateTask(writer, 'alpha-a', { baseCommit: '1'.repeat(40), commitSha: '2'.repeat(40) });
+    updateTask(writer, 'alpha-b', { baseCommit: '1'.repeat(40), commitSha: '2'.repeat(40) });
+    updateTask(writer, 'beta-c', { baseCommit: '1'.repeat(40), commitSha: '2'.repeat(40) });
+
+    updateTaskCommitsBatch(writer, [
+      { id: 'alpha-a', baseCommit: '3'.repeat(40), commitSha: '4'.repeat(40) },
+      { id: 'alpha-b', baseCommit: '5'.repeat(40) },
+      { id: 'beta-c', commitSha: '6'.repeat(40) },
+    ]);
+
+    expect(getTask(db, 'alpha-a')?.baseCommit).toBe('3'.repeat(40));
+    expect(getTask(db, 'alpha-a')?.commitSha).toBe('4'.repeat(40));
+    expect(getTask(db, 'alpha-b')?.baseCommit).toBe('5'.repeat(40));
+    expect(getTask(db, 'alpha-b')?.commitSha).toBe('2'.repeat(40));
+    expect(getTask(db, 'beta-c')?.baseCommit).toBe('1'.repeat(40));
+    expect(getTask(db, 'beta-c')?.commitSha).toBe('6'.repeat(40));
+
+    expect(() =>
+      updateTaskCommitsBatch(writer, [
+        { id: 'alpha-a', commitSha: '9'.repeat(40) },
+        { id: 'missing-task', commitSha: '8'.repeat(40) },
+      ]),
+    ).toThrow('Unknown task: missing-task');
+    expect(getTask(db, 'alpha-a')?.commitSha).toBe('4'.repeat(40));
+  });
+
+  it('scopes task dependencies in listTasks(db, unitId) to the requested unit', () => {
+    const spec = makeSpec('/tmp/store-unit-tasks');
+    using db = open(':memory:');
+    const writer = claim(db, spec);
+    const plan = makeMultiUnitPlan();
+    plan.units[0]!.tasks[1]!.dependsOn.push('alpha-a');
+    plan.units[1]!.tasks.push({
+      id: 'beta-d',
+      description: 'Second beta task',
+      sources: ['c.ts'],
+      paths: ['src/beta/d.js'],
+      dependsOn: ['beta-c'],
+    });
+    savePlan(writer, plan);
+
+    expect(listTasks(db, 'alpha').map(t => ({ id: t.id, dependsOn: t.dependsOn }))).toEqual([
+      { id: 'alpha-a', dependsOn: [] },
+      { id: 'alpha-b', dependsOn: ['alpha-a'] },
+    ]);
+    expect(listTasks(db, 'beta').map(t => ({ id: t.id, dependsOn: t.dependsOn }))).toEqual([
+      { id: 'beta-c', dependsOn: [] },
+      { id: 'beta-d', dependsOn: ['beta-c'] },
+    ]);
+    expect(listTasks(db, 'app').map(t => ({ id: t.id, dependsOn: t.dependsOn }))).toEqual([
+      { id: 'app-main', dependsOn: [] },
+    ]);
+  });
+
+  it('returns the most recent attempts in ascending order with listAttempts limit and clamps non-positive limits', () => {
+    const spec = makeSpec('/tmp/store-attempt-limit');
+    using db = open(':memory:');
+    const writer = claim(db, spec);
+
+    const a1 = startAttempt(writer, { unitId: 'alpha', taskId: 'alpha-a', kind: 'task', role: 'worker' });
+    const a2 = startAttempt(writer, { unitId: 'beta', taskId: 'beta-a', kind: 'task', role: 'worker' });
+    const a3 = startAttempt(writer, { unitId: 'alpha', taskId: 'alpha-a', kind: 'task', role: 'worker' });
+    const a4 = startAttempt(writer, { unitId: 'alpha', taskId: 'alpha-b', kind: 'task', role: 'worker' });
+    const a5 = startAttempt(writer, { unitId: 'alpha', taskId: 'alpha-a', kind: 'task', role: 'worker' });
+
+    expect(listAttempts(db, { limit: 2 }).map(a => a.id)).toEqual([a4, a5]);
+    expect(listAttempts(db, { unitId: 'alpha', limit: 2 }).map(a => a.id)).toEqual([a4, a5]);
+    expect(listAttempts(db, { unitId: 'alpha', taskId: 'alpha-a', limit: 2 }).map(a => a.id)).toEqual([a3, a5]);
+    expect(listAttempts(db, { taskId: 'alpha-a', limit: 1 }).map(a => a.id)).toEqual([a5]);
+    expect(listAttempts(db, { unitId: 'alpha', limit: 0 })).toEqual([]);
+    expect(listAttempts(db, { limit: -5 })).toEqual([]);
+    expect(listAttempts(db, { unitId: 'beta', limit: 10 }).map(a => a.id)).toEqual([a2]);
+    expect(listAttempts(db).map(a => a.id)).toEqual([a1, a2, a3, a4, a5]);
+  });
+
+  it('computes finishAttempt duration_ms inline when omitted and honors explicit or clamped values', () => {
+    const spec = makeSpec('/tmp/store-finish-duration');
+    using db = open(':memory:');
+    const writer = claim(db, spec);
+
+    const a1 = startAttempt(writer, { unitId: 'alpha', kind: 'check' });
+    db.prepare('UPDATE attempts SET started_at = ? WHERE id = ?').run(Date.now() - 250, a1);
+    finishAttempt(writer, a1, { status: 'passed' });
+    const r1 = listAttempts(db, { unitId: 'alpha' }).find(a => a.id === a1)!;
+    expect(r1.endedAt).not.toBeNull();
+    expect(r1.durationMs).toBe(r1.endedAt! - r1.startedAt);
+    expect(r1.durationMs!).toBeGreaterThanOrEqual(250);
+
+    const a2 = startAttempt(writer, { unitId: 'alpha', kind: 'check' });
+    finishAttempt(writer, a2, { status: 'passed', durationMs: 42 });
+    const r2 = listAttempts(db, { unitId: 'alpha' }).find(a => a.id === a2)!;
+    expect(r2.durationMs).toBe(42);
+
+    const a3 = startAttempt(writer, { unitId: 'alpha', kind: 'check' });
+    db.prepare('UPDATE attempts SET started_at = ? WHERE id = ?').run(Date.now() + 60_000, a3);
+    finishAttempt(writer, a3, { status: 'failed' });
+    const r3 = listAttempts(db, { unitId: 'alpha' }).find(a => a.id === a3)!;
+    expect(r3.durationMs).toBe(0);
   });
 });

@@ -17,8 +17,7 @@ const runOwnerRow = z.object({
   identity: z.string(),
 });
 
-function validateSchema(db: DatabaseSync): void {
-  const actual = db.prepare('PRAGMA user_version').get()?.user_version;
+function validateSchema(db: DatabaseSync, actual: unknown): void {
   if (actual !== SCHEMA_VERSION) {
     throw new Error(`Incompatible run.db schema version (${String(actual)}); expected ${SCHEMA_VERSION}`);
   }
@@ -37,27 +36,16 @@ export function open(file: string, readOnly = false): DatabaseSync {
   const db = new DatabaseSync(file, { readOnly, enableForeignKeyConstraints: true });
   try {
     db.exec('PRAGMA busy_timeout=5000');
-    const actual = db.prepare('PRAGMA user_version').get()?.user_version;
+    let actual = db.prepare('PRAGMA user_version').get()?.user_version;
     if (!readOnly && actual === 0 && !db.prepare('SELECT 1 FROM sqlite_schema').get()) {
       db.exec(`BEGIN IMMEDIATE;\n${layout}COMMIT;`);
+      actual = SCHEMA_VERSION;
     }
-    validateSchema(db);
+    validateSchema(db, actual);
     if (!readOnly) {
       validateIntegrity(db);
-      db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL');
+      db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL');
     }
-    return db;
-  } catch (error) {
-    db.close();
-    throw error;
-  }
-}
-
-export function reopen(file: string): DatabaseSync {
-  const db = new DatabaseSync(file, { readOnly: true });
-  try {
-    db.exec('PRAGMA busy_timeout=5000');
-    validateSchema(db);
     return db;
   } catch (error) {
     db.close();

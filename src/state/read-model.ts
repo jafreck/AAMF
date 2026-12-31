@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { isSqliteBusyError, sqliteErrorCode } from '../advisory-lock.ts';
 import { sourceRange, type FileUnitOwnership, type GuidanceRecord, type SourceRange } from '../contracts.ts';
 import { readLiveObservation, type LiveObservation } from './live.ts';
-import { reopen, SCHEMA_VERSION, snapshot } from './schema.ts';
+import { open, SCHEMA_VERSION, snapshot } from './schema.ts';
 import * as sql from './sql.generated.ts';
 import {
   mapAttempt,
@@ -257,6 +257,6 @@ export function readLoreRunState(
 }
 
 export function queryRun<T>(file: string, body: (db: DatabaseSync) => T): T {
-  using db = reopen(file);
+  using db = open(file, true);
   return snapshot(db, body);
 }

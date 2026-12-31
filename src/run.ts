@@ -48,6 +48,7 @@ import {
   addGuidance,
   getCheckpoint,
   getRun,
+  getSourceManifest,
   latestCheckpoint,
   listCheckpoints,
   listGuidance,
@@ -286,8 +287,9 @@ async function withExecutionServices<T>(
   return withRunSession(spec, mode, options, signal, adapters, async (session, db) => {
     const runRow = getRun(db);
     const expectedFingerprint = runRow?.sourceFingerprint ?? undefined;
-    const expectedBinding = expectedFingerprint && runRow?.sourceManifest
-      ? { fingerprint: expectedFingerprint, manifest: runRow.sourceManifest }
+    const storedManifest = !adapters.index && expectedFingerprint ? getSourceManifest(db) : null;
+    const expectedBinding = expectedFingerprint && storedManifest
+      ? { fingerprint: expectedFingerprint, manifest: storedManifest }
       : undefined;
     await cleanupOrphans(spec.stateDir, expectedFingerprint);
     signal.throwIfAborted();
