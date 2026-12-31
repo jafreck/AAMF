@@ -606,4 +606,51 @@ describe('real Git state store and selective replay undo', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it('lists prefix-scoped files and shallow root-level files accurately', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-list-files-'));
+    try {
+      await mkdir(join(root, 'source'), { recursive: true });
+      const spec = parseConfig({
+        name: 'git-list-files',
+        stateDir: join(root, 'state'),
+        source: { path: join(root, 'source'), languages: ['typescript'] },
+        target: { path: join(root, 'target'), language: 'javascript' },
+      }, root);
+
+      await using git = await openGit(spec, 'run-list-files');
+      const init = await git.initial();
+      const rev = await git.checkout(init, async cwd => {
+        await mkdir(join(cwd, 'packages/alpha/sub'), { recursive: true });
+        await mkdir(join(cwd, 'packages/alpha-extra'), { recursive: true });
+        await mkdir(join(cwd, 'packages/beta'), { recursive: true });
+        await writeFile(join(cwd, 'package.json'), '{"name":"ws"}\n', 'utf8');
+        await writeFile(join(cwd, 'tsconfig.json'), '{}\n', 'utf8');
+        await writeFile(join(cwd, 'packages/alpha/a.js'), 'export const a = 1;\n', 'utf8');
+        await writeFile(join(cwd, 'packages/alpha/sub/b.js'), 'export const b = 2;\n', 'utf8');
+        await writeFile(join(cwd, 'packages/alpha-extra/c.js'), 'export const c = 3;\n', 'utf8');
+        await writeFile(join(cwd, 'packages/beta/d.js'), 'export const d = 4;\n', 'utf8');
+        return (await git.commitWorktree(cwd, init, 'seed workspace', { kind: 'scaffold' })).revision;
+      });
+
+      const allFiles = [
+        'package.json',
+        'packages/alpha-extra/c.js',
+        'packages/alpha/a.js',
+        'packages/alpha/sub/b.js',
+        'packages/beta/d.js',
+        'tsconfig.json',
+      ];
+      expect(await git.listFiles(rev)).toEqual(allFiles);
+      expect(await git.listFiles(rev, '.')).toEqual(allFiles);
+      expect(await git.listFiles(rev, 'packages/alpha')).toEqual([
+        'packages/alpha/a.js',
+        'packages/alpha/sub/b.js',
+      ]);
+      expect(await git.listFiles(rev, 'packages/missing')).toEqual([]);
+      expect(await git.listRootFiles(rev)).toEqual(['package.json', 'tsconfig.json']);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

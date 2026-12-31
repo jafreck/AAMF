@@ -576,6 +576,32 @@ export function pathsOverlap(a: string, b: string): boolean {
   return a === '.' || b === '.' || a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
 }
 
+export function findOverlappingPaths(paths: readonly string[]): string[] {
+  if (paths.length < 2) return [];
+  const seen = new Set<string>();
+  const overlaps = new Set<string>();
+  let hasRoot = false;
+  for (const entry of paths) {
+    if (entry === '.') hasRoot = true;
+    if (seen.has(entry)) overlaps.add(entry);
+    else seen.add(entry);
+  }
+  for (const entry of seen) {
+    if (entry === '.') continue;
+    if (hasRoot) {
+      overlaps.add(entry);
+      continue;
+    }
+    for (let slash = entry.indexOf('/'); slash !== -1; slash = entry.indexOf('/', slash + 1)) {
+      if (seen.has(entry.slice(0, slash))) {
+        overlaps.add(entry);
+        break;
+      }
+    }
+  }
+  return [...overlaps];
+}
+
 export function blockingFinding(finding: Pick<Issue, 'severity'>): boolean {
   return finding.severity !== 'minor' && finding.severity !== 'info';
 }

@@ -1099,14 +1099,22 @@ export function transitiveDependents(
   edges: ReadonlyMap<string, readonly string[]>,
   roots: readonly string[],
 ): Set<string> {
+  const reverse = new Map<string, string[]>();
+  for (const [node, deps] of edges) {
+    for (const dep of deps) {
+      const list = reverse.get(dep);
+      if (list) list.push(node);
+      else reverse.set(dep, [node]);
+    }
+  }
   const impacted = new Set<string>(roots);
   const queue = [...roots];
-  while (queue.length) {
-    const current = queue.shift()!;
-    for (const [node, deps] of edges) {
-      if (!impacted.has(node) && deps.includes(current)) {
-        impacted.add(node);
-        queue.push(node);
+  for (let head = 0; head < queue.length; head++) {
+    const current = queue[head]!;
+    for (const dependent of reverse.get(current) ?? []) {
+      if (!impacted.has(dependent)) {
+        impacted.add(dependent);
+        queue.push(dependent);
       }
     }
   }

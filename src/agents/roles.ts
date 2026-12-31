@@ -107,7 +107,7 @@ export function jobInstruction(job: AgentJob): string {
     case 'plan':
       return 'Return the complete initial migration plan in "plan".';
     case 'plan-unit':
-      return 'Decompose the assigned unit into an acyclic list of tasks in "tasks" covering all owned source files/ranges (and optional unreferenced skips in "skippedSources").';
+      return 'Decompose the assigned unit into an acyclic list of tasks in "tasks" covering all owned source files/ranges (and optional unreferenced skips in "skippedSources"). Prefix task IDs with "taskIdPrefixHint" from details when present so IDs remain unique across units even when "reservedTaskIds" is omitted.';
     case 'replan':
       return 'Return a minimal "planPatch" updating only the affected unfinished units without altering completed units.';
     case 'scaffold':

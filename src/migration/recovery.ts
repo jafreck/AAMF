@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { canonical, inScope, type Plan, type PlanPatch, type Revision, type UndoPreview } from '../contracts.ts';
+import { canonical, type Plan, type PlanPatch, type Revision, type UndoPreview } from '../contracts.ts';
 import { validatePlan } from '../knowledge/index.ts';
 import { mergePlanPatch } from '../knowledge/plan.ts';
 import { write } from '../state/schema.ts';
@@ -29,6 +29,7 @@ import {
 } from '../state/store.ts';
 import type { CommitRecord, ReplayConflictContext, ReplayOutcome } from '../workspace/index.ts';
 import { createSingleValidator, dispatchAttempt, resolveMergeConflict, retrySemanticPlan, toUnitRef } from './dispatch.ts';
+import { listScopedTargetFiles } from './planning.ts';
 import { ReplanBudgetExhaustedError, type RecoverySession, type Services, type UndoServices } from './services.ts';
 
 function archiveName(runPrefix: string, label: string): string {
@@ -633,10 +634,17 @@ export async function replanUnit(
     }
   }
 
-  const files = await s.git.listFiles(headRev);
-  const scopedFiles = files.filter(file => inScope([triggerUnit.root], file) || !file.includes('/'));
+  const scopedFiles = await listScopedTargetFiles(s.git, headRev, triggerUnit.root);
   const unitStatusById = new Map(listUnits(db).map(u => [u.id, u.status]));
-  const unitSummaries = currentPlan.units.map(u => ({
+  const neighborIds = new Set<string>([triggerUnit.id, ...triggerUnit.dependsOn]);
+  for (const u of currentPlan.units) {
+    if (u.dependsOn.includes(triggerUnit.id)) neighborIds.add(u.id);
+  }
+  const narrowed = currentPlan.units.length > 50;
+  const summaryUnits = narrowed
+    ? currentPlan.units.filter(u => neighborIds.has(u.id))
+    : currentPlan.units;
+  const unitSummaries = summaryUnits.map(u => ({
     id: u.id,
     root: u.root,
     status: unitStatusById.get(u.id) ?? 'pending',
@@ -646,6 +654,9 @@ export async function replanUnit(
     taskCount: u.tasks.length,
     contract: u.contract,
   }));
+  const existingUnitRoots = narrowed
+    ? Object.fromEntries(currentPlan.units.map(u => [u.id, u.root]))
+    : undefined;
   const unitSourceContext = JSON.stringify(
     s.source.unitGraph(
       triggerUnit.sources?.length ? triggerUnit.sources : [...new Set(triggerUnit.tasks.flatMap(t => t.sources))],
@@ -694,6 +705,7 @@ export async function replanUnit(
           triggerUnit,
           reason,
           unitSummaries,
+          ...(existingUnitRoots ? { existingUnitRoots } : {}),
           targetFiles: scopedFiles,
           recentAttempts,
         },

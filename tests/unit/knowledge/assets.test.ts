@@ -66,4 +66,45 @@ describe('deliverable assets', () => {
       /Asset conflicts with generated path: assets\/data\/dup\.dat/,
     );
   });
+
+  it('rejects overlapping deliverable paths interleaved with hyphen or dot siblings', () => {
+    const withHyphen = makeSpec('/tmp/assets-hyphen', {
+      source: {
+        path: '/tmp/assets-hyphen/src',
+        languages: ['c'],
+        assets: [
+          { path: 'a.dat', targetPath: 'pkg', role: 'deliverable' },
+          { path: 'b.dat', targetPath: 'pkg-core', role: 'deliverable' },
+          { path: 'c.dat', targetPath: 'pkg/sub', role: 'deliverable' },
+        ],
+      },
+    });
+    expect(() => deliverables(withHyphen)).toThrow(/Asset conflicts with generated path: pkg\/sub/);
+
+    const withDot = makeSpec('/tmp/assets-dot', {
+      source: {
+        path: '/tmp/assets-dot/src',
+        languages: ['c'],
+        assets: [
+          { path: 'a.dat', targetPath: 'pkg', role: 'deliverable' },
+          { path: 'b.dat', targetPath: 'pkg.ts', role: 'deliverable' },
+          { path: 'c.dat', targetPath: 'pkg/sub', role: 'deliverable' },
+        ],
+      },
+    });
+    expect(() => deliverables(withDot)).toThrow(/Asset conflicts with generated path: pkg\/sub/);
+
+    const disjoint = makeSpec('/tmp/assets-disjoint', {
+      source: {
+        path: '/tmp/assets-disjoint/src',
+        languages: ['c'],
+        assets: [
+          { path: 'a.dat', targetPath: 'pkg', role: 'deliverable' },
+          { path: 'b.dat', targetPath: 'pkg-core', role: 'deliverable' },
+          { path: 'c.dat', targetPath: 'pkg.ts', role: 'deliverable' },
+        ],
+      },
+    });
+    expect(deliverables(disjoint)).toHaveLength(3);
+  });
 });

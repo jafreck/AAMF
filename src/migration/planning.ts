@@ -1,5 +1,4 @@
 import {
-  inScope,
   type Plan,
   type Revision,
   type Source,
@@ -30,6 +29,23 @@ import { MigrationPausedError, type Services } from './services.ts';
 
 export const INLINE_TASKS_MAX_FILES = 20;
 export const INLINE_TASKS_MAX_LINES = 5_000;
+const MAX_PROMPT_RESERVED_IDS = 200;
+const MAX_SCOPED_TARGET_FILES = 500;
+
+export async function listScopedTargetFiles(
+  git: Services['git'],
+  rev: Revision,
+  unitRoot: string,
+): Promise<string[]> {
+  if (unitRoot === '.') {
+    return (await git.listFiles(rev)).slice(0, MAX_SCOPED_TARGET_FILES);
+  }
+  const [rootFiles, unitFiles] = await Promise.all([
+    git.listRootFiles(rev),
+    git.listFiles(rev, unitRoot),
+  ]);
+  return [...new Set([...rootFiles, ...unitFiles])].slice(0, MAX_SCOPED_TARGET_FILES).sort();
+}
 
 export function canInlineTasks(source: Source): boolean {
   if (source.files.length > INLINE_TASKS_MAX_FILES) return false;
@@ -103,10 +119,7 @@ export async function planUnit(
 ): Promise<Unit> {
   const ownedSources = unit.sources?.length ? unit.sources : [];
   const sourceContext = JSON.stringify(s.source.unitGraph(ownedSources, unit.ranges));
-  const allTargetFiles = await s.git.listFiles(headRev);
-  const scopedTargetFiles = allTargetFiles.filter(
-    file => inScope([unit.root], file) || !file.includes('/'),
-  );
+  const scopedTargetFiles = await listScopedTargetFiles(s.git, headRev, unit.root);
   const upstreamContracts = upstreamContractsFor(plan, unit);
   const guidance = activeGuidanceFor(s.writer.db, unit.id);
   const maxAttempts = 1 + s.spec.budgets.maxRepairAttempts;
@@ -152,7 +165,10 @@ export async function planUnit(
           sourceContext,
           details: {
             targetFiles: scopedTargetFiles,
-            reservedTaskIds: [...existingIds].sort(),
+            taskIdPrefixHint: `${unit.id}-`,
+            ...(existingIds.size <= MAX_PROMPT_RESERVED_IDS
+              ? { reservedTaskIds: [...existingIds].sort() }
+              : { reservedTaskIdCount: existingIds.size }),
           },
           previousError,
         },

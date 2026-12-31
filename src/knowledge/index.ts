@@ -111,6 +111,7 @@ const ignoredSourceDirs = new Set([
 const relationKinds: readonly EdgeKind[] = ['call', 'type_ref', 'implements', 'extends', 'overrides', 'reference'];
 const UNIT_DECLARATION_BYTE_BUDGET = 32 * 1024;
 const MAX_UNIT_BOUNDARY_EDGES = 200;
+const MAX_SYMBOL_RELATIONS_PER_FILE = 5_000;
 
 const sha256 = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex');
 const loreCli = join(dirname(fileURLToPath(import.meta.resolve('@jafreck/lore'))), 'cli.js');
@@ -172,7 +173,16 @@ export function loreStructuralDigest(
     hash.update(JSON.stringify([file, row.hash, row.lineCount]));
   }
   const graph = lore.fileGraph();
-  hash.update(JSON.stringify(graph.edges));
+  for (const edge of graph.edges) {
+    hash.update(edge.sourceFile);
+    hash.update('\0');
+    hash.update(edge.targetFile);
+    hash.update('\0');
+    hash.update(String(edge.weight));
+    hash.update('\0');
+    hash.update(JSON.stringify(edge.kinds));
+    hash.update('\n');
+  }
   hash.update(String(graph.externalEdgeCount));
   const communities = lore.communityGraph({ maxNodes: 1000, maxEdges: 0 });
   hash.update(JSON.stringify([communities.nodes.map(node => node.id), communities.totals]));
@@ -676,6 +686,7 @@ function createSourceSnapshot(params: {
   let loreHandle: LoreIndex | null = null;
   let cachedRootDir: string | null = null;
   let cachedFileGraph: readonly SourceFileGraphEdge[] | null = null;
+  let cachedFileEdgeIndex: ReadonlyMap<string, readonly SourceFileGraphEdge[]> | null = null;
 
   function requireLore(): LoreIndex {
     if (!isActive()) throw new Error('Source snapshot released');
@@ -695,6 +706,23 @@ function createSourceSnapshot(params: {
     return cachedFileGraph;
   }
 
+  function loadFileEdgeIndex(): ReadonlyMap<string, readonly SourceFileGraphEdge[]> {
+    if (!cachedFileEdgeIndex) {
+      const byFile = new Map<string, SourceFileGraphEdge[]>();
+      const push = (file: string, edge: SourceFileGraphEdge) => {
+        const list = byFile.get(file);
+        if (list) list.push(edge);
+        else byFile.set(file, [edge]);
+      };
+      for (const edge of loadFileGraph()) {
+        push(edge.sourceFile, edge);
+        if (edge.targetFile !== edge.sourceFile) push(edge.targetFile, edge);
+      }
+      cachedFileEdgeIndex = byFile;
+    }
+    return cachedFileEdgeIndex;
+  }
+
   async function releaseAll(): Promise<void> {
     try {
       if (loreHandle) {
@@ -703,6 +731,7 @@ function createSourceSnapshot(params: {
       }
       cachedRootDir = null;
       cachedFileGraph = null;
+      cachedFileEdgeIndex = null;
     } finally {
       await release();
     }
@@ -731,11 +760,17 @@ function createSourceSnapshot(params: {
       const internalEdges: SourceFileGraphEdge[] = [];
       const boundaryEdges: SourceFileGraphEdge[] = [];
       if (options?.includeEdges !== false) {
-        for (const edge of loadFileGraph()) {
-          const inSrc = requestedSet.has(edge.sourceFile);
-          const inTgt = requestedSet.has(edge.targetFile);
-          if (inSrc && inTgt) internalEdges.push(edge);
-          else if (inSrc || inTgt) boundaryEdges.push(edge);
+        const edgeIndex = loadFileEdgeIndex();
+        const seenEdges = new Set<SourceFileGraphEdge>();
+        for (const file of orderedFiles) {
+          for (const edge of edgeIndex.get(file) ?? []) {
+            if (seenEdges.has(edge)) continue;
+            seenEdges.add(edge);
+            const inSrc = requestedSet.has(edge.sourceFile);
+            const inTgt = requestedSet.has(edge.targetFile);
+            if (inSrc && inTgt) internalEdges.push(edge);
+            else if (inSrc || inTgt) boundaryEdges.push(edge);
+          }
         }
         boundaryEdges.sort(
           (a, b) => b.weight - a.weight || compareText(a.sourceFile, b.sourceFile) || compareText(a.targetFile, b.targetFile),
@@ -744,6 +779,7 @@ function createSourceSnapshot(params: {
 
       const maxDeclBytes = options?.maxDeclarationBytes ?? UNIT_DECLARATION_BYTE_BUDGET;
       let declBytes = 0;
+      let declBudgetExhausted = maxDeclBytes <= 0;
       const rootDir = loadRootDir();
       const fileNodes: UnitGraphFile[] = [];
 
@@ -752,7 +788,7 @@ function createSourceSnapshot(params: {
         const fileRanges = rawRanges?.map(r => ({ start: r.start, end: r.end }));
         const lineCount = lines.get(file) ?? 0;
         let declarations: UnitDeclaration[] | undefined;
-        if (maxDeclBytes > 0 && (!Number.isFinite(maxDeclBytes) || maxDeclBytes - declBytes >= 2)) {
+        if (!declBudgetExhausted) {
           try {
             const inspected = lore.inspectFile(file);
             const top: UnitDeclaration[] = [];
@@ -779,6 +815,7 @@ function createSourceSnapshot(params: {
               if (declBytes + size <= maxDeclBytes) {
                 declBytes += size;
                 declarations = top;
+                if (maxDeclBytes - declBytes < 64) declBudgetExhausted = true;
               }
             }
           } catch (error) {
@@ -830,7 +867,7 @@ function createSourceSnapshot(params: {
             kinds: relationKinds,
             depth: 1,
             includeExternal: false,
-            limit: null,
+            limit: MAX_SYMBOL_RELATIONS_PER_FILE,
           });
         } catch (error) {
           if (error instanceof FileNotFoundError) continue;
