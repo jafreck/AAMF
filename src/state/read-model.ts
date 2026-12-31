@@ -52,6 +52,24 @@ export interface StatusCounts {
   readonly pending: number;
 }
 
+export interface OracleTraceabilitySummary {
+  readonly mappedCommunities: number;
+  readonly totalCommunities: number;
+  readonly mappedEntryPoints: number;
+  readonly totalEntryPoints: number;
+  readonly unmappedCommunities: readonly string[];
+}
+
+export interface OracleRunSummary {
+  readonly action: 'reused' | 'built' | 'recertified' | null;
+  readonly digest: string | null;
+  readonly headCommit: string | null;
+  readonly suites: StatusCounts;
+  readonly totals: CostTotals;
+  readonly negativeControlExitCode: number | null;
+  readonly traceability: OracleTraceabilitySummary | null;
+}
+
 export interface RunSummary {
   readonly marker: RunMarker;
   readonly run: RunRecord;
@@ -59,6 +77,7 @@ export interface RunSummary {
   readonly tasks: StatusCounts;
   readonly totals: CostTotals;
   readonly activeCount: number;
+  readonly oracle: OracleRunSummary | null;
   readonly checkpoints: readonly CheckpointRecord[];
   readonly activeGuidance: readonly GuidanceRecord[];
   readonly recentEvents: readonly EventRecord[];
@@ -112,6 +131,27 @@ const statusCountRow = z.object({ status: z.string(), count: z.number() });
 const totalCountRow = z.object({ total: z.number() });
 const unitIdRow = z.object({ id: z.string() });
 const unitDepRow = z.object({ unit_id: z.string(), depends_on: z.string() });
+const oracleAttemptTotalsRow = z.object({
+  calls: z.number(),
+  input_tokens: z.number(),
+  output_tokens: z.number(),
+  cache_read: z.number(),
+  cache_write: z.number(),
+  cost: z.number().nullable(),
+});
+const oracleEventDetailSchema = z.object({
+  action: z.enum(['reused', 'built', 'recertified']).optional(),
+  oracleDigest: z.string().nullable().optional(),
+  suites: z.number().int().nonnegative().optional(),
+  negativeControlExitCode: z.number().int().nullable().optional(),
+  traceability: z.object({
+    mappedCommunities: z.number().int().nonnegative(),
+    totalCommunities: z.number().int().nonnegative(),
+    mappedEntryPoints: z.number().int().nonnegative(),
+    totalEntryPoints: z.number().int().nonnegative(),
+    unmappedCommunities: z.array(z.string()).default([]),
+  }).nullable().optional(),
+});
 const costTotalsRow = z.object({
   calls: z.number(),
   input_tokens: z.number(),
@@ -192,12 +232,47 @@ export function readCostTotals(db: Statements): CostTotals & { readonly activeCo
   };
 }
 
+export function parseOracleEventDetail(detail: unknown) {
+  const parsed = oracleEventDetailSchema.safeParse(detail);
+  return parsed.success ? parsed.data : null;
+}
+
 export function readRunSummary(db: Statements, recentEventLimit = 20): RunSummary | null {
   const rawRun = db.prepare(sql.READ_RUN).get();
   if (!rawRun) return null;
   const run = mapRun(rawRun);
   const units = aggregateStatusCounts(db.prepare(sql.READ_UNIT_STATUS_COUNTS).all());
   const tasks = aggregateStatusCounts(db.prepare(sql.READ_TASK_STATUS_COUNTS).all());
+  const oracleSuites = aggregateStatusCounts(db.prepare(sql.READ_ORACLE_UNIT_STATUS_COUNTS).all());
+  const oracleTotalsRow = oracleAttemptTotalsRow.parse(db.prepare(sql.READ_ORACLE_ATTEMPT_TOTALS).get());
+  const rawOracleEvent = db.prepare(sql.READ_LATEST_ORACLE_EVENT).get();
+  const oracleEvent = rawOracleEvent ? mapEvent(rawOracleEvent) : null;
+  const oracleDetail = oracleEvent ? parseOracleEventDetail(oracleEvent.detail) : null;
+  const hasOracleState = Boolean(
+    run.oracleDigest
+    || run.oracleHeadCommit
+    || oracleSuites.total > 0
+    || oracleTotalsRow.calls > 0
+    || oracleEvent,
+  );
+  const oracle: OracleRunSummary | null = hasOracleState
+    ? {
+        action: oracleDetail?.action ?? null,
+        digest: run.oracleDigest ?? oracleDetail?.oracleDigest ?? null,
+        headCommit: run.oracleHeadCommit,
+        suites: oracleSuites,
+        totals: {
+          calls: oracleTotalsRow.calls,
+          inputTokens: oracleTotalsRow.input_tokens,
+          outputTokens: oracleTotalsRow.output_tokens,
+          cacheRead: oracleTotalsRow.cache_read,
+          cacheWrite: oracleTotalsRow.cache_write,
+          cost: oracleTotalsRow.cost,
+        },
+        negativeControlExitCode: oracleDetail?.negativeControlExitCode ?? null,
+        traceability: oracleDetail?.traceability ?? null,
+      }
+    : null;
   const costRow = readCostTotals(db);
   const checkpoints = db.prepare(sql.READ_CHECKPOINTS).all().map(mapCheckpoint);
   const activeGuidance = db.prepare(sql.READ_ACTIVE_GUIDANCE_LIST).all().map(mapGuidance);
@@ -216,6 +291,7 @@ export function readRunSummary(db: Statements, recentEventLimit = 20): RunSummar
       cost: costRow.cost,
     },
     activeCount: costRow.activeCount,
+    oracle,
     checkpoints,
     activeGuidance,
     recentEvents,

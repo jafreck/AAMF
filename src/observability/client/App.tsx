@@ -93,6 +93,11 @@ function countGraphStatuses(snapshot: DashboardSnapshot): ReadonlyMap<string, nu
   const bump = (status: string) => {
     counts.set(status, (counts.get(status) ?? 0) + 1);
   };
+  if (snapshot.oracle.active) {
+    bump(snapshot.oracle.status);
+    for (const step of snapshot.oracle.steps) bump(step.status);
+    for (const suite of snapshot.oracle.suites) bump(suite.status);
+  }
   if (snapshot.setup.steps.length) {
     bump(snapshot.setup.status);
     for (const step of snapshot.setup.steps) bump(step.status);
@@ -579,6 +584,13 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
               <>
                 <span>Units <strong>{unitsDone}/{snapshot.units.length}</strong></span>
                 <span>Tasks <strong>{tasksDone}/{snapshot.tasks.length}</strong></span>
+                {snapshot.oracle.active ? (
+                  <button type="button" className="pill-btn" onClick={() => setSelection({ kind: 'oracle' })}>
+                    <span className="pill" data-status={snapshot.oracle.status}>
+                      ◆ oracle stage {snapshot.oracle.action ?? snapshot.oracle.status}
+                    </span>
+                  </button>
+                ) : null}
                 {snapshot.finalization.oracleConfigured && snapshot.finalization.oracleStatus ? (
                   <button type="button" className="pill-btn" onClick={() => setSelection({ kind: 'finalization' })}>
                     <span className="pill" data-status={snapshot.finalization.oracleStatus}>

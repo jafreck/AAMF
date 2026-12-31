@@ -3,15 +3,19 @@ import { invalidationKey, isUnitJitPending } from '../../../src/observability/mo
 import { renderDashboardPage } from '../../../src/observability/page.ts';
 import { projectFacts } from '../../../src/observability/projection.ts';
 import { generateReport } from '../../../src/reporting/index.ts';
-import { readFacts } from '../../../src/state/read-model.ts';
+import { readFacts, readRunSummary } from '../../../src/state/read-model.ts';
 import { claim, finish, open } from '../../../src/state/schema.ts';
 import {
   addGuidance,
   finishAttempt,
   recordCheckpoint,
+  recordEvent,
   savePlan,
+  setOracleDigest,
+  setOracleHead,
   setRunHead,
   startAttempt,
+  syncOracleGuidance,
   updateAttemptChecks,
   updateTask,
   updateUnit,
@@ -553,5 +557,163 @@ describe('observability projection and reporting', () => {
     expect(isUnitJitPending(false, 'failed')).toBe(false);
     expect(isUnitJitPending(false, 'done')).toBe(false);
     expect(isUnitJitPending(true, 'pending')).toBe(false);
+  });
+
+  it('projects built oracle stage separately from migration units and renders self-contained DB-only reports', () => {
+    using db = open(':memory:');
+    const spec = makeSpec('/tmp/obs-oracle-built');
+    const writer = claim(db, spec);
+    const oracleRev = { commit: 'a'.repeat(40), tree: 'b'.repeat(40) };
+    const targetRev = { commit: 'c'.repeat(40), tree: 'd'.repeat(40) };
+    setRunHead(writer, targetRev, 'running');
+    setOracleHead(writer, oracleRev);
+    setOracleDigest(writer, '9'.repeat(64));
+    syncOracleGuidance(writer, ['Oracle target contract (cli): Matches JSON output']);
+
+    savePlan(writer, {
+      architecture: 'Node differential harness',
+      skippedSources: [],
+      units: [
+        {
+          id: 'oracle-smoke',
+          root: 'suites/smoke',
+          contract: 'Smoke parity',
+          dependsOn: [],
+          sources: ['main.ts'],
+          tasks: [{ id: 'oracle-smoke-1', description: 'Smoke', sources: ['main.ts'], paths: ['suites/smoke/a.mjs'], dependsOn: [] }],
+        },
+        {
+          id: 'oracle-math',
+          root: 'suites/math',
+          contract: 'Math parity',
+          dependsOn: ['oracle-smoke'],
+          sources: ['a.ts'],
+          tasks: [{ id: 'oracle-math-1', description: 'Math', sources: ['a.ts'], paths: ['suites/math/a.mjs'], dependsOn: [] }],
+        },
+      ],
+    }, 'oracle');
+    updateUnit(writer, 'oracle-smoke', { status: 'done', mergedCommit: oracleRev.commit });
+    updateUnit(writer, 'oracle-math', { status: 'done', mergedCommit: oracleRev.commit });
+    updateTask(writer, 'oracle-smoke-1', { status: 'done', commitSha: oracleRev.commit });
+    updateTask(writer, 'oracle-math-1', { status: 'done', commitSha: oracleRev.commit });
+    recordCheckpoint(writer, { name: 'oracle:plan', stage: 1, repo: 'oracle', revision: oracleRev });
+    recordCheckpoint(writer, { name: 'oracle:spine', stage: 1, repo: 'oracle', revision: oracleRev });
+    recordCheckpoint(writer, { name: 'oracle', stage: 1, repo: 'oracle', revision: oracleRev });
+
+    const oPlan = startAttempt(writer, { scope: 'oracle', kind: 'plan', role: 'planner' });
+    finishAttempt(writer, oPlan, { status: 'passed', usage: { input: 300, output: 100, cost: 0.01 } });
+    const oUnit = startAttempt(writer, { scope: 'oracle-unit', unitId: 'oracle-math', kind: 'task', role: 'worker' });
+    finishAttempt(writer, oUnit, { status: 'passed', usage: { input: 200, output: 50, cost: 0.005 } });
+    const oCert = startAttempt(writer, { scope: 'oracle', kind: 'check' });
+    finishAttempt(writer, oCert, {
+      status: 'passed',
+      checks: [{ name: 'oracle', passed: true, severity: 'hard', exitCode: 0, durationMs: 120, output: 'Certified' }],
+    });
+    const oRev = startAttempt(writer, { scope: 'oracle', kind: 'review', role: 'reviewer' });
+    finishAttempt(writer, oRev, { status: 'passed', summary: 'Strong assertions', usage: { input: 100, output: 20, cost: 0.002 } });
+
+    recordEvent(db, {
+      sessionId: writer.session,
+      kind: 'oracle',
+      target: 'oracle',
+      toCommit: oracleRev.commit,
+      detail: {
+        action: 'built',
+        oracleDigest: '9'.repeat(64),
+        suites: 2,
+        negativeControlExitCode: 7,
+        traceability: {
+          mappedCommunities: 3,
+          totalCommunities: 4,
+          mappedEntryPoints: 1,
+          totalEntryPoints: 1,
+          unmappedCommunities: ['c-legacy'],
+        },
+      },
+    });
+
+    savePlan(writer, makeMultiUnitPlan(), 'migration');
+    recordCheckpoint(writer, { name: 'init', stage: 0, repo: 'target', revision: targetRev });
+    recordCheckpoint(writer, { name: 'plan', stage: 2, repo: 'target', revision: targetRev });
+
+    const facts = readFacts(db)!;
+    const snap = projectFacts(facts);
+    expect(snap.units.map(u => u.id)).toEqual(['alpha', 'beta', 'app']);
+    expect(snap.tasks.every(t => ['alpha', 'beta', 'app'].includes(t.unitId))).toBe(true);
+    expect(snap.oracle.active).toBe(true);
+    expect(snap.oracle.status).toBe('done');
+    expect(snap.oracle.action).toBe('built');
+    expect(snap.oracle.digest).toBe('9'.repeat(64));
+    expect(snap.oracle.suiteTotal).toBe(2);
+    expect(snap.oracle.suiteDone).toBe(2);
+    expect(snap.oracle.negativeControlExitCode).toBe(7);
+    expect(snap.oracle.traceability).toEqual({
+      mappedCommunities: 3,
+      totalCommunities: 4,
+      mappedEntryPoints: 1,
+      totalEntryPoints: 1,
+      unmappedCommunities: ['c-legacy'],
+    });
+    expect(snap.oracle.suites.map(s => s.id)).toEqual(['oracle-smoke', 'oracle-math']);
+    expect(snap.oracle.steps.map(s => s.id)).toEqual(['oracle:plan', 'oracle:spine', 'oracle:certify', 'oracle:review']);
+    expect(snap.oracle.cost).toBeCloseTo(0.017);
+    expect(snap.setup.steps.find(s => s.id === 'setup:plan')?.meta).toBe('3 units · 4 tasks');
+
+    const summary = readRunSummary(db)!;
+    expect(summary.units.total).toBe(3);
+    expect(summary.tasks.total).toBe(4);
+    expect(summary.oracle).toMatchObject({
+      action: 'built',
+      digest: '9'.repeat(64),
+      negativeControlExitCode: 7,
+      suites: { total: 2, done: 2 },
+      totals: { calls: 3, inputTokens: 600, outputTokens: 170 },
+    });
+
+    const reportFromSummary = generateReport(summary, 'json');
+    const reportFromFacts = generateReport(facts, 'json');
+    expect(reportFromSummary.oracle).toEqual(reportFromFacts.oracle);
+    const md = generateReport(summary, 'markdown');
+    expect(md).toContain('## Oracle');
+    expect(md).toContain('999999999999');
+    expect(md).toContain('3/4 communities');
+  });
+
+  it('projects a reused certified oracle with zero agent calls purely from run.db', () => {
+    using db = open(':memory:');
+    const spec = makeSpec('/tmp/obs-oracle-reused');
+    const writer = claim(db, spec);
+    const oracleRev = { commit: 'e'.repeat(40), tree: 'f'.repeat(40) };
+    setOracleHead(writer, oracleRev);
+    setOracleDigest(writer, 'abcdef1234567890');
+    recordCheckpoint(writer, { name: 'oracle', stage: 1, repo: 'oracle', revision: oracleRev });
+    recordEvent(db, {
+      sessionId: writer.session,
+      kind: 'oracle',
+      target: 'oracle',
+      toCommit: oracleRev.commit,
+      detail: {
+        action: 'reused',
+        oracleDigest: 'abcdef1234567890',
+        suites: 4,
+        negativeControlExitCode: 1,
+        traceability: {
+          mappedCommunities: 4,
+          totalCommunities: 4,
+          mappedEntryPoints: 2,
+          totalEntryPoints: 2,
+          unmappedCommunities: [],
+        },
+      },
+    });
+
+    const snap = projectFacts(readFacts(db)!);
+    expect(snap.oracle.active).toBe(true);
+    expect(snap.oracle.action).toBe('reused');
+    expect(snap.oracle.status).toBe('done');
+    expect(snap.oracle.suiteTotal).toBe(4);
+    expect(snap.oracle.suiteDone).toBe(4);
+    expect(snap.oracle.cost).toBeNull();
+    expect(snap.oracle.steps.map(s => s.id)).toEqual(['oracle:reused']);
   });
 });

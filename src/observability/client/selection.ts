@@ -1,7 +1,9 @@
 export type GraphSelection =
+  | { readonly kind: 'oracle' }
+  | { readonly kind: 'oracle-suite'; readonly id: string }
   | { readonly kind: 'setup' }
   | { readonly kind: 'finalization' }
-  | { readonly kind: 'stage-step'; readonly stage: 'setup' | 'finalization'; readonly id: string }
+  | { readonly kind: 'stage-step'; readonly stage: 'setup' | 'oracle' | 'finalization'; readonly id: string }
   | { readonly kind: 'unit'; readonly id: string }
   | { readonly kind: 'task'; readonly id: string };
 

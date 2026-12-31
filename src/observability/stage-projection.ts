@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { CheckResult } from '../contracts.ts';
 import type { LiveObservation } from '../state/live.ts';
-import type { RunFacts } from '../state/read-model.ts';
+import { parseOracleEventDetail, type RunFacts } from '../state/read-model.ts';
 import type { AttemptRecord, CheckpointRecord, EventRecord } from '../state/store.ts';
 import {
   formatDuration,
@@ -11,8 +11,11 @@ import {
   shortCommit,
   type DashboardCapabilities,
   type DashboardFinalization,
+  type DashboardOracleStage,
   type DashboardSetup,
   type DashboardStageStep,
+  type DashboardTask,
+  type DashboardUnit,
   type StageStepKind,
   type StageStepStatus,
 } from './model.ts';
@@ -32,7 +35,7 @@ interface StepTrigger {
 type StepExtras = Partial<Omit<DashboardStageStep, 'id' | 'stage' | 'kind' | 'label' | 'meta' | 'status'>>;
 
 function makeStep(
-  stage: 'setup' | 'finalization',
+  stage: 'setup' | 'oracle' | 'finalization',
   kind: StageStepKind,
   id: string,
   label: string,
@@ -108,6 +111,28 @@ function reviewMeta(attempt: AttemptRecord, blocking: number, minor: number): st
 function oracleMeta(oracleCheck: CheckResult | null): string {
   if (!oracleCheck) return 'running…';
   return joinMeta(oracleCheck.passed ? 'pass' : `exit ${oracleCheck.exitCode ?? 'err'}`, formatDuration(oracleCheck.durationMs, ''));
+}
+
+export function emptyOracleStage(): DashboardOracleStage {
+  return {
+    active: false,
+    status: 'pending',
+    action: null,
+    digest: null,
+    architecture: null,
+    checkpointCommit: null,
+    suiteTotal: 0,
+    suiteDone: 0,
+    negativeControlExitCode: null,
+    traceability: null,
+    repairCount: 0,
+    reviewCount: 0,
+    cost: null,
+    steps: [],
+    suites: [],
+    tasks: [],
+    attemptIds: [],
+  };
 }
 
 export function emptySetup(): DashboardSetup {
@@ -205,6 +230,225 @@ function projectSetupVerify(
   return { steps, repairCount: repairIdx };
 }
 
+export function buildOracleStage(
+  facts: RunFacts,
+  live: LiveObservation | undefined,
+  suites: readonly DashboardUnit[],
+  tasks: readonly DashboardTask[],
+  oracleAttempts: readonly AttemptRecord[],
+): DashboardOracleStage {
+  const byName = new Map(facts.checkpoints.map(cp => [cp.name, cp]));
+  const oracleCp = byName.get('oracle');
+  const oraclePlanCp = byName.get('oracle:plan');
+  const oracleSpineCp = byName.get('oracle:spine');
+  const latestOracleEvent = [...facts.events].reverse().find(e => e.kind === 'oracle') ?? null;
+  const eventDetail = latestOracleEvent ? parseOracleEventDetail(latestOracleEvent.detail) : null;
+  const stageAttempts = oracleAttempts.filter(a => a.scope === 'oracle');
+  const active = Boolean(
+    oracleCp
+    || oraclePlanCp
+    || oracleSpineCp
+    || latestOracleEvent
+    || suites.length > 0
+    || oracleAttempts.length > 0
+    || facts.run.oracleDigest
+    || facts.run.oracleHeadCommit,
+  );
+  if (!active) return emptyOracleStage();
+
+  const action = eventDetail?.action ?? null;
+  const digest = facts.run.oracleDigest ?? eventDetail?.oracleDigest ?? null;
+  const suiteTotal = suites.length || (eventDetail?.suites ?? 0);
+  const suiteDone = suites.length
+    ? suites.filter(s => s.status === 'done').length
+    : oracleCp
+      ? suiteTotal
+      : 0;
+  const liveActive = live?.active === true;
+  const liveDetail = live?.status?.detail?.toLowerCase() ?? '';
+  const liveOracle = liveActive && liveDetail.includes('oracle');
+
+  const steps: DashboardStageStep[] = [];
+  if (action === 'reused') {
+    steps.push(makeStep(
+      'oracle',
+      'oracle',
+      'oracle:reused',
+      'Reused Certified Oracle',
+      joinMeta(digest ? shortCommit(digest, 10, '') : 'fresh', `${suiteTotal} suites`),
+      'done',
+      {
+        summary: 'Reused fresh certified oracle with zero LLM calls.',
+        commit: oracleCp?.commit ?? facts.run.oracleHeadCommit ?? null,
+      },
+    ));
+  } else if (action === 'recertified' && suites.length === 0) {
+    const checkAttempt = stageAttempts.filter(a => a.kind === 'check').at(-1);
+    steps.push(makeStep(
+      'oracle',
+      'oracle',
+      'oracle:recertify',
+      'Zero-LLM Re-certify',
+      joinMeta(digest ? shortCommit(digest, 10, '') : 'certified', formatDuration(checkAttempt?.durationMs ?? null, '')),
+      oracleCp ? 'done' : checkAttempt ? mapAttemptStatus(checkAttempt.status) : 'pending',
+      {
+        attemptId: checkAttempt?.id ?? null,
+        checks: checkAttempt?.checks ?? [],
+        summary: checkAttempt?.summary ?? 'Re-certified modified oracle without agents.',
+        diagnostics: checkAttempt?.diagnostics ?? null,
+        commit: oracleCp?.commit ?? facts.run.oracleHeadCommit ?? null,
+        durationMs: checkAttempt?.durationMs ?? null,
+        cost: checkAttempt?.cost ?? null,
+      },
+    ));
+  } else {
+    const planAttempts = stageAttempts.filter(a => a.kind === 'plan');
+    const latestPlan = planAttempts.at(-1);
+    const planStatus: StageStepStatus = oraclePlanCp || oracleCp
+      ? 'done'
+      : latestPlan?.status === 'running'
+        ? 'running'
+        : latestPlan
+          ? mapAttemptStatus(latestPlan.status)
+          : 'pending';
+    steps.push(makeStep(
+      'oracle',
+      'plan',
+      'oracle:plan',
+      'Oracle Plan',
+      oraclePlanCp ? `${suiteTotal} suites` : planStatus === 'running' ? 'planning…' : planStatus,
+      planStatus,
+      {
+        attemptId: latestPlan?.id ?? null,
+        summary: latestPlan?.summary ?? (oraclePlanCp ? `Planned ${suiteTotal} oracle suite(s).` : null),
+        diagnostics: latestPlan?.diagnostics ?? null,
+        commit: oraclePlanCp?.commit ?? latestPlan?.resultCommit ?? null,
+        durationMs: latestPlan?.durationMs ?? null,
+        cost: sumCost(planAttempts),
+      },
+    ));
+
+    const spineAttempts = stageAttempts.filter(a => a.kind === 'scaffold');
+    const latestSpine = spineAttempts.at(-1);
+    const spineStatus: StageStepStatus = oracleSpineCp || oracleCp
+      ? 'done'
+      : latestSpine?.status === 'running'
+        ? 'running'
+        : latestSpine
+          ? mapAttemptStatus(latestSpine.status)
+          : 'pending';
+    steps.push(makeStep(
+      'oracle',
+      'scaffold',
+      'oracle:spine',
+      'Oracle Spine',
+      oracleSpineCp ? shortCommit(oracleSpineCp.commit, 7, '') : spineStatus === 'running' ? 'scaffolding…' : spineStatus,
+      spineStatus,
+      {
+        attemptId: latestSpine?.id ?? null,
+        summary: latestSpine?.summary ?? (oracleSpineCp ? 'Oracle harness and smoke suite certified.' : null),
+        diagnostics: latestSpine?.diagnostics ?? null,
+        commit: oracleSpineCp?.commit ?? latestSpine?.resultCommit ?? null,
+        durationMs: latestSpine?.durationMs ?? null,
+        cost: sumCost(spineAttempts),
+      },
+    ));
+
+    const certifyAttempts = stageAttempts.filter(a => a.kind === 'check');
+    const latestCertify = certifyAttempts.at(-1);
+    const certifyStatus: StageStepStatus = oracleCp
+      ? 'done'
+      : latestCertify?.status === 'running'
+        ? 'verifying'
+        : latestCertify
+          ? mapAttemptStatus(latestCertify.status)
+          : 'pending';
+    steps.push(makeStep(
+      'oracle',
+      'oracle',
+      'oracle:certify',
+      'Full Certify',
+      checkSummaryMeta(latestCertify?.checks ?? [], certifyStatus, latestCertify?.durationMs ?? null),
+      certifyStatus,
+      {
+        attemptId: latestCertify?.id ?? null,
+        checks: latestCertify?.checks ?? [],
+        summary: latestCertify?.summary ?? (oracleCp ? 'Full differential oracle certification passed.' : null),
+        diagnostics: latestCertify?.diagnostics ?? null,
+        commit: oracleCp?.commit ?? latestCertify?.resultCommit ?? null,
+        durationMs: latestCertify?.durationMs ?? null,
+        cost: sumCost(certifyAttempts),
+      },
+    ));
+
+    const reviewAttempts = stageAttempts.filter(a => a.kind === 'review');
+    const latestReview = reviewAttempts.at(-1);
+    if (latestReview || oracleCp) {
+      const blocking = latestReview ? latestReview.findings.filter(isBlockingFinding).length : 0;
+      const minor = latestReview ? latestReview.findings.length - blocking : 0;
+      const reviewStatus: StageStepStatus = latestReview
+        ? (latestReview.status === 'running' ? 'reviewing' : mapAttemptStatus(latestReview.status))
+        : 'done';
+      if (latestReview) {
+        steps.push(makeStep(
+          'oracle',
+          'review',
+          'oracle:review',
+          'Oracle Review',
+          reviewMeta(latestReview, blocking, minor),
+          reviewStatus,
+          {
+            attemptId: latestReview.id,
+            findings: latestReview.findings,
+            summary: latestReview.summary,
+            diagnostics: latestReview.diagnostics,
+            commit: latestReview.resultCommit,
+            durationMs: latestReview.durationMs,
+            cost: sumCost(reviewAttempts),
+          },
+        ));
+      }
+    }
+  }
+
+  const repairCount = oracleAttempts.filter(a => a.kind === 'repair').length;
+  const reviewCount = oracleAttempts.filter(a => a.kind === 'review').length;
+  let status: StageStepStatus = 'pending';
+  if (oracleCp) {
+    status = 'done';
+  } else if (
+    steps.some(s => s.status === 'running' || s.status === 'verifying' || s.status === 'reviewing')
+    || suites.some(s => s.status === 'running' || s.status === 'verifying' || s.status === 'reviewing')
+    || liveOracle
+  ) {
+    status = 'running';
+  } else if (steps.some(s => s.status === 'failed') || suites.some(s => s.status === 'failed')) {
+    status = 'failed';
+  } else if (steps.some(s => s.status === 'paused') || suites.some(s => s.status === 'paused')) {
+    status = 'paused';
+  }
+
+  return {
+    active: true,
+    status,
+    action,
+    digest,
+    architecture: facts.run.oracleArchitecture,
+    checkpointCommit: oracleCp?.commit ?? facts.run.oracleHeadCommit ?? null,
+    suiteTotal,
+    suiteDone,
+    negativeControlExitCode: eventDetail?.negativeControlExitCode ?? null,
+    traceability: eventDetail?.traceability ?? null,
+    repairCount,
+    reviewCount,
+    cost: sumCost(oracleAttempts),
+    steps,
+    suites,
+    tasks,
+    attemptIds: oracleAttempts.map(a => a.id),
+  };
+}
+
 export function buildSetup(
   facts: RunFacts,
   live: LiveObservation | undefined,
@@ -243,12 +487,15 @@ export function buildSetup(
       : latestPlan
         ? mapAttemptStatus(latestPlan.status)
         : 'pending';
-  const unitsWithTasks = new Set(facts.tasks.map(t => t.unitId));
-  const jitPendingUnits = facts.units.filter(u => isUnitJitPending(unitsWithTasks.has(u.id), u.status)).length;
+  const migrationUnits = facts.units.filter(u => u.stage === 'migration');
+  const migrationUnitIds = new Set(migrationUnits.map(u => u.id));
+  const migrationTasks = facts.tasks.filter(t => migrationUnitIds.has(t.unitId));
+  const unitsWithTasks = new Set(migrationTasks.map(t => t.unitId));
+  const jitPendingUnits = migrationUnits.filter(u => isUnitJitPending(unitsWithTasks.has(u.id), u.status)).length;
   const planMeta = planCp
     ? jitPendingUnits > 0
-      ? `${facts.units.length} units · ${facts.tasks.length} tasks · ${jitPendingUnits} JIT pending`
-      : `${facts.units.length} units · ${facts.tasks.length} tasks`
+      ? `${migrationUnits.length} units · ${migrationTasks.length} tasks · ${jitPendingUnits} JIT pending`
+      : `${migrationUnits.length} units · ${migrationTasks.length} tasks`
     : planStatus === 'running'
       ? 'planning…'
       : latestPlan?.status ?? 'pending';
@@ -261,7 +508,7 @@ export function buildSetup(
     planStatus,
     {
       attemptId: latestPlan?.id ?? null,
-      summary: latestPlan?.summary ?? (planCp ? `Planned ${facts.units.length} unit(s) and ${facts.tasks.length} task(s).` : null),
+      summary: latestPlan?.summary ?? (planCp ? `Planned ${migrationUnits.length} unit(s) and ${migrationTasks.length} task(s).` : null),
       diagnostics: latestPlan?.diagnostics ?? null,
       commit: planCp?.commit ?? latestPlan?.resultCommit ?? null,
       durationMs: latestPlan?.durationMs ?? null,
@@ -491,7 +738,8 @@ export function buildFinalization(
   const oracleConfigured = (capabilities?.hasOracle ?? sessionCaps.hasOracle === true) || observedOracle;
   const reviewMode = capabilities?.reviewMode ?? sessionCaps.reviewMode;
   const reviewConfigured = (reviewMode !== undefined && reviewMode !== 'none') || observedReview;
-  const unitsIncomplete = facts.units.some(u => u.status !== 'done' || u.needsReverify);
+  const migrationUnits = facts.units.filter(u => u.stage === 'migration');
+  const unitsIncomplete = migrationUnits.some(u => u.status !== 'done' || u.needsReverify);
 
   const acc: FinalizationAcc = {
     steps: [],
@@ -590,7 +838,7 @@ export function buildFinalization(
     status = facts.run.status === 'paused' || facts.run.status === 'failed' || facts.run.status === 'cancelled'
       ? facts.run.status
       : (acc.steps.at(-1)?.status ?? 'verifying');
-  } else if (facts.units.length > 0 && !unitsIncomplete && (facts.run.status === 'failed' || facts.run.status === 'cancelled')) {
+  } else if (migrationUnits.length > 0 && !unitsIncomplete && (facts.run.status === 'failed' || facts.run.status === 'cancelled')) {
     status = facts.run.status;
   }
 

@@ -45,7 +45,7 @@ export interface DashboardCapabilities {
 
 export interface DashboardStageStep {
   readonly id: string;
-  readonly stage: 'setup' | 'finalization';
+  readonly stage: 'setup' | 'oracle' | 'finalization';
   readonly kind: StageStepKind;
   readonly label: string;
   readonly meta: string;
@@ -59,6 +59,34 @@ export interface DashboardStageStep {
   readonly commit: string | null;
   readonly durationMs: number | null;
   readonly cost: number | null;
+}
+
+export interface DashboardOracleTraceability {
+  readonly mappedCommunities: number;
+  readonly totalCommunities: number;
+  readonly mappedEntryPoints: number;
+  readonly totalEntryPoints: number;
+  readonly unmappedCommunities: readonly string[];
+}
+
+export interface DashboardOracleStage {
+  readonly active: boolean;
+  readonly status: StageStepStatus;
+  readonly action: 'reused' | 'built' | 'recertified' | null;
+  readonly digest: string | null;
+  readonly architecture: string | null;
+  readonly checkpointCommit: string | null;
+  readonly suiteTotal: number;
+  readonly suiteDone: number;
+  readonly negativeControlExitCode: number | null;
+  readonly traceability: DashboardOracleTraceability | null;
+  readonly repairCount: number;
+  readonly reviewCount: number;
+  readonly cost: number | null;
+  readonly steps: readonly DashboardStageStep[];
+  readonly suites: readonly DashboardUnit[];
+  readonly tasks: readonly DashboardTask[];
+  readonly attemptIds: readonly number[];
 }
 
 export interface DashboardSetup {
@@ -128,6 +156,8 @@ export interface DashboardSnapshot {
     readonly name: string;
     readonly status: string;
     readonly headCommit: string | null;
+    readonly oracleHeadCommit: string | null;
+    readonly oracleDigest: string | null;
     readonly sourceFingerprint: string | null;
     readonly architecture: string | null;
     readonly skippedSources: readonly SkippedSource[];
@@ -141,6 +171,7 @@ export interface DashboardSnapshot {
     readonly detail: string | null;
     readonly check: CheckName | null;
   };
+  readonly oracle: DashboardOracleStage;
   readonly setup: DashboardSetup;
   readonly finalization: DashboardFinalization;
   readonly units: readonly DashboardUnit[];

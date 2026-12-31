@@ -1,5 +1,6 @@
 import type {
   DashboardFinalization,
+  DashboardOracleStage,
   DashboardSetup,
   DashboardSnapshot,
   DashboardStageStep,
@@ -9,10 +10,12 @@ import type {
 import type { GraphNodeInput, LayoutEdgeInput } from './layout.ts';
 
 const ACTIVE_STATES = new Set(['running', 'verifying', 'reviewing', 'paused', 'failed']);
+const ORACLE_STAGE_KEYWORDS = ['oracle', 'stage 1', 'certify', 'differential', 'suite', 'spine'] as const;
 const SETUP_STAGE_KEYWORDS = ['setup', 'stages 0-2', 'stage 0', 'stage 1', 'stage 2', 'skeleton'] as const;
-const FINALIZATION_STAGE_KEYWORDS = ['finalization', 'finalize', 'final', 'stage 4', 'workspace'] as const;
+const FINALIZATION_STAGE_KEYWORDS = ['finalization', 'finalize', 'final', 'stage 4', 'stage 5', 'workspace'] as const;
 
 export const AUTO_EXPAND_TASK_LIMIT = 20;
+export const ORACLE_NODE_ID = 'stage:oracle';
 export const SETUP_NODE_ID = 'stage:setup';
 export const FINALIZATION_NODE_ID = 'stage:finalization';
 
@@ -38,6 +41,10 @@ export const GRAPH_GEOMETRY = {
 
 export function unitNodeId(unitId: string): string {
   return `group:${unitId}`;
+}
+
+export function oracleSuiteNodeId(suiteId: string): string {
+  return `oracle-suite:${suiteId}`;
 }
 
 export function taskNodeId(taskId: string): string {
@@ -74,6 +81,14 @@ export function defaultExpandedUnits(snapshot: Pick<DashboardSnapshot, 'units' |
   return initial;
 }
 
+export function hasVisibleOracle(
+  snapshot: Partial<Pick<DashboardSnapshot, 'oracle'>>,
+): boolean {
+  const oracle = snapshot.oracle;
+  if (!oracle?.active) return false;
+  return oracle.steps.length > 0 || oracle.suites.length > 0;
+}
+
 export function hasVisibleFinalization(
   snapshot: Pick<DashboardSnapshot, 'units'> & Partial<Pick<DashboardSnapshot, 'finalization'>>,
 ): boolean {
@@ -83,9 +98,10 @@ export function hasVisibleFinalization(
 }
 
 export function expandableContainerIds(
-  snapshot: Pick<DashboardSnapshot, 'units' | 'tasks'> & Partial<Pick<DashboardSnapshot, 'setup' | 'finalization'>>,
+  snapshot: Pick<DashboardSnapshot, 'units' | 'tasks'> & Partial<Pick<DashboardSnapshot, 'oracle' | 'setup' | 'finalization'>>,
 ): readonly string[] {
   const ids: string[] = [];
+  if (hasVisibleOracle(snapshot)) ids.push(ORACLE_NODE_ID);
   if (snapshot.setup?.steps.length) ids.push(SETUP_NODE_ID);
   ids.push(...expandableUnitIds(snapshot));
   if (hasVisibleFinalization(snapshot)) ids.push(FINALIZATION_NODE_ID);
@@ -93,9 +109,13 @@ export function expandableContainerIds(
 }
 
 export function defaultExpandedContainers(
-  snapshot: Pick<DashboardSnapshot, 'units' | 'tasks'> & Partial<Pick<DashboardSnapshot, 'setup' | 'finalization'>>,
+  snapshot: Pick<DashboardSnapshot, 'units' | 'tasks'> & Partial<Pick<DashboardSnapshot, 'oracle' | 'setup' | 'finalization'>>,
 ): ReadonlySet<string> {
   const initial = new Set<string>(defaultExpandedUnits(snapshot));
+  const oracle = snapshot.oracle;
+  if (hasVisibleOracle(snapshot) && oracle && (oracle.status !== 'done' || snapshot.units.length === 0)) {
+    initial.add(ORACLE_NODE_ID);
+  }
   const setup = snapshot.setup;
   if (setup?.steps.length && (setup.status !== 'done' || snapshot.units.length === 0)) {
     initial.add(SETUP_NODE_ID);
@@ -114,17 +134,19 @@ export interface ContainerExpansionState {
   readonly runId: string | null;
   readonly expanded: ReadonlySet<string>;
   readonly hadTasks: boolean;
+  readonly oracleWasActive: boolean;
   readonly setupWasActive: boolean;
   readonly finalizationAutoExpanded: boolean;
 }
 
-type ExpansionSnapshot = Pick<DashboardSnapshot, 'run' | 'units' | 'tasks' | 'setup' | 'finalization'>;
+type ExpansionSnapshot = Pick<DashboardSnapshot, 'run' | 'units' | 'tasks' | 'setup' | 'finalization'> & Partial<Pick<DashboardSnapshot, 'oracle'>>;
 
 export function createContainerExpansionState(snapshot: ExpansionSnapshot): ContainerExpansionState {
   return {
     runId: snapshot.run?.id ?? null,
     expanded: defaultExpandedContainers(snapshot),
     hadTasks: snapshot.tasks.length > 0,
+    oracleWasActive: hasVisibleOracle(snapshot) && (snapshot.oracle?.status !== 'done' || snapshot.units.length === 0),
     setupWasActive: snapshot.setup.status !== 'done' || snapshot.units.length === 0,
     finalizationAutoExpanded: snapshot.finalization.status !== 'pending',
   };
@@ -141,6 +163,7 @@ export function reconcileContainerExpansion(
 
   let expanded = prev.expanded;
   let hadTasks = prev.hadTasks;
+  let oracleWasActive = prev.oracleWasActive;
   let setupWasActive = prev.setupWasActive;
   let finalizationAutoExpanded = prev.finalizationAutoExpanded;
 
@@ -148,10 +171,26 @@ export function reconcileContainerExpansion(
   if (hasTasks !== hadTasks) {
     hadTasks = hasTasks;
     const defaults = new Set(defaultExpandedContainers(snapshot));
+    if (hasVisibleOracle(snapshot) && !prev.expanded.has(ORACLE_NODE_ID)) {
+      defaults.delete(ORACLE_NODE_ID);
+    }
     if (snapshot.setup.steps.length && !prev.expanded.has(SETUP_NODE_ID)) {
       defaults.delete(SETUP_NODE_ID);
     }
     expanded = defaults;
+  }
+
+  if (hasVisibleOracle(snapshot) && snapshot.oracle) {
+    if (snapshot.oracle.status !== 'done') {
+      oracleWasActive = true;
+    } else if (oracleWasActive && snapshot.units.length > 0) {
+      oracleWasActive = false;
+      if (expanded.has(ORACLE_NODE_ID)) {
+        const next = new Set(expanded);
+        next.delete(ORACLE_NODE_ID);
+        expanded = next;
+      }
+    }
   }
 
   if (snapshot.setup.status !== 'done') {
@@ -179,13 +218,14 @@ export function reconcileContainerExpansion(
   if (
     expanded === prev.expanded
     && hadTasks === prev.hadTasks
+    && oracleWasActive === prev.oracleWasActive
     && setupWasActive === prev.setupWasActive
     && finalizationAutoExpanded === prev.finalizationAutoExpanded
   ) {
     return prev;
   }
 
-  return { runId, expanded, hadTasks, setupWasActive, finalizationAutoExpanded };
+  return { runId, expanded, hadTasks, oracleWasActive, setupWasActive, finalizationAutoExpanded };
 }
 
 export interface GraphUnitEntry {
@@ -205,7 +245,17 @@ export interface GraphStageEntry {
   readonly intraStepEdges: readonly LayoutEdgeInput[];
 }
 
+export interface GraphOracleEntry {
+  readonly id: typeof ORACLE_NODE_ID;
+  readonly steps: readonly DashboardStageStep[];
+  readonly suites: readonly DashboardUnit[];
+  readonly expanded: boolean;
+  readonly toggleable: boolean;
+  readonly intraEdges: readonly LayoutEdgeInput[];
+}
+
 export interface GraphModel {
+  readonly oracleEntry: GraphOracleEntry | null;
   readonly setupEntry: GraphStageEntry | null;
   readonly finalizationEntry: GraphStageEntry | null;
   readonly entries: readonly GraphUnitEntry[];
@@ -379,14 +429,166 @@ function finalizationExpandedMinWidth(fin: DashboardFinalization | undefined): n
   return Math.max(GRAPH_GEOMETRY.containerMinWidth, width);
 }
 
+function buildOracleEntry(
+  oracle: DashboardOracleStage,
+  expandedContainers: ReadonlySet<string>,
+  statusFilter: ReadonlySet<string>,
+  query: string,
+  matchedNodeIds: Set<string>,
+  ancestorMatchCounts: Map<string, number>,
+): GraphOracleEntry | null {
+  type OracleItem =
+    | { readonly kind: 'step'; readonly step: DashboardStageStep }
+    | { readonly kind: 'suite'; readonly suite: DashboardUnit };
+
+  const allItems: OracleItem[] = [
+    ...oracle.steps.map((step): OracleItem => ({ kind: 'step', step })),
+    ...oracle.suites.map((suite): OracleItem => ({ kind: 'suite', suite })),
+  ];
+  if (!allItems.length) return null;
+
+  const visibility = resolveContainerVisibility({
+    containerId: ORACLE_NODE_ID,
+    containerStatus: oracle.status,
+    allItems,
+    itemStatus: item => (item.kind === 'step' ? item.step.status : item.suite.status),
+    expandedContainers,
+    statusFilter,
+  });
+  if (!visibility) return null;
+
+  if (query) {
+    if (
+      stageMatchesQuery(ORACLE_STAGE_KEYWORDS, query)
+      || (oracle.digest ?? '').toLowerCase().includes(query)
+      || (oracle.action ?? '').toLowerCase().includes(query)
+    ) {
+      matchedNodeIds.add(ORACLE_NODE_ID);
+    }
+    let childMatches = 0;
+    for (const item of visibility.candidateItems) {
+      if (item.kind === 'step' && stepMatchesQuery(item.step, query)) {
+        matchedNodeIds.add(stageStepNodeId(item.step.id));
+        childMatches++;
+      } else if (item.kind === 'suite' && unitMatchesQuery(item.suite, query)) {
+        matchedNodeIds.add(oracleSuiteNodeId(item.suite.id));
+        childMatches++;
+      }
+    }
+    if (childMatches > 0) ancestorMatchCounts.set(ORACLE_NODE_ID, childMatches);
+  }
+
+  const shownSteps = visibility.shown
+    .filter((item): item is { readonly kind: 'step'; readonly step: DashboardStageStep } => item.kind === 'step')
+    .map(item => item.step);
+  const shownSuites = visibility.shown
+    .filter((item): item is { readonly kind: 'suite'; readonly suite: DashboardUnit } => item.kind === 'suite')
+    .map(item => item.suite);
+
+  const intraEdges: LayoutEdgeInput[] = [];
+  if (visibility.expanded) {
+    const shownStepIds = new Set(shownSteps.map(s => s.id));
+    const shownSuiteIds = new Set(shownSuites.map(s => s.id));
+    if (shownStepIds.has('oracle:plan') && shownStepIds.has('oracle:spine')) {
+      intraEdges.push({
+        id: 'oracle:oracle:plan->oracle:spine',
+        source: stageStepNodeId('oracle:plan'),
+        target: stageStepNodeId('oracle:spine'),
+      });
+    }
+    if (shownSuites.length) {
+      const suiteDepsEdges: LayoutEdgeInput[] = [];
+      for (const suite of shownSuites) {
+        for (const dep of suite.dependsOn) {
+          if (shownSuiteIds.has(dep)) {
+            suiteDepsEdges.push({
+              id: `oracle-suite:${dep}->${suite.id}`,
+              source: oracleSuiteNodeId(dep),
+              target: oracleSuiteNodeId(suite.id),
+            });
+          }
+        }
+      }
+      intraEdges.push(...suiteDepsEdges);
+      const hasIncoming = new Set(suiteDepsEdges.map(e => e.target));
+      const hasOutgoing = new Set(suiteDepsEdges.map(e => e.source));
+      const preStep = shownStepIds.has('oracle:spine')
+        ? stageStepNodeId('oracle:spine')
+        : shownStepIds.has('oracle:plan')
+          ? stageStepNodeId('oracle:plan')
+          : null;
+      const postStep = shownStepIds.has('oracle:certify')
+        ? stageStepNodeId('oracle:certify')
+        : shownStepIds.has('oracle:review')
+          ? stageStepNodeId('oracle:review')
+          : null;
+      for (const suite of shownSuites) {
+        const nodeId = oracleSuiteNodeId(suite.id);
+        if (preStep && !hasIncoming.has(nodeId)) {
+          intraEdges.push({ id: `oracle:pre->${suite.id}`, source: preStep, target: nodeId });
+        }
+        if (postStep && !hasOutgoing.has(nodeId)) {
+          intraEdges.push({ id: `oracle:${suite.id}->post`, source: nodeId, target: postStep });
+        }
+      }
+      if (shownStepIds.has('oracle:certify') && shownStepIds.has('oracle:review')) {
+        intraEdges.push({
+          id: 'oracle:oracle:certify->oracle:review',
+          source: stageStepNodeId('oracle:certify'),
+          target: stageStepNodeId('oracle:review'),
+        });
+      }
+    } else {
+      intraEdges.push(...adjacentStepEdges('oracle', oracle.steps, shownSteps));
+    }
+  }
+
+  return {
+    id: ORACLE_NODE_ID,
+    steps: shownSteps,
+    suites: shownSuites,
+    expanded: visibility.expanded,
+    toggleable: visibility.toggleable,
+    intraEdges,
+  };
+}
+
 function buildLayoutInputs(
+  oracleEntry: GraphOracleEntry | null,
   setupEntry: GraphStageEntry | null,
   entries: readonly GraphUnitEntry[],
   finalizationEntry: GraphStageEntry | null,
+  oracle: DashboardOracleStage | undefined,
   setup: DashboardSetup | undefined,
   finalization: DashboardFinalization | undefined,
 ): GraphNodeInput[] {
   const inputs: GraphNodeInput[] = [];
+
+  if (oracleEntry) {
+    const hasFlags = (oracle?.repairCount ?? 0) > 0 || (oracle?.reviewCount ?? 0) > 0;
+    const childIds = [
+      ...oracleEntry.steps.map(step => stageStepNodeId(step.id)),
+      ...oracleEntry.suites.map(suite => oracleSuiteNodeId(suite.id)),
+    ];
+    if (!oracleEntry.expanded || !childIds.length) {
+      inputs.push({
+        id: ORACLE_NODE_ID,
+        width: GRAPH_GEOMETRY.collapsedStageWidth,
+        height: hasFlags ? GRAPH_GEOMETRY.collapsedStageTallHeight : GRAPH_GEOMETRY.collapsedStageHeight,
+      });
+    } else {
+      inputs.push(
+        containerLayoutInput(
+          ORACLE_NODE_ID,
+          childIds,
+          GRAPH_GEOMETRY.stepWidth,
+          GRAPH_GEOMETRY.stepHeight,
+          oracleEntry.intraEdges,
+          hasFlags ? GRAPH_GEOMETRY.containerFlagsMinWidth : GRAPH_GEOMETRY.containerMinWidth,
+        ),
+      );
+    }
+  }
 
   if (setupEntry) {
     const hasFlags = (setup?.repairCount ?? 0) > 0;
@@ -471,7 +673,7 @@ function serializeLayoutNode(node: GraphNodeInput): string {
 }
 
 export function buildGraphModel(
-  snapshot: Pick<DashboardSnapshot, 'units' | 'tasks'> & Partial<Pick<DashboardSnapshot, 'setup' | 'finalization'>>,
+  snapshot: Pick<DashboardSnapshot, 'units' | 'tasks'> & Partial<Pick<DashboardSnapshot, 'oracle' | 'setup' | 'finalization'>>,
   expandedContainers: ReadonlySet<string>,
   statusFilter: ReadonlySet<string>,
   search: string,
@@ -543,6 +745,17 @@ export function buildGraphModel(
     entryByUnitId.set(unit.id, entry);
   }
 
+  const oracleEntry = hasVisibleOracle(snapshot) && snapshot.oracle
+    ? buildOracleEntry(
+        snapshot.oracle,
+        expandedContainers,
+        statusFilter,
+        query,
+        matchedNodeIds,
+        ancestorMatchCounts,
+      )
+    : null;
+
   const setupEntry = snapshot.setup
     ? buildStageEntry(
         SETUP_NODE_ID,
@@ -582,6 +795,21 @@ export function buildGraphModel(
   );
 
   const stageEdges: LayoutEdgeInput[] = [];
+  if (oracleEntry) {
+    if (setupEntry) {
+      stageEdges.push({ id: 'stage:oracle->setup', source: ORACLE_NODE_ID, target: SETUP_NODE_ID });
+    } else if (entries.length > 0) {
+      const hasIncoming = new Set(unitEdges.map(edge => edge.target));
+      for (const { unit } of entries) {
+        const target = unitNodeId(unit.id);
+        if (!hasIncoming.has(target)) {
+          stageEdges.push({ id: `stage:oracle->${unit.id}`, source: ORACLE_NODE_ID, target });
+        }
+      }
+    } else if (finalizationEntry) {
+      stageEdges.push({ id: 'stage:oracle->finalization', source: ORACLE_NODE_ID, target: FINALIZATION_NODE_ID });
+    }
+  }
   if (entries.length > 0) {
     const hasIncoming = new Set(unitEdges.map(edge => edge.target));
     const hasOutgoing = new Set(unitEdges.map(edge => edge.source));
@@ -618,7 +846,15 @@ export function buildGraphModel(
     }
   }
 
-  const layoutInputs = buildLayoutInputs(setupEntry, entries, finalizationEntry, snapshot.setup, snapshot.finalization);
+  const layoutInputs = buildLayoutInputs(
+    oracleEntry,
+    setupEntry,
+    entries,
+    finalizationEntry,
+    snapshot.oracle,
+    snapshot.setup,
+    snapshot.finalization,
+  );
 
   const topologyKey = [
     layoutInputs.map(serializeLayoutNode).join(';'),
@@ -628,6 +864,7 @@ export function buildGraphModel(
   ].join('|');
 
   const fitKey = [
+    oracleEntry ? `O:${oracleEntry.expanded ? 'E' : 'C'}:${oracleEntry.suites.length}` : '',
     setupEntry ? `S:${setupEntry.expanded ? 'E' : 'C'}` : '',
     entries.map(entry => `${entry.unit.id}:${entry.expanded ? 'E' : 'C'}:${entry.tasks.length}`).join(','),
     finalizationEntry ? `F:${finalizationEntry.expanded ? 'E' : 'C'}` : '',
@@ -635,6 +872,7 @@ export function buildGraphModel(
   ].join('|');
 
   return {
+    oracleEntry,
     setupEntry,
     finalizationEntry,
     entries,
