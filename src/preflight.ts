@@ -149,7 +149,12 @@ async function probeRuntime(spec: Spec, sandbox: Sandbox, cwd: string, signal: A
   if (!resolved) {
     throw new Error(`Missing agent runtime executable for ${runtime}: ${command}`);
   }
-  const readableRoots = [dirname(resolve(resolved))];
+  const canonical = await realpath(resolved).catch((error: unknown) => {
+    const code = errorCode(error);
+    if (code === 'ENOENT' || code === 'ELOOP' || code === 'ENOTDIR') return resolve(resolved);
+    throw error;
+  });
+  const readableRoots = [...new Set([dirname(resolve(resolved)), dirname(canonical)])];
   const result = await sandbox.exec({
     command: resolved,
     args: ['--version'],

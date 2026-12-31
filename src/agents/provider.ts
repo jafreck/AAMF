@@ -183,7 +183,7 @@ export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, 
     let ready = readyByAdapter.get(adapter);
     if (!ready) {
       ready = Promise.all([
-        verifyConfinement(sandbox, stateDir),
+        verifyConfinement(sandbox, stateDir, `provider:${spec.target.path}:${spec.source.path}`),
         adapter.init?.(),
       ]).then(() => undefined, error => {
         readyByAdapter.delete(adapter);

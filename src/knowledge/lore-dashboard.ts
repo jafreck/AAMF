@@ -21,6 +21,7 @@ import {
   type FileUnitOwnership,
   type LineRange,
 } from '../contracts.ts';
+import { errorCode } from '../platform.ts';
 
 const COMMUNITY_CACHE_LIMIT = 128;
 
@@ -39,12 +40,6 @@ const latestFileKeyByPath = new Map<string, string>();
 
 function compareText(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
-}
-
-function errnoCode(error: unknown): string | undefined {
-  return error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
-    ? error.code
-    : undefined;
 }
 
 function evictStaleDbEntries(dbPath: string, fileKey: string | null): void {
@@ -85,11 +80,18 @@ function lruSet<V>(cache: Map<string, V>, key: string, value: V, limit: number):
 function statCacheKey(dbPath: string): string | null {
   try {
     const info = statSync(dbPath);
-    const fileKey = `${dbPath}\0${info.dev}\0${info.ino}\0${info.mtimeMs}\0${info.size}`;
+    let walPart = '';
+    try {
+      const wal = statSync(`${dbPath}-wal`);
+      walPart = `\0${wal.mtimeMs}\0${wal.size}`;
+    } catch (error) {
+      if (errorCode(error) !== 'ENOENT') throw error;
+    }
+    const fileKey = `${dbPath}\0${info.dev}\0${info.ino}\0${info.mtimeMs}\0${info.size}${walPart}`;
     evictStaleDbEntries(dbPath, fileKey);
     return fileKey;
   } catch (error) {
-    if (errnoCode(error) === 'ENOENT') {
+    if (errorCode(error) === 'ENOENT') {
       evictStaleDbEntries(dbPath, null);
       return null;
     }

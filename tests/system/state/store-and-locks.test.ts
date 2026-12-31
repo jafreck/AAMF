@@ -1,9 +1,11 @@
-import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 import { acquireAdvisoryLock, isSqliteBusyError, probeAdvisoryLock } from '../../../src/advisory-lock.ts';
+import { promoteLoreDatabase } from '../../../src/knowledge/index.ts';
 import { readHeadMarker, runAvailability } from '../../../src/state/read-model.ts';
 import { claim, finish, open, SCHEMA_VERSION } from '../../../src/state/schema.ts';
 import { getRun } from '../../../src/state/store.ts';
@@ -103,6 +105,84 @@ describe('advisory locks', () => {
       reacquired();
       reacquired();
     });
+  });
+
+  it('preserves the OS-level lock across in-process probeAdvisoryLock and nested acquireAdvisoryLock calls', () => {
+    withTempDir(dir => {
+      const lockFile = join(dir, 'os-lock.lock');
+      const probeFromChild = (): string => execFileSync(
+        process.execPath,
+        [
+          '-e',
+          [
+            "const { DatabaseSync } = require('node:sqlite');",
+            'const db = new DatabaseSync(process.argv[1], { readOnly: true });',
+            'try {',
+            "  db.exec('PRAGMA busy_timeout=0');",
+            "  db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').all();",
+            "  process.stdout.write('unlocked');",
+            '} catch (error) {',
+            "  const code = error && typeof error === 'object' && 'errcode' in error ? error.errcode & 0xff : -1;",
+            "  process.stdout.write(code === 5 || code === 6 ? 'locked' : `err:${code}`);",
+            '} finally {',
+            '  db.close();',
+            '}',
+          ].join('\n'),
+          lockFile,
+        ],
+        { encoding: 'utf8' },
+      );
+
+      const release = acquireAdvisoryLock(lockFile, 'Session');
+      try {
+        expect(probeFromChild()).toBe('locked');
+        expect(probeAdvisoryLock(lockFile)).toBe(true);
+        expect(() => acquireAdvisoryLock(lockFile, 'Session')).toThrow(`Session locked: ${lockFile}`);
+        expect(probeFromChild()).toBe('locked');
+      } finally {
+        release();
+      }
+      expect(probeFromChild()).toBe('unlocked');
+    });
+  });
+
+  it('checkpoints staging WAL and preserves concurrent old readers during promoteLoreDatabase', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'raa-system-lore-wal-'));
+    try {
+      const target = join(dir, 'lore.db');
+      const staging = join(dir, 'lore.staging.db');
+
+      {
+        using initial = new DatabaseSync(target);
+        initial.exec('PRAGMA journal_mode=WAL; CREATE TABLE items (val TEXT); INSERT INTO items VALUES (\'v1\');');
+      }
+
+      using oldReader = new DatabaseSync(target, { readOnly: true });
+      expect(oldReader.prepare('SELECT val FROM items').all()).toEqual([{ val: 'v1' }]);
+
+      {
+        using staged = new DatabaseSync(staging);
+        staged.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE items (val TEXT);');
+        staged.exec("INSERT INTO items VALUES ('v2-from-wal');");
+        expect(existsSync(`${staging}-wal`)).toBe(true);
+      }
+
+      await promoteLoreDatabase(staging, target);
+
+      expect(existsSync(staging)).toBe(false);
+      expect(existsSync(`${staging}-wal`)).toBe(false);
+      expect(existsSync(`${staging}-shm`)).toBe(false);
+      expect(existsSync(`${target}-wal`)).toBe(false);
+      expect(existsSync(`${target}-shm`)).toBe(false);
+
+      expect(oldReader.prepare('SELECT val FROM items').all()).toEqual([{ val: 'v1' }]);
+
+      using promoted = new DatabaseSync(target, { readOnly: true });
+      expect(promoted.prepare('SELECT val FROM items').all()).toEqual([{ val: 'v2-from-wal' }]);
+      expect(promoted.prepare('PRAGMA journal_mode').get()).toEqual({ journal_mode: 'delete' });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('rejects symlinks and non-empty files in both acquire and probe', () => {

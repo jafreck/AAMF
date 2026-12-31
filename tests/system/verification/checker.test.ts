@@ -1040,4 +1040,158 @@ describe('sandboxed invariant checks', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it('caps oversized stdout lines during service startup and aborts cluster signal with SERVICE_CRASHED on post-ready crash', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-oracle-svc-crash-'));
+    try {
+      const serviceScript = join(root, 'service.mjs');
+      await writeFile(
+        serviceScript,
+        [
+          "import http from 'node:http';",
+          'const chunk = "A".repeat(65536);',
+          'for (let i = 0; i < 20; i += 1) process.stdout.write(chunk);',
+          'process.stdout.write("\\n");',
+          'const server = http.createServer((_req, res) => {',
+          "  res.setHeader('Connection', 'close');",
+          '  res.end("crashing", () => {',
+          '    server.closeAllConnections();',
+          '    server.close(() => process.exit(42));',
+          '  });',
+          '});',
+          "await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });",
+          'const { port } = server.address();',
+          'console.log(JSON.stringify({ ready: true, env: { OVERFLOW_SVC_URL: `http://127.0.0.1:${port}` }, ports: [port] }));',
+          "process.on('SIGTERM', () => server.close(() => process.exit(0)));",
+        ].join('\n') + '\n',
+        'utf8',
+      );
+
+      const cluster = await startOracleServices(
+        [{ name: 'overflow-svc', command: `${JSON.stringify(process.execPath)} ${JSON.stringify(serviceScript)}`, readyTimeoutMs: 10_000 }],
+        { cwd: root, env: process.env, signal: new AbortController().signal },
+      );
+      try {
+        expect(cluster.env.OVERFLOW_SVC_URL).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+        expect(cluster.signal.aborted).toBe(false);
+
+        const aborted = new Promise<unknown>(resolve => {
+          cluster.signal.addEventListener('abort', () => resolve(cluster.signal.reason), { once: true });
+        });
+        await fetch(cluster.env.OVERFLOW_SVC_URL!);
+        const reason = await aborted;
+        expect(reason).toBeInstanceOf(OracleServiceError);
+        if (reason instanceof OracleServiceError) {
+          expect(reason.code).toBe('SERVICE_CRASHED');
+          expect(reason.serviceName).toBe('overflow-svc');
+        }
+      } finally {
+        await cluster.close();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('propagates SERVICE_CRASHED instead of Cancelled and preserves oracle logs when a service crashes mid-check', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-oracle-crash-midcheck-'));
+    try {
+      const sourceDir = join(root, 'source');
+      const targetDir = join(root, 'target');
+      const assetsDir = join(root, 'assets');
+      const stateDir = join(root, 'state');
+      await mkdir(join(targetDir, 'src'), { recursive: true });
+      await mkdir(sourceDir, { recursive: true });
+      await mkdir(assetsDir, { recursive: true });
+      await writeFile(join(targetDir, 'package.json'), '{"name":"demo","type":"module"}\n', 'utf8');
+      await writeFile(join(targetDir, 'src/index.js'), 'export const ok = true;\n', 'utf8');
+      await writeFile(
+        join(assetsDir, 'crashing-service.mjs'),
+        [
+          "import http from 'node:http';",
+          'const server = http.createServer((_req, res) => {',
+          "  res.setHeader('Connection', 'close');",
+          '  res.end("bye", () => {',
+          '    server.closeAllConnections();',
+          '    server.close(() => process.exit(17));',
+          '  });',
+          '});',
+          "await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });",
+          'const { port } = server.address();',
+          'console.log(JSON.stringify({ ready: true, env: { CRASH_URL: `http://127.0.0.1:${port}` }, ports: [port] }));',
+          "process.on('SIGTERM', () => server.close(() => process.exit(0)));",
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      await writeFile(
+        join(assetsDir, 'oracle.mjs'),
+        [
+          "import http from 'node:http';",
+          "console.log('ORACLE_STARTED_BEFORE_CRASH');",
+          'await fetch(process.env.CRASH_URL);',
+          'const hold = http.createServer(() => {});',
+          "hold.listen(0, '127.0.0.1');",
+        ].join('\n') + '\n',
+        'utf8',
+      );
+
+      const spec = parseConfig({
+        name: 'oracle-midcheck-crash-sys',
+        stateDir,
+        source: { path: sourceDir, languages: ['typescript'] },
+        target: {
+          path: targetDir,
+          language: 'javascript',
+          commands: { build: 'node --check src/index.js', test: 'node --check src/index.js' },
+          oracle: {
+            command: process.platform === 'win32'
+              ? 'node "%RAA_ORACLE_ASSETS%\\oracle.mjs"'
+              : 'node "$RAA_ORACLE_ASSETS/oracle.mjs"',
+            assetsPath: assetsDir,
+            network: 'loopback',
+            services: [
+              {
+                name: 'flaky',
+                command: process.platform === 'win32'
+                  ? 'node "%RAA_ORACLE_ASSETS%\\crashing-service.mjs"'
+                  : 'node "$RAA_ORACLE_ASSETS/crashing-service.mjs"',
+                readyTimeoutMs: 10_000,
+              },
+            ],
+          },
+        },
+        checks: { lint: 'off', autoFormat: false },
+      }, root);
+
+      const checker = createChecker(spec);
+      const req = {
+        cwd: targetDir,
+        sourceRoot: sourceDir,
+        signal: new AbortController().signal,
+        scope: 'workspace' as const,
+        includeOracle: true,
+      };
+      if (process.platform === 'win32') {
+        await expect(checker(req)).rejects.toThrow(SandboxUnavailableError);
+      } else {
+        let caught: unknown;
+        try {
+          await checker(req);
+        } catch (error) {
+          caught = error;
+        }
+        expect(caught).toBeInstanceOf(OracleServiceError);
+        if (caught instanceof OracleServiceError) {
+          expect(caught.code).toBe('SERVICE_CRASHED');
+          expect(caught.serviceName).toBe('flaky');
+        }
+        const logDirs = await readdir(join(stateDir, 'oracle-logs'));
+        expect(logDirs).toHaveLength(1);
+        const stdoutLog = await readFile(join(stateDir, 'oracle-logs', logDirs[0]!, 'oracle.stdout.log'), 'utf8');
+        expect(stdoutLog).toContain('ORACLE_STARTED_BEFORE_CRASH');
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });
