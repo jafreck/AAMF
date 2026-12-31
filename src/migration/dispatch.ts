@@ -7,6 +7,7 @@ import {
   type AgentAssignment,
   type AgentJob,
   type AgentResult,
+  type AgentWorkflow,
   type HttpMcpServer,
   type Plan,
   type Revision,
@@ -25,7 +26,7 @@ import {
   totalTokensUsed,
   type AttemptScope,
 } from '../state/store.ts';
-import { ReplanRequestedError, TokenBudgetExceededError, type UndoServices } from './services.ts';
+import { ReplanRequestedError, TokenBudgetExceededError, type StageContext, type UndoServices } from './services.ts';
 
 export function toUnitRef(unit: Unit): NonNullable<AgentAssignment['unit']> {
   return {
@@ -258,14 +259,18 @@ export async function resolveMergeConflict(
     readonly message: string;
     readonly priority?: number;
     readonly signal: AbortSignal;
+    readonly stage?: Pick<StageContext, 'git' | 'reconcile' | 'workflow' | 'unitAttemptScope' | 'finalAttemptScope' | 'excludeOracleGuidance'>;
   },
 ): Promise<Revision> {
+  const git = params.stage?.git ?? s.git;
+  const reconcile = params.stage ? params.stage.reconcile : s.reconcile;
+  const workflow: AgentWorkflow = params.stage?.workflow ?? 'migration';
   const adapter = language(s.spec, s.spec.target.language);
-  const lockfileOnly = Boolean(s.reconcile) && params.conflicts.every(file => isLockfile(adapter, file));
-  if (lockfileOnly && s.reconcile) {
-    return s.git.checkout(params.conflictRevision, async cwd => {
-      await s.reconcile!(cwd, params.signal);
-      const { revision } = await s.git.commitWorktree(cwd, params.ours, params.message, {
+  const lockfileOnly = Boolean(reconcile) && params.conflicts.every(file => isLockfile(adapter, file));
+  if (lockfileOnly && reconcile) {
+    return git.checkout(params.conflictRevision, async cwd => {
+      await reconcile(cwd, params.signal);
+      const { revision } = await git.commitWorktree(cwd, params.ours, params.message, {
         unitId: params.unitId ?? undefined,
         taskId: params.taskId ?? undefined,
         kind: 'conflict',
@@ -274,18 +279,26 @@ export async function resolveMergeConflict(
     });
   }
 
-  const incomingDiff = await s.git.diff(params.base, params.theirs, params.conflicts);
-  const currentDiff = await s.git.diff(params.base, params.ours, params.conflicts);
-  const guidance = activeGuidanceFor(s.writer.db, params.unitId ?? undefined, params.taskId ?? undefined);
+  const incomingDiff = await git.diff(params.base, params.theirs, params.conflicts);
+  const currentDiff = await git.diff(params.base, params.ours, params.conflicts);
+  const guidance = activeGuidanceFor(
+    s.writer.db,
+    params.unitId ?? undefined,
+    params.taskId ?? undefined,
+    { excludeOracle: params.stage?.excludeOracleGuidance },
+  );
+  const attemptScope: AttemptScope = params.unitId
+    ? (params.stage?.unitAttemptScope ?? 'unit')
+    : (params.stage?.finalAttemptScope ?? 'finalization');
   const maxAttempts = 1 + s.spec.budgets.maxRepairAttempts;
   let lastError: string | undefined;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     params.signal.throwIfAborted();
-    const resolved = await s.git.checkout(params.conflictRevision, async cwd => {
+    const resolved = await git.checkout(params.conflictRevision, async cwd => {
       const { attemptId, output } = await dispatchAttempt(s, {
         kind: 'conflict',
-        scope: params.unitId ? 'unit' : 'finalization',
+        scope: attemptScope,
         unitId: params.unitId,
         taskId: params.unitId ? params.taskId : null,
         base: params.conflictRevision,
@@ -293,6 +306,7 @@ export async function resolveMergeConflict(
         priority: params.priority,
         signal: params.signal,
         assignment: {
+          ...(workflow === 'oracle' ? { workflow } : {}),
           role: 'worker',
           job: 'conflict',
           workId: `conflict:${params.message}`,
@@ -313,7 +327,7 @@ export async function resolveMergeConflict(
       if (unresolved.length) {
         return { ok: false as const, error: `Unresolved merge conflict markers remain in ${unresolved.join(', ')}` };
       }
-      const { revision } = await s.git.commitWorktree(cwd, params.ours, params.message, {
+      const { revision } = await git.commitWorktree(cwd, params.ours, params.message, {
         unitId: params.unitId ?? undefined,
         taskId: params.taskId ?? undefined,
         attemptId,
@@ -344,9 +358,11 @@ export async function mergeWithConflictRecovery(
     readonly kind?: string;
     readonly priority?: number;
     readonly signal: AbortSignal;
+    readonly stage?: Pick<StageContext, 'git' | 'reconcile' | 'workflow' | 'unitAttemptScope' | 'finalAttemptScope' | 'excludeOracleGuidance'>;
   },
 ): Promise<Revision> {
-  const merged = await s.git.merge(params.base, params.ours, params.theirs, params.message, {
+  const git = params.stage?.git ?? s.git;
+  const merged = await git.merge(params.base, params.ours, params.theirs, params.message, {
     unitId: params.unitId ?? undefined,
     taskId: params.taskId ?? undefined,
     attemptId: params.attemptId,

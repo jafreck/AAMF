@@ -14,7 +14,7 @@ import {
   type DryRunPreview,
   type MigrationSpec,
 } from './backend.ts';
-import { ConfigurationError, load } from './config.ts';
+import { ConfigurationError, load, oracleConfinementSchema } from './config.ts';
 import { stopSchema, type Stop } from './contracts.ts';
 import {
   formatAttemptHuman,
@@ -68,7 +68,7 @@ function parseStop(raw: string | undefined): Stop {
 
 function withRunOptions(command: Command): Command {
   return command
-    .option('--until <boundary>', 'init, plan, skeleton, unit:<id>, or final', 'final')
+    .option('--until <boundary>', 'init, oracle, plan, skeleton, unit:<id>, or final', 'final')
     .option('--dry-run', 'preview without dispatching agents')
     .option('--ui', 'serve the live workbench UI during execution')
     .option('--ui-port <port>', 'localhost HTTP port for --ui', '0')
@@ -250,7 +250,7 @@ export async function main(argv: string[]): Promise<number> {
     });
 
   cli.command('rewind <checkpoint>')
-    .description('Rewind migration head to a named checkpoint (init, plan, skeleton, unit:<id>)')
+    .description('Rewind migration head to a named checkpoint (init, oracle, plan, skeleton, unit:<id>)')
     .action(checkpoint => controlled(
       signal => backend.open(config()).rewind(checkpoint, signal),
       formatRewindHuman,
@@ -314,6 +314,56 @@ export async function main(argv: string[]): Promise<number> {
     .action(rawId => controlled(
       () => backend.open(config()).setGuidanceActive(positiveIntSchema.parse(rawId), true),
       record => formatGuidanceChangeHuman(record, 'enabled'),
+    ));
+
+  const oracleCmd = cli.command('oracle').description('Certify or inspect a managed differential oracle');
+  oracleCmd.command('certify')
+    .description('Run zero-LLM differential oracle certification')
+    .option('--filter <suite>', 'limit certification to a single oracle suite or filter')
+    .option('--confinement <mode>', 'override confinement mode (confined or none)')
+    .action(opts => controlled(
+      async signal => {
+        const confinement = opts.confinement !== undefined
+          ? oracleConfinementSchema.parse(opts.confinement)
+          : undefined;
+        const result = await backend.open(config()).certifyOracle({
+          filter: opts.filter,
+          confinement,
+          signal,
+        });
+        if (!result.passed) code = 1;
+        return result;
+      },
+      result => {
+        const status = result.passed ? '✓ Oracle certified' : '✗ Oracle certification failed';
+        const lines = [status];
+        if (result.oracleDigest) lines.push(`Digest: ${result.oracleDigest.slice(0, 12)}`);
+        if (result.negativeControlExitCode !== null) {
+          lines.push(`Negative control exit: ${result.negativeControlExitCode}`);
+        }
+        for (const check of result.checks) {
+          lines.push(`- ${check.name}: ${check.passed ? 'pass' : 'fail'} (${check.durationMs}ms) ${check.output}`);
+        }
+        return lines.join('\n');
+      },
+    ));
+  oracleCmd.command('inspect')
+    .description('Inspect managed oracle metadata, digest, and freshness')
+    .action(() => controlled(
+      () => backend.open(config()).inspectOracle(),
+      report => {
+        if (!report.configured) return 'No oracle configured';
+        if (!report.managed) return 'Manual oracle configured (not managed)';
+        const state = report.fresh ? 'fresh' : `stale (${report.staleReason ?? 'unknown'})`;
+        const lines = [`Oracle (${report.dir}): ${state}`];
+        if (report.currentDigest) lines.push(`Digest: ${report.currentDigest.slice(0, 12)}`);
+        if (report.metadata) lines.push(`Suites: ${report.metadata.suites.length}`);
+        if (report.traceability) {
+          lines.push(`Communities: ${report.traceability.mappedCommunities}/${report.traceability.totalCommunities}`);
+        }
+        if (report.error) lines.push(`Error: ${report.error}`);
+        return lines.join('\n');
+      },
     ));
 
   cli.command('export [source]')

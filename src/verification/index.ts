@@ -1,7 +1,7 @@
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { dirname, join as posixJoin } from 'node:path/posix';
-import type { Spec } from '../config.ts';
+import { isManualOracle, type RuntimeOracleConfig, type Spec } from '../config.ts';
 import { packageName, type CheckName, type CheckRequest, type CheckResult, type CheckRunner, type Unit } from '../contracts.ts';
 import {
   checkDependencyPolicy,
@@ -194,10 +194,19 @@ export function createReconciler(spec: Spec) {
   return (cwd: string, signal: AbortSignal) => reconcileInSandbox(spec, cwd, signal, reconcile);
 }
 
-export function createChecker(spec: Spec): CheckRunner {
+export function createChecker(
+  spec: Spec,
+  resolveOracle?: () => Promise<RuntimeOracleConfig | undefined> | RuntimeOracleConfig | undefined,
+): CheckRunner {
   const commands = resolveCommands(spec);
   return async (request: CheckRequest): Promise<CheckResult[]> => {
     const results: CheckResult[] = [];
+    const needOracle = request.scope === 'workspace' && request.includeOracle !== false && Boolean(spec.target.oracle);
+    const runtimeOracle = needOracle
+      ? (resolveOracle
+          ? await resolveOracle()
+          : (isManualOracle(spec.target.oracle) ? spec.target.oracle : undefined))
+      : undefined;
     await runInSandbox(spec, request, async job => {
       const scoped = request.scope === 'unit';
       const hasDepPolicy = spec.dependencies !== 'allow-all';
@@ -325,13 +334,13 @@ export function createChecker(spec: Spec): CheckRunner {
         );
       }
 
-      if (request.scope === 'workspace' && request.includeOracle !== false && spec.target.oracle) {
+      if (request.scope === 'workspace' && request.includeOracle !== false && runtimeOracle) {
         const oracleVars = request.oracleFilter
           ? { ...vars, RAA_ORACLE_FILTER: request.oracleFilter }
           : vars;
-        await recordCheck('oracle', spec.target.oracle.command, 'hard', true, oracleVars);
+        await recordCheck('oracle', runtimeOracle.command, 'hard', true, oracleVars);
       }
-    });
+    }, runtimeOracle);
     return results;
   };
 }

@@ -19,7 +19,14 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { Sandbox, type NetworkPolicy, type SandboxExecResult } from '@cadre-dev/framework/sandbox';
 import { cloneDirCow } from '@cadre-dev/workspace';
-import type { OracleConfinement, OracleNetwork, OracleService, Spec } from '../config.ts';
+import {
+  isManualOracle,
+  type OracleConfinement,
+  type OracleNetwork,
+  type OracleService,
+  type RuntimeOracleConfig,
+  type Spec,
+} from '../config.ts';
 import { path as relPath, type Environment } from '../contracts.ts';
 import {
   cacheEnvironment,
@@ -731,6 +738,9 @@ export interface CertifySandboxOptions {
   readonly services?: readonly OracleService[];
   readonly oracleFilter?: string;
   readonly readableRoots?: readonly string[];
+  readonly managedReadableRoots?: readonly string[];
+  readonly extraWritableRoots?: readonly string[];
+  readonly languages?: readonly string[];
   readonly timeoutMs?: number;
   readonly extraEnv?: Readonly<Record<string, string | undefined>>;
 }
@@ -771,6 +781,7 @@ export async function runCertifyInSandbox<T>(
   const sourceRoot = await realpath(resolve(spec.source.path));
   const state = resolve(spec.stateDir);
   const adapters = sourceAdapters(spec);
+  const extraLanguages = options.languages ?? [];
   const [baseReadableRoots, localBins, languageHostPaths] = await Promise.all([
     resolveReadablePathRoots([spec.source.path, ...(options.readableRoots ?? [])], state),
     collectLocalBinReadRoots(
@@ -778,7 +789,7 @@ export async function runCertifyInSandbox<T>(
       adapters.flatMap(adapter => adapter.env.localBinDirs),
       state,
     ),
-    resolveLanguageHostPaths(spec, process.env, spec.source.languages),
+    resolveLanguageHostPaths(spec, process.env, [...spec.source.languages, ...extraLanguages]),
   ]);
   const base = join(state, 'checks');
   await mkdir(base, { recursive: true, mode: 0o700 });
@@ -849,11 +860,13 @@ export async function runCertifyInSandbox<T>(
       workDir,
       ...(sharedCache.root ? [sharedCache.root] : []),
       ...(oracleNetworkDir ? [oracleNetworkDir] : []),
+      ...(options.extraWritableRoots ?? []),
     ];
     const staticReadableRoots = [
       ...new Set([
         root,
         ...baseReadableRoots,
+        ...(options.managedReadableRoots ?? []),
         ...localBins.readRoots,
         ...languageHostPaths.roots,
       ]),
@@ -923,8 +936,11 @@ export async function runInSandbox<T>(
   spec: Spec,
   env: Environment,
   fn: (job: SandboxJob) => Promise<T>,
+  runtimeOracle?: RuntimeOracleConfig,
 ): Promise<T> {
-  const oracleNetwork = spec.target.oracle?.network === 'unix-socket';
+  const effectiveOracle: RuntimeOracleConfig | undefined = runtimeOracle
+    ?? (isManualOracle(spec.target.oracle) ? spec.target.oracle : undefined);
+  const oracleNetwork = effectiveOracle?.network === 'unix-socket';
   let targetLanguageHostPaths: Awaited<ReturnType<typeof resolveLanguageHostPaths>> | undefined;
   let oracleLanguageHostPaths: Awaited<ReturnType<typeof resolveLanguageHostPaths>> | undefined;
   const oracleLogsBase = join(resolve(spec.stateDir), 'oracle-logs');
@@ -967,7 +983,7 @@ export async function runInSandbox<T>(
               ));
           if (options.oracle) {
             oracleReadableRoots = await resolveReadablePathRoots(
-              [spec.source.path, ...(spec.target.oracle?.readablePaths ?? [])],
+              [spec.source.path, ...(effectiveOracle?.readablePaths ?? [])],
               spec.stateDir,
             );
             await mkdir(oracleLogsBase, { recursive: true, mode: 0o700 });
@@ -977,7 +993,7 @@ export async function runInSandbox<T>(
               openExclusiveLogStream(join(oracleLogDir, 'oracle.stderr.log')),
             ]);
             const selectedServices = selectOracleServices(
-              spec.target.oracle?.services ?? [],
+              effectiveOracle?.services ?? [],
               vars?.RAA_ORACLE_FILTER,
             );
             if (selectedServices.length) {
@@ -985,6 +1001,7 @@ export async function runInSandbox<T>(
                 cwd: ctx.cwd,
                 env: sanitizeServiceHostEnv(process.env, {
                   ...languageHostPaths.env,
+                  ...effectiveOracle?.extraEnv,
                   RAA_SOURCE_PATH: spec.source.path,
                   RAA_TARGET_PATH: ctx.cwd,
                   RAA_ORACLE_LOG_DIR: oracleLogDir,
@@ -1001,13 +1018,14 @@ export async function runInSandbox<T>(
             ],
             readableRoots: [
               ...(options.oracle ? oracleReadableRoots : [env.sourceRoot]),
+              ...(options.oracle && effectiveOracle?.managedReadablePaths ? effectiveOracle.managedReadablePaths : []),
               ...languageHostPaths.roots,
               ...(oracleLogDir ? [oracleLogDir] : []),
               ...(options.readableRoots ?? []),
             ],
-            timeoutMs: options.oracle ? spec.target.oracle?.timeoutMs : undefined,
-            network: options.oracle ? spec.target.oracle?.network : undefined,
-            confinement: options.oracle ? spec.target.oracle?.confinement : undefined,
+            timeoutMs: options.oracle ? effectiveOracle?.timeoutMs : undefined,
+            network: options.oracle ? effectiveOracle?.network : undefined,
+            confinement: options.oracle ? effectiveOracle?.confinement : undefined,
             unixSocketDir: options.oracle ? oracleSocketDir : undefined,
             forwardHostPorts: options.oracle ? services?.ports : undefined,
             defaultVars: options.oracle ? services?.env : undefined,
@@ -1021,6 +1039,7 @@ export async function runInSandbox<T>(
             maxBuffer: oracleLogDir ? ORACLE_SUMMARY_BUFFER_BYTES : NON_ORACLE_MAX_BUFFER_BYTES,
             vars: {
               ...languageHostPaths.env,
+              ...(options.oracle ? effectiveOracle?.extraEnv : undefined),
               RAA_SOURCE_PATH: options.oracle ? spec.source.path : env.sourceRoot,
               RAA_TARGET_PATH: ctx.cwd,
               RAA_ORACLE_SOCKET_DIR: options.oracle ? oracleSocketDir : undefined,

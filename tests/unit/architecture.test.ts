@@ -11,6 +11,7 @@ type Layer =
   | 'languages'
   | 'knowledge'
   | 'verification'
+  | 'oracle'
   | 'workspace'
   | 'agents'
   | 'state'
@@ -31,6 +32,7 @@ const dirLayers: Readonly<Record<string, Layer>> = {
   languages: 'languages',
   knowledge: 'knowledge',
   verification: 'verification',
+  oracle: 'oracle',
   workspace: 'workspace',
   agents: 'agents',
   state: 'state',
@@ -44,16 +46,17 @@ const allowedLayers: Readonly<Record<Layer, readonly Layer[]>> = {
   languages: ['shared'],
   knowledge: ['shared', 'languages'],
   verification: ['shared', 'languages'],
+  oracle: ['shared', 'languages', 'knowledge', 'verification'],
   workspace: ['shared', 'languages'],
   agents: ['shared', 'languages'],
   state: ['shared'],
   'read-model': ['shared', 'state'],
-  migration: ['shared', 'languages', 'knowledge', 'workspace', 'state'],
+  migration: ['shared', 'languages', 'knowledge', 'oracle', 'workspace', 'state'],
   reporting: ['read-model'],
   observability: ['shared', 'knowledge', 'reporting', 'read-model', 'client-bundle'],
   client: ['shared', 'observability'],
   'client-bundle': [],
-  run: ['shared', 'languages', 'knowledge', 'verification', 'workspace', 'agents', 'state', 'read-model', 'migration', 'reporting'],
+  run: ['shared', 'languages', 'knowledge', 'oracle', 'verification', 'workspace', 'agents', 'state', 'read-model', 'migration', 'reporting'],
   backend: ['shared', 'run', 'migration', 'state', 'read-model', 'reporting', 'observability'],
   entry: ['shared', 'backend', 'observability'],
 };

@@ -25,9 +25,11 @@ import { atomic, write, type Statements, type Writer } from './transaction.ts';
 import type { RunStatus } from './schema.ts';
 import * as sql from './sql.generated.ts';
 
+export type WorkStage = 'oracle' | 'migration';
+export type CheckpointRepo = 'target' | 'oracle';
 type UnitStatus = 'pending' | 'running' | 'verifying' | 'reviewing' | 'done' | 'paused' | 'failed';
 type TaskStatus = 'pending' | 'running' | 'done' | 'paused' | 'failed';
-export type AttemptScope = 'setup' | 'unit' | 'finalization';
+export type AttemptScope = 'setup' | 'oracle' | 'oracle-unit' | 'unit' | 'finalization';
 export type ReviewMode = 'none' | 'unit' | 'task';
 type AttemptKind =
   | 'plan'
@@ -50,7 +52,7 @@ export class TaskIdCollisionError extends Error {
   }
 }
 type AttemptStatus = 'running' | 'passed' | 'failed' | 'paused' | 'cancelled' | 'interrupted';
-type EventKind = 'session' | 'checkpoint' | 'undo' | 'rewind' | 'retry' | 'replan' | 'guidance' | 'export';
+type EventKind = 'session' | 'checkpoint' | 'undo' | 'rewind' | 'retry' | 'replan' | 'guidance' | 'export' | 'oracle';
 
 export interface RunRecord {
   readonly id: string;
@@ -61,8 +63,12 @@ export interface RunRecord {
   readonly status: RunStatus;
   readonly headCommit: string | null;
   readonly headTree: string | null;
+  readonly oracleHeadCommit: string | null;
+  readonly oracleHeadTree: string | null;
   readonly sourceFingerprint: string | null;
   readonly architecture: string | null;
+  readonly oracleArchitecture: string | null;
+  readonly oracleDigest: string | null;
   readonly skippedSources: readonly SkippedSource[];
   readonly error: string | null;
   readonly createdAt: number;
@@ -71,6 +77,7 @@ export interface RunRecord {
 
 export interface UnitRecord {
   readonly id: string;
+  readonly stage: WorkStage;
   readonly root: string;
   readonly packageName: string | null;
   readonly contract: string;
@@ -136,6 +143,7 @@ export interface AttemptRecord {
 export interface CheckpointRecord {
   readonly name: string;
   readonly stage: number;
+  readonly repo: CheckpointRepo;
   readonly commit: string;
   readonly tree: string;
   readonly unitId: string | null;
@@ -163,8 +171,12 @@ const runRowSchema = z.object({
   status: z.enum(['init', 'planned', 'scaffolded', 'running', 'paused', 'completed', 'failed', 'cancelled']),
   head_commit: z.string().nullable(),
   head_tree: z.string().nullable(),
+  oracle_head_commit: z.string().nullable(),
+  oracle_head_tree: z.string().nullable(),
   source_fingerprint: z.string().nullable(),
   architecture: z.string().nullable(),
+  oracle_architecture: z.string().nullable(),
+  oracle_digest: z.string().nullable(),
   skipped_sources_json: z.string(),
   error: z.string().nullable(),
   created_at: z.number(),
@@ -173,6 +185,7 @@ const runRowSchema = z.object({
 
 const unitRowSchema = z.object({
   id: z.string(),
+  stage: z.enum(['oracle', 'migration']),
   root: z.string(),
   package_name: z.string().nullable(),
   contract: z.string(),
@@ -212,7 +225,7 @@ const guidanceRowSchema = z.object({
   target_id: z.string().nullable(),
   body: z.string(),
   active: z.number(),
-  origin: z.enum(['config', 'operator', 'replan']),
+  origin: z.enum(['config', 'operator', 'replan', 'oracle']),
   created_at: z.number(),
 });
 
@@ -221,7 +234,7 @@ const attemptRowSchema = z.object({
   session_id: z.string(),
   unit_id: z.string().nullable(),
   task_id: z.string().nullable(),
-  scope: z.enum(['setup', 'unit', 'finalization']),
+  scope: z.enum(['setup', 'oracle', 'oracle-unit', 'unit', 'finalization']),
   kind: z.enum(['plan', 'plan-unit', 'replan', 'scaffold', 'task', 'check', 'repair', 'review', 'conflict', 'merge']),
   role: z.enum(['planner', 'worker', 'reviewer']).nullable(),
   model: z.string().nullable(),
@@ -246,6 +259,7 @@ const attemptRowSchema = z.object({
 const checkpointRowSchema = z.object({
   name: z.string(),
   stage: z.number(),
+  repo: z.enum(['target', 'oracle']),
   commit_sha: z.string(),
   tree_sha: z.string(),
   unit_id: z.string().nullable(),
@@ -255,7 +269,7 @@ const checkpointRowSchema = z.object({
 const eventRowSchema = z.object({
   id: z.number(),
   session_id: z.string().nullable(),
-  kind: z.enum(['session', 'checkpoint', 'undo', 'rewind', 'retry', 'replan', 'guidance', 'export']),
+  kind: z.enum(['session', 'checkpoint', 'undo', 'rewind', 'retry', 'replan', 'guidance', 'export', 'oracle']),
   target: z.string().nullable(),
   from_commit: z.string().nullable(),
   to_commit: z.string().nullable(),
@@ -283,8 +297,12 @@ export function mapRun(raw: unknown): RunRecord {
     status: row.status,
     headCommit: row.head_commit,
     headTree: row.head_tree,
+    oracleHeadCommit: row.oracle_head_commit,
+    oracleHeadTree: row.oracle_head_tree,
     sourceFingerprint: row.source_fingerprint,
     architecture: row.architecture,
+    oracleArchitecture: row.oracle_architecture,
+    oracleDigest: row.oracle_digest,
     skippedSources: z.array(skippedSourceSchema).parse(JSON.parse(row.skipped_sources_json)),
     error: row.error,
     createdAt: row.created_at,
@@ -296,6 +314,7 @@ export function mapUnit(raw: unknown, depsByUnit: ReadonlyMap<string, readonly s
   const row = unitRowSchema.parse(raw);
   return {
     id: row.id,
+    stage: row.stage,
     root: row.root,
     packageName: row.package_name,
     contract: row.contract,
@@ -383,6 +402,7 @@ export function mapCheckpoint(raw: unknown): CheckpointRecord {
   return {
     name: row.name,
     stage: row.stage,
+    repo: row.repo,
     commit: row.commit_sha,
     tree: row.tree_sha,
     unitId: row.unit_id,
@@ -441,6 +461,20 @@ export function setRunHead(writer: Writer, rev: Revision, status?: RunStatus): v
   });
 }
 
+export function setOracleHead(writer: Writer, rev: Revision): void {
+  write(writer, db => {
+    db.prepare('UPDATE runs SET oracle_head_commit = ?, oracle_head_tree = ?, updated_at = ? WHERE id = ?')
+      .run(rev.commit, rev.tree, Date.now(), writer.runId);
+  });
+}
+
+export function setOracleDigest(writer: Writer, oracleDigest: string | null): void {
+  write(writer, db => {
+    db.prepare('UPDATE runs SET oracle_digest = ?, updated_at = ? WHERE id = ?')
+      .run(oracleDigest, Date.now(), writer.runId);
+  });
+}
+
 export function readUnitDepsMap(db: Statements): Map<string, string[]> {
   const map = new Map<string, string[]>();
   for (const raw of db.prepare(sql.READ_UNIT_DEPS).all()) {
@@ -463,9 +497,12 @@ export function readTaskDepsMap(db: Statements): Map<string, string[]> {
   return map;
 }
 
-export function listUnits(db: Statements): UnitRecord[] {
+export function listUnits(db: Statements, stage?: WorkStage): UnitRecord[] {
   const deps = readUnitDepsMap(db);
-  return db.prepare(sql.READ_UNITS).all().map(row => mapUnit(row, deps));
+  const rows = stage === undefined
+    ? db.prepare(sql.READ_UNITS).all()
+    : db.prepare('SELECT * FROM units WHERE stage = ? ORDER BY order_index, id').all(stage);
+  return rows.map(row => mapUnit(row, deps));
 }
 
 export function getUnit(db: Statements, unitId: string): UnitRecord | undefined {
@@ -509,12 +546,14 @@ export function listWorkIds(db: Statements, excludeUnitId?: string): Set<string>
   return new Set(rows.map(raw => idRowSchema.parse(raw).id));
 }
 
-export function loadPlan(db: Statements): Plan | undefined {
+export function loadPlan(db: Statements, stage: WorkStage = 'migration'): Plan | undefined {
   const run = getRun(db);
-  if (!run?.architecture) return undefined;
-  const units = listUnits(db);
+  const architecture = stage === 'oracle' ? run?.oracleArchitecture : run?.architecture;
+  if (!run || !architecture) return undefined;
+  const units = listUnits(db, stage);
   if (!units.length) return undefined;
-  const tasks = listTasks(db);
+  const unitIds = new Set(units.map(u => u.id));
+  const tasks = listTasks(db).filter(t => unitIds.has(t.unitId));
   const byUnit = new Map<string, Task[]>();
   for (const task of tasks) {
     const entry: Task = {
@@ -531,8 +570,8 @@ export function loadPlan(db: Statements): Plan | undefined {
     else byUnit.set(task.unitId, [entry]);
   }
   return {
-    architecture: run.architecture,
-    skippedSources: [...run.skippedSources],
+    architecture,
+    skippedSources: stage === 'migration' ? [...run.skippedSources] : [],
     units: units.map((unit): Unit => ({
       id: unit.id,
       root: unit.root,
@@ -550,14 +589,17 @@ export function loadPlan(db: Statements): Plan | undefined {
 function writePlan(
   writer: Writer,
   plan: Plan,
-  options: { readonly status?: RunStatus; readonly preservedUnitIds?: ReadonlySet<string> },
+  options: { readonly stage: WorkStage; readonly status?: RunStatus; readonly preservedUnitIds?: ReadonlySet<string> },
 ): void {
   write(writer, db => {
     const now = Date.now();
     const preserved = options.preservedUnitIds;
     const keptIds = new Set<string>();
 
-    if (options.status) {
+    if (options.stage === 'oracle') {
+      db.prepare('UPDATE runs SET oracle_architecture = ?, updated_at = ? WHERE id = ?')
+        .run(plan.architecture, now, writer.runId);
+    } else if (options.status) {
       db.prepare('UPDATE runs SET architecture = ?, skipped_sources_json = ?, status = ?, updated_at = ? WHERE id = ?')
         .run(plan.architecture, JSON.stringify(plan.skippedSources), options.status, now, writer.runId);
     } else {
@@ -568,13 +610,13 @@ function writePlan(
     if (preserved?.size) {
       const nextIds = new Set(plan.units.map(u => u.id));
       const deleteUnit = db.prepare('DELETE FROM units WHERE id = ?');
-      for (const raw of db.prepare('SELECT id FROM units').all()) {
+      for (const raw of db.prepare('SELECT id FROM units WHERE stage = ?').all(options.stage)) {
         const id = idRowSchema.parse(raw).id;
         if (preserved.has(id) && nextIds.has(id)) keptIds.add(id);
         else deleteUnit.run(id);
       }
     } else {
-      db.prepare('DELETE FROM units').run();
+      db.prepare('DELETE FROM units WHERE stage = ?').run(options.stage);
     }
 
     const insertUnit = db.prepare(sql.INSERT_UNIT);
@@ -602,7 +644,7 @@ function writePlan(
         );
       } else {
         insertUnit.run(
-          unit.id, unit.root, unit.packageName ?? null, unit.contract,
+          unit.id, options.stage, unit.root, unit.packageName ?? null, unit.contract,
           JSON.stringify(unitSources),
           unitRanges,
           unit.sourceLines ?? 0,
@@ -639,12 +681,17 @@ function writePlan(
   });
 }
 
-export function savePlan(writer: Writer, plan: Plan): void {
-  writePlan(writer, plan, { status: 'planned' });
+export function savePlan(writer: Writer, plan: Plan, stage: WorkStage = 'migration'): void {
+  writePlan(writer, plan, { stage, ...(stage === 'migration' ? { status: 'planned' as const } : {}) });
 }
 
-export function applyPlanUpdate(writer: Writer, nextPlan: Plan, preservedUnitIds: ReadonlySet<string>): void {
-  writePlan(writer, nextPlan, { preservedUnitIds });
+export function applyPlanUpdate(
+  writer: Writer,
+  nextPlan: Plan,
+  preservedUnitIds: ReadonlySet<string>,
+  stage: WorkStage = 'migration',
+): void {
+  writePlan(writer, nextPlan, { stage, preservedUnitIds });
 }
 
 export function saveUnitTasks(
@@ -678,22 +725,21 @@ export function saveUnitTasks(
     db.prepare("DELETE FROM guidance WHERE scope = 'task' AND target_id NOT IN (SELECT id FROM tasks)").run();
 
     if (skippedSources.length) {
-      const run = getRun(db);
-      if (run) {
-        const merged = new Map(run.skippedSources.map(item => [item.path, item]));
-        const newlySkipped = new Set<string>();
-        for (const item of skippedSources) {
-          merged.set(item.path, item);
-          newlySkipped.add(item.path);
+      const newlySkipped = new Set<string>(skippedSources.map(item => item.path));
+      if (unit.stage === 'migration') {
+        const run = getRun(db);
+        if (run) {
+          const merged = new Map(run.skippedSources.map(item => [item.path, item]));
+          for (const item of skippedSources) merged.set(item.path, item);
+          const sortedSkipped = [...merged.values()].sort((a, b) => a.path.localeCompare(b.path));
+          db.prepare('UPDATE runs SET skipped_sources_json = ?, updated_at = ? WHERE id = ?')
+            .run(JSON.stringify(sortedSkipped), now, writer.runId);
         }
-        const sortedSkipped = [...merged.values()].sort((a, b) => a.path.localeCompare(b.path));
-        db.prepare('UPDATE runs SET skipped_sources_json = ?, updated_at = ? WHERE id = ?')
-          .run(JSON.stringify(sortedSkipped), now, writer.runId);
-        const remainingSources = unit.sources.filter(file => !newlySkipped.has(file));
-        const nextSourceLines = remainingSourceLines ?? unit.sourceLines;
-        db.prepare('UPDATE units SET sources_json = ?, source_lines = ?, updated_at = ? WHERE id = ?')
-          .run(JSON.stringify(remainingSources), nextSourceLines, now, unitId);
       }
+      const remainingSources = unit.sources.filter(file => !newlySkipped.has(file));
+      const nextSourceLines = remainingSourceLines ?? unit.sourceLines;
+      db.prepare('UPDATE units SET sources_json = ?, source_lines = ?, updated_at = ? WHERE id = ?')
+        .run(JSON.stringify(remainingSources), nextSourceLines, now, unitId);
     }
   });
 }
@@ -825,10 +871,10 @@ export function updateTaskCommitsBatch(
   });
 }
 
-export function syncConfigGuidance(writer: Writer, entries: readonly string[]): void {
+function syncGlobalGuidanceByOrigin(writer: Writer, origin: 'config' | 'oracle', entries: readonly string[]): void {
   write(writer, db => {
     const desired = new Set(entries);
-    const existing = listGuidance(db).filter(item => item.scope === 'global' && item.origin === 'config');
+    const existing = listGuidance(db).filter(item => item.scope === 'global' && item.origin === origin);
     const byBody = new Map(existing.map(item => [item.body, item]));
     const now = Date.now();
     const updateActive = db.prepare('UPDATE guidance SET active = ? WHERE id = ?');
@@ -837,12 +883,20 @@ export function syncConfigGuidance(writer: Writer, entries: readonly string[]): 
       if (item.active !== wantActive) updateActive.run(wantActive ? 1 : 0, item.id);
     }
     const insert = db.prepare(
-      "INSERT INTO guidance(scope, target_id, body, active, origin, created_at) VALUES('global', NULL, ?, 1, 'config', ?)",
+      "INSERT INTO guidance(scope, target_id, body, active, origin, created_at) VALUES('global', NULL, ?, 1, ?, ?)",
     );
     for (const body of desired) {
-      if (!byBody.has(body)) insert.run(body, now);
+      if (!byBody.has(body)) insert.run(body, origin, now);
     }
   });
+}
+
+export function syncConfigGuidance(writer: Writer, entries: readonly string[]): void {
+  syncGlobalGuidanceByOrigin(writer, 'config', entries);
+}
+
+export function syncOracleGuidance(writer: Writer, entries: readonly string[]): void {
+  syncGlobalGuidanceByOrigin(writer, 'oracle', entries);
 }
 
 export function addGuidance(
@@ -891,9 +945,14 @@ export function listGuidance(db: Statements, activeOnly = false): GuidanceRecord
   return rows.map(mapGuidance);
 }
 
-export function activeGuidanceFor(db: Statements, unitId?: string, taskId?: string): string[] {
+export function activeGuidanceFor(
+  db: Statements,
+  unitId?: string,
+  taskId?: string,
+  options?: { readonly excludeOracle?: boolean },
+): string[] {
   return db.prepare(sql.READ_ACTIVE_GUIDANCE)
-    .all(unitId ?? null, unitId ?? null, taskId ?? null, taskId ?? null)
+    .all(options?.excludeOracle ? 1 : 0, unitId ?? null, unitId ?? null, taskId ?? null, taskId ?? null)
     .map(raw => bodyRowSchema.parse(raw).body);
 }
 
@@ -1029,18 +1088,26 @@ export function totalTokensUsed(db: Statements): number {
 
 export function recordCheckpoint(
   writer: Writer,
-  input: { readonly name: string; readonly stage: number; readonly revision: Revision; readonly unitId?: string | null },
+  input: {
+    readonly name: string;
+    readonly stage: number;
+    readonly revision: Revision;
+    readonly unitId?: string | null;
+    readonly repo?: CheckpointRepo;
+  },
 ): CheckpointRecord {
+  const repo: CheckpointRepo = input.repo ?? (input.stage === 1 ? 'oracle' : 'target');
   return write(writer, db => {
     const now = Date.now();
     db.prepare(
-      'INSERT OR REPLACE INTO checkpoints(name, stage, commit_sha, tree_sha, unit_id, created_at) VALUES(?, ?, ?, ?, ?, ?)',
-    ).run(input.name, input.stage, input.revision.commit, input.revision.tree, input.unitId ?? null, now);
+      'INSERT OR REPLACE INTO checkpoints(name, stage, repo, commit_sha, tree_sha, unit_id, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)',
+    ).run(input.name, input.stage, repo, input.revision.commit, input.revision.tree, input.unitId ?? null, now);
     db.prepare("INSERT INTO events(session_id, kind, target, to_commit, created_at) VALUES(?, 'checkpoint', ?, ?, ?)")
       .run(writer.session, input.name, input.revision.commit, now);
     return {
       name: input.name,
       stage: input.stage,
+      repo,
       commit: input.revision.commit,
       tree: input.revision.tree,
       unitId: input.unitId ?? null,

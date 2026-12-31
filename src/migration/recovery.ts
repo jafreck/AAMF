@@ -1,5 +1,14 @@
 import { randomBytes } from 'node:crypto';
-import { canonical, type Plan, type PlanPatch, type Revision, type RewindResult, type UndoPreview, type UndoResult } from '../contracts.ts';
+import {
+  canonical,
+  DomainError,
+  type Plan,
+  type PlanPatch,
+  type Revision,
+  type RewindResult,
+  type UndoPreview,
+  type UndoResult,
+} from '../contracts.ts';
 import { validatePlan } from '../knowledge/index.ts';
 import { mergePlanPatch } from '../knowledge/plan.ts';
 import { write } from '../state/schema.ts';
@@ -92,8 +101,13 @@ export function previewUndo(db: Parameters<typeof listUnits>[0], selector: strin
   const run = getRun(db);
   if (!run?.headCommit) throw new Error('Run has no recorded head commit');
   const resolved = resolveSelector(db, selector);
-  const allUnits = listUnits(db);
-  const allTasks = listTasks(db);
+  const resolvedUnit = getUnit(db, resolved.unitId);
+  if (resolvedUnit?.stage === 'oracle') {
+    throw new DomainError('bad_request', `Cannot undo oracle suite ${resolved.unitId} via target undo`);
+  }
+  const allUnits = listUnits(db, 'migration');
+  const migrationUnitIds = new Set(allUnits.map(u => u.id));
+  const allTasks = listTasks(db).filter(t => migrationUnitIds.has(t.unitId));
   const unitEdges = new Map(allUnits.map(u => [u.id, u.dependsOn]));
   if (resolved.kind === 'unit') {
     const invalidatedSet = transitiveDependents(unitEdges, [resolved.unitId]);
@@ -205,7 +219,7 @@ async function replayHeadExcludingUnits(
       mergedCommit: nextRev.commit,
       needsReverify: unit.needsReverify || conflictedUnitIds.has(unitId),
     });
-    recordCheckpoint(s.writer, { name: `unit:${unitId}`, stage: 3, revision: nextRev, unitId });
+    recordCheckpoint(s.writer, { name: `unit:${unitId}`, stage: 4, repo: 'target', revision: nextRev, unitId });
     await s.git.setRef(`${s.git.runPrefix}/checkpoints/unit/${unitId}`, nextRev);
   }
 
@@ -242,11 +256,16 @@ export async function undoTarget(
   const { db } = s.writer;
   const run = getRun(db);
   if (!run?.headCommit) throw new Error('Run has no recorded head commit');
-  const plan = loadPlan(db);
+  const plan = loadPlan(db, 'migration');
   if (!plan) throw new Error('No plan recorded to undo against');
 
   const resolved = resolveSelector(db, selector);
-  const allUnits = listUnits(db);
+  const resolvedUnit = getUnit(db, resolved.unitId);
+  if (resolvedUnit?.stage === 'oracle') {
+    throw new DomainError('bad_request', `Cannot undo oracle suite ${resolved.unitId} via target undo`);
+  }
+  const allUnits = listUnits(db, 'migration');
+  const migrationUnitIds = new Set(allUnits.map(u => u.id));
   const unitEdges = new Map(allUnits.map(u => [u.id, u.dependsOn]));
   const planUnitById = new Map(plan.units.map(u => [u.id, u]));
   const skeletonCp = getCheckpoint(db, 'skeleton');
@@ -284,7 +303,7 @@ export async function undoTarget(
     const invalidatedUnits = allUnits.filter(u => invalidatedSet.has(u.id)).map(u => u.id);
     const preservedUnits = allUnits.filter(u => !invalidatedSet.has(u.id) && u.status === 'done').map(u => u.id);
     const preservedTasks = listTasks(db)
-      .filter(t => !invalidatedSet.has(t.unitId) && t.status === 'done')
+      .filter(t => migrationUnitIds.has(t.unitId) && !invalidatedSet.has(t.unitId) && t.status === 'done')
       .map(t => t.id);
     const { head: newHead, archiveRef } = await replayHeadExcludingUnits(
       s,
@@ -347,7 +366,7 @@ export async function undoTarget(
     .filter(u => !impactedUnits.has(u.id) && u.status === 'done')
     .map(u => u.id);
   const preservedTasks = listTasks(db)
-    .filter(t => t.status === 'done' && !invalidatedTaskSet.has(t.id) && !dependentUnits.has(t.unitId))
+    .filter(t => migrationUnitIds.has(t.unitId) && t.status === 'done' && !invalidatedTaskSet.has(t.id) && !dependentUnits.has(t.unitId))
     .map(t => t.id);
 
   let { head: newHead, archiveRef, headMap } = await replayHeadExcludingUnits(
@@ -477,19 +496,24 @@ export async function rewindTarget(
   const { db } = s.writer;
   const target = getCheckpoint(db, checkpointName);
   if (!target) throw new Error(`Unknown checkpoint: ${checkpointName}`);
-  if (target.stage >= 4 || checkpointName === 'final') {
+  if (target.stage >= 5 || checkpointName === 'final') {
     throw new Error('Cannot rewind to final checkpoint');
   }
   const run = getRun(db);
   const headRef = `${s.git.runPrefix}/head`;
   const archiveRef = archiveName(s.git.runPrefix, 'rewind');
   const archived = await s.git.archiveRef(headRef, archiveRef);
-  const targetRev: Revision = { commit: target.commit, tree: target.tree };
+  const initCp = getCheckpoint(db, 'init');
+  const oracleTarget = target.stage === 1;
+  const targetHeadRev: Revision = oracleTarget
+    ? (initCp ? { commit: initCp.commit, tree: initCp.tree } : await s.git.initial())
+    : { commit: target.commit, tree: target.tree };
   s.markMutated?.();
-  await s.git.setRef(headRef, targetRev);
+  await s.git.setRef(headRef, targetHeadRev);
 
   const allCheckpoints = listCheckpoints(db);
-  const existingUnits = listUnits(db);
+  const existingMigrationUnits = listUnits(db, 'migration');
+  const existingOracleUnits = listUnits(db, 'oracle');
   const checkpointOrder = new Map<string, number>();
   for (const event of listEvents(db)) {
     if (event.kind === 'checkpoint' && event.target) {
@@ -497,12 +521,12 @@ export async function rewindTarget(
     }
   }
   const targetOrder = checkpointOrder.get(target.name);
-  const ancestorCommits = new Set<string>([target.commit]);
-  if (target.stage === 3) {
-    const baseCp = getCheckpoint(db, 'skeleton') ?? getCheckpoint(db, 'init');
+  const ancestorCommits = new Set<string>([targetHeadRev.commit]);
+  if (target.stage === 4) {
+    const baseCp = getCheckpoint(db, 'skeleton') ?? initCp;
     if (baseCp) {
       ancestorCommits.add(baseCp.commit);
-      for (const entry of await s.git.listCommits(baseCp.commit, target.commit)) {
+      for (const entry of await s.git.listCommits(baseCp.commit, targetHeadRev.commit)) {
         ancestorCommits.add(entry.commit);
       }
     }
@@ -511,7 +535,10 @@ export async function rewindTarget(
   const kept = new Set<string>();
   for (const cp of allCheckpoints) {
     let keep = cp.stage < target.stage || cp.name === target.name;
-    if (!keep && target.stage === 3 && cp.stage === 3 && ancestorCommits.has(cp.commit)) {
+    if (!keep && target.stage === 1 && cp.stage === 1) {
+      keep = true;
+    }
+    if (!keep && target.stage === 4 && cp.stage === 4 && ancestorCommits.has(cp.commit)) {
       if (cp.commit !== target.commit) {
         keep = true;
       } else {
@@ -534,47 +561,74 @@ export async function rewindTarget(
       tx.prepare('DELETE FROM tasks').run();
       tx.prepare('DELETE FROM unit_deps').run();
       tx.prepare('DELETE FROM units').run();
-      tx.prepare("DELETE FROM guidance WHERE scope IN ('unit', 'task')").run();
+      tx.prepare("DELETE FROM guidance WHERE scope IN ('unit', 'task') OR origin = 'oracle'").run();
+      tx.prepare(
+        "UPDATE runs SET architecture = NULL, oracle_architecture = NULL, oracle_digest = NULL, oracle_head_commit = NULL, oracle_head_tree = NULL, skipped_sources_json = '[]' WHERE id = ?",
+      ).run(s.writer.runId);
+    } else if (target.stage === 1) {
+      tx.prepare("DELETE FROM units WHERE stage = 'migration'").run();
+      tx.prepare("DELETE FROM guidance WHERE scope = 'unit' AND target_id NOT IN (SELECT id FROM units)").run();
+      tx.prepare("DELETE FROM guidance WHERE scope = 'task' AND target_id NOT IN (SELECT id FROM tasks)").run();
       tx.prepare("UPDATE runs SET architecture = NULL, skipped_sources_json = '[]' WHERE id = ?").run(s.writer.runId);
     }
   });
 
   if (target.stage === 0) {
-    for (const unit of existingUnits) {
+    for (const unit of existingMigrationUnits) {
+      await s.git.deleteRef(`${s.git.runPrefix}/units/${unit.id}`);
+    }
+    if (s.oracleGit) {
+      for (const unit of existingOracleUnits) {
+        await s.oracleGit.deleteRef(`${s.oracleGit.runPrefix}/units/${unit.id}`);
+      }
+      await s.oracleGit.deleteRef(`${s.oracleGit.runPrefix}/head`);
+    }
+  } else if (target.stage === 1) {
+    for (const unit of existingMigrationUnits) {
       await s.git.deleteRef(`${s.git.runPrefix}/units/${unit.id}`);
     }
   } else {
-    for (const unit of existingUnits) {
+    for (const unit of existingMigrationUnits) {
       if (kept.has(`unit:${unit.id}`)) continue;
       await resetUnitState(s, unit.id);
     }
   }
+
+  const cpByName = new Map(allCheckpoints.map(cp => [cp.name, cp]));
   for (const name of discarded) {
-    const refSuffix = name.startsWith('unit:') ? `unit/${name.slice(5)}` : name;
-    await s.git.deleteRef(`${s.git.runPrefix}/checkpoints/${refSuffix}`);
+    const cp = cpByName.get(name);
+    if (cp?.stage === 1) {
+      if (s.oracleGit) {
+        const refSuffix = name.replaceAll(':', '/');
+        await s.oracleGit.deleteRef(`${s.oracleGit.runPrefix}/checkpoints/${refSuffix}`);
+      }
+    } else {
+      const refSuffix = name.startsWith('unit:') ? `unit/${name.slice(5)}` : name;
+      await s.git.deleteRef(`${s.git.runPrefix}/checkpoints/${refSuffix}`);
+    }
   }
 
-  const nextStatus = target.stage === 0
+  const nextStatus = target.stage <= 1
     ? 'init'
-    : target.stage === 1
+    : target.stage === 2
       ? 'planned'
-      : target.stage === 2
+      : target.stage === 3
         ? 'scaffolded'
         : 'paused';
-  setRunHead(s.writer, targetRev, nextStatus);
+  setRunHead(s.writer, targetHeadRev, nextStatus);
   recordEvent(db, {
     sessionId: s.writer.session,
     kind: 'rewind',
     target: checkpointName,
     fromCommit: run?.headCommit ?? null,
-    toCommit: target.commit,
+    toCommit: targetHeadRev.commit,
     archiveRef: archived ? archiveRef : null,
     detail: { discardedCheckpoints: discarded },
   });
   return {
     target: checkpointName,
     fromCommit: run?.headCommit ?? null,
-    toCommit: target.commit,
+    toCommit: targetHeadRev.commit,
     archiveRef: archived ? archiveRef : null,
     discardedCheckpoints: discarded,
   };
@@ -599,7 +653,7 @@ export async function replanUnit(
 ): Promise<Plan> {
   signal.throwIfAborted();
   const { db } = s.writer;
-  const currentPlan = loadPlan(db);
+  const currentPlan = loadPlan(db, 'migration');
   if (!currentPlan) throw new Error('Replan requires an existing plan');
   const triggerUnit = currentPlan.units.find(u => u.id === unitId);
   if (!triggerUnit) throw new Error(`Unknown unit to replan: ${unitId}`);
@@ -612,7 +666,7 @@ export async function replanUnit(
   const run = getRun(db);
   if (!run?.headCommit) throw new Error('Replan requires a head commit');
   const headRev = await s.git.resolveCommit(run.headCommit);
-  const doneUnits = new Set(listUnits(db).filter(u => u.status === 'done').map(u => u.id));
+  const doneUnits = new Set(listUnits(db, 'migration').filter(u => u.status === 'done').map(u => u.id));
   if (doneUnits.has(unitId)) {
     throw new Error(`Unit ${unitId} is already done; undo it before replanning`);
   }
@@ -625,7 +679,7 @@ export async function replanUnit(
   }
 
   const scopedFiles = await listScopedTargetFiles(s.git, headRev, triggerUnit.root);
-  const unitStatusById = new Map(listUnits(db).map(u => [u.id, u.status]));
+  const unitStatusById = new Map(listUnits(db, 'migration').map(u => [u.id, u.status]));
   const neighborIds = new Set<string>([triggerUnit.id, ...triggerUnit.dependsOn]);
   for (const u of currentPlan.units) {
     if (u.dependsOn.includes(triggerUnit.id)) neighborIds.add(u.id);

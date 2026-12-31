@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { Scheduler } from '@cadre-dev/framework/graph';
 import { createDispatch } from './agents/index.ts';
-import { database, type Spec } from './config.ts';
+import { database, isManagedOracle, type OracleConfinement, type Spec } from './config.ts';
 import {
   DomainError,
   immutable,
@@ -38,6 +38,13 @@ import { CommitQueue, FileLockManager } from './migration/locks.ts';
 import { previewUndo, replanUnit, rewindTarget, undoTarget, type RewindResult, type UndoResult } from './migration/recovery.ts';
 import { execute } from './migration/runner.ts';
 import { MigrationPausedError, type RecoverySession, type Services, type UndoServices } from './migration/services.ts';
+import {
+  certifyOracle as runCertifyOracle,
+  inspectOracleStatus,
+  resolveRuntimeOracle,
+  type CertifyOracleResult,
+  type OracleInspection,
+} from './oracle/index.ts';
 import { checkPaths } from './preflight.ts';
 import { containsPath, errorCode } from './platform.ts';
 import { generateReport } from './reporting/index.ts';
@@ -71,8 +78,11 @@ export interface Adapters {
   readonly index?: typeof indexSource;
   readonly dispatch?: Dispatch;
   readonly check?: CheckRunner;
+  readonly oracleCheck?: CheckRunner;
+  readonly certifyOracle?: typeof runCertifyOracle;
   readonly validatePlan?: typeof validatePlan;
   readonly git?: Git;
+  readonly oracleGit?: Git;
   readonly format?: (cwd: string, paths: readonly string[], signal: AbortSignal) => Promise<void>;
   readonly reconcile?: (cwd: string, signal: AbortSignal) => Promise<readonly string[]>;
   readonly startVerifyMcp?: (options: VerifyMcpOptions) => Promise<VerifyMcpServer>;
@@ -168,19 +178,27 @@ export async function preview(
   });
 }
 
-async function reconcileGitRefs(db: DatabaseSync, git: Git): Promise<void> {
+async function reconcileGitRefs(db: DatabaseSync, git: Git, stage: 'migration' | 'oracle' = 'migration'): Promise<void> {
   const run = getRun(db);
   if (!run) return;
   const existing = await git.listRefs(git.runPrefix);
   const desired = new Map<string, string>();
-  if (run.headCommit) {
-    desired.set(`${git.runPrefix}/head`, run.headCommit);
+  const isOracleStage = stage === 'oracle';
+  const expectedCheckpointRepo = isOracleStage ? 'oracle' : 'target';
+  const headCommit = isOracleStage ? run.oracleHeadCommit : run.headCommit;
+  if (headCommit) {
+    desired.set(`${git.runPrefix}/head`, headCommit);
   }
   for (const cp of listCheckpoints(db)) {
-    const suffix = cp.name.startsWith('unit:') ? `unit/${cp.name.slice(5)}` : cp.name;
+    if (cp.repo !== expectedCheckpointRepo) continue;
+    const suffix = isOracleStage
+      ? cp.name.replaceAll(':', '/')
+      : cp.name.startsWith('unit:')
+        ? `unit/${cp.name.slice(5)}`
+        : cp.name;
     desired.set(`${git.runPrefix}/checkpoints/${suffix}`, cp.commit);
   }
-  for (const unit of listUnits(db)) {
+  for (const unit of listUnits(db, stage)) {
     if (unit.branchCommit) {
       desired.set(`${git.runPrefix}/units/${unit.id}`, unit.branchCommit);
     }
@@ -230,14 +248,24 @@ async function withRunSession<T>(
     try {
       liveSession.report({ phase: 'starting' });
       await using git = adapters.git ?? await openGit(spec, writer.runId);
+      await using oracleGit = isManagedOracle(spec.target.oracle)
+        ? (adapters.oracleGit ?? await openGit(spec, writer.runId, {
+            repoPath: spec.target.oracle.dir,
+            languageId: spec.target.oracle.language,
+            autoInit: true,
+            workspaceSubdir: 'oracle',
+          }))
+        : undefined;
       signal.throwIfAborted();
       if (mode === 'existing') {
-        await reconcileGitRefs(db, git);
+        await reconcileGitRefs(db, git, 'migration');
+        if (oracleGit) await reconcileGitRefs(db, oracleGit, 'oracle');
       }
       const session: RecoverySession = {
         spec,
         writer,
         git,
+        ...(oracleGit ? { oracleGit } : {}),
         onPhase: (phase, detail, check) => liveSession.report({
           phase,
           ...(detail !== undefined ? { detail } : {}),
@@ -310,7 +338,9 @@ async function withExecutionServices<T>(
       const services: Services = {
         ...session,
         source,
-        check: adapters.check ?? createChecker(spec),
+        check: adapters.check ?? createChecker(spec, () => resolveRuntimeOracle(spec, { sourceFingerprint: source.fingerprint })),
+        oracleCheck: adapters.oracleCheck,
+        certifyOracle: adapters.certifyOracle,
         format: adapters.format ?? (adapters.check ? undefined : createFormatter(spec)),
         reconcile: adapters.reconcile ?? (adapters.check ? undefined : createReconciler(spec)),
         startVerifyMcp: adapters.startVerifyMcp
@@ -581,6 +611,39 @@ export async function readTaskCodeFile(
   return { file: decodePreviewBuffer(filePath, raw), diff };
 }
 
+export async function certifyRunOracle(
+  spec: Spec,
+  options: { readonly filter?: string; readonly confinement?: OracleConfinement } = {},
+  signal: AbortSignal = new AbortController().signal,
+): Promise<CertifyOracleResult> {
+  if (!isManagedOracle(spec.target.oracle)) {
+    throw new DomainError('bad_request', 'target.oracle must be a managed oracle with dir and auto configured');
+  }
+  const file = database(spec);
+  const sourceFingerprint = runAvailability(file) === 'ready'
+    ? queryRun(file, db => getRun(db)?.sourceFingerprint ?? undefined)
+    : undefined;
+  return runCertifyOracle(
+    spec,
+    {
+      oracleDir: spec.target.oracle.dir,
+      filter: options.filter,
+      confinement: options.confinement,
+      sourceFingerprint,
+      writeProvenance: !options.filter,
+    },
+    signal,
+  );
+}
+
+export async function inspectRunOracle(spec: Spec): Promise<OracleInspection> {
+  const file = database(spec);
+  const sourceFingerprint = runAvailability(file) === 'ready'
+    ? queryRun(file, db => getRun(db)?.sourceFingerprint ?? undefined)
+    : undefined;
+  return inspectOracleStatus(spec, { sourceFingerprint });
+}
+
 export async function deliver(
   spec: Spec,
   source: string,
@@ -605,6 +668,7 @@ export async function deliver(
           : {
               name: 'head',
               stage: latest?.stage ?? 0,
+              repo: 'target',
               commit: run.headCommit,
               tree: run.headTree,
               unitId: null,

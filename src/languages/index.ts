@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { basename, dirname, join as posixJoin, matchesGlob, normalize } from 'node:path/posix';
-import type { Spec } from '../config.ts';
+import { isManagedOracle, type Spec } from '../config.ts';
 import { path } from '../contracts.ts';
 import { cacheEnvironment, sharedCacheEnvironment } from './cache.ts';
 import type {
@@ -211,6 +211,9 @@ export function checkCapabilities(spec: Spec): void {
     }
   }
   language(spec, spec.target.language);
+  if (isManagedOracle(spec.target.oracle)) {
+    language(spec, spec.target.oracle.language);
+  }
 }
 
 export async function readManifests(

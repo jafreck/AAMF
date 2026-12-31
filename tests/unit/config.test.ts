@@ -568,6 +568,64 @@ describe('config schema', () => {
     }
   });
 
+  it('supports managed auto-oracle config with default language and rejects dir overlap with stateDir, source.path, or target.path', () => {
+    const spec = parseConfig({
+      name: 'demo',
+      stateDir: './state',
+      source: { path: './src', languages: ['c'] },
+      target: {
+        path: './out',
+        language: 'rust',
+        oracle: {
+          dir: './oracle',
+          auto: true,
+          sourceBuild: 'make -j2',
+        },
+      },
+    }, '/workspace/project');
+
+    expect(spec.target.oracle).toEqual({
+      dir: '/workspace/project/oracle',
+      auto: true,
+      language: 'typescript',
+      sourceBuild: 'make -j2',
+      confinement: 'confined',
+    });
+    expect(parseConfig(spec, '/workspace/project')).toEqual(spec);
+
+    const certifyOnly = parseConfig({
+      name: 'demo',
+      stateDir: './state',
+      source: { path: './src', languages: ['python'] },
+      target: {
+        path: './out',
+        language: 'go',
+        oracle: {
+          dir: './oracle',
+          auto: 'certify-only',
+          language: 'python',
+        },
+      },
+    }, '/workspace/project');
+    expect(certifyOnly.target.oracle).toMatchObject({
+      auto: 'certify-only',
+      language: 'python',
+    });
+
+    for (const badDir of ['./state', './state/oracle', './src', './src/oracle', './out', './out/oracle', '.']) {
+      expect(() => parseConfig({
+        name: 'demo',
+        stateDir: './state',
+        source: { path: './src', languages: ['python'] },
+        target: {
+          path: './out',
+          language: 'rust',
+          oracle: { dir: badDir, auto: true },
+        },
+      }, '/workspace/project')).toThrow(ConfigurationError);
+    }
+  });
+
   it('keeps checked-in config.schema.json in sync with generateConfigJsonSchema()', () => {
     const onDisk = readFileSync(new URL('../../config.schema.json', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
     expect(onDisk).toBe(`${JSON.stringify(generateConfigJsonSchema(), null, 2)}\n`);

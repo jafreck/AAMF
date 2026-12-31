@@ -36,7 +36,7 @@ export interface ValidateOptions {
   readonly lockedUnitIds?: ReadonlySet<string>;
 }
 
-interface ResolvedUnitScope {
+export interface ResolvedUnitScope {
   readonly unit: Unit;
   readonly hasExplicitScope: boolean;
   readonly wholeFiles: Set<string>;
@@ -46,7 +46,7 @@ interface ResolvedUnitScope {
   readonly sourceLines: number;
 }
 
-function expandPattern(
+export function expandPattern(
   pattern: string,
   allFiles: readonly string[],
   knownFiles: ReadonlySet<string>,
@@ -123,7 +123,7 @@ function checkSkippedSources(
   }
 }
 
-function assertUnique(values: readonly string[], label: string, problems: string[]): Set<string> {
+export function assertUnique(values: readonly string[], label: string, problems: string[]): Set<string> {
   const seen = new Set<string>();
   for (const value of values) {
     if (seen.has(value)) problems.push(`Duplicate ${label}: ${value}`);
@@ -132,12 +132,13 @@ function assertUnique(values: readonly string[], label: string, problems: string
   return seen;
 }
 
-function checkTaskDagAndPaths(
+export function checkTaskDagAndPaths(
   spec: Spec,
   unitId: string,
   unitRoot: string,
   tasks: readonly Task[],
   problems: string[],
+  languageId = spec.target.language,
 ): void {
   if (!tasks.length) return;
   let dag: ReturnType<typeof planDag>;
@@ -147,7 +148,7 @@ function checkTaskDagAndPaths(
     problems.push(error instanceof Error ? error.message : String(error));
     return;
   }
-  const adapter = language(spec, spec.target.language);
+  const adapter = language(spec, languageId);
   const deliverablePaths = spec.source.assets
     .filter(asset => asset.role === 'deliverable' && asset.targetPath)
     .map(asset => asset.targetPath!);
@@ -213,7 +214,7 @@ function checkWholeFileCoverage(
   }
 }
 
-function resolveUnitScope(
+export function resolveUnitScope(
   unit: Unit,
   source: Source,
   knownFiles: ReadonlySet<string>,

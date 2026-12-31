@@ -348,92 +348,210 @@
           "additionalProperties": false
         },
         "oracle": {
-          "type": "object",
-          "properties": {
-            "command": {
-              "type": "string",
-              "pattern": "\\S",
-              "description": "Shell command invoked to verify target behavior (receives $RAA_SOURCE_PATH with target cwd)."
-            },
-            "timeoutMs": {
-              "description": "Maximum time in milliseconds allowed for an oracle verification run.",
-              "type": "integer",
-              "exclusiveMinimum": 0,
-              "maximum": 2147483647
-            },
-            "readablePaths": {
-              "description": "Additional host paths mounted read-only into a confined oracle sandbox (must not overlap stateDir).",
-              "type": "array",
-              "items": {
-                "type": "string",
-                "pattern": "\\S"
-              }
-            },
-            "network": {
-              "description": "Network access granted to a confined oracle: \"none\", \"loopback\", or \"unix-socket\".",
-              "type": "string",
-              "enum": [
-                "none",
-                "loopback",
-                "unix-socket"
-              ]
-            },
-            "confinement": {
-              "default": "confined",
-              "description": "Sandbox confinement mode for oracle execution: \"confined\" or \"none\".",
-              "type": "string",
-              "enum": [
-                "confined",
-                "none"
-              ]
-            },
-            "services": {
-              "description": "Background services started before the oracle runs (requires network: \"loopback\" when confined).",
-              "minItems": 1,
-              "type": "array",
-              "items": {
-                "type": "object",
-                "properties": {
-                  "name": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "command": {
+                  "type": "string",
+                  "pattern": "\\S",
+                  "description": "Shell command invoked to verify target behavior (receives $RAA_SOURCE_PATH with target cwd)."
+                },
+                "timeoutMs": {
+                  "description": "Maximum time in milliseconds allowed for an oracle verification run.",
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 2147483647
+                },
+                "readablePaths": {
+                  "description": "Additional host paths mounted read-only into a confined oracle sandbox (must not overlap stateDir).",
+                  "type": "array",
+                  "items": {
                     "type": "string",
-                    "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,63}$",
-                    "description": "Unique service name identifier."
-                  },
-                  "command": {
-                    "type": "string",
-                    "pattern": "\\S",
-                    "description": "Shell command used to start the background service."
-                  },
-                  "readyTimeoutMs": {
-                    "description": "Maximum time in milliseconds to wait for the service to become ready.",
-                    "type": "integer",
-                    "exclusiveMinimum": 0,
-                    "maximum": 2147483647
-                  },
-                  "matchFilters": {
-                    "description": "Optional oracle filter patterns selecting when this service should run.",
-                    "minItems": 1,
-                    "type": "array",
-                    "items": {
-                      "type": "string",
-                      "pattern": "\\S"
-                    }
+                    "pattern": "\\S"
                   }
                 },
-                "required": [
-                  "name",
-                  "command"
-                ],
-                "additionalProperties": false,
-                "description": "Background service launched alongside oracle verification."
-              }
+                "network": {
+                  "description": "Network access granted to a confined oracle: \"none\", \"loopback\", or \"unix-socket\".",
+                  "type": "string",
+                  "enum": [
+                    "none",
+                    "loopback",
+                    "unix-socket"
+                  ]
+                },
+                "confinement": {
+                  "default": "confined",
+                  "description": "Sandbox confinement mode for oracle execution: \"confined\" or \"none\".",
+                  "type": "string",
+                  "enum": [
+                    "confined",
+                    "none"
+                  ]
+                },
+                "services": {
+                  "description": "Background services started before the oracle runs (requires network: \"loopback\" when confined).",
+                  "minItems": 1,
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string",
+                        "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,63}$",
+                        "description": "Unique service name identifier."
+                      },
+                      "command": {
+                        "type": "string",
+                        "pattern": "\\S",
+                        "description": "Shell command used to start the background service."
+                      },
+                      "readyTimeoutMs": {
+                        "description": "Maximum time in milliseconds to wait for the service to become ready.",
+                        "type": "integer",
+                        "exclusiveMinimum": 0,
+                        "maximum": 2147483647
+                      },
+                      "matchFilters": {
+                        "description": "Optional oracle filter patterns selecting when this service should run.",
+                        "minItems": 1,
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "pattern": "\\S"
+                        }
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "command"
+                    ],
+                    "additionalProperties": false,
+                    "description": "Background service launched alongside oracle verification."
+                  }
+                }
+              },
+              "required": [
+                "command"
+              ],
+              "additionalProperties": false,
+              "description": "External verification oracle command and optional supporting services run against the target."
+            },
+            {
+              "type": "object",
+              "properties": {
+                "dir": {
+                  "type": "string",
+                  "pattern": "\\S",
+                  "description": "Directory for the managed differential oracle repository, relative to the config file (must not overlap stateDir, source.path, or target.path)."
+                },
+                "auto": {
+                  "anyOf": [
+                    {
+                      "type": "boolean",
+                      "const": true
+                    },
+                    {
+                      "type": "string",
+                      "const": "certify-only"
+                    }
+                  ],
+                  "description": "Auto-build and certify the differential oracle (true), or certify an existing oracle without invoking agents (\"certify-only\")."
+                },
+                "language": {
+                  "default": "typescript",
+                  "description": "Language pack used to author and check the generated oracle harness (defaults to \"typescript\").",
+                  "type": "string",
+                  "pattern": "^[a-zA-Z0-9.+#_-]+$"
+                },
+                "sourceBuild": {
+                  "description": "Optional shell command run once per source fingerprint in a read-only-source sandbox to build source artifacts into $RAA_SOURCE_BUILD_DIR.",
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                "timeoutMs": {
+                  "description": "Maximum time in milliseconds allowed for an oracle verification run.",
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 2147483647
+                },
+                "readablePaths": {
+                  "description": "Additional host paths mounted read-only into a confined oracle sandbox (must not overlap stateDir).",
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "\\S"
+                  }
+                },
+                "network": {
+                  "description": "Network access granted to a confined oracle: \"none\", \"loopback\", or \"unix-socket\".",
+                  "type": "string",
+                  "enum": [
+                    "none",
+                    "loopback",
+                    "unix-socket"
+                  ]
+                },
+                "confinement": {
+                  "default": "confined",
+                  "description": "Sandbox confinement mode for oracle execution: \"confined\" or \"none\".",
+                  "type": "string",
+                  "enum": [
+                    "confined",
+                    "none"
+                  ]
+                },
+                "services": {
+                  "description": "Background services started before the oracle runs (requires network: \"loopback\" when confined).",
+                  "minItems": 1,
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string",
+                        "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,63}$",
+                        "description": "Unique service name identifier."
+                      },
+                      "command": {
+                        "type": "string",
+                        "pattern": "\\S",
+                        "description": "Shell command used to start the background service."
+                      },
+                      "readyTimeoutMs": {
+                        "description": "Maximum time in milliseconds to wait for the service to become ready.",
+                        "type": "integer",
+                        "exclusiveMinimum": 0,
+                        "maximum": 2147483647
+                      },
+                      "matchFilters": {
+                        "description": "Optional oracle filter patterns selecting when this service should run.",
+                        "minItems": 1,
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "pattern": "\\S"
+                        }
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "command"
+                    ],
+                    "additionalProperties": false,
+                    "description": "Background service launched alongside oracle verification."
+                  }
+                }
+              },
+              "required": [
+                "dir",
+                "auto"
+              ],
+              "additionalProperties": false,
+              "description": "Managed differential oracle directory built and certified as an integrated run stage."
             }
-          },
-          "required": [
-            "command"
           ],
-          "additionalProperties": false,
-          "description": "External verification oracle command and optional supporting services run against the target."
+          "description": "External verification oracle command or managed differential oracle configuration."
         },
         "git": {
           "description": "Target Git repository management options.",

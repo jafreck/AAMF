@@ -18,7 +18,7 @@ import {
   type ToolPolicy,
 } from '@cadre-dev/framework/agent';
 import { Sandbox } from '@cadre-dev/framework/sandbox';
-import type { ModelRoute, Spec } from '../config.ts';
+import { isManagedOracle, type ModelRoute, type Spec } from '../config.ts';
 import type { AgentAssignment, DispatchEnvironment } from '../contracts.ts';
 import { cacheEnvironment, language, sharedCacheEnvironment } from '../languages/index.ts';
 import { removeTree, verifyConfinement } from '../platform.ts';
@@ -153,16 +153,22 @@ export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, 
   const descriptor = RUNTIMES[runtime];
   const adapters = new Map<boolean, AgentAdapter>();
   const readyByAdapter = new WeakMap<AgentAdapter, Promise<void>>();
-  const adapterPack = language(spec, spec.target.language);
-  const hasCache = Object.keys(adapterPack.env.cache).length > 0;
-  const hasSharedCache = Object.keys(adapterPack.env.sharedCache).length > 0;
+  const targetAdapterPack = language(spec, spec.target.language);
+  const oracleAdapterPack = isManagedOracle(spec.target.oracle)
+    ? language(spec, spec.target.oracle.language)
+    : targetAdapterPack;
+  const deniedWriteRoots = [
+    spec.target.path,
+    spec.source.path,
+    ...(isManagedOracle(spec.target.oracle) ? [spec.target.oracle.dir] : []),
+  ];
   const logSink = new FileAgentLogSink(join(stateDir, '.raa-agent-logs'));
   const sandbox = new Sandbox({
     mode: 'auto',
     scratchBaseDir: join(stateDir, 'sandbox'),
     protectedRoots: {
       defaultDenyParentRoots: [stateDir],
-      deniedWriteRoots: [spec.target.path, spec.source.path],
+      deniedWriteRoots,
     },
   });
 
@@ -211,6 +217,9 @@ export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, 
       mcpServers['raa-verify'] = { transport: 'http', url: verifyMcp.url, headers: verifyMcp.headers };
     }
     const mcpNames = Object.keys(mcpServers);
+    const adapterPack = assignment.workflow === 'oracle' ? oracleAdapterPack : targetAdapterPack;
+    const hasCache = Object.keys(adapterPack.env.cache).length > 0;
+    const hasSharedCache = Object.keys(adapterPack.env.sharedCache).length > 0;
     const writableRoots = grants.write ? [cwd] : [];
     const cacheRoot = grants.shell && hasCache ? join(stateDir, 'sandbox', `agent-cache-${randomUUID()}`) : undefined;
     if (cacheRoot) {

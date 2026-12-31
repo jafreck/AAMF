@@ -7,7 +7,7 @@ import { atomic, write, type Writer } from './transaction.ts';
 
 export { atomic, write, type Writer } from './transaction.ts';
 
-export const SCHEMA_VERSION = 302;
+export const SCHEMA_VERSION = 303;
 export type RunStatus = 'init' | 'planned' | 'scaffolded' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled';
 
 const layout = `${sql.SCHEMA}\nPRAGMA user_version=${SCHEMA_VERSION};\n`;

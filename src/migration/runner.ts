@@ -1,6 +1,10 @@
+import { chmod, copyFile, lstat, mkdir, readdir, rm } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { planDag, task, type DagPlan, type GraphNode } from '@cadre-dev/framework/graph';
+import { isManagedOracle } from '../config.ts';
 import {
   pathsOverlap,
+  type CheckRunner,
   type Plan,
   type Revision,
   type Stop,
@@ -8,7 +12,21 @@ import {
   type Unit,
 } from '../contracts.ts';
 import { copyAssets, deliverables } from '../knowledge/assets.ts';
-import { readBoundFile, sourceAssetFiles, sourceManifest } from '../knowledge/index.ts';
+import { readBoundFile, sourceAssetFiles, sourceManifest, validatePlan, validateUnitTaskPlan } from '../knowledge/index.ts';
+import {
+  certifyOracle,
+  computeCommunityTraceability,
+  computeOracleDigest,
+  inspectOracleStatus,
+  readOracleMetadata,
+  smokeSuiteIdOf,
+  targetContractGuidance,
+  tryReadOracleMetadata,
+  validateOraclePlan,
+  validateOracleUnitTasks,
+  writeOracleMetadata,
+} from '../oracle/index.ts';
+import { errorCode, preservesPosixMode } from '../platform.ts';
 import {
   activeGuidanceFor,
   finishAttempt,
@@ -16,18 +34,24 @@ import {
   getRun,
   getTask,
   getUnit,
+  listWorkIds,
   loadPlan,
   recordCheckpoint,
+  recordEvent,
   setAttemptCommit,
+  setOracleDigest,
+  setOracleHead,
   setRunHead,
   setSourceBinding,
   startAttempt,
   syncConfigGuidance,
+  syncOracleGuidance,
   updateTask,
   updateUnit,
   type CheckpointRecord,
   type UnitRecord,
 } from '../state/store.ts';
+import type { Git } from '../workspace/index.ts';
 import {
   dispatchAttempt,
   mergeWithConflictRecovery,
@@ -37,19 +61,140 @@ import {
 } from './dispatch.ts';
 import { runGraph, taskSubgraphWeights } from './graph.ts';
 import { CommitQueue } from './locks.ts';
-import { planMigration, planUnit } from './planning.ts';
+import { planMigration, planStage, planUnit } from './planning.ts';
 import { replanUnit } from './recovery.ts';
 import {
   MigrationPausedError,
   ReplanRequestedError,
   TokenBudgetExceededError,
   type Services,
+  type StageContext,
   type UnitBranch,
 } from './services.ts';
 import { formatAndReconcile, runCheckAndRepair, runReviewLoop } from './verify.ts';
 
+function migrationStageContext(s: Services): StageContext {
+  const validator = s.validatePlan ?? validatePlan;
+  return {
+    stage: 'migration',
+    workflow: 'migration',
+    git: s.git,
+    check: s.check,
+    format: s.format,
+    reconcile: s.reconcile,
+    validatePlan: (spec, source, plan) => validator(spec, source, plan),
+    validateUnitTasks: validateUnitTaskPlan,
+    scaffoldAttemptScope: 'setup',
+    unitAttemptScope: 'unit',
+    finalAttemptScope: 'finalization',
+    excludeOracleGuidance: false,
+    planCheckpoint: 'plan',
+    scaffoldCheckpoint: 'skeleton',
+    finalCheckpoint: 'final',
+    unitCheckpoint: id => `unit:${id}`,
+    unitCheckpointRef: id => `unit/${id}`,
+    checkpointStage: { plan: 2, scaffold: 3, unit: 4, final: 5 },
+    checkpointRepo: 'target',
+    readHead: db => getRun(db)?.headCommit ?? null,
+    writeHead: (writer, rev, status) => setRunHead(writer, rev, status),
+    graphLabel: 'units',
+    enableReplan: true,
+    copyDeliverables: true,
+    enableVerifyMcpOnAllScopes: false,
+  };
+}
+
+function oracleStageContext(s: Services, oracleGit: Git, oracleCheck: CheckRunner): StageContext {
+  return {
+    stage: 'oracle',
+    workflow: 'oracle',
+    git: oracleGit,
+    check: oracleCheck,
+    format: undefined,
+    reconcile: undefined,
+    validatePlan: (spec, source, plan) =>
+      validateOraclePlan(spec, source, plan, undefined, { reservedIds: listWorkIds(s.writer.db) }),
+    validateUnitTasks: (spec, source, _plan, unit, input, existingIds) =>
+      validateOracleUnitTasks(spec, source, unit, input, existingIds),
+    scaffoldAttemptScope: 'oracle',
+    unitAttemptScope: 'oracle-unit',
+    finalAttemptScope: 'oracle',
+    excludeOracleGuidance: true,
+    planCheckpoint: 'oracle:plan',
+    scaffoldCheckpoint: 'oracle:spine',
+    finalCheckpoint: 'oracle',
+    unitCheckpoint: id => `oracle:unit:${id}`,
+    unitCheckpointRef: id => `oracle/unit/${id}`,
+    checkpointStage: { plan: 1, scaffold: 1, unit: 1, final: 1 },
+    checkpointRepo: 'oracle',
+    readHead: db => getRun(db)?.oracleHeadCommit ?? null,
+    writeHead: (writer, rev) => setOracleHead(writer, rev),
+    graphLabel: 'oracle-suites',
+    enableReplan: false,
+    copyDeliverables: false,
+    enableVerifyMcpOnAllScopes: true,
+  };
+}
+
+async function copyTreeContents(srcDir: string, destDir: string): Promise<void> {
+  await mkdir(destDir, { recursive: true });
+  for (const entry of await readdir(destDir, { withFileTypes: true })) {
+    if (entry.name === '.git') continue;
+    await rm(join(destDir, entry.name), { recursive: true, force: true });
+  }
+  const preserveMode = preservesPosixMode();
+  async function walk(relDir: string): Promise<void> {
+    const absSrc = relDir ? join(srcDir, relDir) : srcDir;
+    const dirents = await readdir(absSrc, { withFileTypes: true });
+    for (const dirent of dirents) {
+      if (!relDir && dirent.name === '.git') continue;
+      const rel = relDir ? join(relDir, dirent.name) : dirent.name;
+      const from = join(srcDir, rel);
+      const to = join(destDir, rel);
+      const info = await lstat(from);
+      if (info.isSymbolicLink()) {
+        throw new Error(`Refusing to copy symlink from oracle tree: ${rel}`);
+      }
+      if (info.isDirectory()) {
+        await mkdir(to, { recursive: true });
+        await walk(rel);
+      } else if (info.isFile()) {
+        await mkdir(dirname(to), { recursive: true });
+        await copyFile(from, to);
+        if (preserveMode) {
+          await chmod(to, info.mode & 0o777);
+        }
+      }
+    }
+  }
+  try {
+    await walk('');
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') return;
+    throw error;
+  }
+}
+
+async function materializeRevision(git: Git, rev: Revision, destDir: string): Promise<void> {
+  await git.checkout(rev, cwd => copyTreeContents(cwd, destDir));
+}
+
+async function commitDirectoryIntoGit(
+  git: Git,
+  dir: string,
+  base: Revision,
+  message: string,
+): Promise<Revision> {
+  return git.checkout(base, async cwd => {
+    await copyTreeContents(dir, cwd);
+    const { revision } = await git.commitWorktree(cwd, base, message, { kind: 'oracle' });
+    return revision;
+  });
+}
+
 async function runTask(
   s: Services,
+  ctx: StageContext,
   plan: Plan,
   unit: Unit,
   member: Task,
@@ -61,12 +206,14 @@ async function runTask(
   const existing = getTask(s.writer.db, member.id);
   if (existing?.status === 'done') return;
 
-  const lockOwner = `task:${unit.id}:${member.id}`;
+  const lockOwner = `${ctx.stage}:task:${unit.id}:${member.id}`;
   await s.locks.acquire(lockOwner, member.paths, signal);
   try {
     signal.throwIfAborted();
     const taskBase = unitBranch.current();
-    const guidance = activeGuidanceFor(s.writer.db, unit.id, member.id);
+    const guidance = activeGuidanceFor(s.writer.db, unit.id, member.id, {
+      excludeOracle: ctx.excludeOracleGuidance,
+    });
     const sourceContext = await s.source.context(member.sources, member.ranges);
     const upstream = upstreamContractsFor(plan, unit);
     const maxRetries = s.spec.budgets.maxRepairAttempts;
@@ -80,9 +227,10 @@ async function runTask(
       attemptNo += 1;
       updateTask(s.writer, member.id, { status: 'running', baseCommit: taskBase.commit, attempts: attemptNo });
 
-      const outcome = await s.git.checkout(taskBase, async cwd => {
+      const outcome = await ctx.git.checkout(taskBase, async cwd => {
         const { attemptId: id, output } = await dispatchAttempt(s, {
           kind: 'task',
+          scope: ctx.unitAttemptScope,
           unitId: unit.id,
           taskId: member.id,
           base: taskBase,
@@ -90,6 +238,7 @@ async function runTask(
           priority,
           signal,
           assignment: {
+            ...(ctx.workflow === 'oracle' ? { workflow: ctx.workflow } : {}),
             role: 'worker',
             job: 'task',
             workId: `task:${member.id}`,
@@ -110,7 +259,7 @@ async function runTask(
             error: output.summary || `Task ${member.id} returned failed status`,
           };
         }
-        const { revision } = await s.git.commitWorktree(
+        const { revision } = await ctx.git.commitWorktree(
           cwd,
           taskBase,
           `task(${unit.id}/${member.id}): ${member.description.split('\n')[0].slice(0, 72)}`,
@@ -155,6 +304,7 @@ async function runTask(
           unit,
           task: member,
           priority,
+          stage: ctx,
         },
         signal,
       );
@@ -199,6 +349,7 @@ async function runTask(
 
 async function reverifyUnit(
   s: Services,
+  ctx: StageContext,
   plan: Plan,
   unit: Unit,
   state: UnitRecord,
@@ -207,16 +358,16 @@ async function reverifyUnit(
 ): Promise<void> {
   await s.mainQueue.run(async () => {
     signal.throwIfAborted();
-    const latestRun = getRun(s.writer.db);
-    if (!latestRun?.headCommit) throw new Error(`Missing head commit while reverifying ${unit.id}`);
-    const latestHead = await s.git.resolveCommit(latestRun.headCommit);
-    const skeletonCp = getCheckpoint(s.writer.db, 'skeleton');
+    const headCommit = ctx.readHead(s.writer.db);
+    if (!headCommit) throw new Error(`Missing head commit while reverifying ${unit.id}`);
+    const latestHead = await ctx.git.resolveCommit(headCommit);
+    const scaffoldCp = getCheckpoint(s.writer.db, ctx.scaffoldCheckpoint);
     const initCp = getCheckpoint(s.writer.db, 'init');
     const diffBase = state.baseCommit
-      ? await s.git.resolveCommit(state.baseCommit)
-      : skeletonCp
-        ? { commit: skeletonCp.commit, tree: skeletonCp.tree }
-        : initCp
+      ? await ctx.git.resolveCommit(state.baseCommit)
+      : scaffoldCp
+        ? { commit: scaffoldCp.commit, tree: scaffoldCp.tree }
+        : ctx.stage === 'migration' && initCp
           ? { commit: initCp.commit, tree: initCp.tree }
           : latestHead;
     const checked = await runCheckAndRepair(
@@ -230,6 +381,7 @@ async function reverifyUnit(
         unit,
         priority,
         pauseMode: 'reverify',
+        stage: ctx,
       },
       signal,
     );
@@ -239,11 +391,17 @@ async function reverifyUnit(
     }
     const nextHead = checked.revision;
     if (nextHead.commit !== latestHead.commit) {
-      await s.git.setRef(`${s.git.runPrefix}/head`, nextHead);
-      setRunHead(s.writer, nextHead, 'running');
+      await ctx.git.setRef(`${ctx.git.runPrefix}/head`, nextHead);
+      ctx.writeHead(s.writer, nextHead, ctx.stage === 'migration' ? 'running' : undefined);
     }
-    await s.git.setRef(`${s.git.runPrefix}/checkpoints/unit/${unit.id}`, nextHead);
-    recordCheckpoint(s.writer, { name: `unit:${unit.id}`, stage: 3, revision: nextHead, unitId: unit.id });
+    await ctx.git.setRef(`${ctx.git.runPrefix}/checkpoints/${ctx.unitCheckpointRef(unit.id)}`, nextHead);
+    recordCheckpoint(s.writer, {
+      name: ctx.unitCheckpoint(unit.id),
+      stage: ctx.checkpointStage.unit,
+      repo: ctx.checkpointRepo,
+      revision: nextHead,
+      unitId: unit.id,
+    });
     updateUnit(s.writer, unit.id, {
       mergedCommit: nextHead.commit !== latestHead.commit ? nextHead.commit : state.mergedCommit,
       needsReverify: false,
@@ -267,7 +425,9 @@ export async function mergeUnitToHead(
   branchTip: Revision,
   priority: number,
   signal: AbortSignal,
+  stage?: StageContext,
 ): Promise<void> {
+  const ctx = stage ?? migrationStageContext(s);
   let currentBase = forkBase;
   let currentTip = branchTip;
   const upstreamRoots = plan.units
@@ -278,10 +438,16 @@ export async function mergeUnitToHead(
     .map(candidate => candidate.root);
 
   const finalizeMergedUnit = async (mergeAttemptId: number, baseHead: Revision, finalRev: Revision) => {
-    await s.git.setRef(`${s.git.runPrefix}/head`, finalRev);
-    await s.git.setRef(`${s.git.runPrefix}/checkpoints/unit/${unit.id}`, finalRev);
-    setRunHead(s.writer, finalRev, 'running');
-    recordCheckpoint(s.writer, { name: `unit:${unit.id}`, stage: 3, revision: finalRev, unitId: unit.id });
+    await ctx.git.setRef(`${ctx.git.runPrefix}/head`, finalRev);
+    await ctx.git.setRef(`${ctx.git.runPrefix}/checkpoints/${ctx.unitCheckpointRef(unit.id)}`, finalRev);
+    ctx.writeHead(s.writer, finalRev, ctx.stage === 'migration' ? 'running' : undefined);
+    recordCheckpoint(s.writer, {
+      name: ctx.unitCheckpoint(unit.id),
+      stage: ctx.checkpointStage.unit,
+      repo: ctx.checkpointRepo,
+      revision: finalRev,
+      unitId: unit.id,
+    });
     updateUnit(s.writer, unit.id, {
       status: 'done',
       mergedCommit: finalRev.tree === baseHead.tree ? null : finalRev.commit,
@@ -299,11 +465,12 @@ export async function mergeUnitToHead(
     const allowOptimistic = optimisticRetry < MAX_OPTIMISTIC_MERGE_RETRIES;
     const pendingPostMerge = await s.mainQueue.run(async () => {
       signal.throwIfAborted();
-      const latestRun = getRun(s.writer.db);
-      if (!latestRun?.headCommit) throw new Error(`Missing head commit while merging ${unit.id}`);
-      const latestHead = await s.git.resolveCommit(latestRun.headCommit);
+      const headCommit = ctx.readHead(s.writer.db);
+      if (!headCommit) throw new Error(`Missing head commit while merging ${unit.id}`);
+      const latestHead = await ctx.git.resolveCommit(headCommit);
       const mergeAttemptId = startAttempt(s.writer, {
         unitId: unit.id,
+        scope: ctx.unitAttemptScope,
         kind: 'merge',
         baseCommit: latestHead.commit,
       });
@@ -311,7 +478,7 @@ export async function mergeUnitToHead(
       try {
         const concurrentChanges = latestHead.tree === currentBase.tree
           ? []
-          : await s.git.changed(currentBase, latestHead);
+          : await ctx.git.changed(currentBase, latestHead);
         let mergedRev = await mergeWithConflictRecovery(s, {
           base: currentBase,
           ours: latestHead,
@@ -323,10 +490,20 @@ export async function mergeUnitToHead(
           kind: 'merge',
           priority,
           signal,
+          stage: ctx,
         });
-        const changedOnMain = await s.git.changed(latestHead, mergedRev);
-        if (s.reconcile && changedOnMain.length) {
-          mergedRev = await formatAndReconcile(s, mergedRev, [], `reconcile:${unit.id}`, signal, unit.id, 'check');
+        const changedOnMain = await ctx.git.changed(latestHead, mergedRev);
+        if (ctx.reconcile && changedOnMain.length) {
+          mergedRev = await formatAndReconcile(
+            s,
+            mergedRev,
+            [],
+            `reconcile:${unit.id}`,
+            signal,
+            unit.id,
+            'check',
+            ctx,
+          );
         }
 
         const concurrentOverlap = concurrentChanges.some(
@@ -350,6 +527,7 @@ export async function mergeUnitToHead(
               unit,
               priority,
               pauseMode: 'post-merge',
+              stage: ctx,
             },
             signal,
           );
@@ -388,6 +566,7 @@ export async function mergeUnitToHead(
           unit,
           priority,
           pauseMode: 'post-merge',
+          stage: ctx,
         },
         signal,
       );
@@ -397,9 +576,9 @@ export async function mergeUnitToHead(
 
       const committed = await s.mainQueue.run(async () => {
         signal.throwIfAborted();
-        const latestRun = getRun(s.writer.db);
-        if (!latestRun?.headCommit) throw new Error(`Missing head commit while finalizing merge for ${unit.id}`);
-        if (latestRun.headCommit !== pendingPostMerge.latestHead.commit) {
+        const latestHeadCommit = ctx.readHead(s.writer.db);
+        if (!latestHeadCommit) throw new Error(`Missing head commit while finalizing merge for ${unit.id}`);
+        if (latestHeadCommit !== pendingPostMerge.latestHead.commit) {
           finishAttempt(s.writer, pendingPostMerge.mergeAttemptId, {
             status: 'cancelled',
             summary: `Superseded by concurrent head update while verifying unit ${unit.id}`,
@@ -429,6 +608,7 @@ export async function mergeUnitToHead(
 
 async function runUnit(
   s: Services,
+  ctx: StageContext,
   plan: Plan,
   unit: Unit,
   unitDag: DagPlan,
@@ -436,46 +616,48 @@ async function runUnit(
 ): Promise<void> {
   signal.throwIfAborted();
   const state = getUnit(s.writer.db, unit.id);
-  if (state?.status === 'done' && !state.needsReverify && getCheckpoint(s.writer.db, `unit:${unit.id}`)) return;
+  if (state?.status === 'done' && !state.needsReverify && getCheckpoint(s.writer.db, ctx.unitCheckpoint(unit.id))) {
+    return;
+  }
 
   const unitNode = unitDag.nodes.get(unit.id)!;
   const unitPriority = unitNode.criticalPathTail;
 
   if (state?.status === 'done' && state.needsReverify) {
-    await reverifyUnit(s, plan, unit, state, unitPriority, signal);
+    await reverifyUnit(s, ctx, plan, unit, state, unitPriority, signal);
     return;
   }
 
-  const run = getRun(s.writer.db);
-  if (!run?.headCommit) throw new Error(`Unit ${unit.id} requires a head commit`);
-  const headRev = await s.git.resolveCommit(run.headCommit);
-  const unitBranchRef = `${s.git.runPrefix}/units/${unit.id}`;
+  const headCommit = ctx.readHead(s.writer.db);
+  if (!headCommit) throw new Error(`Unit ${unit.id} requires a head commit`);
+  const headRev = await ctx.git.resolveCommit(headCommit);
+  const unitBranchRef = `${ctx.git.runPrefix}/units/${unit.id}`;
 
   let activeUnit = unit;
   try {
     if (!activeUnit.tasks.length) {
       updateUnit(s.writer, activeUnit.id, { status: 'running' });
-      activeUnit = await planUnit(s, plan, activeUnit, headRev, unitPriority, signal);
+      activeUnit = await planUnit(s, plan, activeUnit, headRev, unitPriority, signal, ctx);
     }
 
-    const latestRun = getRun(s.writer.db);
-    const branchHeadRev = latestRun?.headCommit ? await s.git.resolveCommit(latestRun.headCommit) : headRev;
+    const latestHeadCommit = ctx.readHead(s.writer.db);
+    const branchHeadRev = latestHeadCommit ? await ctx.git.resolveCommit(latestHeadCommit) : headRev;
     let forkBase: Revision;
     let branchTip: Revision;
     if (state?.baseCommit && state.branchCommit) {
-      forkBase = await s.git.resolveCommit(state.baseCommit);
-      branchTip = await s.git.resolveCommit(state.branchCommit);
+      forkBase = await ctx.git.resolveCommit(state.baseCommit);
+      branchTip = await ctx.git.resolveCommit(state.branchCommit);
     } else {
       forkBase = branchHeadRev;
       branchTip = branchHeadRev;
-      await s.git.setRef(unitBranchRef, branchTip);
+      await ctx.git.setRef(unitBranchRef, branchTip);
       updateUnit(s.writer, activeUnit.id, { status: 'running', baseCommit: forkBase.commit, branch: branchTip });
     }
 
     const branchQueue = new CommitQueue();
     const unitBranch: UnitBranch = {
       current: () => branchTip,
-      commit(base, delta, ctx, commitSignal) {
+      commit(base, delta, commitCtx, commitSignal) {
         return branchQueue.run(async () => {
           if (delta.tree === base.tree) return null;
           branchTip = await mergeWithConflictRecovery(s, {
@@ -484,14 +666,15 @@ async function runUnit(
             theirs: delta,
             unit: activeUnit,
             unitId: activeUnit.id,
-            taskId: ctx.taskId ?? null,
-            attemptId: ctx.attemptId,
+            taskId: commitCtx.taskId ?? null,
+            attemptId: commitCtx.attemptId,
             plan,
-            message: ctx.message,
+            message: commitCtx.message,
             kind: 'task',
             signal: commitSignal,
+            stage: ctx,
           });
-          await s.git.setRef(unitBranchRef, branchTip);
+          await ctx.git.setRef(unitBranchRef, branchTip);
           updateUnit(s.writer, activeUnit.id, { branch: branchTip });
           return branchTip;
         }, commitSignal);
@@ -525,7 +708,7 @@ async function runUnit(
           lane: 'task',
           dependsOn: member.dependsOn.filter(dep => remainingSet.has(dep)),
           weight: taskWeights.get(taskId)!,
-          run: ctx => runTask(s, plan, activeUnit, member, unitBranch, priority, ctx.signal),
+          run: graphCtx => runTask(s, ctx, plan, activeUnit, member, unitBranch, priority, graphCtx.signal),
         });
       });
       await runGraph(`tasks:${activeUnit.id}`, nodes, s, signal);
@@ -536,17 +719,18 @@ async function runUnit(
       s,
       {
         scope: 'unit',
-        name: `unit:${activeUnit.id}`,
+        name: `${ctx.stage === 'oracle' ? 'oracle:unit' : 'unit'}:${activeUnit.id}`,
         base: forkBase,
         subject: branchTip,
         plan,
         unit: activeUnit,
         priority: unitPriority,
+        stage: ctx,
       },
       signal,
     );
     branchTip = checked.revision;
-    await s.git.setRef(unitBranchRef, branchTip);
+    await ctx.git.setRef(unitBranchRef, branchTip);
     updateUnit(s.writer, activeUnit.id, { branch: branchTip });
     if (!checked.passed) {
       throw new Error(`Unit ${activeUnit.id} verification failed`);
@@ -558,24 +742,25 @@ async function runUnit(
         s,
         {
           scope: 'unit',
-          name: `unit:${activeUnit.id}`,
+          name: `${ctx.stage === 'oracle' ? 'oracle:unit' : 'unit'}:${activeUnit.id}`,
           base: forkBase,
           subject: branchTip,
           plan,
           unit: activeUnit,
           priority: unitPriority,
+          stage: ctx,
         },
         signal,
       );
       branchTip = reviewed.revision;
-      await s.git.setRef(unitBranchRef, branchTip);
+      await ctx.git.setRef(unitBranchRef, branchTip);
       updateUnit(s.writer, activeUnit.id, { branch: branchTip });
       if (!reviewed.passed) {
         throw new Error(`Unit ${activeUnit.id} review failed`);
       }
     }
 
-    await mergeUnitToHead(s, plan, activeUnit, forkBase, branchTip, unitPriority, signal);
+    await mergeUnitToHead(s, plan, activeUnit, forkBase, branchTip, unitPriority, signal, ctx);
   } catch (error) {
     if (error instanceof MigrationPausedError || error instanceof ReplanRequestedError || signal.aborted) {
       const currentUnit = getUnit(s.writer.db, activeUnit.id);
@@ -600,38 +785,47 @@ export async function initialize(s: Services): Promise<void> {
     manifest: sourceManifest(s.source) ?? null,
   });
   setRunHead(s.writer, first, 'init');
-  recordCheckpoint(s.writer, { name: 'init', stage: 0, revision: first });
+  recordCheckpoint(s.writer, { name: 'init', stage: 0, repo: 'target', revision: first });
 }
 
-export async function scaffold(s: Services, signal: AbortSignal): Promise<void> {
-  if (getCheckpoint(s.writer.db, 'skeleton')) return;
-  s.onPhase?.('scaffolding', 'Creating compiling target skeleton');
-  const plan = loadPlan(s.writer.db);
+async function scaffoldStage(s: Services, ctx: StageContext, signal: AbortSignal): Promise<void> {
+  if (getCheckpoint(s.writer.db, ctx.scaffoldCheckpoint)) return;
+  s.onPhase?.(
+    'scaffolding',
+    ctx.stage === 'oracle' ? 'Creating oracle harness and smoke suite' : 'Creating compiling target skeleton',
+  );
+  const plan = loadPlan(s.writer.db, ctx.stage);
   if (!plan) throw new Error('Scaffolding requires a plan');
-  const planCp = getCheckpoint(s.writer.db, 'plan');
-  if (!planCp) throw new Error('Scaffolding requires plan checkpoint');
+  const planCp = getCheckpoint(s.writer.db, ctx.planCheckpoint);
+  if (!planCp) throw new Error(`Scaffolding requires ${ctx.planCheckpoint} checkpoint`);
   let base: Revision = { commit: planCp.commit, tree: planCp.tree };
 
-  const assets = deliverables(s.spec, sourceAssetFiles(s.source));
-  if (assets.length) {
-    base = await s.git.checkout(base, async cwd => {
-      await copyAssets((file, sig) => readBoundFile(s.source, file, sig), assets, cwd, signal);
-      const { revision } = await s.git.commitWorktree(cwd, base, 'scaffold:deliverables', { kind: 'scaffold' });
-      return revision;
-    });
+  if (ctx.copyDeliverables) {
+    const assets = deliverables(s.spec, sourceAssetFiles(s.source));
+    if (assets.length) {
+      base = await ctx.git.checkout(base, async cwd => {
+        await copyAssets((file, sig) => readBoundFile(s.source, file, sig), assets, cwd, signal);
+        const { revision } = await ctx.git.commitWorktree(cwd, base, 'scaffold:deliverables', { kind: 'scaffold' });
+        return revision;
+      });
+    }
   }
 
-  const guidance = activeGuidanceFor(s.writer.db);
-  const scaffolded = await s.git.checkout(base, async cwd => {
+  const guidance = activeGuidanceFor(s.writer.db, undefined, undefined, {
+    excludeOracle: ctx.excludeOracleGuidance,
+  });
+  const scaffolded = await ctx.git.checkout(base, async cwd => {
     const { attemptId, output } = await dispatchAttempt(s, {
       kind: 'scaffold',
+      scope: ctx.scaffoldAttemptScope,
       base,
       cwd,
       signal,
       assignment: {
+        ...(ctx.workflow === 'oracle' ? { workflow: ctx.workflow } : {}),
         role: 'worker',
         job: 'scaffold',
-        workId: 'skeleton',
+        workId: ctx.scaffoldCheckpoint,
         attempt: 1,
         architecture: plan.architecture,
         scope: ['.'],
@@ -651,23 +845,40 @@ export async function scaffold(s: Services, signal: AbortSignal): Promise<void> 
     if (output.status !== 'pass') {
       throw new Error(`Scaffold failed: ${output.summary}`);
     }
-    const { revision } = await s.git.commitWorktree(cwd, base, 'scaffold:skeleton', { attemptId, kind: 'scaffold' });
+    const { revision } = await ctx.git.commitWorktree(
+      cwd,
+      base,
+      `scaffold:${ctx.scaffoldCheckpoint}`,
+      { attemptId, kind: 'scaffold' },
+    );
     if (revision.commit !== base.commit) setAttemptCommit(s.writer, attemptId, revision.commit);
     return revision;
   });
 
   const verified = await runCheckAndRepair(
     s,
-    { scope: 'scaffold', name: 'skeleton', base, subject: scaffolded, plan },
+    { scope: 'scaffold', name: ctx.scaffoldCheckpoint, base, subject: scaffolded, plan, stage: ctx },
     signal,
   );
   if (!verified.passed) {
-    throw new Error('Scaffold build verification failed');
+    throw new Error(ctx.stage === 'oracle' ? 'Oracle spine certification failed' : 'Scaffold build verification failed');
   }
-  await s.git.setRef(`${s.git.runPrefix}/head`, verified.revision);
-  await s.git.setRef(`${s.git.runPrefix}/checkpoints/skeleton`, verified.revision);
-  setRunHead(s.writer, verified.revision, 'scaffolded');
-  recordCheckpoint(s.writer, { name: 'skeleton', stage: 2, revision: verified.revision });
+  await ctx.git.setRef(`${ctx.git.runPrefix}/head`, verified.revision);
+  await ctx.git.setRef(
+    `${ctx.git.runPrefix}/checkpoints/${ctx.scaffoldCheckpoint.replaceAll(':', '/')}`,
+    verified.revision,
+  );
+  ctx.writeHead(s.writer, verified.revision, ctx.stage === 'migration' ? 'scaffolded' : undefined);
+  recordCheckpoint(s.writer, {
+    name: ctx.scaffoldCheckpoint,
+    stage: ctx.checkpointStage.scaffold,
+    repo: ctx.checkpointRepo,
+    revision: verified.revision,
+  });
+}
+
+export async function scaffold(s: Services, signal: AbortSignal): Promise<void> {
+  await scaffoldStage(s, migrationStageContext(s), signal);
 }
 
 function selectTargetUnits(plan: Plan, dag: DagPlan, untilUnit?: string): Unit[] {
@@ -694,14 +905,19 @@ function isReplanPassAbort(
   return false;
 }
 
-async function migrateUnits(s: Services, stop: Stop, signal: AbortSignal): Promise<void> {
-  s.onPhase?.('executing', 'Migrating units');
-  const untilUnit = stop.startsWith('unit:') ? stop.slice(5) : undefined;
+async function runStageUnits(
+  s: Services,
+  ctx: StageContext,
+  stop: Stop,
+  signal: AbortSignal,
+): Promise<void> {
+  s.onPhase?.('executing', ctx.stage === 'oracle' ? 'Building oracle suites' : 'Migrating units');
+  const untilUnit = ctx.stage === 'migration' && stop.startsWith('unit:') ? stop.slice(5) : undefined;
 
   for (;;) {
     signal.throwIfAborted();
-    const plan = loadPlan(s.writer.db);
-    if (!plan) throw new Error('Unit migration requires a plan');
+    const plan = loadPlan(s.writer.db, ctx.stage);
+    if (!plan) throw new Error('Unit execution requires a plan');
     const dag = planDag({
       nodes: plan.units.map(u => ({
         id: u.id,
@@ -713,7 +929,7 @@ async function migrateUnits(s: Services, stop: Stop, signal: AbortSignal): Promi
     });
     const needed = selectTargetUnits(plan, dag, untilUnit).filter(u => {
       const rec = getUnit(s.writer.db, u.id);
-      return rec?.status !== 'done' || rec.needsReverify || !getCheckpoint(s.writer.db, `unit:${u.id}`);
+      return rec?.status !== 'done' || rec.needsReverify || !getCheckpoint(s.writer.db, ctx.unitCheckpoint(u.id));
     });
     if (!needed.length) break;
 
@@ -733,7 +949,7 @@ async function migrateUnits(s: Services, stop: Stop, signal: AbortSignal): Promi
         lane: 'unit',
         dependsOn: unit.dependsOn.filter(dep => remainingIds.has(dep)),
         weight: dag.nodes.get(unit.id)!.weight,
-        run: async ctx => {
+        run: async graphCtx => {
           if (pendingPause) return;
           const failedDeps = unit.dependsOn.filter(
             dep => failedUnits.has(dep) || getUnit(s.writer.db, dep)?.status === 'failed',
@@ -745,9 +961,9 @@ async function migrateUnits(s: Services, stop: Stop, signal: AbortSignal): Promi
             return;
           }
           try {
-            await runUnit(s, plan, unit, dag, ctx.signal);
+            await runUnit(s, ctx, plan, unit, dag, graphCtx.signal);
           } catch (error) {
-            if (error instanceof ReplanRequestedError) {
+            if (ctx.enableReplan && error instanceof ReplanRequestedError) {
               if (!pendingReplan && !hasFatalError) {
                 pendingReplan = error;
                 passController.abort(error);
@@ -779,7 +995,7 @@ async function migrateUnits(s: Services, stop: Stop, signal: AbortSignal): Promi
           }
         },
       }));
-      await runGraph('units', nodes, s, passController.signal);
+      await runGraph(ctx.graphLabel, nodes, s, passController.signal);
     } catch (error) {
       signal.throwIfAborted();
       if (hasFatalError) throw fatalError;
@@ -807,15 +1023,266 @@ async function migrateUnits(s: Services, stop: Stop, signal: AbortSignal): Promi
     if (pendingPause) throw pendingPause;
     if (failedUnits.size) {
       const details = [...failedUnits.entries()].map(([unitId, message]) => `${unitId}: ${message}`).join('; ');
-      throw new Error(`Migration failed for ${failedUnits.size} unit(s): ${details}`);
+      throw new Error(
+        `${ctx.stage === 'oracle' ? 'Oracle stage' : 'Migration'} failed for ${failedUnits.size} unit(s): ${details}`,
+      );
     }
   }
+}
+
+async function migrateUnits(s: Services, stop: Stop, signal: AbortSignal): Promise<void> {
+  await runStageUnits(s, migrationStageContext(s), stop, signal);
+}
+
+export async function runOracleStage(s: Services, signal: AbortSignal): Promise<void> {
+  const oracle = s.spec.target.oracle;
+  if (!isManagedOracle(oracle)) return;
+  if (getCheckpoint(s.writer.db, 'oracle')) {
+    const existingMeta = await tryReadOracleMetadata(oracle.dir);
+    if (existingMeta) {
+      syncOracleGuidance(s.writer, targetContractGuidance(existingMeta));
+    }
+    return;
+  }
+  const oracleGit = s.oracleGit;
+  if (!oracleGit) throw new Error('Managed oracle stage requires an oracle Git workspace');
+
+  const graph = s.source.communityGraph();
+  const inProgress = Boolean(getCheckpoint(s.writer.db, 'oracle:plan'));
+
+  if (!inProgress) {
+    const inspection = await inspectOracleStatus(s.spec, {
+      sourceFingerprint: s.source.fingerprint,
+      graph,
+    });
+
+    if (inspection.fresh && inspection.metadata && inspection.currentDigest) {
+      const initialRev = await oracleGit.initial();
+      const rev = await commitDirectoryIntoGit(oracleGit, oracle.dir, initialRev, 'oracle:reused');
+      setOracleHead(s.writer, rev);
+      setOracleDigest(s.writer, inspection.currentDigest);
+      syncOracleGuidance(s.writer, targetContractGuidance(inspection.metadata));
+      recordEvent(s.writer.db, {
+        sessionId: s.writer.session,
+        kind: 'oracle',
+        target: 'oracle',
+        toCommit: rev.commit,
+        detail: {
+          action: 'reused',
+          oracleDigest: inspection.currentDigest,
+          suites: inspection.metadata.suites.length,
+          negativeControlExitCode: inspection.metadata.provenance?.negativeControlExitCode ?? null,
+          traceability: inspection.traceability ?? inspection.metadata.provenance?.traceability ?? null,
+        },
+      });
+      await oracleGit.setRef(`${oracleGit.runPrefix}/head`, rev);
+      await oracleGit.setRef(`${oracleGit.runPrefix}/checkpoints/oracle`, rev);
+      recordCheckpoint(s.writer, { name: 'oracle', stage: 1, repo: 'oracle', revision: rev });
+      return;
+    }
+
+    if (inspection.exists && inspection.valid && !inspection.fresh) {
+      const initialRev = await oracleGit.initial();
+      const attemptId = startAttempt(s.writer, {
+        scope: 'oracle',
+        kind: 'check',
+        baseCommit: initialRev.commit,
+      });
+      const runCertify = s.certifyOracle ?? certifyOracle;
+      const cert = await runCertify(
+        s.spec,
+        {
+          oracleDir: oracle.dir,
+          sourceFingerprint: s.source.fingerprint,
+          graph,
+          writeProvenance: true,
+        },
+        signal,
+      );
+      finishAttempt(s.writer, attemptId, {
+        status: cert.passed ? 'passed' : 'failed',
+        resultCommit: initialRev.commit,
+        summary: cert.passed ? 'Oracle re-certified without agents' : 'Oracle re-certification failed',
+        diagnostics: cert.passed ? null : cert.checks.filter(c => !c.passed).map(c => c.output).join('\n'),
+        checks: cert.checks,
+      });
+      if (cert.passed && cert.metadata && cert.oracleDigest) {
+        const rev = await commitDirectoryIntoGit(oracleGit, oracle.dir, initialRev, 'oracle:recertified');
+        setOracleHead(s.writer, rev);
+        setOracleDigest(s.writer, cert.oracleDigest);
+        syncOracleGuidance(s.writer, targetContractGuidance(cert.metadata));
+        recordEvent(s.writer.db, {
+          sessionId: s.writer.session,
+          kind: 'oracle',
+          target: 'oracle',
+          toCommit: rev.commit,
+          detail: {
+            action: 'recertified',
+            oracleDigest: cert.oracleDigest,
+            suites: cert.metadata.suites.length,
+            negativeControlExitCode: cert.negativeControlExitCode,
+            traceability: cert.traceability ?? null,
+          },
+        });
+        await oracleGit.setRef(`${oracleGit.runPrefix}/head`, rev);
+        await oracleGit.setRef(`${oracleGit.runPrefix}/checkpoints/oracle`, rev);
+        recordCheckpoint(s.writer, { name: 'oracle', stage: 1, repo: 'oracle', revision: rev });
+        return;
+      }
+      if (oracle.auto === 'certify-only') {
+        const detail = cert.checks.filter(c => !c.passed).map(c => c.output).join('\n');
+        throw new Error(`Oracle certification failed in certify-only mode: ${detail}`);
+      }
+    } else if (oracle.auto === 'certify-only') {
+      throw new Error(
+        `Managed oracle in ${oracle.dir} is unavailable for certify-only mode (${inspection.staleReason ?? 'missing'})${inspection.error ? `: ${inspection.error}` : ''}`,
+      );
+    }
+  }
+
+  let initOracleRev: Revision;
+  const existingRun = getRun(s.writer.db);
+  if (existingRun?.oracleHeadCommit) {
+    initOracleRev = await oracleGit.resolveCommit(existingRun.oracleHeadCommit);
+  } else {
+    initOracleRev = await oracleGit.initial();
+    await oracleGit.setRef(`${oracleGit.runPrefix}/head`, initOracleRev);
+    setOracleHead(s.writer, initOracleRev);
+  }
+
+  let smokeSuiteId: string | undefined;
+  let lastNegativeControlExitCode: number | null = null;
+  const runCertify = s.certifyOracle ?? certifyOracle;
+  const oracleCheck: CheckRunner = s.oracleCheck ?? (async request => {
+    const filter = request.oracleFilter
+      ?? (request.scope === 'unit'
+        ? request.unit?.id
+        : request.scope === 'scaffold'
+          ? smokeSuiteId
+          : undefined);
+    const cert = await runCertify(
+      s.spec,
+      {
+        oracleDir: request.cwd,
+        filter,
+        sourceFingerprint: s.source.fingerprint,
+        graph: request.scope === 'workspace' ? graph : undefined,
+        writeProvenance: false,
+        onCheck: request.onCheck,
+      },
+      request.signal,
+    );
+    if (request.scope === 'workspace' && cert.passed) {
+      lastNegativeControlExitCode = cert.negativeControlExitCode;
+    }
+    return [...cert.checks];
+  });
+
+  const ctx = oracleStageContext(s, oracleGit, oracleCheck);
+  await planStage(s, ctx, initOracleRev, signal);
+  const oraclePlan = loadPlan(s.writer.db, 'oracle');
+  if (!oraclePlan) throw new Error('Oracle stage requires a saved oracle plan');
+  smokeSuiteId = smokeSuiteIdOf(oraclePlan);
+
+  await scaffoldStage(s, ctx, signal);
+  await runStageUnits(s, ctx, 'final', signal);
+
+  const runAfterSuites = getRun(s.writer.db);
+  if (!runAfterSuites?.oracleHeadCommit) {
+    throw new Error('Oracle stage requires an oracle head commit after suite execution');
+  }
+  let headRev = await oracleGit.resolveCommit(runAfterSuites.oracleHeadCommit);
+  const spineCp = getCheckpoint(s.writer.db, 'oracle:spine');
+  const diffBase: Revision = spineCp ? { commit: spineCp.commit, tree: spineCp.tree } : initOracleRev;
+
+  const persistOracleHead = async (rev: Revision) => {
+    if (rev.commit === headRev.commit) return;
+    await oracleGit.setRef(`${oracleGit.runPrefix}/head`, rev);
+    setOracleHead(s.writer, rev);
+    headRev = rev;
+  };
+
+  const fullChecked = await runCheckAndRepair(
+    s,
+    {
+      scope: 'workspace',
+      name: 'oracle',
+      base: diffBase,
+      subject: headRev,
+      plan: oraclePlan,
+      onRevision: persistOracleHead,
+      stage: ctx,
+    },
+    signal,
+  );
+  headRev = fullChecked.revision;
+  if (!fullChecked.passed) {
+    throw new Error('Full oracle certification failed');
+  }
+
+  if (s.spec.checks.review !== 'none') {
+    const reviewed = await runReviewLoop(
+      s,
+      {
+        scope: 'workspace',
+        name: 'oracle',
+        base: diffBase,
+        subject: headRev,
+        plan: oraclePlan,
+        onRevision: persistOracleHead,
+        stage: ctx,
+      },
+      signal,
+    );
+    headRev = reviewed.revision;
+    if (!reviewed.passed) {
+      throw new Error('Oracle review failed');
+    }
+  }
+
+  await materializeRevision(oracleGit, headRev, oracle.dir);
+  const metadata = await readOracleMetadata(oracle.dir);
+  const oracleDigest = await computeOracleDigest(oracle.dir);
+  const traceability = computeCommunityTraceability(graph, metadata.suites, s.spec.source.entryPoints);
+  const stampedMetadata = {
+    ...metadata,
+    provenance: {
+      sourceFingerprint: s.source.fingerprint,
+      oracleDigest,
+      certifiedAt: new Date().toISOString(),
+      status: 'certified' as const,
+      negativeControlExitCode: lastNegativeControlExitCode,
+      traceability,
+    },
+  };
+  await writeOracleMetadata(oracle.dir, stampedMetadata);
+
+  const finalRev = await commitDirectoryIntoGit(oracleGit, oracle.dir, headRev, 'oracle:certified');
+  await oracleGit.setRef(`${oracleGit.runPrefix}/head`, finalRev);
+  await oracleGit.setRef(`${oracleGit.runPrefix}/checkpoints/oracle`, finalRev);
+  setOracleHead(s.writer, finalRev);
+  setOracleDigest(s.writer, oracleDigest);
+  syncOracleGuidance(s.writer, targetContractGuidance(stampedMetadata));
+  recordEvent(s.writer.db, {
+    sessionId: s.writer.session,
+    kind: 'oracle',
+    target: 'oracle',
+    toCommit: finalRev.commit,
+    detail: {
+      action: 'built',
+      oracleDigest,
+      suites: stampedMetadata.suites.length,
+      negativeControlExitCode: lastNegativeControlExitCode,
+      traceability,
+    },
+  });
+  recordCheckpoint(s.writer, { name: 'oracle', stage: 1, repo: 'oracle', revision: finalRev });
 }
 
 export async function finalize(s: Services, signal: AbortSignal): Promise<void> {
   if (getCheckpoint(s.writer.db, 'final')) return;
   s.onPhase?.('finalizing', 'Running full-workspace verification');
-  const plan = loadPlan(s.writer.db);
+  const plan = loadPlan(s.writer.db, 'migration');
   if (!plan) throw new Error('Finalization requires a plan');
   const run = getRun(s.writer.db);
   if (!run?.headCommit) throw new Error('Finalization requires completed units');
@@ -877,7 +1344,7 @@ export async function finalize(s: Services, signal: AbortSignal): Promise<void> 
   await s.git.setRef(`${s.git.runPrefix}/head`, headRev);
   await s.git.setRef(`${s.git.runPrefix}/checkpoints/final`, headRev);
   setRunHead(s.writer, headRev, 'completed');
-  recordCheckpoint(s.writer, { name: 'final', stage: 4, revision: headRev });
+  recordCheckpoint(s.writer, { name: 'final', stage: 5, repo: 'target', revision: headRev });
 }
 
 export async function execute(s: Services, stop: Stop, signal: AbortSignal): Promise<CheckpointRecord> {
@@ -885,6 +1352,13 @@ export async function execute(s: Services, stop: Stop, signal: AbortSignal): Pro
   await initialize(s);
   syncConfigGuidance(s.writer, s.spec.guidance);
   if (stop === 'init') return getCheckpoint(s.writer.db, 'init')!;
+
+  if (isManagedOracle(s.spec.target.oracle)) {
+    await runOracleStage(s, signal);
+    if (stop === 'oracle') return getCheckpoint(s.writer.db, 'oracle')!;
+  } else if (stop === 'oracle') {
+    throw new Error('Managed target.oracle is required for --until oracle');
+  }
 
   await planMigration(s, signal);
   if (stop === 'plan') return getCheckpoint(s.writer.db, 'plan')!;

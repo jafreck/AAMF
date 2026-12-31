@@ -126,7 +126,7 @@ const attemptSummaryRow = z.object({
   session_id: z.string(),
   unit_id: z.string().nullable(),
   task_id: z.string().nullable(),
-  scope: z.enum(['setup', 'unit', 'finalization']),
+  scope: z.enum(['setup', 'oracle', 'oracle-unit', 'unit', 'finalization']),
   kind: z.enum(['plan', 'plan-unit', 'replan', 'scaffold', 'task', 'check', 'repair', 'review', 'conflict', 'merge']),
   role: z.enum(['planner', 'worker', 'reviewer']).nullable(),
   model: z.string().nullable(),

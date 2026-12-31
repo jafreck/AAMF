@@ -1,14 +1,16 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
 import { constants } from 'node:fs';
 import { access, lstat, mkdir, realpath, rm, stat, statfs } from 'node:fs/promises';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { Sandbox } from '@cadre-dev/framework/sandbox';
 import { defaultCliForRuntime } from './agents/provider.ts';
-import type { Spec } from './config.ts';
+import { isManagedOracle, isManualOracle, type Spec } from './config.ts';
 import { probeSource } from './knowledge/index.ts';
 import { checkCapabilities, language, resolveCommands } from './languages/index.ts';
+import { ORACLE_METADATA_FILE, oracleMetadataSchema } from './oracle/index.ts';
 import { containsPath, errorCode, nullDevice, preservesPosixMode, resolveExecutable } from './platform.ts';
 import { isShellBuiltin } from './verification/sandbox.ts';
 
@@ -53,6 +55,16 @@ export async function checkPaths(spec: Spec) {
   for (const dir of [target.existing, state.existing]) {
     await access(dir, writeMode);
     if (!(await statfs(dir)).bavail) throw new Error(`No disk space at ${dir}`);
+  }
+  if (isManagedOracle(spec.target.oracle)) {
+    const oracleDir = await location(spec.target.oracle.dir);
+    for (const root of [source.path, target.path, state.path]) {
+      if (containsPath(root, oracleDir.path) || containsPath(oracleDir.path, root)) {
+        throw new Error('Oracle directory must not overlap source, target, or run state');
+      }
+    }
+    await access(oracleDir.existing, writeMode);
+    if (!(await statfs(oracleDir.existing)).bavail) throw new Error(`No disk space at ${oracleDir.existing}`);
   }
   if (spec.target.oracle?.readablePaths?.length) {
     for (const entry of spec.target.oracle.readablePaths) {
@@ -99,6 +111,22 @@ async function gitHealth(target: string, autoInit: boolean, signal: AbortSignal)
 export function targetTools(spec: Spec): string[] {
   const adapter = language(spec, spec.target.language);
   const commands = resolveCommands(spec);
+  const oracleCommands: (string | undefined)[] = [];
+  if (isManualOracle(spec.target.oracle)) {
+    oracleCommands.push(spec.target.oracle.command);
+    oracleCommands.push(...(spec.target.oracle.services?.map(service => service.command) ?? []));
+  } else if (isManagedOracle(spec.target.oracle)) {
+    oracleCommands.push(spec.target.oracle.sourceBuild);
+    oracleCommands.push(...(spec.target.oracle.services?.map(service => service.command) ?? []));
+    const metaPath = join(spec.target.oracle.dir, ORACLE_METADATA_FILE);
+    if (existsSync(metaPath)) {
+      const parsed = oracleMetadataSchema.safeParse(JSON.parse(readFileSync(metaPath, 'utf8')));
+      if (parsed.success) {
+        oracleCommands.push(parsed.data.command, parsed.data.sourceBuild);
+        oracleCommands.push(...(parsed.data.services?.map(service => service.command) ?? []));
+      }
+    }
+  }
   const raw = [
     commands.build?.workspace,
     commands.build?.unit,
@@ -107,8 +135,7 @@ export function targetTools(spec: Spec): string[] {
     ...(spec.checks.lint !== 'off' ? [commands.lint?.workspace, commands.lint?.unit] : []),
     ...(spec.checks.autoFormat ? [commands.format?.fix] : []),
     commands.format?.check,
-    spec.target.oracle?.command,
-    ...(spec.target.oracle?.services?.map(service => service.command) ?? []),
+    ...oracleCommands,
   ].filter((cmd): cmd is string => Boolean(cmd));
   const env = adapter.env.localBinDirs.length
     ? {
