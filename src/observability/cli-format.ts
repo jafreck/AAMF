@@ -1,9 +1,18 @@
+import type { ConfigurationError } from '../config.ts';
 import type { GuidanceRecord } from '../contracts.ts';
 import type { CheckpointRecord } from '../state/store.ts';
 import type { DashboardSnapshot, PreflightSummary } from './model.ts';
 import { formatCompactCount, formatCost, shortCommit } from './model.ts';
 import type { LiveRunSummary } from './observations.ts';
 
+export function formatConfigErrorHuman(error: ConfigurationError): string {
+  const lines = ['✗ Invalid configuration:'];
+  for (const issue of error.issues) {
+    const path = issue.path.length ? issue.path.map(String).join('.') : '(root)';
+    lines.push(`  - ${path}: ${issue.message}`);
+  }
+  return lines.join('\n');
+}
 export function formatPreflightHuman(report: PreflightSummary): string {
   if (!report.ok) {
     return `✗ Preflight failed: ${report.error ?? 'Unknown error'}`;

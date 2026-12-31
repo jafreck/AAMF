@@ -111,10 +111,11 @@ npm run build
 npm link   # optional: installs the `raa` binary on PATH (or run via `node dist/index.js`)
 ```
 
-Create a `migration.config.json` (simplified from [weekday/migration.config.json](https://github.com/jafreck/RewriteAlmostAnything-examples/blob/main/weekday/migration.config.json) in the [companion examples repository](https://github.com/jafreck/RewriteAlmostAnything-examples), a full TypeScript-to-Rust example):
+Create a `migration.config.json` (simplified from [weekday/migration.config.json](https://github.com/jafreck/RewriteAlmostAnything-examples/blob/main/weekday/migration.config.json) in the [companion examples repository](https://github.com/jafreck/RewriteAlmostAnything-examples), a full TypeScript-to-Rust example). Add `"$schema": "./node_modules/@rewrite-almost-anything/raa/config.schema.json"` (or point to the published `@rewrite-almost-anything/raa/config.schema.json` export) for editor validation and autocompletion:
 
 ```json
 {
+  "$schema": "./node_modules/@rewrite-almost-anything/raa/config.schema.json",
   "name": "weekday",
   "stateDir": "./state",
   "source": {
@@ -205,7 +206,7 @@ Only `name`, `source.path`, `target.path`, and `stateDir` are bound to run ident
 
 | Section | Key Fields & Defaults |
 |---|---|
-| Top-level | `$schema` (optional, stripped on parse), `name` (required ID), `stateDir` (`".raa"`), `guidance` (`string \| string[]`) |
+| Top-level | `$schema` (optional JSON Schema URI, e.g. `@rewrite-almost-anything/raa/config.schema.json`, stripped on parse), `name` (required ID), `stateDir` (`".raa"`), `guidance` (`string \| string[]`) |
 | `source` | `path`, `languages` (`string \| string[]`), `include` (`["**/*"]`), `exclude` (`[".git"]`), `entryPoints`, `assets` (paths or globs, `role: "deliverable" \| "reference"`, `targetPath`), `indexing` (`exclude`, `indexers` per-language SCIP overrides) |
 | `target` | `path`, `language`, `commands` (`build`, `test`, `lint`, `format`: string, `{ workspace, unit? }`, or `false` to disable), `oracle` (`command`, `timeoutMs`, `readablePaths`, `network: "none" \| "loopback" \| "unix-socket"`, `confinement: "confined" \| "none"`, `services`), `git` (`autoInit: true`) |
 | `dependencies` | `"allow-all"` (default), `"none"`, `{ allow: string[] }`, or `{ deny: string[] }` |

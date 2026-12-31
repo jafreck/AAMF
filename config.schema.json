@@ -1,0 +1,1150 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/jafreck/RewriteAlmostAnything/main/config.schema.json",
+  "title": "RAA Migration Configuration",
+  "description": "Configuration for a Rewrite Almost Anything (RAA) codebase migration.",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "description": "Optional JSON Schema URI for editor validation and autocompletion; stripped on load.",
+      "type": "string"
+    },
+    "name": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]*$",
+      "description": "Unique identifier for this migration run (bound to run identity)."
+    },
+    "stateDir": {
+      "default": ".raa",
+      "description": "Directory where RAA stores SQLite state, Lore index, and run artifacts (bound to run identity).",
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "source": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "pattern": "\\S",
+          "description": "Path to the source repository root, relative to the config file (bound to run identity)."
+        },
+        "languages": {
+          "description": "One or more source language identifiers to index and migrate (e.g. \"python\" or [\"java\", \"scala\"]).",
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9.+#_-]+$"
+            },
+            {
+              "minItems": 1,
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9.+#_-]+$"
+              }
+            }
+          ]
+        },
+        "include": {
+          "default": [
+            "**/*"
+          ],
+          "description": "Relative POSIX glob patterns selecting source files to migrate.",
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        },
+        "exclude": {
+          "description": "Relative POSIX globs or directories excluded from migration.",
+          "default": [
+            ".git"
+          ],
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        },
+        "entryPoints": {
+          "default": [],
+          "description": "Relative paths to key source entry points prioritized during planning and visualization.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "assets": {
+          "description": "Non-code or auxiliary source files attached as reference context or copied as deliverables.",
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Relative POSIX path or glob pattern inside the source repository."
+              },
+              "targetPath": {
+                "description": "Destination path inside the target repository; required when role is \"deliverable\".",
+                "type": "string",
+                "minLength": 1
+              },
+              "role": {
+                "description": "Whether the asset is copied into the target (\"deliverable\") or provided as read-only context (\"reference\").",
+                "type": "string",
+                "enum": [
+                  "deliverable",
+                  "reference"
+                ]
+              },
+              "notes": {
+                "description": "Optional notes explaining how agents should use or transform this asset.",
+                "type": "string",
+                "pattern": "\\S"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "additionalProperties": false,
+            "description": "Source asset entry matching a relative path or glob."
+          }
+        },
+        "indexing": {
+          "default": {},
+          "type": "object",
+          "properties": {
+            "exclude": {
+              "description": "Additional relative POSIX globs or directories excluded only from SCIP indexing.",
+              "default": [],
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "\\S"
+              }
+            },
+            "indexers": {
+              "default": {},
+              "description": "Per-language SCIP indexer overrides keyed by lowercase language identifier.",
+              "type": "object",
+              "propertyNames": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9.+#_-]*$"
+              },
+              "additionalProperties": {
+                "type": "object",
+                "properties": {
+                  "command": {
+                    "description": "Executable name or path overriding the built-in SCIP indexer.",
+                    "type": "string",
+                    "pattern": "\\S"
+                  },
+                  "args": {
+                    "description": "CLI arguments passed to the SCIP indexer; must include an \"{output}\" placeholder.",
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "\\S"
+                    }
+                  },
+                  "cwd": {
+                    "description": "Relative subdirectory (or \".\") inside the source repository where the indexer runs.",
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      {
+                        "type": "string",
+                        "const": "."
+                      }
+                    ]
+                  },
+                  "timeoutMs": {
+                    "description": "Maximum duration in milliseconds to wait for SCIP indexing to finish.",
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 2147483647
+                  },
+                  "env": {
+                    "default": {},
+                    "description": "Additional environment variables passed to the SCIP indexer process.",
+                    "type": "object",
+                    "propertyNames": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z_][A-Za-z_0-9]*$"
+                    },
+                    "additionalProperties": {
+                      "type": "string",
+                      "pattern": "\\S"
+                    }
+                  }
+                },
+                "additionalProperties": false,
+                "description": "Custom SCIP indexer command configuration for a source language."
+              }
+            }
+          },
+          "additionalProperties": false,
+          "description": "Lore SCIP source indexing exclusions and per-language indexer overrides."
+        }
+      },
+      "required": [
+        "path",
+        "languages"
+      ],
+      "additionalProperties": false,
+      "description": "Source codebase location, language selection, file filters, assets, and SCIP indexing settings."
+    },
+    "target": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "pattern": "\\S",
+          "description": "Path to the target repository root, relative to the config file (bound to run identity)."
+        },
+        "language": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9.+#_-]+$",
+          "description": "Target programming language identifier matching a built-in or custom language pack."
+        },
+        "commands": {
+          "description": "Overrides for target build, test, lint, and format commands; set any command to false to disable it.",
+          "default": {},
+          "type": "object",
+          "properties": {
+            "build": {
+              "description": "Build command string, { workspace, unit? } object, or false to disable build checks.",
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "workspace": {
+                      "type": "string",
+                      "pattern": "\\S",
+                      "description": "Shell command executed against the entire target workspace."
+                    },
+                    "unit": {
+                      "description": "Optional shell command scoped to a single migration unit (supports {unit}).",
+                      "type": "string",
+                      "pattern": "\\S"
+                    }
+                  },
+                  "required": [
+                    "workspace"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "boolean",
+                  "const": false
+                }
+              ]
+            },
+            "test": {
+              "description": "Test command string, { workspace, unit? } object, or false to disable test checks.",
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "workspace": {
+                      "type": "string",
+                      "pattern": "\\S",
+                      "description": "Shell command executed against the entire target workspace."
+                    },
+                    "unit": {
+                      "description": "Optional shell command scoped to a single migration unit (supports {unit}).",
+                      "type": "string",
+                      "pattern": "\\S"
+                    }
+                  },
+                  "required": [
+                    "workspace"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "boolean",
+                  "const": false
+                }
+              ]
+            },
+            "lint": {
+              "description": "Lint command string, { workspace, unit? } object, or false to disable lint checks.",
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "workspace": {
+                      "type": "string",
+                      "pattern": "\\S",
+                      "description": "Shell command executed against the entire target workspace."
+                    },
+                    "unit": {
+                      "description": "Optional shell command scoped to a single migration unit (supports {unit}).",
+                      "type": "string",
+                      "pattern": "\\S"
+                    }
+                  },
+                  "required": [
+                    "workspace"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "boolean",
+                  "const": false
+                }
+              ]
+            },
+            "format": {
+              "description": "Formatter command string, { fix?, check? } object, or false to disable formatting.",
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "fix": {
+                      "description": "Shell command that formats target files in place.",
+                      "type": "string",
+                      "pattern": "\\S"
+                    },
+                    "check": {
+                      "description": "Shell command that verifies target formatting without modifying files.",
+                      "type": "string",
+                      "pattern": "\\S"
+                    }
+                  },
+                  "additionalProperties": false
+                },
+                {
+                  "type": "boolean",
+                  "const": false
+                }
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        "oracle": {
+          "type": "object",
+          "properties": {
+            "command": {
+              "type": "string",
+              "pattern": "\\S",
+              "description": "Shell command invoked to verify target behavior (receives $RAA_SOURCE_PATH with target cwd)."
+            },
+            "timeoutMs": {
+              "description": "Maximum time in milliseconds allowed for an oracle verification run.",
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 2147483647
+            },
+            "readablePaths": {
+              "description": "Additional host paths mounted read-only into a confined oracle sandbox (must not overlap stateDir).",
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "\\S"
+              }
+            },
+            "network": {
+              "description": "Network access granted to a confined oracle: \"none\", \"loopback\", or \"unix-socket\".",
+              "type": "string",
+              "enum": [
+                "none",
+                "loopback",
+                "unix-socket"
+              ]
+            },
+            "confinement": {
+              "default": "confined",
+              "description": "Sandbox confinement mode for oracle execution: \"confined\" or \"none\".",
+              "type": "string",
+              "enum": [
+                "confined",
+                "none"
+              ]
+            },
+            "services": {
+              "description": "Background services started before the oracle runs (requires network: \"loopback\" when confined).",
+              "minItems": 1,
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,63}$",
+                    "description": "Unique service name identifier."
+                  },
+                  "command": {
+                    "type": "string",
+                    "pattern": "\\S",
+                    "description": "Shell command used to start the background service."
+                  },
+                  "readyTimeoutMs": {
+                    "description": "Maximum time in milliseconds to wait for the service to become ready.",
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 2147483647
+                  },
+                  "matchFilters": {
+                    "description": "Optional oracle filter patterns selecting when this service should run.",
+                    "minItems": 1,
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "\\S"
+                    }
+                  }
+                },
+                "required": [
+                  "name",
+                  "command"
+                ],
+                "additionalProperties": false,
+                "description": "Background service launched alongside oracle verification."
+              }
+            }
+          },
+          "required": [
+            "command"
+          ],
+          "additionalProperties": false,
+          "description": "External verification oracle command and optional supporting services run against the target."
+        },
+        "git": {
+          "description": "Target Git repository management options.",
+          "default": {},
+          "type": "object",
+          "properties": {
+            "autoInit": {
+              "default": true,
+              "description": "Automatically initialize a Git repository at target.path if one does not exist.",
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "path",
+        "language"
+      ],
+      "additionalProperties": false,
+      "description": "Target repository path, language, verification commands, optional oracle, and Git settings."
+    },
+    "guidance": {
+      "description": "Global migration guidance string or list of instructions seeded into agent prompts.",
+      "default": [],
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        }
+      ]
+    },
+    "dependencies": {
+      "description": "External dependency policy for the target codebase: \"allow-all\", \"none\", { allow }, or { deny }.",
+      "default": "allow-all",
+      "anyOf": [
+        {
+          "type": "string",
+          "enum": [
+            "allow-all",
+            "none"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "allow": {
+              "description": "Allowlist of permitted external package names.",
+              "minItems": 1,
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "\\S"
+              }
+            }
+          },
+          "required": [
+            "allow"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "deny": {
+              "description": "Denylist of prohibited external package names.",
+              "minItems": 1,
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "\\S"
+              }
+            }
+          },
+          "required": [
+            "deny"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "checks": {
+      "description": "Verification policy controlling linting, formatting, code review, offline mode, and check timeouts.",
+      "default": {},
+      "type": "object",
+      "properties": {
+        "lint": {
+          "default": "advisory",
+          "description": "Lint check severity: \"advisory\", \"hard\" (cannot combine with target.commands.lint: false), or \"off\".",
+          "type": "string",
+          "enum": [
+            "hard",
+            "advisory",
+            "off"
+          ]
+        },
+        "autoFormat": {
+          "default": true,
+          "description": "Automatically run the target formatter before verification checks.",
+          "type": "boolean"
+        },
+        "review": {
+          "default": "unit",
+          "description": "Agent code review cadence: \"unit\", \"task\", or \"none\".",
+          "type": "string",
+          "enum": [
+            "none",
+            "unit",
+            "task"
+          ]
+        },
+        "offline": {
+          "default": false,
+          "description": "Run target toolchain commands in offline mode using language cache settings.",
+          "type": "boolean"
+        },
+        "timeoutMs": {
+          "default": 300000,
+          "description": "Default timeout in milliseconds for target build, test, lint, and format checks.",
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 2147483647
+        }
+      },
+      "additionalProperties": false
+    },
+    "planning": {
+      "description": "Unit decomposition sizing limits used during migration planning.",
+      "default": {},
+      "type": "object",
+      "properties": {
+        "maxUnitFiles": {
+          "default": 100,
+          "description": "Maximum number of source files assigned to a single migration unit.",
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
+        "maxUnitLines": {
+          "default": 25000,
+          "description": "Maximum number of source lines assigned to a single migration unit.",
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "additionalProperties": false
+    },
+    "budgets": {
+      "description": "Retry, review, replan, and token limits governing bounded migration loops.",
+      "default": {},
+      "type": "object",
+      "properties": {
+        "maxRepairAttempts": {
+          "default": 3,
+          "description": "Maximum repair attempts per failing task or unit before exhausting the budget.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "maxReviewRounds": {
+          "default": 2,
+          "description": "Maximum review-and-fix rounds per reviewed unit or task.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "maxReplans": {
+          "default": 5,
+          "description": "Maximum dynamic planner revisions allowed during a migration run.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "onExhausted": {
+          "default": "pause",
+          "description": "Action when repair or review budget is exhausted: \"pause\" the run or \"continue\".",
+          "type": "string",
+          "enum": [
+            "pause",
+            "continue"
+          ]
+        },
+        "tokenBudget": {
+          "description": "Optional hard cap on total tokens consumed across agent calls before pausing.",
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "additionalProperties": false
+    },
+    "agents": {
+      "default": {},
+      "type": "object",
+      "properties": {
+        "runtime": {
+          "default": "antigravity",
+          "description": "Agent CLI runtime backend.",
+          "type": "string",
+          "enum": [
+            "copilot",
+            "claude-code",
+            "deepseek",
+            "antigravity"
+          ]
+        },
+        "cliCommand": {
+          "description": "Override executable name or path for the selected agent runtime CLI.",
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "extraArgs": {
+          "default": [],
+          "description": "Additional CLI arguments forwarded to every agent runtime invocation.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        },
+        "env": {
+          "default": {},
+          "description": "Additional environment variables passed to agent runtime subprocesses.",
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z_0-9]*$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        },
+        "concurrency": {
+          "default": 4,
+          "description": "Maximum number of concurrent agent tasks executed in parallel.",
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
+        "timeoutMs": {
+          "default": 600000,
+          "description": "Maximum wall-clock duration in milliseconds for a single agent invocation.",
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 2147483647
+        },
+        "inactivityTimeoutMs": {
+          "description": "Optional timeout in milliseconds when an agent produces no output activity.",
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 2147483647
+        },
+        "progressTimeoutMs": {
+          "description": "Optional timeout in milliseconds when an agent makes no observable workspace progress.",
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 2147483647
+        },
+        "transportRetries": {
+          "default": 1,
+          "description": "Retry count for transient CLI transport or rate-limit failures.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "schemaRetries": {
+          "default": 2,
+          "description": "Retry count when an agent returns output that fails structured schema validation.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "models": {
+          "description": "Per-role model routing and attempt escalation settings.",
+          "default": {},
+          "type": "object",
+          "properties": {
+            "default": {
+              "description": "Default model name or route object used by all roles unless overridden.",
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "model": {
+                      "description": "Model identifier passed to the selected agent runtime.",
+                      "type": "string",
+                      "pattern": "\\S"
+                    },
+                    "effort": {
+                      "description": "Reasoning effort level requested from the agent runtime.",
+                      "type": "string",
+                      "enum": [
+                        "none",
+                        "minimal",
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh",
+                        "max"
+                      ]
+                    },
+                    "context": {
+                      "description": "Context tier override: \"long_context\" enables Copilot's long-context tier; null resets to the standard context window.",
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "const": "long_context"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              ]
+            },
+            "planner": {
+              "description": "Model name or route object for the planner role.",
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "model": {
+                      "description": "Model identifier passed to the selected agent runtime.",
+                      "type": "string",
+                      "pattern": "\\S"
+                    },
+                    "effort": {
+                      "description": "Reasoning effort level requested from the agent runtime.",
+                      "type": "string",
+                      "enum": [
+                        "none",
+                        "minimal",
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh",
+                        "max"
+                      ]
+                    },
+                    "context": {
+                      "description": "Context tier override: \"long_context\" enables Copilot's long-context tier; null resets to the standard context window.",
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "const": "long_context"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              ]
+            },
+            "worker": {
+              "description": "Model name or route object for the worker role.",
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "model": {
+                      "description": "Model identifier passed to the selected agent runtime.",
+                      "type": "string",
+                      "pattern": "\\S"
+                    },
+                    "effort": {
+                      "description": "Reasoning effort level requested from the agent runtime.",
+                      "type": "string",
+                      "enum": [
+                        "none",
+                        "minimal",
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh",
+                        "max"
+                      ]
+                    },
+                    "context": {
+                      "description": "Context tier override: \"long_context\" enables Copilot's long-context tier; null resets to the standard context window.",
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "const": "long_context"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              ]
+            },
+            "reviewer": {
+              "description": "Model name or route object for the reviewer role.",
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "model": {
+                      "description": "Model identifier passed to the selected agent runtime.",
+                      "type": "string",
+                      "pattern": "\\S"
+                    },
+                    "effort": {
+                      "description": "Reasoning effort level requested from the agent runtime.",
+                      "type": "string",
+                      "enum": [
+                        "none",
+                        "minimal",
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh",
+                        "max"
+                      ]
+                    },
+                    "context": {
+                      "description": "Context tier override: \"long_context\" enables Copilot's long-context tier; null resets to the standard context window.",
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "const": "long_context"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              ]
+            },
+            "escalate": {
+              "description": "Model route override applied automatically starting on attempt onAttempt (e.g. a stronger model or Copilot long_context tier).",
+              "type": "object",
+              "properties": {
+                "model": {
+                  "description": "Model identifier passed to the selected agent runtime.",
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                "effort": {
+                  "description": "Reasoning effort level requested from the agent runtime.",
+                  "type": "string",
+                  "enum": [
+                    "none",
+                    "minimal",
+                    "low",
+                    "medium",
+                    "high",
+                    "xhigh",
+                    "max"
+                  ]
+                },
+                "context": {
+                  "description": "Context tier override: \"long_context\" enables Copilot's long-context tier; null resets to the standard context window.",
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "const": "long_context"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "onAttempt": {
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991,
+                  "description": "1-based attempt number at which to switch to this escalated model route."
+                }
+              },
+              "required": [
+                "onAttempt"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false,
+      "description": "Agent runtime selection, concurrency, timeouts, retry counts, and per-role model routing."
+    },
+    "languages": {
+      "description": "Custom or overridden language pack definitions keyed by lowercase language identifier.",
+      "default": {},
+      "type": "object",
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9.+#_-]*$"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "aliases": {
+            "default": [],
+            "description": "Alternative language names mapped to this language pack.",
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9.+#_-]+$"
+            }
+          },
+          "extensions": {
+            "description": "File extensions recognized for this language (e.g. [\".ml\", \".mli\"]).",
+            "minItems": 1,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^\\.?[a-zA-Z0-9_+.-]*[a-zA-Z0-9_+]$"
+            }
+          },
+          "ignorePatterns": {
+            "description": "Glob patterns ignored when scanning files for this language.",
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "\\S"
+            }
+          },
+          "build": {
+            "description": "Default build command string, { workspace, unit? } object, or false.",
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "\\S"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "workspace": {
+                    "type": "string",
+                    "pattern": "\\S",
+                    "description": "Shell command executed against the entire target workspace."
+                  },
+                  "unit": {
+                    "description": "Optional shell command scoped to a single migration unit (supports {unit}).",
+                    "type": "string",
+                    "pattern": "\\S"
+                  }
+                },
+                "required": [
+                  "workspace"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "boolean",
+                "const": false
+              }
+            ]
+          },
+          "test": {
+            "description": "Default test command string, { workspace, unit? } object, or false.",
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "\\S"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "workspace": {
+                    "type": "string",
+                    "pattern": "\\S",
+                    "description": "Shell command executed against the entire target workspace."
+                  },
+                  "unit": {
+                    "description": "Optional shell command scoped to a single migration unit (supports {unit}).",
+                    "type": "string",
+                    "pattern": "\\S"
+                  }
+                },
+                "required": [
+                  "workspace"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "boolean",
+                "const": false
+              }
+            ]
+          },
+          "lint": {
+            "description": "Default lint command string, { workspace, unit? } object, or false.",
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "\\S"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "workspace": {
+                    "type": "string",
+                    "pattern": "\\S",
+                    "description": "Shell command executed against the entire target workspace."
+                  },
+                  "unit": {
+                    "description": "Optional shell command scoped to a single migration unit (supports {unit}).",
+                    "type": "string",
+                    "pattern": "\\S"
+                  }
+                },
+                "required": [
+                  "workspace"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "boolean",
+                "const": false
+              }
+            ]
+          },
+          "format": {
+            "description": "Default format command string, { fix?, check? } object, or false.",
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "\\S"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "fix": {
+                    "description": "Shell command that formats target files in place.",
+                    "type": "string",
+                    "pattern": "\\S"
+                  },
+                  "check": {
+                    "description": "Shell command that verifies target formatting without modifying files.",
+                    "type": "string",
+                    "pattern": "\\S"
+                  }
+                },
+                "additionalProperties": false
+              },
+              {
+                "type": "boolean",
+                "const": false
+              }
+            ]
+          },
+          "lockfiles": {
+            "description": "Relative lockfile paths tracked and reconciled across concurrent merges.",
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "cacheEnv": {
+            "description": "Environment variables mapped to relative cache directories for offline toolchains.",
+            "type": "object",
+            "propertyNames": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z_0-9]*$"
+            },
+            "additionalProperties": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "additionalProperties": false,
+        "description": "Custom or overridden LanguageAdapter definition for a language."
+      }
+    }
+  },
+  "required": [
+    "name",
+    "source",
+    "target"
+  ],
+  "additionalProperties": false
+}
