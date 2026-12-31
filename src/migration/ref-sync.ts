@@ -17,7 +17,7 @@ import {
 import type { Statements } from '../state/transaction.ts';
 import type { Git } from '../workspace/index.ts';
 
-export interface RefSyncContext {
+interface RefSyncContext {
   readonly writer: Writer;
   readonly git: Git;
 }

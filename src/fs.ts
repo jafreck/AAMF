@@ -206,8 +206,7 @@ export async function resolveCanonicalPath(
         throw error;
       }
       if (code === 'ENOENT') {
-        const entry = await lstatIfPresent(current);
-        if (entry && !options.allowUnresolvable) throw error;
+        if (!options.allowUnresolvable && await lstatIfPresent(current)) throw error;
         tail.unshift(basename(current));
         current = parent;
         continue;
@@ -242,8 +241,7 @@ export function resolveCanonicalPathSync(
         throw error;
       }
       if (code === 'ENOENT') {
-        const entry = lstatIfPresentSync(current);
-        if (entry && !options.allowUnresolvable) throw error;
+        if (!options.allowUnresolvable && lstatIfPresentSync(current)) throw error;
         tail.unshift(basename(current));
         current = parent;
         continue;
