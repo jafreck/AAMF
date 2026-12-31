@@ -134,7 +134,7 @@ export async function buildReferenceBinaries(
     `${sourceFingerprint}\0${sha256(probeBytes)}\0${sha256(rusageBytes)}\0${sha256(cmakeLists)}`,
   ).slice(0, 16);
   const env = options.env ?? process.env;
-  const explicitCacheBase = options.cacheDir ?? env.RAA_LIBARCHIVE_REF_CACHE ?? env.AAMF_LIBARCHIVE_REF_CACHE;
+  const explicitCacheBase = options.cacheDir ?? env.RAA_LIBARCHIVE_REF_CACHE;
   const defaultRepoCache = join(here, '.ref-build', cacheKey);
   const tmpFallbackCache = join(tmpdir(), `libarchive-ref-cache-${cacheKey}`);
   const readCandidates = explicitCacheBase

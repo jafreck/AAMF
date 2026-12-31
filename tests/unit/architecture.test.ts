@@ -233,12 +233,13 @@ function isSingleJsonStringLiteral(value: string): boolean {
 
 function isPlainClientBundle(text: string): boolean {
   const lines = text.split('\n');
-  if (lines.length !== 3 || lines[2] !== '') return false;
-  const [cssLine, codeLine] = lines;
-  if (!cssLine.startsWith('export const css = ') || !cssLine.endsWith(';')) return false;
-  if (!codeLine.startsWith('export default ') || !codeLine.endsWith(';')) return false;
-  return isSingleJsonStringLiteral(cssLine.slice('export const css = '.length, -1))
-    && isSingleJsonStringLiteral(codeLine.slice('export default '.length, -1));
+  if (lines.length !== 4 || lines[3] !== '') return false;
+  const [cssLine, codeLine, exportLine] = lines;
+  if (!cssLine.startsWith('export const css: string = ') || !cssLine.endsWith(';')) return false;
+  if (!codeLine.startsWith('const client: string = ') || !codeLine.endsWith(';')) return false;
+  if (exportLine !== 'export default client;') return false;
+  return isSingleJsonStringLiteral(cssLine.slice('export const css: string = '.length, -1))
+    && isSingleJsonStringLiteral(codeLine.slice('const client: string = '.length, -1));
 }
 
 function sourceViolations(files: Record<string, string>): string[] {
@@ -408,7 +409,7 @@ it('enforces the layer matrix and allowlists directly', () => {
       export { readFileSync, loadSpec, serve };
       export type { DashboardLoreGraph, DashboardSnapshot, AttemptRecord };
     `,
-    'observability/client.generated.ts': 'export const css = "body{}";\nexport default "console.log(1);";\n',
+    'observability/client.generated.ts': 'export const css: string = "body{}";\nconst client: string = "console.log(1);";\nexport default client;\n',
     'config.ts': '',
     'contracts.ts': '',
     'observability/model.ts': '',

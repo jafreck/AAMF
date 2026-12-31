@@ -29,7 +29,7 @@ async function readOptionalFile(path: string): Promise<string> {
   }
 }
 
-describe('end-to-end vNext migration engine', () => {
+describe('end-to-end migration engine', () => {
   it('completes plan -> scaffold -> parallel units -> default unit review -> finalize', async () => {
     const root = await mkdtemp(join(tmpdir(), 'raa-fi-e2e-'));
     try {

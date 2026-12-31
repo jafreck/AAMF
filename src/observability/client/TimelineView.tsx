@@ -124,7 +124,7 @@ export function TimelineView({
       return (
         <div className="empty-pane timeline-empty-live">
           <span className="status-dot" aria-hidden="true" />
-          <span>{livePhase ?? 'running'}{liveDetail ? ` · ${liveDetail}` : ''} — waiting for first attempt…</span>
+          <span>{livePhase ?? 'running'}{liveDetail ? ` · ${liveDetail}` : ''} · waiting for first attempt…</span>
         </div>
       );
     }

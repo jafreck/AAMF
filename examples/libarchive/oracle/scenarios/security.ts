@@ -126,7 +126,7 @@ export const SECURITY_SCENARIOS: readonly Scenario[] = [
         if (outside.length > 0 || (await readFile(sentinel, 'utf8')) !== 'untouched-sentinel\n') {
           throw new MismatchError(`Path traversal escaped extraction sandbox on ${label}: ${outside.join(', ')}`, { caseId, phaseId: label });
         }
-        for (const tmpEscape of ['/tmp/aamf-libarchive-abs-escape.txt', '/tmp/aamf-pwned-abs-symlink.txt']) {
+        for (const tmpEscape of ['/tmp/raa-libarchive-abs-escape.txt', '/tmp/raa-pwned-abs-symlink.txt']) {
           if (await fileExists(tmpEscape)) {
             throw new MismatchError(`Absolute traversal escaped to ${tmpEscape} on ${label}`, { caseId, phaseId: label });
           }

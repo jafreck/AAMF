@@ -1,8 +1,23 @@
 {
   "name": "@rewrite-almost-anything/raa",
   "version": "0.1.0",
-  "description": "Rewrite Almost Anything",
+  "description": "Migrate codebases between programming languages with deterministic agent orchestration",
   "license": "MIT",
+  "author": "Jacob Freck",
+  "homepage": "https://github.com/jafreck/RewriteAlmostAnything#readme",
+  "bugs": {
+    "url": "https://github.com/jafreck/RewriteAlmostAnything/issues"
+  },
+  "keywords": [
+    "code-migration",
+    "refactoring",
+    "legacy-modernization",
+    "ai-agents",
+    "agent-orchestration",
+    "scip",
+    "llm",
+    "typescript"
+  ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/jafreck/RewriteAlmostAnything.git"
