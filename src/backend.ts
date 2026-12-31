@@ -39,6 +39,7 @@ export type {
   ControlPlane,
   ControlStateResponse,
   ControlStatus,
+  DisplayConfig,
   PreflightSummary,
   RetryPreview,
   TaskCodeFileResponse,

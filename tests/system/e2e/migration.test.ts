@@ -425,7 +425,7 @@ function jsSpec(root: string, sourceDir: string, suffix: string, agents: Record<
     },
     checks: { lint: 'off', review: 'unit', offline: true },
     budgets: { maxRepairAttempts: 2 },
-    policy: { allowExternalDependencies: false },
+    dependencies: 'none',
     agents,
   }, root);
 }
@@ -552,7 +552,7 @@ describe('end-to-end real-subsystem migrations', () => {
           language: 'rust',
         },
         checks: { lint: 'hard', autoFormat: true, review: 'unit', offline: true },
-        policy: { allowExternalDependencies: false },
+        dependencies: 'none',
         agents,
       }, root);
 
@@ -625,7 +625,7 @@ describe('end-to-end real-subsystem migrations', () => {
           },
         },
         checks: { lint: 'off', review: 'unit', offline: true },
-        policy: { allowExternalDependencies: false },
+        dependencies: 'none',
         agents,
       }, root);
 

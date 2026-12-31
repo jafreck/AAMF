@@ -1,3 +1,4 @@
+import type { Spec } from '../config.ts';
 import type {
   CheckName,
   CheckResult,
@@ -214,9 +215,11 @@ export interface ConfigSummary {
   readonly onExhausted: 'pause' | 'continue';
 }
 
+export type DisplayConfig = Spec;
+
 export interface ConfigDocument {
   readonly path: string | null;
-  readonly config: Readonly<Record<string, unknown>>;
+  readonly config: DisplayConfig;
 }
 
 export interface PreflightSummary {

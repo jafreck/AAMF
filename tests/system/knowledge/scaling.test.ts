@@ -178,7 +178,7 @@ describe('real-Lore large-codebase scaling integration', () => {
           ],
         },
         target: { path: join(root, 'target'), language: 'javascript' },
-        budgets: { maxUnitFiles: 8, maxUnitLines: 500 },
+        planning: { maxUnitFiles: 8, maxUnitLines: 500 },
       }, root);
 
       const signal = new AbortController().signal;

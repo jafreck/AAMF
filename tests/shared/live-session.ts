@@ -166,7 +166,7 @@ export async function createLiveWorkspace(
       review: 'unit',
       offline: true,
     },
-    policy: { allowExternalDependencies: false },
+    dependencies: 'none',
     agents: {
       runtime,
       concurrency: 1,

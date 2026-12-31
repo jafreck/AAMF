@@ -200,7 +200,7 @@ export function createChecker(spec: Spec): CheckRunner {
     const results: CheckResult[] = [];
     await runInSandbox(spec, request, async job => {
       const scoped = request.scope === 'unit';
-      const hasDepPolicy = !spec.policy.allowExternalDependencies || spec.policy.prohibitedDependencies.length > 0;
+      const hasDepPolicy = spec.dependencies !== 'allow-all';
 
       const unitPath = request.unit ? assertSafeUnitPath(request.unit.root) : undefined;
       let parsedManifests: Map<string, ParsedPackageManifest> | undefined;

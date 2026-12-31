@@ -175,21 +175,40 @@ describe('unified LanguageAdapter registry', () => {
         name: 'zig-no-ext',
         source: { path: root, languages: ['typescript'] },
         target: { path: root, language: 'zig' },
-        policy: { allowExternalDependencies: false },
+        dependencies: 'none',
       }, root);
       const res1 = await checkDependencyPolicy(noExtSpec, language(noExtSpec, 'zig'), root, []);
       expect(res1.ok).toBe(false);
       expect(res1.output).toMatch(/does not declare a dependency parser/i);
 
+      const allowSpec = parseConfig({
+        name: 'zig-allow',
+        source: { path: root, languages: ['typescript'] },
+        target: { path: root, language: 'zig' },
+        dependencies: { allow: ['foo'] },
+      }, root);
+      const resAllow = await checkDependencyPolicy(allowSpec, language(allowSpec, 'zig'), root, []);
+      expect(resAllow.ok).toBe(false);
+      expect(resAllow.output).toMatch(/does not declare a dependency parser/i);
+
       const prohibitedSpec = parseConfig({
         name: 'zig-prohibited',
         source: { path: root, languages: ['typescript'] },
         target: { path: root, language: 'zig' },
-        policy: { allowExternalDependencies: true, prohibitedDependencies: ['evil'] },
+        dependencies: { deny: ['evil'] },
       }, root);
       const res2 = await checkDependencyPolicy(prohibitedSpec, language(prohibitedSpec, 'zig'), root, []);
       expect(res2.ok).toBe(false);
       expect(res2.output).toMatch(/does not declare a dependency parser/i);
+
+      const allowAllSpec = parseConfig({
+        name: 'zig-allow-all',
+        source: { path: root, languages: ['typescript'] },
+        target: { path: root, language: 'zig' },
+        dependencies: 'allow-all',
+      }, root);
+      const resAll = await checkDependencyPolicy(allowAllSpec, language(allowAllSpec, 'zig'), root, []);
+      expect(resAll.ok).toBe(true);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -213,7 +232,13 @@ describe('unified LanguageAdapter registry', () => {
         name: 'rust-ws',
         source: { path: root, languages: ['c'] },
         target: { path: root, language: 'rust' },
-        policy: { allowExternalDependencies: false, prohibitedDependencies: ['core'] },
+        dependencies: { deny: ['core'] },
+      }, root);
+      const rustNoneSpec = parseConfig({
+        name: 'rust-ws-none',
+        source: { path: root, languages: ['c'] },
+        target: { path: root, language: 'rust' },
+        dependencies: 'none',
       }, root);
       const rustPolicy = await checkDependencyPolicy(
         rustSpec,
@@ -222,6 +247,13 @@ describe('unified LanguageAdapter registry', () => {
         ['Cargo.toml', 'crates/core/Cargo.toml', 'crates/app/Cargo.toml'],
       );
       expect(rustPolicy.ok, rustPolicy.output).toBe(true);
+      const rustNonePolicy = await checkDependencyPolicy(
+        rustNoneSpec,
+        language(rustNoneSpec, 'rust'),
+        root,
+        ['Cargo.toml', 'crates/core/Cargo.toml', 'crates/app/Cargo.toml'],
+      );
+      expect(rustNonePolicy.ok, rustNonePolicy.output).toBe(true);
 
       await writeFile(
         join(root, 'Cargo.toml'),
@@ -306,7 +338,7 @@ describe('unified LanguageAdapter registry', () => {
         name: 'py-deps',
         source: { path: root, languages: ['typescript'] },
         target: { path: root, language: 'python' },
-        policy: { allowExternalDependencies: false, allowedDependencies: ['pytest'] },
+        dependencies: { allow: ['pytest'] },
       }, root);
       const pyPolicy = await checkDependencyPolicy(
         pySpec,
@@ -315,6 +347,19 @@ describe('unified LanguageAdapter registry', () => {
         ['requirements.txt'],
       );
       expect(pyPolicy.ok, pyPolicy.output).toBe(true);
+
+      await writeFile(
+        join(root, 'requirements.txt'),
+        'pytest>=8.0\nrequests>=2.0\n',
+      );
+      const pyDisallowed = await checkDependencyPolicy(
+        pySpec,
+        language(pySpec, 'python'),
+        root,
+        ['requirements.txt'],
+      );
+      expect(pyDisallowed.ok).toBe(false);
+      expect(pyDisallowed.output).toContain('external dependency not allowed: requests');
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -536,7 +581,13 @@ describe('unified LanguageAdapter registry', () => {
         name: 'node-ws',
         source: { path: nodeRoot, languages: ['typescript'] },
         target: { path: nodeRoot, language: 'typescript' },
-        policy: { allowExternalDependencies: false, prohibitedDependencies: ['@org/shared'] },
+        dependencies: 'none',
+      }, nodeRoot);
+      const nodeDenySpec = parseConfig({
+        name: 'node-ws-deny',
+        source: { path: nodeRoot, languages: ['typescript'] },
+        target: { path: nodeRoot, language: 'typescript' },
+        dependencies: { deny: ['@org/shared'] },
       }, nodeRoot);
 
       const okArray = await checkDependencyPolicy(nodeSpec, language(nodeSpec, 'typescript'), nodeRoot, nodeFiles);
@@ -561,7 +612,7 @@ describe('unified LanguageAdapter registry', () => {
         join(nodeRoot, 'packages/web/package.json'),
         JSON.stringify({ name: '@org/web', dependencies: { '@org/shared': '^1.0.0' } }),
       );
-      const externalSemver = await checkDependencyPolicy(nodeSpec, language(nodeSpec, 'typescript'), nodeRoot, nodeFiles);
+      const externalSemver = await checkDependencyPolicy(nodeDenySpec, language(nodeDenySpec, 'typescript'), nodeRoot, nodeFiles);
       expect(externalSemver.ok).toBe(false);
       expect(externalSemver.output).toContain('prohibited dependency @org/shared');
 
@@ -597,7 +648,7 @@ describe('unified LanguageAdapter registry', () => {
         name: 'py-poetry',
         source: { path: pyRoot, languages: ['typescript'] },
         target: { path: pyRoot, language: 'python' },
-        policy: { allowExternalDependencies: false, allowedDependencies: ['pytest'] },
+        dependencies: { allow: ['pytest'] },
       }, pyRoot);
       const pyOk = await checkDependencyPolicy(
         pySpec,

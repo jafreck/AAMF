@@ -8,7 +8,6 @@ const positive = z.int().positive();
 const timeout = positive.max(2_147_483_647);
 const nonNegInt = z.int().nonnegative();
 const text = z.string().regex(/\S/).refine(value => !value.includes('\0'), 'Unexpected NUL');
-const strings = z.array(text).default([]);
 const langName = z.string().trim().regex(/^[a-zA-Z0-9.+#_-]+$/).toLowerCase();
 const extension = z.string().regex(/^\.?[a-zA-Z0-9_+.-]*[a-zA-Z0-9_+]$/);
 const envMap = z.record(z.string().regex(/^[A-Z_][A-Z_0-9]*$/i), text).default({});
@@ -168,17 +167,14 @@ const targetSchema = z.strictObject({
   }).prefault({}),
 });
 
-const dependenciesSchema = strings.transform(values => [...new Set(values)].sort());
+const dependencyListSchema = z.array(text).min(1).transform(values => [...new Set(values)].sort());
 
-const policySchema = z.strictObject({
-  allowExternalDependencies: z.boolean().default(true),
-  allowedDependencies: dependenciesSchema,
-  prohibitedDependencies: dependenciesSchema,
-}).superRefine((value, ctx) => {
-  if (value.prohibitedDependencies.some(name => value.allowedDependencies.includes(name))) {
-    ctx.addIssue({ code: 'custom', path: ['allowedDependencies'], message: 'Cannot allow a prohibited dependency' });
-  }
-});
+const dependencyPolicySchema = z.union([
+  z.enum(['allow-all', 'none']),
+  z.strictObject({ allow: dependencyListSchema }),
+  z.strictObject({ deny: dependencyListSchema }),
+]).default('allow-all');
+export type DependencyPolicy = z.infer<typeof dependencyPolicySchema>;
 
 const modelRouteSchema = z.strictObject({
   model: text.optional(),
@@ -189,6 +185,11 @@ const modelRouteSchema = z.strictObject({
   'Model route must specify at least one setting',
 );
 export type ModelRoute = z.infer<typeof modelRouteSchema>;
+
+const modelRouteInputSchema = z.union([
+  text.transform((model): ModelRoute => ({ model })),
+  modelRouteSchema,
+]);
 
 const agentsSchema = z.strictObject({
   runtime: z.enum(['copilot', 'claude-code', 'deepseek', 'antigravity']).default('antigravity'),
@@ -202,21 +203,22 @@ const agentsSchema = z.strictObject({
   transportRetries: nonNegInt.default(1),
   schemaRetries: nonNegInt.default(2),
   models: z.strictObject({
-    default: modelRouteSchema.optional(),
-    planner: modelRouteSchema.optional(),
-    worker: modelRouteSchema.optional(),
-    reviewer: modelRouteSchema.optional(),
+    default: modelRouteInputSchema.optional(),
+    planner: modelRouteInputSchema.optional(),
+    worker: modelRouteInputSchema.optional(),
+    reviewer: modelRouteInputSchema.optional(),
     escalate: modelRouteSchema.extend({ onAttempt: positive }).optional(),
   }).prefault({}),
 });
 
 export const schema = z.strictObject({
+  $schema: z.string().optional(),
   name: id,
   stateDir: text.default('.raa'),
   source: sourceSchema,
   target: targetSchema,
   guidance: z.union([text, z.array(text)]).default([]).transform(value => Array.isArray(value) ? value : [value]),
-  policy: policySchema.prefault({}),
+  dependencies: dependencyPolicySchema,
   checks: z.strictObject({
     lint: z.enum(['hard', 'advisory', 'off']).default('advisory'),
     autoFormat: z.boolean().default(true),
@@ -224,18 +226,28 @@ export const schema = z.strictObject({
     offline: z.boolean().default(false),
     timeoutMs: timeout.default(300_000),
   }).prefault({}),
+  planning: z.strictObject({
+    maxUnitFiles: positive.default(100),
+    maxUnitLines: positive.default(25_000),
+  }).prefault({}),
   budgets: z.strictObject({
     maxRepairAttempts: nonNegInt.default(3),
     maxReviewRounds: nonNegInt.default(2),
     maxReplans: nonNegInt.default(5),
-    maxUnitFiles: positive.default(100),
-    maxUnitLines: positive.default(25_000),
     onExhausted: z.enum(['pause', 'continue']).default('pause'),
     tokenBudget: positive.optional(),
   }).prefault({}),
   agents: agentsSchema.prefault({}),
   languages: z.record(z.string().regex(/^[a-z0-9][a-z0-9.+#_-]*$/), customLanguageSchema).default({}),
-});
+}).superRefine((value, ctx) => {
+  if (value.checks.lint === 'hard' && value.target.commands.lint === false) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['checks', 'lint'],
+      message: 'checks.lint cannot be "hard" when target.commands.lint is false',
+    });
+  }
+}).transform(({ $schema: _schema, ...spec }) => spec);
 
 export type Spec = z.infer<typeof schema>;
 export type CustomLanguagePack = z.infer<typeof customLanguageSchema>;

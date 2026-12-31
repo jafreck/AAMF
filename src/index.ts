@@ -14,6 +14,7 @@ import {
   type ConfigSummary,
   type ControlPlane,
   type ControlStatus,
+  type DisplayConfig,
   type DryRunPreview,
   type MigrationBackend,
   type MigrationSpec,
@@ -53,7 +54,7 @@ function redactEnvMap(env: Readonly<Record<string, string>>): Record<string, str
   return Object.fromEntries(Object.keys(env).sort().map(key => [key, '[redacted]']));
 }
 
-export function sanitizeSpecForDisplay(spec: MigrationSpec): Readonly<Record<string, unknown>> {
+export function sanitizeSpecForDisplay(spec: MigrationSpec): DisplayConfig {
   const indexers = Object.fromEntries(
     Object.entries(spec.source.indexing.indexers).map(([lang, entry]) => [
       lang,

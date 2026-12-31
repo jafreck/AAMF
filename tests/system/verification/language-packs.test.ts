@@ -98,7 +98,7 @@ describe('non-JS language packs under OS confinement', () => {
         source: { path: sourceDir, languages: ['typescript'] },
         target: { path: targetDir, language: 'rust' },
         checks: { lint: 'hard', autoFormat: true, offline: true },
-        policy: { allowExternalDependencies: false },
+        dependencies: 'none',
       }, root);
 
       const reconciler = createReconciler(spec);
@@ -277,7 +277,7 @@ describe('non-JS language packs under OS confinement', () => {
           },
         },
         checks: { lint: 'off', offline: true },
-        policy: { allowExternalDependencies: false },
+        dependencies: 'none',
       }, root);
 
       const checker = createChecker(spec);

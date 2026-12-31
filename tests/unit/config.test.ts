@@ -17,10 +17,24 @@ describe('config schema', () => {
     expect(spec.checks.review).toBe('unit');
     expect(spec.checks.lint).toBe('advisory');
     expect(spec.checks.autoFormat).toBe(true);
+    expect(spec.dependencies).toBe('allow-all');
+    expect(spec.planning).toEqual({ maxUnitFiles: 100, maxUnitLines: 25_000 });
     expect(spec.budgets.maxRepairAttempts).toBe(3);
     expect(spec.budgets.onExhausted).toBe('pause');
     expect(spec.agents.runtime).toBe('antigravity');
     expect(spec.agents.schemaRetries).toBe(2);
+  });
+
+  it('accepts and strips optional top-level $schema', () => {
+    const spec = parseConfig({
+      $schema: 'https://example.invalid/raa/migration.config.schema.json',
+      name: 'demo',
+      source: { path: './src', languages: 'python' },
+      target: { path: './out', language: 'typescript' },
+    }, '/workspace');
+
+    expect('$schema' in spec).toBe(false);
+    expect(spec.name).toBe('demo');
   });
 
   it('accepts string, scoped object, or false opt-out for commands', () => {
@@ -66,13 +80,114 @@ describe('config schema', () => {
     expect(runIdentityDigest(first)).toBe(runIdentityDigest(second));
   });
 
-  it('rejects conflicting allowed and prohibited dependencies', () => {
-    expect(() => parseConfig({
+  it('validates all four dependencies policy forms and rejects ambiguous or legacy policy blocks', () => {
+    const base = {
       name: 'demo',
       source: { path: './src', languages: ['c'] },
       target: { path: './out', language: 'rust' },
-      policy: { allowedDependencies: ['serde'], prohibitedDependencies: ['serde'] },
+    };
+
+    expect(parseConfig({ ...base }, '/workspace').dependencies).toBe('allow-all');
+    expect(parseConfig({ ...base, dependencies: 'allow-all' }, '/workspace').dependencies).toBe('allow-all');
+    expect(parseConfig({ ...base, dependencies: 'none' }, '/workspace').dependencies).toBe('none');
+    expect(parseConfig({ ...base, dependencies: { allow: ['tokio', 'serde', 'tokio'] } }, '/workspace').dependencies).toEqual({
+      allow: ['serde', 'tokio'],
+    });
+    expect(parseConfig({ ...base, dependencies: { deny: ['openssl', 'openssl', 'curl'] } }, '/workspace').dependencies).toEqual({
+      deny: ['curl', 'openssl'],
+    });
+
+    const invalidCases: Record<string, unknown>[] = [
+      { ...base, dependencies: { allow: ['serde'], deny: ['openssl'] } },
+      { ...base, dependencies: { allow: [] } },
+      { ...base, dependencies: { deny: [] } },
+      { ...base, dependencies: {} },
+      { ...base, policy: { allowExternalDependencies: false } },
+    ];
+    for (const input of invalidCases) {
+      expect(() => parseConfig(input, '/workspace')).toThrow(ConfigurationError);
+    }
+  });
+
+  it('supports shorthand string model routes alongside object routes and Copilot long_context', () => {
+    const spec = parseConfig({
+      name: 'demo',
+      source: { path: './src', languages: ['python'] },
+      target: { path: './out', language: 'rust' },
+      agents: {
+        runtime: 'copilot',
+        models: {
+          default: 'claude-sonnet-4-6',
+          planner: { model: 'gpt-5', effort: 'high', context: 'long_context' },
+          worker: 'claude-sonnet-4-6',
+          reviewer: { context: null },
+          escalate: { model: 'gpt-5', effort: 'max', context: 'long_context', onAttempt: 2 },
+        },
+      },
+    }, '/workspace');
+
+    expect(spec.agents.models.default).toEqual({ model: 'claude-sonnet-4-6' });
+    expect(spec.agents.models.planner).toEqual({ model: 'gpt-5', effort: 'high', context: 'long_context' });
+    expect(spec.agents.models.worker).toEqual({ model: 'claude-sonnet-4-6' });
+    expect(spec.agents.models.reviewer).toEqual({ context: null });
+    expect(spec.agents.models.escalate).toEqual({ model: 'gpt-5', effort: 'max', context: 'long_context', onAttempt: 2 });
+    expect(parseConfig(spec, '/workspace')).toEqual(spec);
+
+    expect(() => parseConfig({
+      name: 'demo',
+      source: { path: './src', languages: ['python'] },
+      target: { path: './out', language: 'rust' },
+      agents: { models: { default: '   ' } },
     }, '/workspace')).toThrow(ConfigurationError);
+  });
+
+  it('configures unit sizing under planning and rejects maxUnitFiles/maxUnitLines under budgets', () => {
+    const spec = parseConfig({
+      name: 'demo',
+      source: { path: './src', languages: ['python'] },
+      target: { path: './out', language: 'rust' },
+      planning: { maxUnitFiles: 40, maxUnitLines: 12_000 },
+    }, '/workspace');
+    expect(spec.planning).toEqual({ maxUnitFiles: 40, maxUnitLines: 12_000 });
+
+    expect(() => parseConfig({
+      name: 'demo',
+      source: { path: './src', languages: ['python'] },
+      target: { path: './out', language: 'rust' },
+      budgets: { maxUnitFiles: 40 },
+    }, '/workspace')).toThrow(ConfigurationError);
+
+    expect(() => parseConfig({
+      name: 'demo',
+      source: { path: './src', languages: ['python'] },
+      target: { path: './out', language: 'rust' },
+      budgets: { maxUnitLines: 12_000 },
+    }, '/workspace')).toThrow(ConfigurationError);
+  });
+
+  it('rejects checks.lint hard when target.commands.lint is false', () => {
+    let caught: unknown;
+    try {
+      parseConfig({
+        name: 'demo',
+        source: { path: './src', languages: ['c'] },
+        target: { path: './out', language: 'rust', commands: { lint: false } },
+        checks: { lint: 'hard' },
+      }, '/workspace');
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(ConfigurationError);
+    expect((caught as ConfigurationError).issues).toEqual([
+      expect.objectContaining({ path: ['checks', 'lint'] }),
+    ]);
+
+    expect(() => parseConfig({
+      name: 'demo',
+      source: { path: './src', languages: ['c'] },
+      target: { path: './out', language: 'rust', commands: { lint: false } },
+      checks: { lint: 'off' },
+    }, '/workspace')).not.toThrow();
   });
 
   it('loads a migration config file from disk and resolves relative paths against its directory', () => {
