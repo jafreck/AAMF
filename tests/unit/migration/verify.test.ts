@@ -1,10 +1,16 @@
 import { describe, expect, it } from 'vitest';
-import type { Plan, Source, Unit } from '../../../src/contracts.ts';
+import type { Plan, Revision, Source, Unit } from '../../../src/contracts.ts';
 import {
+  boundedTargetDiff,
   loadUnitSourceContext,
+  TARGET_DIFF_MAX_CHARS,
+  TARGET_DIFF_MAX_FILES,
+  TARGET_DIFF_MAX_LINES,
+  TARGET_DIFF_SUMMARY_MAX_FILES,
   UNIT_RAW_CONTEXT_MAX_FILES,
   UNIT_RAW_CONTEXT_MAX_LINES,
 } from '../../../src/migration/verify.ts';
+import type { DiffStatEntry, Git } from '../../../src/workspace/index.ts';
 import { makeSource } from '../../shared/fixtures.ts';
 
 describe('loadUnitSourceContext', () => {
@@ -238,5 +244,121 @@ describe('loadUnitSourceContext', () => {
     expect(await loadUnitSourceContext(instrumented, plan, emptyUnit, false)).toBeUndefined();
     const fallback = await loadUnitSourceContext(instrumented, plan, emptyUnit, true);
     expect(JSON.parse(fallback!)).toMatchObject({ totals: { files: UNIT_RAW_CONTEXT_MAX_FILES + 1 } });
+  });
+});
+
+function makeDiffGit(
+  stats: readonly DiffStatEntry[],
+  diffText: string,
+): { readonly git: Pick<Git, 'diff' | 'diffStat'>; readonly calls: { diff: number; diffStatScopes: (readonly string[] | undefined)[] } } {
+  const calls: { diff: number; diffStatScopes: (readonly string[] | undefined)[] } = {
+    diff: 0,
+    diffStatScopes: [],
+  };
+  const filterByScope = (entries: readonly DiffStatEntry[], paths?: readonly string[]) =>
+    entries.filter(entry => !paths?.length || paths.includes('.') || paths.some(p => entry.path === p || entry.path.startsWith(`${p}/`)));
+  return {
+    calls,
+    git: {
+      async diffStat(_base, _head, paths) {
+        calls.diffStatScopes.push(paths);
+        return filterByScope(stats, paths);
+      },
+      async diff() {
+        calls.diff++;
+        return diffText;
+      },
+    },
+  };
+}
+
+describe('boundedTargetDiff', () => {
+  const base: Revision = { commit: 'a'.repeat(40), tree: '1'.repeat(40) };
+  const head: Revision = { commit: 'b'.repeat(40), tree: '2'.repeat(40) };
+
+  it('returns empty string without invoking git.diff when no scoped files changed', async () => {
+    const { git, calls } = makeDiffGit([{ path: 'other/a.js', added: 2, deleted: 0, binary: false }], 'unused');
+    expect(await boundedTargetDiff(git, base, head, ['unit-a'])).toBe('');
+    expect(calls.diff).toBe(0);
+  });
+
+  it('returns full diff for small changes both unscoped and scoped', async () => {
+    const stats: DiffStatEntry[] = Array.from({ length: TARGET_DIFF_MAX_FILES }, (_, i) => ({
+      path: `src/unit/f${String(i).padStart(2, '0')}.js`,
+      added: 3,
+      deleted: 1,
+      binary: false,
+    }));
+    const rawDiff = '--- a/src/unit/f00.js\n+++ b/src/unit/f00.js\n+export const ok = true;\n';
+    const { git, calls } = makeDiffGit(stats, rawDiff);
+
+    expect(await boundedTargetDiff(git, base, head)).toBe(rawDiff);
+    expect(await boundedTargetDiff(git, base, head, ['src/unit'])).toBe(rawDiff);
+    expect(calls.diff).toBe(2);
+    expect(calls.diffStatScopes).toEqual([undefined, ['src/unit']]);
+  });
+
+  it('returns a bounded summary without calling git.diff when file count exceeds threshold (unscoped and scoped)', async () => {
+    const stats: DiffStatEntry[] = Array.from({ length: TARGET_DIFF_MAX_FILES + 1 }, (_, i) => ({
+      path: `src/large-unit/f${String(i).padStart(3, '0')}.js`,
+      added: 2,
+      deleted: 1,
+      binary: false,
+    }));
+    const { git, calls } = makeDiffGit(stats, 'should-not-be-called');
+
+    const unscoped = await boundedTargetDiff(git, base, head);
+    const scoped = await boundedTargetDiff(git, base, head, ['src/large-unit']);
+    expect(calls.diff).toBe(0);
+    for (const summary of [unscoped, scoped]) {
+      expect(summary).toContain(`Target diff summary (${TARGET_DIFF_MAX_FILES + 1} changed files`);
+      expect(summary).toContain('- src/large-unit/f000.js (+2/-1)');
+      expect(summary).toContain(`- src/large-unit/f${String(TARGET_DIFF_MAX_FILES).padStart(3, '0')}.js (+2/-1)`);
+      expect(summary).not.toContain('more changed files');
+    }
+  });
+
+  it('truncates summary list when changed files exceed summary cap', async () => {
+    const total = TARGET_DIFF_SUMMARY_MAX_FILES + 5;
+    const stats: DiffStatEntry[] = Array.from({ length: total }, (_, i) => ({
+      path: `src/f${String(i).padStart(4, '0')}.js`,
+      added: 1,
+      deleted: 0,
+      binary: false,
+    }));
+    const { git, calls } = makeDiffGit(stats, 'should-not-be-called');
+
+    const summary = await boundedTargetDiff(git, base, head);
+    expect(calls.diff).toBe(0);
+    expect(summary).toContain(`Target diff summary (${total} changed files`);
+    expect(summary).toContain(`- src/f${String(TARGET_DIFF_SUMMARY_MAX_FILES - 1).padStart(4, '0')}.js (+1/-0)`);
+    expect(summary).not.toContain(`- src/f${String(TARGET_DIFF_SUMMARY_MAX_FILES).padStart(4, '0')}.js`);
+    expect(summary).toContain('... and 5 more changed files');
+  });
+
+  it('gates on changed line count, binary files, and oversized single-line diffs', async () => {
+    const manyLines = makeDiffGit(
+      [{ path: 'src/big.js', added: TARGET_DIFF_MAX_LINES + 1, deleted: 0, binary: false }],
+      'should-not-be-called',
+    );
+    const lineSummary = await boundedTargetDiff(manyLines.git, base, head, ['src/big.js']);
+    expect(manyLines.calls.diff).toBe(0);
+    expect(lineSummary).toContain(`- src/big.js (+${TARGET_DIFF_MAX_LINES + 1}/-0)`);
+
+    const binaryChange = makeDiffGit(
+      [{ path: 'assets/logo.png', added: 0, deleted: 0, binary: true }],
+      'should-not-be-called',
+    );
+    const binarySummary = await boundedTargetDiff(binaryChange.git, base, head);
+    expect(binaryChange.calls.diff).toBe(0);
+    expect(binarySummary).toContain('- assets/logo.png (binary)');
+
+    const hugeSingleLine = makeDiffGit(
+      [{ path: 'src/bundle.min.js', added: 1, deleted: 0, binary: false }],
+      'x'.repeat(TARGET_DIFF_MAX_CHARS + 1),
+    );
+    const charSummary = await boundedTargetDiff(hugeSingleLine.git, base, head, ['src/bundle.min.js']);
+    expect(hugeSingleLine.calls.diff).toBe(1);
+    expect(charSummary).toContain('- src/bundle.min.js (+1/-0)');
   });
 });

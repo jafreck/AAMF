@@ -24,10 +24,48 @@ import {
   type AttemptScope,
 } from '../state/store.ts';
 import { dispatchAttempt, toTaskRef, toUnitRef, upstreamContractsFor } from './dispatch.ts';
+import type { DiffStatEntry, Git } from '../workspace/index.ts';
 import { MigrationPausedError, type Services } from './services.ts';
 
 export const UNIT_RAW_CONTEXT_MAX_FILES = 20;
 export const UNIT_RAW_CONTEXT_MAX_LINES = 4_000;
+export const TARGET_DIFF_MAX_FILES = 25;
+export const TARGET_DIFF_MAX_LINES = 2_000;
+export const TARGET_DIFF_MAX_CHARS = 64 * 1024;
+export const TARGET_DIFF_SUMMARY_MAX_FILES = 200;
+
+function formatTargetDiffSummary(stats: readonly DiffStatEntry[]): string {
+  const listed = stats.slice(0, TARGET_DIFF_SUMMARY_MAX_FILES);
+  const remainder = stats.length - listed.length;
+  return [
+    `Target diff summary (${stats.length} changed files; inspect target files directly in cwd):`,
+    ...listed.map(entry => (entry.binary ? `- ${entry.path} (binary)` : `- ${entry.path} (+${entry.added}/-${entry.deleted})`)),
+    ...(remainder > 0 ? [`... and ${remainder} more changed files`] : []),
+  ].join('\n');
+}
+
+export async function boundedTargetDiff(
+  git: Pick<Git, 'diff' | 'diffStat'>,
+  base: Revision,
+  current: Revision,
+  scopePaths?: readonly string[],
+): Promise<string> {
+  const stats = await git.diffStat(base, current, scopePaths);
+  if (!stats.length) return '';
+  const totalLines = stats.reduce((sum, entry) => sum + entry.added + entry.deleted, 0);
+  if (
+    stats.length > TARGET_DIFF_MAX_FILES
+    || totalLines > TARGET_DIFF_MAX_LINES
+    || stats.some(entry => entry.binary)
+  ) {
+    return formatTargetDiffSummary(stats);
+  }
+  const fullDiff = await git.diff(base, current, scopePaths);
+  if (fullDiff.length > TARGET_DIFF_MAX_CHARS) {
+    return formatTargetDiffSummary(stats);
+  }
+  return fullDiff;
+}
 
 export async function loadUnitSourceContext(
   source: Source,
@@ -237,7 +275,7 @@ export async function runCheckAndRepair(
     }
 
     const guidance = activeGuidanceFor(s.writer.db, params.unit?.id);
-    const diff = await s.git.diff(params.base, current, params.unit ? [params.unit.root] : undefined);
+    const diff = await boundedTargetDiff(s.git, params.base, current, params.unit ? [params.unit.root] : undefined);
     const sourceContext = params.unit
       ? await loadUnitSourceContext(s.source, params.plan, params.unit)
       : undefined;
@@ -343,7 +381,7 @@ export async function runReviewLoop(
       : params.unit
         ? [params.unit.root]
         : undefined;
-    const diff = await s.git.diff(params.base, current, diffPaths);
+    const diff = await boundedTargetDiff(s.git, params.base, current, diffPaths);
     const sourceContext = params.task
       ? await s.source.context(params.task.sources, params.task.ranges)
       : params.unit
