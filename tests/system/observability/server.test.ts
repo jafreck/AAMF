@@ -420,7 +420,7 @@ describe('React Flow dashboard HTTP and SSE server', () => {
           for (const listener of listeners) listener();
           return status;
         },
-        previewRetry: target => backend.open(spec).previewRetry(target),
+        previewRetry: target => backend.open(spec).previewUndo(target),
         retry: async target => {
           if (target === 'unit:alpha') {
             throw new DomainError('conflict', 'Another migration session is currently active');

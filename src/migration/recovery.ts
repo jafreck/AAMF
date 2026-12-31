@@ -89,6 +89,8 @@ function remapTaskCommits(
 export type { RewindResult, UndoPreview, UndoResult };
 
 export function previewUndo(db: Parameters<typeof listUnits>[0], selector: string): UndoPreview {
+  const run = getRun(db);
+  if (!run?.headCommit) throw new Error('Run has no recorded head commit');
   const resolved = resolveSelector(db, selector);
   const allUnits = listUnits(db);
   const allTasks = listTasks(db);
@@ -96,7 +98,9 @@ export function previewUndo(db: Parameters<typeof listUnits>[0], selector: strin
   if (resolved.kind === 'unit') {
     const invalidatedSet = transitiveDependents(unitEdges, [resolved.unitId]);
     const invalidatedUnits = allUnits.filter(u => invalidatedSet.has(u.id)).map(u => u.id);
-    const invalidatedTasks = allTasks.filter(t => invalidatedSet.has(t.unitId)).map(t => t.id);
+    const invalidatedTasks = invalidatedUnits.flatMap(unitId =>
+      allTasks.filter(t => t.unitId === unitId).map(t => t.id),
+    );
     const preservedUnits = allUnits.filter(u => !invalidatedSet.has(u.id) && u.status === 'done').map(u => u.id);
     const preservedTasks = allTasks.filter(t => !invalidatedSet.has(t.unitId) && t.status === 'done').map(t => t.id);
     return {

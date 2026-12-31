@@ -4,6 +4,7 @@ import { previewUndo } from '../../../src/migration/recovery.ts';
 import {
   formatAttemptHuman,
   formatCheckpointHuman,
+  formatDryRunHuman,
   formatGuidanceChangeHuman,
   formatGuidanceHuman,
   formatInspectViewHuman,
@@ -13,6 +14,7 @@ import {
   formatRewindHuman,
   formatSnapshotHuman,
   formatUndoHuman,
+  formatUndoPreviewHuman,
 } from '../../../src/observability/cli-format.ts';
 import {
   createProcessControlPlane,
@@ -61,6 +63,8 @@ describe('previewUndo blast radius calculation', () => {
     updateTask(writer, 'alpha-b', { status: 'done' });
     updateTask(writer, 'beta-c', { status: 'done' });
     updateTask(writer, 'app-main', { status: 'done' });
+    expect(() => previewUndo(db, 'unit:alpha')).toThrow('Run has no recorded head commit');
+    setRunHead(writer, { commit: '1'.repeat(40), tree: '2'.repeat(40) }, 'paused');
     finish(writer, 'paused');
 
     const unitPreview = previewUndo(db, 'unit:alpha');
@@ -411,5 +415,75 @@ describe('telemetry, live workers, unpriced cost, and CLI formatters', () => {
       lastError: null,
     });
     control.dispose?.();
+  });
+
+  it('formats undo previews and dry-run previews with blast radius details', () => {
+    const taskPreview = {
+      targetKind: 'task' as const,
+      unitId: 'alpha',
+      taskId: 'alpha-b',
+      invalidatedUnits: ['alpha', 'app'],
+      invalidatedTasks: ['alpha-b', 'app-main'],
+      preservedUnits: ['beta'],
+      preservedTasks: ['alpha-a', 'beta-c'],
+    };
+    const taskPreviewText = formatUndoPreviewHuman(taskPreview);
+    expect(taskPreviewText).toBe([
+      'Undo preview (task:alpha-b)',
+      '  Invalidated units (2): alpha, app',
+      '  Invalidated tasks (2): alpha-b, app-main',
+      '  Preserved units   (1): beta',
+      '  Preserved tasks   (2): alpha-a, beta-c',
+    ].join('\n'));
+
+    const unitPreviewText = formatUndoPreviewHuman({
+      targetKind: 'unit',
+      unitId: 'app',
+      taskId: null,
+      invalidatedUnits: ['app'],
+      invalidatedTasks: ['app-main'],
+      preservedUnits: [],
+      preservedTasks: [],
+    });
+    expect(unitPreviewText).toBe([
+      'Undo preview (unit:app)',
+      '  Invalidated units (1): app',
+      '  Invalidated tasks (1): app-main',
+      '  Preserved units   (0): none',
+      '  Preserved tasks   (0): none',
+    ].join('\n'));
+
+    const plainDryRun = formatDryRunHuman({
+      until: 'plan',
+      target: '/tmp/target',
+      selectedFiles: 4,
+      runtime: 'copilot',
+      concurrency: 2,
+    });
+    expect(plainDryRun).toBe([
+      'Dry-run preview (until: plan)',
+      '  Target:      /tmp/target',
+      '  Files:       4',
+      '  Runtime:     copilot (concurrency 2)',
+    ].join('\n'));
+
+    const retryDryRun = formatDryRunHuman({
+      until: 'final',
+      target: '/tmp/target',
+      selectedFiles: 4,
+      runtime: 'copilot',
+      concurrency: 2,
+      status: 'paused',
+      undoPreview: taskPreview,
+    });
+    expect(retryDryRun).toBe([
+      'Dry-run preview (until: final)',
+      '  Target:      /tmp/target',
+      '  Files:       4',
+      '  Runtime:     copilot (concurrency 2)',
+      '  Run status:  paused',
+      '',
+      taskPreviewText,
+    ].join('\n'));
   });
 });
