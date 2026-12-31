@@ -8,8 +8,10 @@ import { createInterface } from 'node:readline';
 import { z } from 'zod';
 import type { CheckResult, VerifyMcpOptions, VerifyMcpServer } from '../contracts.ts';
 import { containsPath, errorCode, normalizeComparablePath } from '../platform.ts';
+import { sliceHeadUtf8 } from './index.ts';
 
 const PROTOCOL_VERSION = '2025-03-26';
+const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2024-11-05', '2025-03-26', '2025-06-18']);
 const MAX_BODY_BYTES = 256 * 1024;
 const MAX_READ_BYTES = 64 * 1024;
 const DEFAULT_LIMIT_LINES = 200;
@@ -43,68 +45,46 @@ const jsonRpcRequestSchema = z.object({
 });
 
 const verifyWorkspaceArgsSchema = z.strictObject({
-  includeTest: z.boolean().optional(),
-  includeOracle: z.boolean().optional(),
-  includeLint: z.boolean().optional(),
-  oracleFilter: z.string().regex(/^[A-Za-z0-9_.:/-]{1,128}$/).optional(),
+  includeTest: z.boolean().optional().describe('Run target unit tests (default: true)'),
+  includeOracle: z.boolean().optional().describe('Run the verification oracle when configured (default: true)'),
+  includeLint: z.boolean().optional().describe('Run lint checks when configured (default: true)'),
+  oracleFilter: z.string().regex(/^[A-Za-z0-9_.:/-]{1,128}$/).optional().describe(
+    'Optional oracle suite or case filter passed via RAA_ORACLE_FILTER for targeted iteration',
+  ),
 });
 
 const listOracleLogsArgsSchema = z.strictObject({
-  logDir: z.string().min(1).optional(),
+  logDir: z.string().min(1).optional().describe('Known oracle log directory path (defaults to latest)'),
 });
 
 const readOracleLogArgsSchema = z.strictObject({
-  file: z.string().min(1),
-  logDir: z.string().min(1).optional(),
-  offsetLine: z.int().min(1).optional(),
-  limitLines: z.int().min(1).max(MAX_LIMIT_LINES).optional(),
-  contains: z.string().optional(),
+  file: z.string().min(1).describe('Relative path inside the oracle log directory'),
+  logDir: z.string().min(1).optional().describe('Known oracle log directory path (defaults to latest)'),
+  offsetLine: z.int().min(1).optional().describe('1-based start line (default: 1)'),
+  limitLines: z.int().min(1).max(MAX_LIMIT_LINES).optional().describe('Maximum lines to return (default: 200)'),
+  contains: z.string().optional().describe('Optional case-sensitive substring filter'),
 });
+
+function toolInputSchema(schema: z.ZodType): Record<string, unknown> {
+  const { $schema: _schema, ...json } = z.toJSONSchema(schema);
+  return json;
+}
 
 const TOOL_DEFINITIONS = [
   {
     name: 'verify_workspace',
     description: 'Run host-managed workspace verification checks (build, test, lint, and oracle) against the current target checkout.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        includeTest: { type: 'boolean', description: 'Run target unit tests (default: true)' },
-        includeOracle: { type: 'boolean', description: 'Run the verification oracle when configured (default: true)' },
-        includeLint: { type: 'boolean', description: 'Run lint checks when configured (default: true)' },
-        oracleFilter: {
-          type: 'string',
-          description: 'Optional oracle suite or case filter passed via RAA_ORACLE_FILTER for targeted iteration',
-        },
-      },
-      additionalProperties: false,
-    },
+    inputSchema: toolInputSchema(verifyWorkspaceArgsSchema),
   },
   {
     name: 'list_oracle_logs',
     description: 'List files stored in the latest or specified oracle log directory.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        logDir: { type: 'string', description: 'Known oracle log directory path (defaults to latest)' },
-      },
-      additionalProperties: false,
-    },
+    inputSchema: toolInputSchema(listOracleLogsArgsSchema),
   },
   {
     name: 'read_oracle_log',
-    description: 'Read a line slice or filtered lines from a file in an oracle log directory.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        file: { type: 'string', description: 'Relative path inside the oracle log directory' },
-        logDir: { type: 'string', description: 'Known oracle log directory path (defaults to latest)' },
-        offsetLine: { type: 'integer', minimum: 1, description: '1-based start line (default: 1)' },
-        limitLines: { type: 'integer', minimum: 1, maximum: MAX_LIMIT_LINES, description: 'Maximum lines to return (default: 200)' },
-        contains: { type: 'string', description: 'Optional case-sensitive substring filter' },
-      },
-      required: ['file'],
-      additionalProperties: false,
-    },
+    description: 'Read a line slice or filtered lines from a file in an oracle log directory. When truncated is true, totalLines and matchedLines are null because reading stopped early.',
+    inputSchema: toolInputSchema(readOracleLogArgsSchema),
   },
 ] as const;
 
@@ -116,19 +96,8 @@ function toolTextResult(payload: unknown, isError = false) {
 }
 
 function truncateUtf8(text: string, maxBytes: number): string {
-  const suffixBytes = Buffer.byteLength(LINE_TRUNCATION_SUFFIX, 'utf8');
-  const budget = Math.max(0, maxBytes - suffixBytes);
-  let bytes = 0;
-  let index = 0;
-  while (index < text.length) {
-    const cp = text.codePointAt(index)!;
-    const step = cp > 0xffff ? 2 : 1;
-    const charBytes = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
-    if (bytes + charBytes > budget) break;
-    bytes += charBytes;
-    index += step;
-  }
-  return `${text.slice(0, index)}${LINE_TRUNCATION_SUFFIX}`;
+  const budget = Math.max(0, maxBytes - Buffer.byteLength(LINE_TRUNCATION_SUFFIX, 'utf8'));
+  return `${sliceHeadUtf8(text, budget)}${LINE_TRUNCATION_SUFFIX}`;
 }
 
 async function listFilesRecursive(
@@ -230,9 +199,8 @@ async function readSafeLogSlice(
       if (matchedLines < startMatch) continue;
       if (matchedLines > endMatch) {
         truncated = true;
-        continue;
+        break;
       }
-      if (truncated) continue;
       const formatted = options.contains !== undefined ? `L${totalLines}: ${rawLine}` : rawLine;
       const separatorBytes = returnedLines === 0 ? 0 : 1;
       const lineBytes = Buffer.byteLength(formatted, 'utf8');
@@ -244,7 +212,7 @@ async function readSafeLogSlice(
           outputBytes = Buffer.byteLength(clipped, 'utf8');
           returnedLines = 1;
         }
-        continue;
+        break;
       }
       lines.push(formatted);
       outputBytes += separatorBytes + lineBytes;
@@ -256,8 +224,8 @@ async function readSafeLogSlice(
   }
 
   return {
-    totalLines,
-    matchedLines,
+    totalLines: truncated ? null : totalLines,
+    matchedLines: truncated ? null : matchedLines,
     offsetLine: options.offsetLine,
     returnedLines,
     truncated,
@@ -281,7 +249,18 @@ function createVerifyMcpRuntime(
   };
   for (const dir of options.oracleLogDirs ?? []) rememberLogDir(dir);
 
-  let verifyChain: Promise<void> = Promise.resolve();
+  let activeVerify: Promise<void> | null = null;
+  const waitWithAbort = (promise: Promise<void>, signal: AbortSignal): Promise<void> => {
+    if (signal.aborted) return Promise.reject(signal.reason ?? new Error('Aborted'));
+    return new Promise<void>((resolveWait, rejectWait) => {
+      const onAbort = () => rejectWait(signal.reason ?? new Error('Aborted'));
+      signal.addEventListener('abort', onAbort, { once: true });
+      void promise.then(() => {
+        signal.removeEventListener('abort', onAbort);
+        resolveWait();
+      });
+    });
+  };
   const runSerializedVerify = async (
     verifyOptions: {
       readonly includeTest: boolean;
@@ -291,17 +270,19 @@ function createVerifyMcpRuntime(
     },
     requestSignal?: AbortSignal,
   ): Promise<CheckResult[]> => {
-    let release!: () => void;
-    const prev = verifyChain;
-    verifyChain = new Promise<void>(resolveLock => {
-      release = resolveLock;
-    });
-    await prev;
     const effectiveSignal = requestSignal
       ? AbortSignal.any([options.signal, requestSignal])
       : options.signal;
+    while (activeVerify) {
+      await waitWithAbort(activeVerify, effectiveSignal);
+    }
+    effectiveSignal.throwIfAborted();
+    let release!: () => void;
+    const current = new Promise<void>(resolveLock => {
+      release = resolveLock;
+    });
+    activeVerify = current;
     try {
-      effectiveSignal.throwIfAborted();
       const checks = await options.check({
         cwd: options.cwd,
         sourceRoot: options.sourceRoot,
@@ -315,6 +296,7 @@ function createVerifyMcpRuntime(
       for (const check of checks) rememberLogDir(check.logDir);
       return checks;
     } finally {
+      if (activeVerify === current) activeVerify = null;
       release();
     }
   };
@@ -339,6 +321,7 @@ function createVerifyMcpRuntime(
 
     if (req.method === 'initialize') {
       const requestedVersion = typeof req.params?.protocolVersion === 'string'
+        && SUPPORTED_PROTOCOL_VERSIONS.has(req.params.protocolVersion)
         ? req.params.protocolVersion
         : PROTOCOL_VERSION;
       return {
@@ -492,14 +475,14 @@ function createVerifyMcpRuntime(
   return {
     handleRpc,
     waitIdle: async () => {
-      await verifyChain;
+      while (activeVerify) await activeVerify;
     },
   };
 }
 
 export function createVerifyMcpHandler(
   options: VerifyMcpOptions,
-): (rawRequest: unknown) => Promise<JsonRpcResponse | null> {
+): (rawRequest: unknown, requestSignal?: AbortSignal) => Promise<JsonRpcResponse | null> {
   return createVerifyMcpRuntime(options).handleRpc;
 }
 
@@ -659,12 +642,23 @@ export async function startVerifyMcpServer(options: VerifyMcpOptions): Promise<V
           }
           return;
         }
-        const response = await handleRpc(body);
-        if (response === null) {
-          res.writeHead(202).end();
-          return;
+        const requestAbort = new AbortController();
+        const onDisconnect = (): void => {
+          if (!res.writableEnded) {
+            requestAbort.abort(new Error('Verify MCP client disconnected'));
+          }
+        };
+        res.once('close', onDisconnect);
+        try {
+          const response = await handleRpc(body, requestAbort.signal);
+          if (response === null) {
+            res.writeHead(202).end();
+            return;
+          }
+          writeJson(res, 200, response);
+        } finally {
+          res.off('close', onDisconnect);
         }
-        writeJson(res, 200, response);
       })
       .catch(error => {
         if (res.headersSent) {

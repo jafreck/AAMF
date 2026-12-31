@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { errorCode } from '../platform.ts';
 import {
   SemanticCorrection,
   type Accounting,
@@ -219,10 +220,6 @@ export async function retrySemanticPlan<T>(
   throw new SemanticPlanExhaustedError(failurePrefix, lastError ?? 'exhausted attempts');
 }
 
-function isEnoent(error: unknown): boolean {
-  return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT';
-}
-
 export function hasConflictMarkers(content: string): boolean {
   for (const rawLine of content.split(/\r?\n/)) {
     if (/^(?:<{7}|>{7})(?:\s|$)/.test(rawLine)) return true;
@@ -237,7 +234,7 @@ async function remainingConflictFiles(cwd: string, conflicts: readonly string[])
     try {
       content = await readFile(join(cwd, file), 'utf8');
     } catch (error) {
-      if (!isEnoent(error)) throw error;
+      if (errorCode(error) !== 'ENOENT') throw error;
     }
     if (content !== undefined && hasConflictMarkers(content)) {
       remaining.push(file);

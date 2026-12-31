@@ -2,7 +2,7 @@ import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { z } from 'zod';
 import { digest, globPath, id, immutable, isGlobPath, path, scope } from './contracts.ts';
-import { containsPath } from './platform.ts';
+import { containsPath, errorCode } from './platform.ts';
 
 const positive = z.int().positive();
 const timeout = positive.max(2_147_483_647);
@@ -238,7 +238,6 @@ export const schema = z.strictObject({
 });
 
 export type Spec = z.infer<typeof schema>;
-export type CustomLanguagePack = z.infer<typeof customLanguageSchema>;
 
 export class ConfigurationError extends Error {
   readonly code = 'INVALID_CONFIGURATION';
@@ -250,16 +249,12 @@ export class ConfigurationError extends Error {
   }
 }
 
-function isEnoent(error: unknown): boolean {
-  return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT';
-}
-
 function isMissingEntry(target: string): boolean {
   try {
     lstatSync(target);
     return false;
   } catch (error) {
-    if (isEnoent(error)) return true;
+    if (errorCode(error) === 'ENOENT') return true;
     throw error;
   }
 }
@@ -270,7 +265,7 @@ export function absolute(root: string, value: string): string {
     return realpathSync(target);
   } catch (error) {
     const parent = dirname(target);
-    if (parent === target || !isEnoent(error) || !isMissingEntry(target)) throw error;
+    if (parent === target || errorCode(error) !== 'ENOENT' || !isMissingEntry(target)) throw error;
     return resolve(absolute(root, parent), basename(target));
   }
 }

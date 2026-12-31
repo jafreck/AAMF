@@ -169,7 +169,6 @@ function main() {
   for (const [path, previousPath] of paths) {
     if (
       !/\.[cm]?[jt]sx?$/.test(path)
-      || path.startsWith('tests/fixtures/')
       || !lstatSync(path, { throwIfNoEntry: false })?.isFile()
     ) continue;
     const before = previousPath && revision ? git('show', `${revision}:${previousPath}`) : '';

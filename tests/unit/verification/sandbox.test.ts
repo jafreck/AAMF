@@ -7,6 +7,7 @@ import { parseConfig } from '../../../src/config.ts';
 import { language } from '../../../src/languages/index.ts';
 import {
   containsPath,
+  errorCode,
   makeWritableRecursive,
   resolveExecutable,
   verifyConfinement,
@@ -164,6 +165,20 @@ describe('sandbox directCommand parser', () => {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  });
+
+  it('extracts string error codes from Error instances and plain objects while ignoring non-object values', () => {
+    const errWithCode = Object.assign(new Error('missing'), { code: 'ENOENT' });
+    expect(errorCode(errWithCode)).toBe('ENOENT');
+    expect(errorCode(new Error('no code'))).toBeUndefined();
+    expect(errorCode({ code: 'ENOENT' })).toBe('ENOENT');
+    expect(errorCode({ code: 404 })).toBeUndefined();
+    expect(errorCode({})).toBeUndefined();
+    expect(errorCode(null)).toBeUndefined();
+    expect(errorCode(undefined)).toBeUndefined();
+    expect(errorCode('ENOENT')).toBeUndefined();
+    expect(errorCode(42)).toBeUndefined();
+    expect(errorCode(true)).toBeUndefined();
   });
 
   it('allows safe internal relative symlinks, rejects escaping or climb-out symlinks, and excludes symlinked paths cleanly', async () => {

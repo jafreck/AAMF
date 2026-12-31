@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { parseConfig } from '../../src/config.ts';
 import { resolveJvmHostPaths } from '../../src/languages/packs/jvm/index.ts';
+import { preservesPosixMode } from '../../src/platform.ts';
+import { directCommand } from '../../src/verification/sandbox.ts';
 import {
   builtins,
   checkCapabilities,
@@ -656,5 +658,42 @@ describe('unified LanguageAdapter registry', () => {
     expect(language(overrideSpec, 'python').env.sharedCache).toEqual({});
     expect(language(overrideSpec, 'go').env.cache.GOMODCACHE).toBe('custom-gomod');
     expect(language(overrideSpec, 'go').env.sharedCache).toEqual({});
+  });
+
+  it('expands Go and Python {unitPath} commands cleanly through directCommand without requiring a shell', () => {
+    const goSpec = parseConfig({
+      name: 'go-direct',
+      source: { path: './src', languages: ['typescript'] },
+      target: { path: './out', language: 'go' },
+    }, '/workspace');
+    const goCommands = resolveCommands(goSpec);
+    expect(directCommand(goCommands.build!.unit!.replaceAll('{unitPath}', 'pkg/store'))).toEqual({
+      command: 'go',
+      args: ['build', './pkg/store/...'],
+    });
+    expect(directCommand(goCommands.test!.unit!.replaceAll('{unitPath}', 'pkg/store'))).toEqual({
+      command: 'go',
+      args: ['test', './pkg/store/...'],
+    });
+    expect(directCommand(goCommands.lint!.unit!.replaceAll('{unitPath}', 'pkg/store'))).toEqual({
+      command: 'go',
+      args: ['vet', './pkg/store/...'],
+    });
+
+    const pySpec = parseConfig({
+      name: 'py-direct',
+      source: { path: './src', languages: ['typescript'] },
+      target: { path: './out', language: 'python' },
+    }, '/workspace');
+    const pyCommands = resolveCommands(pySpec);
+    const pythonBin = preservesPosixMode() ? 'python3' : 'python';
+    expect(directCommand(pyCommands.build!.unit!.replaceAll('{unitPath}', 'pkg/store'))).toEqual({
+      command: pythonBin,
+      args: ['-m', 'compileall', '-q', 'pkg/store'],
+    });
+    expect(directCommand(pyCommands.test!.unit!.replaceAll('{unitPath}', 'pkg/store'))).toEqual({
+      command: pythonBin,
+      args: ['-m', 'pytest', 'pkg/store'],
+    });
   });
 });

@@ -1,4 +1,4 @@
-import { defineAdapter, envReference, nonEmpty } from './shared.ts';
+import { defineAdapter, nonEmpty } from './shared.ts';
 
 function stripGoQuotes(token: string): string {
   if (
@@ -131,15 +131,15 @@ export const goAdapter = defineAdapter({
   ignorePatterns: [],
   build: {
     workspace: 'go build ./...',
-    unit: `go build "./${envReference('RAA_UNIT_PATH')}/..."`,
+    unit: 'go build "./{unitPath}/..."',
   },
   test: {
     workspace: 'go test ./...',
-    unit: `go test "./${envReference('RAA_UNIT_PATH')}/..."`,
+    unit: 'go test "./{unitPath}/..."',
   },
   lint: {
     workspace: 'go vet ./...',
-    unit: `go vet "./${envReference('RAA_UNIT_PATH')}/..."`,
+    unit: 'go vet "./{unitPath}/..."',
   },
   format: {
     fix: 'gofmt -w .',

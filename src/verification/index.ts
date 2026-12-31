@@ -19,7 +19,7 @@ const TRUNCATION_MARKER = '\n... [truncated] ...\n';
 const MARKER_BYTES = Buffer.byteLength(TRUNCATION_MARKER, 'utf8');
 const SAFE_UNIT_PATH = /^[a-zA-Z0-9_./-]+$/;
 
-function sliceHeadUtf8(text: string, maxBytes: number): string {
+export function sliceHeadUtf8(text: string, maxBytes: number): string {
   let bytes = 0;
   let index = 0;
   while (index < text.length) {

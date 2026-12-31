@@ -338,4 +338,67 @@ describe('host-side verify MCP HTTP server', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it('aborts an in-flight verify_workspace check when a non-SSE POST /mcp client disconnects', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-verify-mcp-disconnect-'));
+    try {
+      let abortedOnDisconnect = false;
+      let markStarted!: () => void;
+      const started = new Promise<void>(resolveStart => {
+        markStarted = resolveStart;
+      });
+      let markAborted!: () => void;
+      const aborted = new Promise<void>(resolveAbort => {
+        markAborted = resolveAbort;
+      });
+
+      const server = await startVerifyMcpServer({
+        cwd: root,
+        sourceRoot: root,
+        signal: new AbortController().signal,
+        check: async req => {
+          markStarted();
+          await new Promise<void>((_resolve, reject) => {
+            const onAbort = () => {
+              abortedOnDisconnect = true;
+              markAborted();
+              reject(new Error('client disconnected'));
+            };
+            if (req.signal.aborted) onAbort();
+            else req.signal.addEventListener('abort', onAbort, { once: true });
+          });
+          return [];
+        },
+      });
+
+      try {
+        const disconnectController = new AbortController();
+        const requestPromise = fetch(server.url, {
+          method: 'POST',
+          headers: {
+            ...server.headers,
+            'content-type': 'application/json',
+            accept: 'application/json',
+          },
+          signal: disconnectController.signal,
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 11,
+            method: 'tools/call',
+            params: { name: 'verify_workspace', arguments: {} },
+          }),
+        });
+        const requestAborted = expect(requestPromise).rejects.toThrow();
+        await started;
+        disconnectController.abort();
+        await aborted;
+        await requestAborted;
+        expect(abortedOnDisconnect).toBe(true);
+      } finally {
+        await server.close();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

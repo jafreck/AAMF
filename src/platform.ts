@@ -6,7 +6,7 @@ import type { ConfinementCheckResult, Sandbox } from '@cadre-dev/framework/sandb
 export const DEFAULT_IO_CONCURRENCY = 32;
 
 export function errorCode(error: unknown): string | undefined {
-  return error instanceof Error && 'code' in error && typeof error.code === 'string'
+  return typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string'
     ? error.code
     : undefined;
 }

@@ -1,7 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { z } from 'zod';
-import { DomainError, id as idSchema, type DomainErrorCode } from '../contracts.ts';
+import { DomainError, id as idSchema, stopSchema, type DomainErrorCode } from '../contracts.ts';
 import { lorePathForRun, readLoreCommunityDetail, readLoreCommunityGraph } from '../knowledge/index.ts';
 import type { LoreRunState } from '../state/read-model.ts';
 import type {
@@ -26,11 +26,6 @@ const READ_ONLY_STATUS: ControlStatus = {
   activeAction: null,
   lastError: null,
 };
-
-const stopSchema = z.union([
-  z.enum(['init', 'plan', 'skeleton', 'final']),
-  z.templateLiteral(['unit:', idSchema]),
-]);
 
 const targetSchema = z.union([
   idSchema,

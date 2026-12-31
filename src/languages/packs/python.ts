@@ -2,7 +2,7 @@ import { parse } from 'smol-toml';
 import { z } from 'zod';
 import { preservesPosixMode } from '../../platform.ts';
 import type { DependencyEntry } from '../contract.ts';
-import { attributes, defineAdapter, envReference, nonEmpty } from './shared.ts';
+import { attributes, defineAdapter, nonEmpty } from './shared.ts';
 
 const pythonBin = preservesPosixMode() ? 'python3' : 'python';
 
@@ -62,11 +62,11 @@ export const pythonAdapter = defineAdapter({
   ignorePatterns: ['__pycache__/', '.pytest_cache/', '*.pyc', '.mypy_cache/', '.ruff_cache/'],
   build: {
     workspace: `${pythonBin} -m compileall -q .`,
-    unit: `${pythonBin} -m compileall -q "${envReference('RAA_UNIT_PATH')}"`,
+    unit: `${pythonBin} -m compileall -q "{unitPath}"`,
   },
   test: {
     workspace: `${pythonBin} -m pytest`,
-    unit: `${pythonBin} -m pytest "${envReference('RAA_UNIT_PATH')}"`,
+    unit: `${pythonBin} -m pytest "{unitPath}"`,
   },
   scip: {
     command: 'scip-python',
