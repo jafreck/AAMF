@@ -28,7 +28,7 @@ import {
   type LanguageAdapter,
   type SandboxCommandRunner,
 } from '../languages/index.ts';
-import { containsPath, errorCode, makeWritableRecursive, preservesPosixMode, verifyConfinement } from '../platform.ts';
+import { containsPath, errorCode, preservesPosixMode, removeTree as removeDirectoryTree, verifyConfinement } from '../platform.ts';
 import { selectOracleServices, startOracleServices, type OracleServiceCluster } from './services.ts';
 
 const SHELL_BUILTINS = new Set([
@@ -203,23 +203,9 @@ export async function cloneDirectory(
 
 async function removeTree(root: string) {
   try {
-    await rm(root, { recursive: true, force: true });
+    await removeDirectoryTree(root);
   } catch (error) {
-    const code = errorCode(error);
-    if (code !== 'EACCES' && code !== 'EPERM') {
-      process.emitWarning(`Failed to remove sandbox directory ${root}: ${error instanceof Error ? error.message : String(error)}`);
-      return;
-    }
-    try {
-      await makeWritableRecursive(root);
-    } catch (chmodError) {
-      process.emitWarning(`Failed to relax permissions in ${root}: ${chmodError instanceof Error ? chmodError.message : String(chmodError)}`);
-    }
-    try {
-      await rm(root, { recursive: true, force: true });
-    } catch (retryError) {
-      process.emitWarning(`Failed to remove sandbox directory ${root}: ${retryError instanceof Error ? retryError.message : String(retryError)}`);
-    }
+    process.emitWarning(`Failed to remove sandbox directory ${root}: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 

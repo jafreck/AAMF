@@ -28,6 +28,7 @@ import {
   probeSource,
   releaseSource,
   reuseSource,
+  SourceIdentityChangedError,
   validatePlan,
 } from './knowledge/index.ts';
 import { checkCapabilities } from './languages/index.ts';
@@ -130,7 +131,7 @@ export async function preview(
   if (action !== 'run' && !existsSync(file)) throw new Error('No run to resume');
   checkCapabilities(spec);
   await checkPaths(spec);
-  const probed = await probeSource(spec, true);
+  const probed = await probeSource(spec, true, options.signal);
   const base: DryRunPreview = {
     mode: 'Dry-run',
     until,
@@ -241,20 +242,23 @@ async function withExecutionServices<T>(
   body: (services: Services, db: DatabaseSync) => Promise<T>,
 ): Promise<T> {
   return withRunSession(spec, mode, options, signal, adapters, async (session, db) => {
-    await cleanupOrphans(spec.stateDir);
-    signal.throwIfAborted();
-    session.onPhase?.('indexing');
     const runRow = getRun(db);
     const expectedFingerprint = runRow?.sourceFingerprint ?? undefined;
-    const reused = !adapters.index && runRow?.sourceFingerprint && runRow.sourceManifest
-      ? await reuseSource(spec, { fingerprint: runRow.sourceFingerprint, manifest: runRow.sourceManifest }, signal)
+    const expectedBinding = expectedFingerprint && runRow?.sourceManifest
+      ? { fingerprint: expectedFingerprint, manifest: runRow.sourceManifest }
+      : undefined;
+    await cleanupOrphans(spec.stateDir, expectedFingerprint);
+    signal.throwIfAborted();
+    session.onPhase?.('indexing');
+    const reused = !adapters.index && expectedBinding
+      ? await reuseSource(spec, expectedBinding, signal)
       : null;
     const source = reused ?? await (adapters.index
       ? adapters.index(spec, signal)
-      : indexSource(spec, signal, expectedFingerprint));
+      : indexSource(spec, signal, expectedBinding ?? expectedFingerprint));
     try {
       if (expectedFingerprint && source.fingerprint !== expectedFingerprint) {
-        throw new Error('Source identity changed');
+        throw new SourceIdentityChangedError();
       }
       const services: Services = {
         ...session,

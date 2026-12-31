@@ -172,7 +172,7 @@ export async function preflight(spec: Spec, skipIndex: boolean, signal: AbortSig
   checkCapabilities(spec);
   const { target, state } = await checkPaths(spec);
   const git = await gitHealth(target.path, spec.target.git.autoInit, signal);
-  const source = await probeSource(spec, skipIndex);
+  const source = await probeSource(spec, skipIndex, signal);
   const commands = targetTools(spec);
   const scratch = join(state.existing, `.raa-probe-${randomUUID()}`);
   await mkdir(scratch, { mode: 0o700 });

@@ -1,12 +1,27 @@
-import { readFileSync, realpathSync, statSync } from 'node:fs';
-import { copyFile, mkdir, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises';
+import { constants, readFileSync, realpathSync, statSync } from 'node:fs';
+import { copyFile, mkdir, readdir, realpath, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { matchesGlob } from 'node:path/posix';
 import type { Spec } from '../config.ts';
 import { path } from '../contracts.ts';
 import { isMetadataFile, language, sourceAdapters, type LanguageAdapter } from '../languages/index.ts';
-import { normalizeComparablePath, preservesPosixMode, toPosixPath } from '../platform.ts';
+import {
+  DEFAULT_IO_CONCURRENCY,
+  ensureDirectories,
+  errorCode,
+  normalizeComparablePath,
+  preservesPosixMode,
+  runBounded,
+  toPosixPath,
+  traverseBounded,
+} from '../platform.ts';
 import { defaultIndexers } from './indexers.ts';
+
+export const IGNORED_MIRROR_ENTRIES = new Set(['.git', '.hg', '.svn', '.lore']);
+
+export function matchesExcludedDir(rel: string, excludeGlobs: readonly string[]): boolean {
+  return excludeGlobs.some(pattern => matchesGlob(rel, pattern) || matchesGlob(`${rel}/`, pattern));
+}
 
 interface CompilationEntry {
   readonly filePath: string;
@@ -25,9 +40,7 @@ function resolveAdapters(spec: Pick<Spec, 'languages'>, languages: readonly stri
 }
 
 function isMissingFsError(error: unknown): boolean {
-  const code = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
-    ? error.code
-    : undefined;
+  const code = errorCode(error);
   return code === 'ENOENT' || code === 'ENOTDIR';
 }
 
@@ -213,7 +226,10 @@ async function resolveCommandDirectory(root: string, workingDirectory: string, m
   return directory;
 }
 
-const IGNORED_MIRROR_ENTRIES = new Set(['.git', '.hg', '.svn', '.lore']);
+async function stageFile(src: string, dest: string, signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted();
+  await copyFile(src, dest, constants.COPYFILE_FICLONE | constants.COPYFILE_EXCL);
+}
 
 async function projectFiles(
   root: string,
@@ -221,17 +237,20 @@ async function projectFiles(
   signal: AbortSignal,
 ): Promise<string[]> {
   const files: string[] = [];
-  async function walk(dir: string) {
-    signal.throwIfAborted();
+  await traverseBounded([''], DEFAULT_IO_CONCURRENCY, async (dir, enqueue, laneSignal) => {
+    laneSignal.throwIfAborted();
     for (const entry of await readdir(join(root, dir), { withFileTypes: true })) {
       if (IGNORED_MIRROR_ENTRIES.has(entry.name)) continue;
       const file = dir ? `${dir}/${entry.name}` : entry.name;
-      if (mirrorExclude.some(pattern => matchesGlob(file, pattern))) continue;
-      if (entry.isDirectory()) await walk(file);
-      else if (entry.isFile()) files.push(file);
+      if (entry.isDirectory()) {
+        if (matchesExcludedDir(file, mirrorExclude)) continue;
+        enqueue(file);
+      } else if (entry.isFile()) {
+        if (mirrorExclude.some(pattern => matchesGlob(file, pattern))) continue;
+        files.push(file);
+      }
     }
-  }
-  await walk('');
+  }, signal);
   return files.sort();
 }
 
@@ -260,18 +279,33 @@ export async function projectInputs(
     )).flat();
   const contextExclude = [...new Set([...spec.source.indexing.exclude, ...mirrorExclude, ...extraExclude])];
 
+  const ensuredDirs = new Set<string>();
+  const ensurePendingDirs = async (targetFiles: readonly string[]) => {
+    const pending: string[] = [];
+    for (const file of targetFiles) {
+      const parent = dirname(join(mirror.root, file));
+      if (!ensuredDirs.has(parent)) {
+        ensuredDirs.add(parent);
+        pending.push(parent);
+      }
+    }
+    if (pending.length) await ensureDirectories(pending, 0o700, signal);
+  };
+
   const dirs = new Set(['.']);
   for (const file of files) {
-    signal.throwIfAborted();
     for (let dir = dirname(file); !dirs.has(dir); dir = dirname(dir)) dirs.add(dir);
-    const dest = join(mirror.root, file);
-    await mkdir(dirname(dest), { recursive: true, mode: 0o700 });
-    await copyFile(join(mirror.snapshot, file), dest);
   }
+  await ensurePendingDirs(files);
+  await runBounded(files, DEFAULT_IO_CONCURRENCY, async (file, laneSignal) => {
+    await stageFile(join(mirror.snapshot, file), join(mirror.root, file), laneSignal);
+  }, signal);
 
   const mirrored = new Set<string>();
   const code = new Set(files);
-  for (const dir of dirs) {
+  const metadataFiles: string[] = [];
+  await runBounded([...dirs], DEFAULT_IO_CONCURRENCY, async (dir, laneSignal) => {
+    laneSignal.throwIfAborted();
     const entries = await readdir(join(canonicalRoot, dir), { withFileTypes: true });
     for (const entry of entries) {
       if (!isMetadataFile(metadataAdapters, entry.name)) continue;
@@ -281,13 +315,16 @@ export async function projectInputs(
       if (!entry.isFile() || await realpath(original) !== original) {
         throw new Error(`Invalid index input: ${file}`);
       }
-      const bytes = await readFile(original, { signal });
-      mirrored.add(file);
-      const dest = join(mirror.root, file);
-      await mkdir(dirname(dest), { recursive: true, mode: 0o700 });
-      await writeFile(dest, bytes, { flag: 'wx', signal, mode: 0o400 });
+      if (!mirrored.has(file)) {
+        mirrored.add(file);
+        metadataFiles.push(file);
+      }
     }
-  }
+  }, signal);
+  await ensurePendingDirs(metadataFiles);
+  await runBounded(metadataFiles, DEFAULT_IO_CONCURRENCY, async (file, laneSignal) => {
+    await stageFile(join(canonicalRoot, file), join(mirror.root, file), laneSignal);
+  }, signal);
 
   const native = nativeDatabase(spec, canonicalRoot, languages, files, options.indexerArgs);
   const compDbFiles = new Set(
@@ -308,18 +345,17 @@ export async function projectInputs(
     await writeFile(join(mirror.root, native.file), JSON.stringify(commands), { flag: 'wx', signal });
   }
 
-  for (const file of await projectFiles(canonicalRoot, contextExclude, signal)) {
-    if (code.has(file) || mirrored.has(file)) continue;
-    if ([...compDbFiles].some(name => file === name || file.endsWith(`/${name}`))) continue;
-    const original = join(canonicalRoot, file);
-    const fileInfo = await stat(original);
-    const bytes = await readFile(original, { signal });
-    mirrored.add(file);
-    const dest = join(mirror.root, file);
-    await mkdir(dirname(dest), { recursive: true, mode: 0o700 });
-    const executable = preservesPosixMode() && Boolean(fileInfo.mode & 0o111);
-    await writeFile(dest, bytes, { flag: 'wx', signal, mode: executable ? 0o500 : 0o400 });
-  }
+  const compDbList = [...compDbFiles];
+  const contextFiles = (await projectFiles(canonicalRoot, contextExclude, signal)).filter(file =>
+    !code.has(file)
+    && !mirrored.has(file)
+    && !compDbList.some(name => file === name || file.endsWith(`/${name}`)),
+  );
+  for (const file of contextFiles) mirrored.add(file);
+  await ensurePendingDirs(contextFiles);
+  await runBounded(contextFiles, DEFAULT_IO_CONCURRENCY, async (file, laneSignal) => {
+    await stageFile(join(canonicalRoot, file), join(mirror.root, file), laneSignal);
+  }, signal);
 
   if (!explicitIndexing) {
     for (const adapter of adapters) {
