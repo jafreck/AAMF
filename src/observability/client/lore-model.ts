@@ -1,5 +1,4 @@
-import type { DashboardLoreGraph, DashboardLoreNode } from '../../contracts.ts';
-import type { DashboardUnit } from '../model.ts';
+import type { DashboardLoreGraph, DashboardLoreNode, DashboardUnit } from '../model.ts';
 import { normalizeSearchQuery } from './graph-model.ts';
 import type { LayoutEdgeInput } from './layout.ts';
 

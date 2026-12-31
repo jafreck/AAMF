@@ -5,6 +5,7 @@ import {
   type CommunityGraphNode,
   type CommunityGraphResult,
   type CommunityResolution,
+  type CommunityScopeCrumb,
   type LoreIndex,
   type ResolvedCommunityFile,
 } from '@jafreck/lore';
@@ -13,14 +14,44 @@ import {
   intersectLineRanges,
   lineRangesOverlap,
   mergeLineRanges,
-  type DashboardLoreCommunityDetail,
-  type DashboardLoreCommunityUnitOwnership,
-  type DashboardLoreGraph,
-  type DashboardLoreNode,
   type FileUnitOwnership,
   type LineRange,
 } from '../contracts.ts';
 import { statIfPresentSync } from '../fs.ts';
+
+export type { CommunityScopeCrumb };
+
+export interface DashboardLoreNode extends CommunityGraphNode {
+  readonly unitIds: readonly string[];
+  readonly hasEntryPoint: boolean;
+  readonly hasSplitFile: boolean;
+  readonly skipped: boolean;
+}
+
+export interface DashboardLoreGraph extends Omit<CommunityGraphResult, 'nodes'> {
+  readonly nodes: readonly DashboardLoreNode[];
+  readonly cycles: readonly (readonly string[])[];
+}
+
+export interface DashboardLoreCommunityUnitOwnership {
+  readonly unitId: string;
+  readonly wholeFiles: readonly string[];
+  readonly totalWholeFiles: number;
+  readonly partialFiles: readonly {
+    readonly filePath: string;
+    readonly ranges: readonly LineRange[];
+  }[];
+  readonly totalPartialFiles: number;
+}
+
+export interface DashboardLoreCommunityDetail extends CommunityResolution {
+  readonly totalWholeFiles: number;
+  readonly totalPartialFiles: number;
+  readonly hasEntryPoint: boolean;
+  readonly hasSplitFile: boolean;
+  readonly unitIds: readonly string[];
+  readonly unitOwnership: readonly DashboardLoreCommunityUnitOwnership[];
+}
 
 const COMMUNITY_CACHE_LIMIT = 16;
 const MAX_COMMUNITY_DETAIL_FILES = 200;

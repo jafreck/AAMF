@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
-import type { DashboardLoreGraph, GuidanceScope, Stop } from '../../contracts.ts';
-import type { ConfigSummary, DashboardSnapshot, DashboardStageStep, RetryPreview } from '../model.ts';
+import type { GuidanceScope, Stop } from '../../contracts.ts';
+import type { ConfigSummary, DashboardLoreGraph, DashboardSnapshot, DashboardStageStep, RetryPreview } from '../model.ts';
 import { CommunityInspector } from './CommunityInspector.tsx';
 import {
   attemptDurationMs,

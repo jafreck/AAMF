@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
-import type { DashboardLoreGraph } from '../contracts.ts';
 import client, { css as clientCss } from './client.generated.ts';
-import type { ControlBootstrap, DashboardSnapshot } from './model.ts';
+import type { ControlBootstrap, DashboardLoreGraph, DashboardSnapshot } from './model.ts';
 import { style as dashboardCss } from './style.ts';
 
 export const clientBundleJs = client;

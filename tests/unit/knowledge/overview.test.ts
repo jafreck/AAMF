@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { parseConfig } from '../../../src/config.ts';
-import type { CommunityGraphNode } from '../../../src/contracts.ts';
+import type { CommunityGraphNode } from '@jafreck/lore';
 import { computeCommunityCycles } from '../../../src/knowledge/index.ts';
 import { indexerConfiguration } from '../../../src/knowledge/indexers.ts';
 

@@ -1,7 +1,6 @@
 import '@xyflow/react/dist/style.css';
 import { createRoot } from 'react-dom/client';
-import type { DashboardLoreGraph } from '../../contracts.ts';
-import type { ControlBootstrap, DashboardSnapshot } from '../model.ts';
+import type { ControlBootstrap, DashboardLoreGraph, DashboardSnapshot } from '../model.ts';
 import { App } from './App.tsx';
 
 const defaultControl: ControlBootstrap = {

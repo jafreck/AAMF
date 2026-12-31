@@ -417,11 +417,11 @@ it('enforces the layer matrix and allowlists directly', () => {
       import { readFileSync } from 'node:fs';
       import { loadSpec } from '../../config.ts';
       import { serve } from '../server.ts';
-      import type { DashboardLoreGraph } from '../../contracts.ts';
+      import type { LineRange } from '../../contracts.ts';
       import type { DashboardSnapshot } from '../model.ts';
       import type { AttemptRecord } from '../../state/store.ts';
       export { readFileSync, loadSpec, serve };
-      export type { DashboardLoreGraph, DashboardSnapshot, AttemptRecord };
+      export type { LineRange, DashboardSnapshot, AttemptRecord };
     `,
     'observability/client.generated.ts': 'export const css: string = "body{}";\nconst client: string = "console.log(1);";\nexport default client;\n',
     'config.ts': '',

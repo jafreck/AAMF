@@ -1,21 +1,17 @@
 import { createHash } from 'node:crypto';
 import type {
-  CommunityGraphNode,
   CommunityGraphOptions,
   CommunityGraphResult,
   CommunityResolution,
-  CommunityScopeCrumb,
   FileGraphEdge,
   ResolveCommunityOptions,
 } from '@jafreck/lore';
 import { z } from 'zod';
 
 export type {
-  CommunityGraphNode,
   CommunityGraphOptions,
   CommunityGraphResult,
   CommunityResolution,
-  CommunityScopeCrumb,
   FileGraphEdge,
   ResolveCommunityOptions,
 };
@@ -97,38 +93,6 @@ export interface FileUnitOwnership {
   readonly unitId: string;
   readonly file: string;
   readonly ranges: readonly LineRange[] | null;
-}
-
-export interface DashboardLoreNode extends CommunityGraphNode {
-  readonly unitIds: readonly string[];
-  readonly hasEntryPoint: boolean;
-  readonly hasSplitFile: boolean;
-  readonly skipped: boolean;
-}
-
-export interface DashboardLoreGraph extends Omit<CommunityGraphResult, 'nodes'> {
-  readonly nodes: readonly DashboardLoreNode[];
-  readonly cycles: readonly (readonly string[])[];
-}
-
-export interface DashboardLoreCommunityUnitOwnership {
-  readonly unitId: string;
-  readonly wholeFiles: readonly string[];
-  readonly totalWholeFiles: number;
-  readonly partialFiles: readonly {
-    readonly filePath: string;
-    readonly ranges: readonly LineRange[];
-  }[];
-  readonly totalPartialFiles: number;
-}
-
-export interface DashboardLoreCommunityDetail extends CommunityResolution {
-  readonly totalWholeFiles: number;
-  readonly totalPartialFiles: number;
-  readonly hasEntryPoint: boolean;
-  readonly hasSplitFile: boolean;
-  readonly unitIds: readonly string[];
-  readonly unitOwnership: readonly DashboardLoreCommunityUnitOwnership[];
 }
 
 export const issue = z.strictObject({

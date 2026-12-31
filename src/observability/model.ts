@@ -13,6 +13,13 @@ import type {
   TaskTargetEntry,
   UndoPreview,
 } from '../contracts.ts';
+import type {
+  CommunityScopeCrumb,
+  DashboardLoreCommunityDetail,
+  DashboardLoreCommunityUnitOwnership,
+  DashboardLoreGraph,
+  DashboardLoreNode,
+} from '../knowledge/lore-dashboard.ts';
 import type { LiveStatus } from '../state/live.ts';
 import type { CostTotals, RunAvailability, RunMarker } from '../state/read-model.ts';
 import type {
@@ -27,6 +34,11 @@ import type {
 export type {
   AttemptScope,
   CodeFileContent,
+  CommunityScopeCrumb,
+  DashboardLoreCommunityDetail,
+  DashboardLoreCommunityUnitOwnership,
+  DashboardLoreGraph,
+  DashboardLoreNode,
   ReviewMode,
   TaskCodeFileResponse,
   TaskCodePayload,

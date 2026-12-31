@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { DashboardLoreGraph, GuidanceScope, Stop } from '../../contracts.ts';
-import type { ControlBootstrap, ControlStateResponse, DashboardSnapshot, RetryPreview } from '../model.ts';
+import type { GuidanceScope, Stop } from '../../contracts.ts';
+import type { ControlBootstrap, ControlStateResponse, DashboardLoreGraph, DashboardSnapshot, RetryPreview } from '../model.ts';
 import { createControlClient } from './api.ts';
 import {
   createBannerErrorState,

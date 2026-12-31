@@ -54,7 +54,16 @@ import { validate, validateUnitTasks, type Evidence, type ValidateOptions } from
 import { IGNORED_MIRROR_ENTRIES, matchesExcludedDir, nativeDatabase, projectInputs } from './project.ts';
 import { assignedSnippets } from './snippets.ts';
 
-export { computeCommunityCycles, readLoreCommunityDetail, readLoreCommunityGraph } from './lore-dashboard.ts';
+export {
+  computeCommunityCycles,
+  readLoreCommunityDetail,
+  readLoreCommunityGraph,
+  type CommunityScopeCrumb,
+  type DashboardLoreCommunityDetail,
+  type DashboardLoreCommunityUnitOwnership,
+  type DashboardLoreGraph,
+  type DashboardLoreNode,
+} from './lore-dashboard.ts';
 
 interface Snapshot extends Evidence {
   readonly assetFiles: readonly string[];

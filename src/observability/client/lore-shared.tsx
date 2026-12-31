@@ -1,5 +1,5 @@
-import type { CommunityScopeCrumb, LineRange } from '../../contracts.ts';
-import type { DashboardUnit } from '../model.ts';
+import type { LineRange } from '../../contracts.ts';
+import type { CommunityScopeCrumb, DashboardUnit } from '../model.ts';
 import type { CoverageStatus } from './lore-model.ts';
 
 export function formatCommunityStats(fileCount: number, totalLines: number, symbolCount: number): string {
