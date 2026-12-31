@@ -157,7 +157,6 @@ async function replayHeadExcludingUnits(
   const archiveRef = await archiveGitRef(s.git, headRef(s.git.runPrefix), 'undo');
   const replayed = await s.git.replayExcluding(baseHeadRev, currentHead, excluded, resolveReplayConflict);
   s.markMutated?.();
-  await s.git.setRef(headRef(s.git.runPrefix), replayed.revision);
 
   const headMap = new Map<string, Revision>([[baseHeadRev.commit, baseHeadRev]]);
   const replayedByOrig = new Map(replayed.replayed.map(item => [item.original.commit, item.replayed]));

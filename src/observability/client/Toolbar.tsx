@@ -1,4 +1,4 @@
-import { type Dispatch, type SetStateAction, useMemo } from 'react';
+import { useMemo } from 'react';
 import type { DashboardSnapshot } from '../model.ts';
 import { expandableContainerIds, hasVisibleFinalization } from './graph-model.ts';
 import type { LoreViewMode } from './lore-model.ts';
@@ -62,7 +62,7 @@ export interface ToolbarProps {
   readonly onViewChange: (view: DashboardView) => void;
   readonly onLoreModeChange: (mode: LoreViewMode) => void;
   readonly onSearchChange: (search: string) => void;
-  readonly onStatusFilterChange: Dispatch<SetStateAction<ReadonlySet<string>>>;
+  readonly onStatusFilterChange: (next: ReadonlySet<string>) => void;
   readonly onSetExpandedContainers: (next: ReadonlySet<string>) => void;
 }
 
@@ -136,12 +136,10 @@ export function Toolbar({
             selected={statusFilter}
             counts={statusCounts}
             onToggle={status => {
-              onStatusFilterChange(prev => {
-                const next = new Set(prev);
-                if (next.has(status)) next.delete(status);
-                else next.add(status);
-                return next;
-              });
+              const next = new Set(statusFilter);
+              if (next.has(status)) next.delete(status);
+              else next.add(status);
+              onStatusFilterChange(next);
             }}
             onClear={() => onStatusFilterChange(new Set())}
           />

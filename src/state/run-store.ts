@@ -332,11 +332,11 @@ export function recordMergedUnitState(
     readonly baseHead: Revision;
     readonly finalRev: Revision;
   },
-): CheckpointRecord {
-  return write(writer, db => {
+): void {
+  write(writer, db => {
     const now = Date.now();
     writeRunHeadRow(db, writer.runId, input.finalRev, now, 'running');
-    const cp = writeCheckpointRow(
+    writeCheckpointRow(
       db,
       writer.session,
       { name: `unit:${input.unitId}`, stage: 3, revision: input.finalRev, unitId: input.unitId },
@@ -351,7 +351,6 @@ export function recordMergedUnitState(
       "UPDATE attempts SET status = 'passed', result_commit = ?, summary = ?, duration_ms = MAX(0, ? - started_at), ended_at = ? WHERE id = ?",
     ).run(input.finalRev.commit, `Merged unit ${input.unitId}`, now, now, input.mergeAttemptId);
     if (!attemptResult.changes) throw new Error(`Unknown attempt: ${input.mergeAttemptId}`);
-    return cp;
   });
 }
 

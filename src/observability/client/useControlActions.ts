@@ -15,7 +15,7 @@ export interface UseControlActionsOptions {
   readonly token: string;
   readonly applyControlState: (next: ControlStateResponse) => void;
   readonly setBannerErrors: Dispatch<SetStateAction<BannerErrorState>>;
-  readonly refreshSnapshot: () => Promise<string | null>;
+  readonly refreshSnapshot: () => Promise<void>;
 }
 
 export function useControlActions({

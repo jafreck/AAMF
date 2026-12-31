@@ -39,21 +39,20 @@ export function useSnapshotStream({
     callbacksRef.current = { onControlState, onInvalidation };
   }, [onControlState, onInvalidation]);
 
-  const refreshSnapshot = useCallback(async (): Promise<string | null> => {
+  const refreshSnapshot = useCallback(async (): Promise<void> => {
     const seq = ++refreshSeqRef.current;
     try {
       const res = await fetch('/api/snapshot');
-      if (!mountedRef.current || seq !== refreshSeqRef.current) return null;
+      if (!mountedRef.current || seq !== refreshSeqRef.current) return;
       if (!res.ok) {
         setBannerErrors(prev => ({ ...prev, snapshotError: `Failed to refresh snapshot (HTTP ${res.status})` }));
-        return null;
+        return;
       }
       const parsed: DashboardSnapshot = await res.json();
-      if (!mountedRef.current || seq !== refreshSeqRef.current) return null;
+      if (!mountedRef.current || seq !== refreshSeqRef.current) return;
       setSnapshot(parsed);
       setExpansion(prev => reconcileContainerExpansion(prev, parsed));
       setBannerErrors(prev => (prev.snapshotError === null ? prev : { ...prev, snapshotError: null }));
-      return parsed.run?.id ?? null;
     } catch (error) {
       if (mountedRef.current && seq === refreshSeqRef.current) {
         setBannerErrors(prev => ({
@@ -61,7 +60,6 @@ export function useSnapshotStream({
           snapshotError: `Failed to refresh snapshot: ${error instanceof Error ? error.message : String(error)}`,
         }));
       }
-      return null;
     }
   }, [setBannerErrors]);
 

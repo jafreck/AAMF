@@ -36,7 +36,7 @@ class LoreSnapshotMismatchError extends Error {
   }
 }
 
-export interface LoreQueryFacade extends Pick<
+interface LoreQueryFacade extends Pick<
   Source,
   'communityGraph' | 'resolveCommunity' | 'fileGraph' | 'unitGraph' | 'symbolEdgesFor'
 > {
