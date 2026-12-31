@@ -3,6 +3,7 @@ import {
   mergeServiceReadiness,
   OracleServiceError,
   parseServiceReadyLine,
+  sanitizeServiceHostEnv,
   selectOracleServices,
 } from '../../../src/verification/services.ts';
 
@@ -30,6 +31,8 @@ describe('oracle service readiness parsing and merging', () => {
       { ready: true, env: { RAA_TARGET_PATH: '/tmp/evil' } },
       { ready: true, env: { LD_PRELOAD: '/tmp/evil.so' } },
       { ready: true, env: { DYLD_INSERT_LIBRARIES: '/tmp/evil.dylib' } },
+      { ready: true, env: { JAVA_TOOL_OPTIONS: '-javaagent:/tmp/evil.jar' } },
+      { ready: true, env: { BASH_ENV: '/tmp/evil.sh' } },
     ]) {
       let caught: unknown;
       try {
@@ -89,5 +92,41 @@ describe('oracle service readiness parsing and merging', () => {
     expect(selectOracleServices(services, 'hdfs').map(s => s.name)).toEqual(['hdfs', 'always']);
     expect(selectOracleServices(services, 'hdfs-reduce-push-commit-read:jvm').map(s => s.name)).toEqual(['hdfs', 'always']);
     expect(selectOracleServices(services, 's3-garage-reduce-and-expiry').map(s => s.name)).toEqual(['s3', 'always']);
+  });
+
+  it('sanitizes host env, preserves docker/windows keys, and rejects case-colliding service env keys', () => {
+    const sanitized = sanitizeServiceHostEnv(
+      {
+        PATH: '/usr/bin',
+        HOME: '/home/dev',
+        LC_ALL: 'C',
+        DOCKER_CONFIG: '/home/dev/.docker',
+        DOCKER_CONTEXT: 'desktop-linux',
+        DOCKER_TLS_VERIFY: '1',
+        DOCKER_CERT_PATH: '/home/dev/.docker/certs',
+        WINDIR: 'C:\\Windows',
+        SYSTEMDRIVE: 'C:',
+        OPENAI_API_KEY: 'secret-token',
+        AWS_SECRET_ACCESS_KEY: 'aws-secret',
+      },
+      { RAA_TARGET_PATH: '/target' },
+    );
+    expect(sanitized.PATH).toBe('/usr/bin');
+    expect(sanitized.HOME).toBe('/home/dev');
+    expect(sanitized.LC_ALL).toBe('C');
+    expect(sanitized.DOCKER_CONFIG).toBe('/home/dev/.docker');
+    expect(sanitized.DOCKER_CONTEXT).toBe('desktop-linux');
+    expect(sanitized.DOCKER_TLS_VERIFY).toBe('1');
+    expect(sanitized.DOCKER_CERT_PATH).toBe('/home/dev/.docker/certs');
+    expect(sanitized.WINDIR).toBe('C:\\Windows');
+    expect(sanitized.SYSTEMDRIVE).toBe('C:');
+    expect(sanitized.RAA_TARGET_PATH).toBe('/target');
+    expect(sanitized.OPENAI_API_KEY).toBeUndefined();
+    expect(sanitized.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+
+    expect(() => mergeServiceReadiness([
+      { name: 'a', ready: { ready: true, env: { ServicePort: '8080' }, ports: [] } },
+      { name: 'b', ready: { ready: true, env: { serviceport: '8080' }, ports: [] } },
+    ])).toThrow(OracleServiceError);
   });
 });

@@ -1,12 +1,14 @@
 import { lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import type { ConfinementCheckResult } from '@cadre-dev/framework/sandbox';
+import { describe, expect, it, vi } from 'vitest';
 import { parseConfig } from '../../../src/config.ts';
 import {
   containsPath,
   makeWritableRecursive,
   resolveExecutable,
+  verifyConfinement,
 } from '../../../src/platform.ts';
 import { targetTools } from '../../../src/preflight.ts';
 import { trimOutput } from '../../../src/verification/index.ts';
@@ -132,6 +134,8 @@ describe('sandbox directCommand parser', () => {
 
       expect(containsPath('C:\\Repo', 'C:\\repo\\src\\a.ts', 'win32')).toBe(true);
       expect(containsPath('C:\\Repo', 'C:\\RepoOther\\a.ts', 'win32')).toBe(false);
+      expect(containsPath('/Users/Repo', '/users/repo/src/a.ts', 'darwin')).toBe(true);
+      expect(containsPath('/Users/Repo', '/users/repo-other/a.ts', 'darwin')).toBe(false);
       expect(containsPath('/repo', '/repo/src/a.ts', 'linux')).toBe(true);
       expect(containsPath('/repo', '/repo-other/a.ts', 'linux')).toBe(false);
 
@@ -258,6 +262,30 @@ describe('sandbox directCommand parser', () => {
       expect(resolved.env).toEqual({ JAVA_HOME: fakeJdk });
       expect(resolved.roots).toContain(await realpath(fakeJdk));
 
+      await expect(
+        resolveLanguageHostPaths(jvmSpec, { JAVA_HOME: fakeJdk }, [jvmSpec.target.language]),
+      ).resolves.toEqual({ roots: [], env: {} });
+      await expect(
+        resolveLanguageHostPaths(jvmSpec, { JAVA_HOME: stateNestedJdk }, [jvmSpec.target.language]),
+      ).resolves.toEqual({ roots: [], env: {} });
+
+      const javaTargetSpec = parseConfig({
+        name: 'host-paths-java-target',
+        stateDir,
+        source: { path: join(root, 'src'), languages: ['typescript'] },
+        target: { path: join(root, 'out'), language: 'java' },
+      }, root);
+      const targetResolved = await resolveLanguageHostPaths(
+        javaTargetSpec,
+        { JAVA_HOME: fakeJdk },
+        [javaTargetSpec.target.language],
+      );
+      expect(targetResolved.env).toEqual({ JAVA_HOME: fakeJdk });
+      expect(targetResolved.roots).toContain(await realpath(fakeJdk));
+      await expect(
+        resolveLanguageHostPaths(javaTargetSpec, { JAVA_HOME: stateNestedJdk }, [javaTargetSpec.target.language]),
+      ).rejects.toThrow('Readable path cannot overlap stateDir');
+
       await expect(resolveLanguageHostPaths(jvmSpec, { JAVA_HOME: join(root, 'missing-jdk') })).resolves.toEqual({
         roots: [],
         env: {},
@@ -267,10 +295,47 @@ describe('sandbox directCommand parser', () => {
         env: {},
       });
       await expect(resolveLanguageHostPaths(jvmSpec, { JAVA_HOME: stateNestedJdk })).rejects.toThrow(
-        'cannot overlap stateDir',
+        'Readable path cannot overlap stateDir',
       );
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  });
+
+  it('scopes verifyConfinement cache by directory and scope key and evicts failures', async () => {
+    const okResult: ConfinementCheckResult = {
+      ok: true,
+      confined: true,
+      platform: process.platform,
+      mechanism: 'seatbelt',
+    };
+    const failResult: ConfinementCheckResult = {
+      ok: false,
+      confined: false,
+      platform: process.platform,
+      mechanism: 'direct',
+    };
+    const verify = vi.fn<() => Promise<ConfinementCheckResult>>(async () => okResult);
+    const fakeSandbox = { verify };
+    const baseDir = `/raa-verify-confinement-unit-${process.pid}-${Date.now()}`;
+
+    await verifyConfinement(fakeSandbox, baseDir, 'sandbox:target-a:source-a');
+    await verifyConfinement(fakeSandbox, baseDir, 'sandbox:target-a:source-a');
+    expect(verify).toHaveBeenCalledTimes(1);
+
+    await verifyConfinement(fakeSandbox, baseDir, 'provider:target-a:source-a');
+    expect(verify).toHaveBeenCalledTimes(2);
+
+    await verifyConfinement(fakeSandbox, `${baseDir}-other`, 'sandbox:target-a:source-a');
+    expect(verify).toHaveBeenCalledTimes(3);
+
+    verify.mockResolvedValueOnce(failResult).mockResolvedValueOnce(okResult);
+    await expect(
+      verifyConfinement(fakeSandbox, baseDir, 'evict-on-fail'),
+    ).rejects.toThrow('OS confinement is required');
+    await expect(
+      verifyConfinement(fakeSandbox, baseDir, 'evict-on-fail'),
+    ).resolves.toEqual(okResult);
+    expect(verify).toHaveBeenCalledTimes(5);
   });
 });

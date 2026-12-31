@@ -83,7 +83,7 @@ export function toPosixPath(value: string): string {
 export function normalizeComparablePath(value: string, platform: NodeJS.Platform = process.platform): string {
   const pathApi = platform === 'win32' ? win32 : posix;
   const normalized = platform === process.platform ? resolve(value) : pathApi.resolve(value);
-  return platform === 'win32' ? normalized.toLowerCase() : normalized;
+  return platform === 'win32' || platform === 'darwin' ? normalized.toLowerCase() : normalized;
 }
 
 export function containsPath(parent: string, child: string, platform: NodeJS.Platform = process.platform): boolean {
@@ -98,8 +98,9 @@ const verifiedConfinement = new Map<string, Promise<ConfinementCheckResult>>();
 export function verifyConfinement(
   sandbox: Pick<Sandbox, 'verify'>,
   keyDir: string,
+  scopeKey = '',
 ): Promise<ConfinementCheckResult> {
-  const key = normalizeComparablePath(keyDir);
+  const key = `${normalizeComparablePath(keyDir)}\0${scopeKey}`;
   const cached = verifiedConfinement.get(key);
   if (cached) return cached;
   const check = sandbox.verify().then(result => {

@@ -29,7 +29,7 @@ import {
   type SandboxCommandRunner,
 } from '../languages/index.ts';
 import { containsPath, errorCode, preservesPosixMode, removeTree as removeDirectoryTree, verifyConfinement } from '../platform.ts';
-import { selectOracleServices, startOracleServices, type OracleServiceCluster } from './services.ts';
+import { sanitizeServiceHostEnv, selectOracleServices, startOracleServices, type OracleServiceCluster } from './services.ts';
 
 const SHELL_BUILTINS = new Set([
   'assoc', 'break', 'call', 'cd', 'chdir', 'cls', 'color', 'copy', 'date', 'del', 'dir',
@@ -287,6 +287,7 @@ interface SandboxContext {
       readonly forwardHostPorts?: readonly number[];
       readonly onOutput?: (chunk: string, stream: 'stdout' | 'stderr') => void;
       readonly maxBuffer?: number;
+      readonly signal?: AbortSignal;
     },
   ): Promise<SandboxExecResult>;
 }
@@ -344,7 +345,7 @@ async function withSandbox<T>(
         deniedWriteRoots: [spec.target.path, spec.source.path],
       },
     });
-    await verifyConfinement(sandbox, state);
+    await verifyConfinement(sandbox, state, `sandbox:${spec.target.path}:${spec.source.path}`);
     let unconfinedSandbox: Sandbox | undefined;
     return await fn({
       root,
@@ -352,7 +353,8 @@ async function withSandbox<T>(
       scratch,
       adapter,
       async exec(command, execOptions = {}) {
-        signal.throwIfAborted();
+        const execSignal = execOptions.signal ? AbortSignal.any([signal, execOptions.signal]) : signal;
+        execSignal.throwIfAborted();
         const direct = directCommand(command);
         const env = {
           ...execOptions.defaultVars,
@@ -377,7 +379,7 @@ async function withSandbox<T>(
             args: direct?.args,
             cwd,
             shell: !direct,
-            signal,
+            signal: execSignal,
             network: { mode: 'none' },
             timeout: { totalMs: execOptions.timeoutMs ?? spec.checks.timeoutMs },
             onOutput: execOptions.onOutput,
@@ -390,7 +392,7 @@ async function withSandbox<T>(
           args: direct?.args,
           cwd,
           shell: !direct,
-          signal,
+          signal: execSignal,
           network: resolveSandboxNetwork(
             execOptions.network,
             execOptions.loopbackListeners,
@@ -441,7 +443,7 @@ async function resolveReadablePathRoots(
       || containsPath(canonicalState, canonical)
       || containsPath(canonical, canonicalState)
     ) {
-      throw new Error(`Oracle readable path cannot overlap stateDir: ${rawPath}`);
+      throw new Error(`Readable path cannot overlap stateDir: ${rawPath}`);
     }
     roots.push(resolved);
     if (canonical !== resolved) roots.push(canonical);
@@ -452,9 +454,10 @@ async function resolveReadablePathRoots(
 export async function resolveLanguageHostPaths(
   spec: Spec,
   sourceEnv: NodeJS.ProcessEnv = process.env,
+  languages: readonly string[] = [...spec.source.languages, spec.target.language],
 ): Promise<{ readonly roots: readonly string[]; readonly env: Record<string, string> }> {
   const candidates = new Map<string, string>();
-  for (const name of [...spec.source.languages, spec.target.language]) {
+  for (const name of new Set(languages)) {
     const resolved = await language(spec, name).env.resolveHostPaths?.(sourceEnv);
     if (!resolved) continue;
     for (const [envVar, value] of Object.entries(resolved)) {
@@ -531,7 +534,8 @@ export async function runInSandbox<T>(
 ): Promise<T> {
   const oracleAssets = spec.target.oracle?.assetsPath;
   const oracleNetwork = spec.target.oracle?.network === 'unix-socket';
-  let languageHostPaths: Awaited<ReturnType<typeof resolveLanguageHostPaths>> | undefined;
+  let targetLanguageHostPaths: Awaited<ReturnType<typeof resolveLanguageHostPaths>> | undefined;
+  let oracleLanguageHostPaths: Awaited<ReturnType<typeof resolveLanguageHostPaths>> | undefined;
   const oracleLogsBase = join(resolve(spec.stateDir), 'oracle-logs');
   let oracleSocketDir: string | undefined;
   let oracleNetworkDir: string | undefined;
@@ -556,8 +560,18 @@ export async function runInSandbox<T>(
         let services: OracleServiceCluster | undefined;
         let result: SandboxExecResult;
         try {
+          const languageHostPaths = options.oracle
+            ? (oracleLanguageHostPaths ??= await resolveLanguageHostPaths(
+                spec,
+                process.env,
+                [...spec.source.languages, spec.target.language],
+              ))
+            : (targetLanguageHostPaths ??= await resolveLanguageHostPaths(
+                spec,
+                process.env,
+                [spec.target.language],
+              ));
           if (options.oracle) {
-            languageHostPaths ??= await resolveLanguageHostPaths(spec);
             oracleReadableRoots = await resolveReadablePathRoots(
               [spec.source.path, ...(spec.target.oracle?.readablePaths ?? [])],
               spec.stateDir,
@@ -575,13 +589,13 @@ export async function runInSandbox<T>(
             if (selectedServices.length) {
               services = await startOracleServices(selectedServices, {
                 cwd: ctx.cwd,
-                env: {
-                  ...process.env,
+                env: sanitizeServiceHostEnv(process.env, {
+                  ...languageHostPaths.env,
                   RAA_SOURCE_PATH: spec.source.path,
                   RAA_TARGET_PATH: ctx.cwd,
                   RAA_ORACLE_ASSETS: oracleAssets,
                   RAA_ORACLE_LOG_DIR: oracleLogDir,
-                },
+                }),
                 signal: env.signal,
               });
             }
@@ -594,8 +608,8 @@ export async function runInSandbox<T>(
             ],
             readableRoots: [
               ...(options.oracle ? oracleReadableRoots : [env.sourceRoot]),
-              ...(oracleAssets ? [oracleAssets] : []),
-              ...(options.oracle && languageHostPaths ? languageHostPaths.roots : []),
+              ...(options.oracle && oracleAssets ? [oracleAssets] : []),
+              ...languageHostPaths.roots,
               ...(oracleLogDir ? [oracleLogDir] : []),
               ...(options.readableRoots ?? []),
             ],
@@ -606,6 +620,7 @@ export async function runInSandbox<T>(
             loopbackListeners: options.oracle ? spec.target.oracle?.loopbackListeners : undefined,
             forwardHostPorts: options.oracle ? services?.ports : undefined,
             defaultVars: options.oracle ? services?.env : undefined,
+            signal: options.oracle ? services?.signal : undefined,
             onOutput: oracleLogDir
               ? (chunk, stream) => {
                   if (stream === 'stdout') stdoutLog?.write(chunk);
@@ -614,18 +629,22 @@ export async function runInSandbox<T>(
               : undefined,
             maxBuffer: oracleLogDir ? ORACLE_SUMMARY_BUFFER_BYTES : undefined,
             vars: {
-              ...(options.oracle ? languageHostPaths?.env : undefined),
+              ...languageHostPaths.env,
               RAA_SOURCE_PATH: options.oracle ? spec.source.path : env.sourceRoot,
               RAA_TARGET_PATH: ctx.cwd,
-              RAA_ORACLE_ASSETS: oracleAssets,
+              RAA_ORACLE_ASSETS: options.oracle ? oracleAssets : undefined,
               RAA_ORACLE_SOCKET_DIR: options.oracle ? oracleSocketDir : undefined,
               RAA_ORACLE_LOG_DIR: oracleLogDir,
               ...vars,
             },
           });
+          if (services?.signal.aborted && !env.signal.aborted) {
+            services.signal.throwIfAborted();
+          }
         } catch (error) {
           await Promise.allSettled([stdoutLog?.close(), stderrLog?.close()]);
-          if (oracleLogDir) await removeTree(oracleLogDir);
+          const serviceCrashed = Boolean(services?.signal.aborted && !env.signal.aborted);
+          if (oracleLogDir && !serviceCrashed) await removeTree(oracleLogDir);
           throw error;
         } finally {
           await services?.close();

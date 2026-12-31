@@ -9,13 +9,19 @@ const DEFAULT_READY_TIMEOUT_MS = 120_000;
 const SHUTDOWN_GRACE_MS = 5_000;
 const SIGKILL_REAP_MS = 1_000;
 const MAX_STDERR_TAIL = 4096;
+const MAX_STDOUT_LINE_BYTES = 1024 * 1024;
 
 const RESERVED_SERVICE_ENV_KEYS = new Set([
+  'BASH_ENV',
   'CI',
+  'ENV',
+  'GIT_SSH_COMMAND',
   'HOME',
+  'JAVA_TOOL_OPTIONS',
   'NODE_EXTRA_CA_CERTS',
   'NODE_OPTIONS',
   'PATH',
+  'PYTHONPATH',
   'RAA_INPUT_PATH',
   'RAA_ORACLE_ASSETS',
   'RAA_ORACLE_FILTER',
@@ -27,6 +33,7 @@ const RESERVED_SERVICE_ENV_KEYS = new Set([
   'RAA_UNIT_ID',
   'RAA_UNIT_PACKAGE',
   'RAA_UNIT_PATH',
+  'RUSTFLAGS',
   'SSL_CERT_DIR',
   'SSL_CERT_FILE',
   'TEMP',
@@ -35,9 +42,66 @@ const RESERVED_SERVICE_ENV_KEYS = new Set([
   'USERPROFILE',
 ]);
 
+const SAFE_HOST_SERVICE_ENV_KEYS = new Set([
+  'APPDATA',
+  'COMSPEC',
+  'DOCKER_CERT_PATH',
+  'DOCKER_CONFIG',
+  'DOCKER_CONTEXT',
+  'DOCKER_HOST',
+  'DOCKER_TLS_VERIFY',
+  'HOME',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'JAVA_HOME',
+  'LANG',
+  'LOCALAPPDATA',
+  'LOGNAME',
+  'NO_PROXY',
+  'NODE_EXTRA_CA_CERTS',
+  'PATH',
+  'PATHEXT',
+  'PROGRAMDATA',
+  'SHELL',
+  'SSL_CERT_DIR',
+  'SSL_CERT_FILE',
+  'SYSTEMDRIVE',
+  'SYSTEMROOT',
+  'TEMP',
+  'TERM',
+  'TMP',
+  'TMPDIR',
+  'TZ',
+  'USER',
+  'USERPROFILE',
+  'WINDIR',
+]);
+
+export function sanitizeServiceHostEnv(
+  hostEnv: Readonly<Record<string, string | undefined>>,
+  overrides: Readonly<Record<string, string | undefined>> = {},
+): Record<string, string | undefined> {
+  const result: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(hostEnv)) {
+    if (value === undefined) continue;
+    const upper = key.toUpperCase();
+    if (SAFE_HOST_SERVICE_ENV_KEYS.has(upper) || upper.startsWith('LC_') || upper.startsWith('XDG_')) {
+      result[key] = value;
+    }
+  }
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value !== undefined) result[key] = value;
+  }
+  return result;
+}
+
 function isReservedServiceEnvKey(key: string): boolean {
   const upper = key.toUpperCase();
-  return RESERVED_SERVICE_ENV_KEYS.has(upper) || upper.startsWith('LD_') || upper.startsWith('DYLD_');
+  return RESERVED_SERVICE_ENV_KEYS.has(upper)
+    || upper.startsWith('RAA_ORACLE_')
+    || upper.startsWith('RAA_UNIT_')
+    || upper.startsWith('LD_')
+    || upper.startsWith('DYLD_');
 }
 
 const serviceEnvKeySchema = z
@@ -55,6 +119,7 @@ export type OracleServiceReady = z.infer<typeof serviceReadySchema>;
 
 export type OracleServiceErrorCode =
   | 'SERVICE_STARTUP_FAILED'
+  | 'SERVICE_CRASHED'
   | 'SERVICE_READY_TIMEOUT'
   | 'SERVICE_INVALID_READY'
   | 'SERVICE_CONFLICTING_ENV';
@@ -74,6 +139,7 @@ export class OracleServiceError extends Error {
 export interface OracleServiceCluster {
   readonly env: Readonly<Record<string, string>>;
   readonly ports: readonly number[];
+  readonly signal: AbortSignal;
   close(): Promise<void>;
 }
 
@@ -126,6 +192,7 @@ export function mergeServiceReadiness(
   entries: readonly { readonly name: string; readonly ready: OracleServiceReady }[],
 ): { readonly env: Record<string, string>; readonly ports: number[] } {
   const env: Record<string, string> = {};
+  const seenLower = new Map<string, { readonly key: string; readonly value: string }>();
   const ports = new Set<number>();
   for (const entry of entries) {
     for (const [key, value] of Object.entries(entry.ready.env)) {
@@ -136,13 +203,16 @@ export function mergeServiceReadiness(
           `reserved environment variable ${key}`,
         );
       }
-      if (key in env && env[key] !== value) {
+      const lower = key.toLowerCase();
+      const existing = seenLower.get(lower);
+      if (existing && (existing.key !== key || existing.value !== value)) {
         throw new OracleServiceError(
           'SERVICE_CONFLICTING_ENV',
           entry.name,
           `conflicting environment variable ${key}`,
         );
       }
+      seenLower.set(lower, { key, value });
       env[key] = value;
     }
     for (const port of entry.ready.ports) {
@@ -155,6 +225,7 @@ export function mergeServiceReadiness(
 interface StartedService {
   readonly name: string;
   readonly ready: OracleServiceReady;
+  readonly onCrash: (handler: (error: Error) => void) => void;
   close(): Promise<void>;
 }
 
@@ -248,19 +319,34 @@ async function startOneService(
   trackProcess(child);
 
   let exited = false;
+  let crashHandler: ((error: Error) => void) | undefined;
+  let closing = false;
+  let postReadyError: Error | undefined;
   const exitPromise = new Promise<void>(resolve => {
-    const done = (): void => {
-      exited = true;
-      resolve();
+    const notifyCrash = (detail: string): void => {
+      if (closing) return;
+      const err = new OracleServiceError('SERVICE_CRASHED', service.name, detail);
+      postReadyError ??= err;
+      crashHandler?.(err);
     };
-    child.once('close', done);
-    child.once('error', done);
+    child.once('close', (code, signal) => {
+      exited = true;
+      const status = signal ? `signal ${signal}` : `exit ${code ?? 1}`;
+      notifyCrash(`exited unexpectedly (${status})`);
+      resolve();
+    });
+    child.once('error', error => {
+      exited = true;
+      notifyCrash(error.message);
+      resolve();
+    });
   });
 
   let closed = false;
   const close = async (): Promise<void> => {
     if (closed) return;
     closed = true;
+    closing = true;
     await stopProcess(child, exitPromise);
   };
 
@@ -276,6 +362,7 @@ async function startOneService(
   const ready = await new Promise<OracleServiceReady>((resolveReady, rejectReady) => {
     let settled = false;
     let stdoutBuffer = '';
+    let discardingLine = false;
 
     const cleanup = (): void => {
       clearTimeout(timer);
@@ -297,6 +384,7 @@ async function startOneService(
       if (settled) return;
       settled = true;
       cleanup();
+      child.on('error', () => undefined);
       child.stdout.resume();
       child.stderr.resume();
       resolveReady(payload);
@@ -306,9 +394,19 @@ async function startOneService(
       stdoutBuffer += stdoutDecoder.write(chunk);
       for (;;) {
         const newlineIndex = stdoutBuffer.indexOf('\n');
-        if (newlineIndex < 0) break;
+        if (newlineIndex < 0) {
+          if (stdoutBuffer.length > MAX_STDOUT_LINE_BYTES) {
+            stdoutBuffer = '';
+            discardingLine = true;
+          }
+          break;
+        }
         const line = stdoutBuffer.slice(0, newlineIndex);
         stdoutBuffer = stdoutBuffer.slice(newlineIndex + 1);
+        if (discardingLine) {
+          discardingLine = false;
+          continue;
+        }
         try {
           const parsed = parseServiceReadyLine(service.name, line);
           if (parsed) {
@@ -369,7 +467,15 @@ async function startOneService(
     if (exited) onClose(child.exitCode, child.signalCode);
   });
 
-  return { name: service.name, ready, close };
+  return {
+    name: service.name,
+    ready,
+    onCrash(handler) {
+      crashHandler = handler;
+      if (postReadyError) handler(postReadyError);
+    },
+    close,
+  };
 }
 
 export async function startOracleServices(
@@ -381,7 +487,7 @@ export async function startOracleServices(
   },
 ): Promise<OracleServiceCluster> {
   if (services.length === 0) {
-    return { env: {}, ports: [], close: async () => undefined };
+    return { env: {}, ports: [], signal: new AbortController().signal, close: async () => undefined };
   }
 
   const startupAbort = new AbortController();
@@ -426,10 +532,19 @@ export async function startOracleServices(
 
   try {
     const merged = mergeServiceReadiness(started);
+    const clusterAbort = new AbortController();
     let closed = false;
+    for (const service of started) {
+      service.onCrash(error => {
+        if (!closed && !clusterAbort.signal.aborted) {
+          clusterAbort.abort(error);
+        }
+      });
+    }
     return {
       env: merged.env,
       ports: merged.ports,
+      signal: clusterAbort.signal,
       async close() {
         if (closed) return;
         closed = true;

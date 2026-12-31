@@ -5,6 +5,7 @@ import { lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, s
 import { tmpdir } from 'node:os';
 import { dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { matchesGlob } from 'node:path/posix';
+import { DatabaseSync } from 'node:sqlite';
 import { addAbortSignal } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import {
@@ -138,11 +139,19 @@ function isRecoverableLoreError(error: unknown): boolean {
   return false;
 }
 
-async function promoteLoreDatabase(staging: string, target: string) {
-  await rename(staging, target);
+export async function promoteLoreDatabase(staging: string, target: string): Promise<void> {
+  const db = new DatabaseSync(staging);
+  try {
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;');
+  } finally {
+    db.close();
+  }
   await Promise.all([
     rm(`${staging}-wal`, { force: true }),
     rm(`${staging}-shm`, { force: true }),
+  ]);
+  await rename(staging, target);
+  await Promise.all([
     rm(`${target}-wal`, { force: true }),
     rm(`${target}-shm`, { force: true }),
   ]);
