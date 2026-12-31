@@ -514,6 +514,7 @@ export async function main(argv: string[]): Promise<number> {
 
   const guidanceCmd = cli.command('guidance').description('Manage persistent scoped guidance in SQLite');
   guidanceCmd.command('add <text>')
+    .description('Add a persistent guidance entry')
     .option('--unit <id>', 'scope guidance to a unit')
     .option('--task <id>', 'scope guidance to a task')
     .action((text, opts) => controlled(() => {
@@ -523,6 +524,7 @@ export async function main(argv: string[]): Promise<number> {
       return backend.open(config()).addGuidance({ scope, targetId, body: text });
     }));
   guidanceCmd.command('list')
+    .description('List stored guidance entries')
     .option('--active', 'show only active guidance')
     .action(opts => {
       const records = backend.open(config()).listGuidance(Boolean(opts.active));
@@ -530,8 +532,10 @@ export async function main(argv: string[]): Promise<number> {
       else print(records);
     });
   guidanceCmd.command('disable <id>')
+    .description('Disable a guidance entry without deleting it')
     .action(rawId => controlled(() => backend.open(config()).setGuidanceActive(z.coerce.number().int().positive().parse(rawId), false)));
   guidanceCmd.command('enable <id>')
+    .description('Re-enable a disabled guidance entry')
     .action(rawId => controlled(() => backend.open(config()).setGuidanceActive(z.coerce.number().int().positive().parse(rawId), true)));
 
   cli.command('export [source]')
@@ -545,6 +549,7 @@ export async function main(argv: string[]): Promise<number> {
 
   cli.command('inspect [view] [id]')
     .alias('status')
+    .description('Inspect run snapshot, views, or a single attempt')
     .option('--view <view>', inspectViews.join(', '))
     .action((view, item, opts) => {
       const spec = config();
@@ -572,6 +577,7 @@ export async function main(argv: string[]): Promise<number> {
     });
 
   cli.command('report')
+    .description('Render run summary as Markdown or JSON')
     .option('--json', 'output JSON report')
     .action(opts => {
       const observations = backend.inspect(database(config()));

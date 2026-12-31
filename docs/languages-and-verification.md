@@ -11,7 +11,7 @@ Every language pack implements `LanguageAdapter` (`src/languages/contract.ts`), 
 - **`scip`**: Optional SCIP source indexer command, project metadata filenames/matchers, compilation database hook (`compile_commands.json`), and mirror preparation hook (JVM conflict exclusions).
 - **`lockfile`**: Lockfile filenames plus optional `reconcile(cwd, files, run, offline)` hook (used automatically after edits and when a 3-way merge conflicts only on lockfiles).
 - **`dependencies`**: Manifest matcher and parser (`ParsedPackageManifest`) enforcing `policy.allowExternalDependencies`, `allowedDependencies`, and `prohibitedDependencies`.
-- **`env`**: Isolated per-sandbox `cache` env vars, optional `sharedCache` env vars (cloned CoW into check sandboxes when online), `offline` flags, and `localBinDirs` prepended to `PATH`.
+- **`env`**: Isolated per-sandbox `cache` env vars, optional `sharedCache` env vars (cloned CoW into check sandboxes when online), `offline` flags, `localBinDirs` prepended to `PATH`, and optional `resolveHostPaths` hooks (for host toolchains such as macOS `JAVA_HOME` inside confined oracles).
 
 ### Command Resolution & Customization
 1. Built-in adapters live in `src/languages/packs/`.
@@ -66,7 +66,7 @@ flowchart LR
 ```
 
 - **Environment variables exposed to checks:** `RAA_SCOPE` (`scaffold` | `unit` | `workspace`), `RAA_SOURCE_PATH`, `RAA_TARGET_PATH`, and when unit-scoped: `RAA_UNIT_ID`, `RAA_UNIT_PATH`, `RAA_UNIT_PACKAGE`.
-- **Oracle configuration (`target.oracle`):** Runs only at `workspace` scope during `finalize`. Supports `command`, custom `timeoutMs`, read-only `assetsPath` (`$RAA_ORACLE_ASSETS`), `network: "unix-socket"` (`$RAA_ORACLE_SOCKET_DIR`), and `loopbackListeners` (inherited loopback FDs managed by Cadre).
+- **Oracle configuration (`target.oracle`):** Runs at `workspace` scope during `finalize`. Supports `command`, custom `timeoutMs`, read-only `assetsPath` (`$RAA_ORACLE_ASSETS`) and extra `readablePaths`, `confinement: "confined" | "none"`, `network: "none" | "loopback" | "unix-socket"` (`$RAA_ORACLE_SOCKET_DIR`), `loopbackListeners` (inherited loopback FDs managed by Cadre), and host-managed sidecar `services` (matched via `matchFilters` when filtering oracle runs). Untruncated oracle stdout/stderr logs are streamed to disk via pre-opened file descriptors under `<stateDir>/oracle-logs/` and exposed to confined repair agents through the host-side `raa-verify` HTTP MCP server (`verify_workspace`, `list_oracle_logs`, `read_oracle_log`).
 - **Formatting & reconciliation write-back:** `formatInSandbox` and `reconcileInSandbox` execute in an isolated clone and copy back only changed regular files within the allowed target paths before committing.
 
 ## Cohesive Check, Repair & Review Loops

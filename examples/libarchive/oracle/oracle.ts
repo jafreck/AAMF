@@ -181,13 +181,13 @@ async function resolveReference(
   sourceDir: string | null;
   handle: ReferenceBuildHandle | null;
 }> {
-  const sourceOpt = options.source ?? env.RAA_SOURCE_PATH ?? env.AAMF_SOURCE_PATH;
+  const sourceOpt = options.source ?? env.RAA_SOURCE_PATH;
   const resolvedSource = sourceOpt ? resolve(sourceOpt) : null;
   if (injected) {
     return { binaries: injected, rusageExec: injectedRusageExec, sourceDir: resolvedSource, handle: null };
   }
 
-  const refDirOpt = options['reference-dir'] ?? env.RAA_LIBARCHIVE_REF_DIR ?? env.AAMF_LIBARCHIVE_REF_DIR;
+  const refDirOpt = options['reference-dir'] ?? env.RAA_LIBARCHIVE_REF_DIR;
   if (refDirOpt) {
     const resolvedRefDir = resolve(refDirOpt);
     const binaries = await resolveBinariesFromDir(resolvedRefDir);

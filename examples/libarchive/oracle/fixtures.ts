@@ -515,7 +515,7 @@ export function buildSyntheticFixtures(): Record<string, Buffer> {
       { name: 'safe-deep.txt', data: 'safe-deep\n' },
     ]),
     'traversal-absolute.tar': buildTarStream([
-      { name: '/tmp/aamf-libarchive-abs-escape.txt', data: 'abs-escape\n' },
+      { name: '/tmp/raa-libarchive-abs-escape.txt', data: 'abs-escape\n' },
       { name: 'safe-abs.txt', data: 'safe\n' },
     ]),
     'traversal-symlink-escape.tar': buildTarStream([
@@ -524,7 +524,7 @@ export function buildSyntheticFixtures(): Record<string, Buffer> {
     ]),
     'traversal-symlink-abs.tar': buildTarStream([
       { name: 'abs_link', typeflag: '2', linkname: '/tmp' },
-      { name: 'abs_link/aamf-pwned-abs-symlink.txt', data: 'abs-symlink-escape\n' },
+      { name: 'abs_link/raa-pwned-abs-symlink.txt', data: 'abs-symlink-escape\n' },
     ]),
     'traversal-symlink-chained.tar': buildTarStream([
       { name: 'sub/', typeflag: '5', mode: 0o755 },

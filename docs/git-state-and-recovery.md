@@ -37,11 +37,11 @@ Supported `RAA-Kind` values: `init`, `scaffold`, `task`, `check`, `repair`, `con
 
 ### Safe Export (`raa export`)
 
-`raa export [source] --ref <ref> [--expect <oid>]` writes `head`, `safe:<checkpoint>`, or `<checkpoint>` to a destination under `refs/heads/` or `refs/tags/` using compare-and-swap (`git update-ref --no-deref <ref> <new> <old>`). It refuses symbolic refs and branches currently checked out in any worktree, and logs an `export` event in SQLite.
+`raa export [source] --ref <ref> [--expect <oid>]` writes `head` or a recorded checkpoint (`init`, `plan`, `skeleton`, `unit:<id>`, `final`) to a destination under `refs/heads/` or `refs/tags/` using compare-and-swap (`git update-ref --no-deref <ref> <new> <old>`). It refuses symbolic refs and branches currently checked out in any worktree, and logs an `export` event in SQLite.
 
 ## Relational SQLite Ledger (`run.db`)
 
-Schema version `300` (`src/state/sql/schema.sql`) uses 9 `STRICT` tables with foreign keys enabled, WAL journal mode, `synchronous=FULL`, and monotonic `runs.revision` increments on every write transaction.
+Schema version `302` (`src/state/sql/schema.sql`) uses 9 `STRICT` tables with foreign keys enabled, WAL journal mode, `synchronous=FULL`, and monotonic `runs.revision` increments on every write transaction.
 
 ```mermaid
 erDiagram
@@ -62,6 +62,9 @@ erDiagram
     TEXT root
     TEXT package_name
     TEXT contract
+    TEXT sources_json
+    TEXT ranges_json
+    INTEGER source_lines
     TEXT status
     TEXT base_commit
     TEXT branch_commit
@@ -80,6 +83,8 @@ erDiagram
     TEXT description
     TEXT sources_json
     TEXT paths_json
+    TEXT ranges_json
+    INTEGER estimated_lines
     TEXT status
     TEXT base_commit
     TEXT commit_sha
@@ -102,6 +107,7 @@ erDiagram
     TEXT session_id
     TEXT unit_id
     TEXT task_id
+    TEXT scope
     TEXT kind
     TEXT role
     TEXT model

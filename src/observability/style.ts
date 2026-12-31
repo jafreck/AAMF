@@ -1,4 +1,4 @@
-export const style = `
+export const style: string = `
 :root {
   color-scheme: dark;
   font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;

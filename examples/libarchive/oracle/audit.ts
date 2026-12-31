@@ -4,7 +4,7 @@ import { MismatchError, SetupError } from './errors.ts';
 import type { AuditSummary } from './types.ts';
 import { fileExists } from './util.ts';
 
-const IGNORED_DIRECTORIES = new Set(['.git', '.aamf', '.raa', '.cargo', 'node_modules', 'target']);
+const IGNORED_DIRECTORIES = new Set(['.git', '.raa', '.cargo', 'node_modules', 'target']);
 
 const ALLOWED_SYS_CRATES = new Set(['windows-sys', 'linux-raw-sys', 'js-sys']);
 

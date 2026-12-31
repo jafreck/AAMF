@@ -49,7 +49,7 @@ export async function bundle() {
   const css = cssFile?.text ?? '';
   if (/<\/script|<!--/i.test(code)) throw new Error('The client bundle contains markup that would end its script element');
   if (/<\/style/i.test(css)) throw new Error('The client stylesheet contains markup that would end its style element');
-  const next = `export const css = ${JSON.stringify(css)};\nexport default ${JSON.stringify(code)};\n`;
+  const next = `export const css: string = ${JSON.stringify(css)};\nconst client: string = ${JSON.stringify(code)};\nexport default client;\n`;
   mkdirSync(dirname(output), { recursive: true });
   if (!existsSync(output) || readFileSync(output, 'utf8') !== next) {
     writeFileSync(output, next);
