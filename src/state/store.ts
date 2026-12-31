@@ -5,6 +5,7 @@ export type {
   EventRecord,
   ReviewMode,
   RunRecord,
+  RunStatus,
   TaskRecord,
   UnitRecord,
 } from './records.ts';
@@ -16,7 +17,6 @@ export {
   listUnits,
   listWorkIds,
   loadPlan,
-  resetUnitAndTasks,
   resolveSelector,
   savePlan,
   saveUnitTasks,
@@ -28,6 +28,7 @@ export {
 export {
   activeGuidanceFor,
   addGuidance,
+  applyRecoveryState,
   finishAttempt,
   getCheckpoint,
   getRun,
@@ -39,6 +40,8 @@ export {
   listGuidance,
   recordCheckpoint,
   recordEvent,
+  recordHeadAndCheckpoint,
+  recordMergedUnitState,
   setAttemptCommit,
   setAttemptModel,
   setGuidanceActive,

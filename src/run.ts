@@ -14,7 +14,6 @@ import {
   type GuidanceRecord,
   type GuidanceScope,
   type Plan,
-  type Revision,
   type Stop,
   type TaskCodeFileResponse,
   type TaskCodePayload,
@@ -36,6 +35,7 @@ import { checkCapabilities } from './languages/index.ts';
 import { migrationLanes } from './migration/graph.ts';
 import { CommitQueue, FileLockManager } from './migration/locks.ts';
 import { previewUndo, replanUnit, rewindTarget, undoTarget, type RewindResult, type UndoResult } from './migration/recovery.ts';
+import { reconcileGitRefs } from './migration/ref-sync.ts';
 import { execute } from './migration/runner.ts';
 import { MigrationPausedError, type RecoverySession, type Services, type UndoServices } from './migration/services.ts';
 import { atomicWriteFile, readBoundedPreview } from './fs.ts';
@@ -50,9 +50,7 @@ import {
   getRun,
   getSourceManifest,
   latestCheckpoint,
-  listCheckpoints,
   listGuidance,
-  listUnits,
   recordEvent,
   resolveSelector,
   setGuidanceActive,
@@ -163,42 +161,6 @@ export async function preview(
       ...(undoPreview ? { undoPreview } : {}),
     };
   });
-}
-
-async function reconcileGitRefs(db: DatabaseSync, git: Git): Promise<void> {
-  const run = getRun(db);
-  if (!run) return;
-  const existing = await git.listRefs(git.runPrefix);
-  const desired = new Map<string, string>();
-  if (run.headCommit) {
-    desired.set(`${git.runPrefix}/head`, run.headCommit);
-  }
-  for (const cp of listCheckpoints(db)) {
-    const suffix = cp.name.startsWith('unit:') ? `unit/${cp.name.slice(5)}` : cp.name;
-    desired.set(`${git.runPrefix}/checkpoints/${suffix}`, cp.commit);
-  }
-  for (const unit of listUnits(db)) {
-    if (unit.branchCommit) {
-      desired.set(`${git.runPrefix}/units/${unit.id}`, unit.branchCommit);
-    }
-  }
-  const resolved = new Map<string, Revision>();
-  for (const [ref, commit] of desired) {
-    if (existing.get(ref) === commit) continue;
-    let rev = resolved.get(commit);
-    if (!rev) {
-      rev = await git.resolveCommit(commit);
-      resolved.set(commit, rev);
-    }
-    await git.setRef(ref, rev);
-  }
-  const unitsPrefix = `${git.runPrefix}/units/`;
-  const checkpointsPrefix = `${git.runPrefix}/checkpoints/`;
-  for (const ref of existing.keys()) {
-    if ((ref.startsWith(unitsPrefix) || ref.startsWith(checkpointsPrefix)) && !desired.has(ref)) {
-      await git.deleteRef(ref);
-    }
-  }
 }
 
 async function withRunSession<T>(
