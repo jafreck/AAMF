@@ -25,47 +25,12 @@ import {
   updateUnit,
   type UnitRecord,
 } from '../state/store.ts';
-import type { CommitRecord, Git, ReplayConflictContext, ReplayOutcome } from '../workspace/index.ts';
+import type { CommitRecord, ReplayConflictContext, ReplayOutcome } from '../workspace/index.ts';
 import { createSingleValidator, dispatchAttempt, resolveMergeConflict, retrySemanticPlan, toUnitRef } from './dispatch.ts';
 import { ReplanBudgetExhaustedError, type RecoverySession, type Services, type UndoServices } from './services.ts';
 
 function archiveName(runPrefix: string, label: string): string {
   return `${runPrefix}/archive/${label}-${Date.now()}-${randomBytes(3).toString('hex')}`;
-}
-
-async function replayCommitsOnto(
-  git: Git,
-  oldBase: Revision,
-  oldTip: Revision,
-  newAnchor: Revision,
-  excludedCommits: ReadonlySet<string>,
-  resolveConflict: (ctx: ReplayConflictContext) => Promise<Revision>,
-): Promise<ReplayOutcome> {
-  const history = await git.listCommits(oldBase.commit, oldTip.commit);
-  let current = newAnchor;
-  const replayed: { original: CommitRecord; replayed: Revision }[] = [];
-  const conflictResolved: CommitRecord[] = [];
-  for (const entry of history) {
-    if (excludedCommits.has(entry.commit)) continue;
-    const parentRev = entry.parent ? await git.resolveCommit(entry.parent) : oldBase;
-    const theirsRev: Revision = { commit: entry.commit, tree: entry.tree };
-    const merged = await git.merge(parentRev, current, theirsRev, entry.message, entry.trailers);
-    if (!merged.conflicts.length) {
-      current = merged.revision;
-    } else {
-      current = await resolveConflict({
-        base: parentRev,
-        ours: current,
-        theirs: theirsRev,
-        conflictRevision: merged.revision,
-        conflicts: merged.conflicts,
-        commit: entry,
-      });
-      conflictResolved.push(entry);
-    }
-    replayed.push({ original: entry, replayed: current });
-  }
-  return { revision: current, replayed, conflictResolved };
 }
 
 async function resetUnitState(
@@ -263,7 +228,7 @@ async function replayHeadExcludingUnits(
         : replayed.revision);
     const oldBase = await s.git.resolveCommit(unit.baseCommit);
     const oldTip = await s.git.resolveCommit(unit.branchCommit);
-    const rebased = await replayCommitsOnto(s.git, oldBase, oldTip, anchorRev, new Set(), resolveReplayConflict);
+    const rebased = await s.git.replayExcluding(oldBase, oldTip, new Set(), resolveReplayConflict, anchorRev);
     await s.git.setRef(`${s.git.runPrefix}/units/${unit.id}`, rebased.revision);
     const freshUnit = getUnit(s.writer.db, unit.id) ?? unit;
     updateUnit(s.writer, unit.id, {
@@ -447,13 +412,12 @@ export async function undoTarget(
       const branchArchive = archiveName(s.git.runPrefix, `undo-unit-${unit.id}`);
       await s.git.archiveRef(unitBranchRef, branchArchive);
       archiveRef ??= branchArchive;
-      const replayedBranch = await replayCommitsOnto(
-        s.git,
+      const replayedBranch = await s.git.replayExcluding(
         unitBaseRev,
         unitTipRev,
-        anchorRev,
         excludedTaskCommits,
         resolveReplayConflict,
+        anchorRev,
       );
       await s.git.setRef(unitBranchRef, replayedBranch.revision);
       remapTaskCommits(s, unit.id, unit.baseCommit, anchorRev.commit, replayedBranch.replayed, invalidatedTaskSet, branchHistory);

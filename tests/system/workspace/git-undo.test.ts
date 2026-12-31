@@ -166,6 +166,80 @@ describe('real Git state store and selective replay undo', () => {
     }
   });
 
+  it('replays onto a non-default anchor preserving empty commits and lists refs scoped by prefix', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-anchor-refs-'));
+    try {
+      await mkdir(join(root, 'source'), { recursive: true });
+      const spec = parseConfig({
+        name: 'git-anchor-refs',
+        stateDir: join(root, 'state'),
+        source: { path: join(root, 'source'), languages: ['typescript'] },
+        target: { path: join(root, 'target'), language: 'javascript' },
+      }, root);
+
+      await using git = await openGit(spec, 'run-anchor');
+      const init = await git.initial();
+
+      const base = await git.checkout(init, async cwd => {
+        await writeFile(join(cwd, 'base.js'), 'export const base = 1;\n', 'utf8');
+        return (await git.commitWorktree(cwd, init, 'base', { kind: 'init' })).revision;
+      });
+      const anchor = await git.checkout(base, async cwd => {
+        await writeFile(join(cwd, 'anchor.js'), 'export const anchor = 1;\n', 'utf8');
+        return (await git.commitWorktree(cwd, base, 'anchor', { unitId: 'other', kind: 'unit' })).revision;
+      });
+
+      const t1 = await git.checkout(base, async cwd => {
+        await writeFile(join(cwd, 'u.js'), 'v1\n', 'utf8');
+        return (await git.commitWorktree(cwd, base, 'task t1', { unitId: 'u', taskId: 't1', kind: 'task' })).revision;
+      });
+      const t2 = await git.checkout(t1, async cwd => {
+        await writeFile(join(cwd, 'u.js'), 'v2\n', 'utf8');
+        return (await git.commitWorktree(cwd, t1, 'task t2', { unitId: 'u', taskId: 't2', kind: 'task' })).revision;
+      });
+      const t3 = await git.checkout(t2, async cwd => {
+        await writeFile(join(cwd, 'u.js'), 'v1\n', 'utf8');
+        return (await git.commitWorktree(cwd, t2, 'task t3', { unitId: 'u', taskId: 't3', kind: 'task' })).revision;
+      });
+
+      const replayed = await git.replayExcluding(
+        base,
+        t3,
+        new Set([t2.commit]),
+        async () => { throw new Error('unexpected conflict'); },
+        anchor,
+      );
+
+      expect(replayed.replayed).toHaveLength(2);
+      expect(await git.listFiles(replayed.revision)).toEqual(['anchor.js', 'base.js', 'u.js']);
+      expect(replayed.replayed[1].replayed.tree).toBe(replayed.replayed[0].replayed.tree);
+      expect(replayed.replayed[1].replayed.commit).not.toBe(replayed.replayed[0].replayed.commit);
+      const history = await git.listCommits(anchor.commit, replayed.revision.commit);
+      expect(history.map(entry => entry.trailers.taskId)).toEqual(['t1', 't3']);
+
+      await git.setRef(`${git.runPrefix}/head`, replayed.revision);
+      await git.setRef(`${git.runPrefix}/units/u`, replayed.revision);
+      await git.setRef(`${git.runPrefix}/checkpoints/init`, base);
+      await git.setRef(`${git.runPrefix}-sibling/head`, anchor);
+
+      const runRefs = await git.listRefs(git.runPrefix);
+      expect(Object.fromEntries(runRefs)).toEqual({
+        [`${git.runPrefix}/checkpoints/init`]: base.commit,
+        [`${git.runPrefix}/head`]: replayed.revision.commit,
+        [`${git.runPrefix}/units/u`]: replayed.revision.commit,
+      });
+
+      const unitRefs = await git.listRefs(`${git.runPrefix}/units/`);
+      expect(Object.fromEntries(unitRefs)).toEqual({
+        [`${git.runPrefix}/units/u`]: replayed.revision.commit,
+      });
+
+      expect((await git.listRefs(`${git.runPrefix}/missing`)).size).toBe(0);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('preserves tracked ignored files from parent tree and locks uninitialized repos consistently across stateDirs', async () => {
     const root = await mkdtemp(join(tmpdir(), 'raa-sys-tracked-ignored-'));
     try {

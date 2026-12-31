@@ -3,8 +3,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isProgressAgentEvent, type AgentResponse } from '@cadre-dev/framework/agent';
 import { describe, expect, it } from 'vitest';
+import { z } from 'zod';
 import { createDispatch, parseJsonResponse } from '../../../src/agents/index.ts';
-import { buildPrompt } from '../../../src/agents/prompt.ts';
+import { buildPrompt, materializePrompt } from '../../../src/agents/prompt.ts';
 import {
   defaultCliForRuntime,
   extractTerminalContent,
@@ -358,5 +359,95 @@ describe('3-role agents and prompt builder', () => {
     });
     expect(withMcp.system).toContain('raa-verify');
     expect(withMcp.system).not.toContain('$RAA_ORACLE_LOG_DIR');
+  });
+
+  it('spills oversized prompt sections to attachments and materializes concrete paths while preserving promptHash', () => {
+    const bigContracts = Array.from({ length: 400 }, (_, i) => ({
+      id: `unit-${i}`,
+      root: `crates/u${i}`,
+      contract: 'C'.repeat(250),
+    }));
+    const built = buildPrompt(spec, {
+      role: 'reviewer',
+      job: 'review',
+      workId: 'unit:alpha:review:1',
+      attempt: 1,
+      architecture: 'Modular',
+      upstreamContracts: bigContracts,
+      scope: ['crates/alpha'],
+      guidance: [],
+      details: { oracleLogDir: '/tmp/state/oracle-logs/run-1' },
+      sourceContext: 'const p = "$RAA_INPUT_PATH/data"; const s = "$RAA_SOURCE_PATH/lib";',
+      targetDiff: '+const a = process.env.RAA_INPUT_PATH ?? "$RAA_INPUT_PATH";\n+const b = "$RAA_SOURCE_PATH";',
+      diagnostics: 'failed reading $RAA_INPUT_PATH and $RAA_SOURCE_PATH and $RAA_ORACLE_LOG_DIR',
+    });
+    expect(built.attachments.some(a => a.name.startsWith('upstream-contracts-'))).toBe(true);
+    expect(built.prompt).toContain('$RAA_INPUT_PATH/upstream-contracts-');
+
+    const materialized = materializePrompt(built, {
+      inputDir: '/tmp/state/raa-input-123',
+      sourceRoot: '/tmp/state/source-123/snapshot',
+      oracleLogDir: '/tmp/state/oracle-logs/run-1',
+    });
+    expect(materialized.promptHash).toBe(built.promptHash);
+    expect(materialized.prompt).toContain('Read full upstream-contracts from /tmp/state/raa-input-123/upstream-contracts-');
+    expect(materialized.prompt).not.toContain('Read full upstream-contracts from $RAA_INPUT_PATH/');
+    expect(materialized.prompt).toContain('const p = "$RAA_INPUT_PATH/data"; const s = "$RAA_SOURCE_PATH/lib";');
+    expect(materialized.prompt).toContain('+const a = process.env.RAA_INPUT_PATH ?? "$RAA_INPUT_PATH";\n+const b = "$RAA_SOURCE_PATH";');
+    expect(materialized.prompt).toContain('failed reading $RAA_INPUT_PATH and $RAA_SOURCE_PATH and $RAA_ORACLE_LOG_DIR');
+    expect(materialized.system).toContain('/tmp/state/source-123/snapshot');
+    expect(materialized.system).toContain('/tmp/state/oracle-logs/run-1');
+    expect(materialized.system).not.toContain('$RAA_SOURCE_PATH');
+    expect(materialized.system).not.toContain('$RAA_ORACLE_LOG_DIR');
+  });
+
+  it('prefers schema-valid JSON over trailing prose braces, recovers after many unmatched braces, and stays linear on adversarial braces', () => {
+    const resultSchema = buildPrompt(spec, {
+      role: 'worker',
+      job: 'task',
+      workId: 'task:alpha',
+      attempt: 1,
+      architecture: 'Simple',
+      scope: ['src/a.js'],
+      guidance: [],
+    }).schema;
+    expect(parseJsonResponse(
+      '{"status":"pass","summary":"done"}\nNote: empty object {} in trailing prose.',
+      resultSchema,
+    )).toEqual({ status: 'pass', summary: 'done' });
+
+    const manyUnmatched = `${'{"a":'.repeat(25)}{"status":"pass","summary":"after-unmatched"}`;
+    expect(parseJsonResponse(manyUnmatched, resultSchema)).toEqual({
+      status: 'pass',
+      summary: 'after-unmatched',
+    });
+    expect(parseJsonResponse(manyUnmatched)).toEqual({
+      status: 'pass',
+      summary: 'after-unmatched',
+    });
+
+    let validations = 0;
+    const countedSchema = z.object({
+      status: z.literal('pass'),
+      summary: z.string(),
+    }).refine(() => {
+      validations += 1;
+      return true;
+    });
+    expect(parseJsonResponse(
+      '```json\n{"wrong":true}\n```\n{"status":"pass","summary":"single-check"}',
+      countedSchema,
+    )).toEqual({ status: 'pass', summary: 'single-check' });
+    expect(validations).toBe(1);
+
+    const balancedInvalid = '{"a":'.repeat(5000) + '}'.repeat(5000);
+    const balancedStart = performance.now();
+    expect(() => parseJsonResponse(balancedInvalid, resultSchema)).toThrow(ResponseCorrection);
+    expect(performance.now() - balancedStart).toBeLessThan(500);
+
+    const adversarial = '{"a":'.repeat(20_000);
+    const start = performance.now();
+    expect(() => parseJsonResponse(adversarial, resultSchema)).toThrow(ResponseCorrection);
+    expect(performance.now() - start).toBeLessThan(500);
   });
 });

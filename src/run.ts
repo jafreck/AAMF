@@ -14,6 +14,7 @@ import {
   type GuidanceRecord,
   type GuidanceScope,
   type Plan,
+  type Revision,
   type Stop,
   type TaskCodeFileResponse,
   type TaskCodePayload,
@@ -48,7 +49,9 @@ import {
   getCheckpoint,
   getRun,
   latestCheckpoint,
+  listCheckpoints,
   listGuidance,
+  listUnits,
   recordEvent,
   resolveSelector,
   setGuidanceActive,
@@ -161,6 +164,42 @@ export async function preview(
   });
 }
 
+async function reconcileGitRefs(db: DatabaseSync, git: Git): Promise<void> {
+  const run = getRun(db);
+  if (!run) return;
+  const existing = await git.listRefs(git.runPrefix);
+  const desired = new Map<string, string>();
+  if (run.headCommit) {
+    desired.set(`${git.runPrefix}/head`, run.headCommit);
+  }
+  for (const cp of listCheckpoints(db)) {
+    const suffix = cp.name.startsWith('unit:') ? `unit/${cp.name.slice(5)}` : cp.name;
+    desired.set(`${git.runPrefix}/checkpoints/${suffix}`, cp.commit);
+  }
+  for (const unit of listUnits(db)) {
+    if (unit.branchCommit) {
+      desired.set(`${git.runPrefix}/units/${unit.id}`, unit.branchCommit);
+    }
+  }
+  const resolved = new Map<string, Revision>();
+  for (const [ref, commit] of desired) {
+    if (existing.get(ref) === commit) continue;
+    let rev = resolved.get(commit);
+    if (!rev) {
+      rev = await git.resolveCommit(commit);
+      resolved.set(commit, rev);
+    }
+    await git.setRef(ref, rev);
+  }
+  const unitsPrefix = `${git.runPrefix}/units/`;
+  const checkpointsPrefix = `${git.runPrefix}/checkpoints/`;
+  for (const ref of existing.keys()) {
+    if ((ref.startsWith(unitsPrefix) || ref.startsWith(checkpointsPrefix)) && !desired.has(ref)) {
+      await git.deleteRef(ref);
+    }
+  }
+}
+
 async function withRunSession<T>(
   spec: Spec,
   mode: 'create' | 'existing',
@@ -188,6 +227,9 @@ async function withRunSession<T>(
       liveSession.report({ phase: 'starting' });
       await using git = adapters.git ?? await openGit(spec, writer.runId);
       signal.throwIfAborted();
+      if (mode === 'existing') {
+        await reconcileGitRefs(db, git);
+      }
       const session: RecoverySession = {
         spec,
         writer,

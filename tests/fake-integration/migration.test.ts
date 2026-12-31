@@ -2328,4 +2328,89 @@ describe('end-to-end migration engine', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it('reconciles missing, diverged, and stale Git refs via listRefs on resume while preserving archives', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-reconcile-refs-'));
+    try {
+      const spec = makeSpec(root, { checks: { review: 'none' } });
+      const source = makeSource(root, {
+        'a.ts': 'export const a = 1;\n',
+        'b.ts': 'export const b = 2;\n',
+        'c.ts': 'export const c = 3;\n',
+        'main.ts': 'export const main = 4;\n',
+      });
+      const plan = makeMultiUnitPlan();
+      const git = new FakeGit('reconcile-refs-run');
+
+      const dispatch: Dispatch = async (assignment, env) => {
+        if (assignment.job === 'plan') return { status: 'pass', summary: 'Planned', findings: [], plan };
+        if (assignment.job === 'scaffold') {
+          await writeTargetFile(env.cwd, 'package.json', '{"type":"module"}\n');
+          return { status: 'pass', summary: 'Scaffolded', findings: [] };
+        }
+        if (assignment.job === 'task') {
+          for (const target of assignment.scope) {
+            await writeTargetFile(env.cwd, target, `export const id = ${JSON.stringify(assignment.task?.id)};\n`);
+          }
+          return { status: 'pass', summary: 'Task done', findings: [] };
+        }
+        return { status: 'pass', summary: 'OK', findings: [] };
+      };
+      const check = async (): Promise<CheckResult[]> => [
+        { name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' },
+      ];
+
+      await migrate(spec, 'run', 'unit:alpha', new AbortController().signal, {
+        index: async () => source,
+        dispatch,
+        check,
+        git,
+      });
+
+      const facts = queryRun(database(spec), readFacts)!;
+      const initCp = facts.checkpoints.find(cp => cp.name === 'init')!;
+      const alphaCp = facts.checkpoints.find(cp => cp.name === 'unit:alpha')!;
+      const initRev = await git.resolveCommit(initCp.commit);
+      const archiveRef = `${git.runPrefix}/archive/undo-keep`;
+      const staleUnitRef = `${git.runPrefix}/units/stale-unit`;
+      const staleCpRef = `${git.runPrefix}/checkpoints/unit/stale-unit`;
+
+      await git.deleteRef(`${git.runPrefix}/checkpoints/unit/alpha`);
+      await git.setRef(`${git.runPrefix}/head`, initRev);
+      await git.setRef(staleUnitRef, initRev);
+      await git.setRef(staleCpRef, initRev);
+      await git.setRef(archiveRef, initRev);
+
+      let listRefsCalls = 0;
+      let getRefCalls = 0;
+      const origListRefs = git.listRefs.bind(git);
+      const origGetRef = git.getRef.bind(git);
+      git.listRefs = async prefix => {
+        listRefsCalls += 1;
+        return origListRefs(prefix);
+      };
+      git.getRef = async ref => {
+        getRefCalls += 1;
+        return origGetRef(ref);
+      };
+
+      await migrate(spec, 'resume', 'unit:alpha', new AbortController().signal, {
+        index: async () => source,
+        dispatch,
+        check,
+        git,
+      });
+
+      expect(listRefsCalls).toBe(1);
+      expect(getRefCalls).toBe(0);
+      const refsAfter = await origListRefs(git.runPrefix);
+      expect(refsAfter.get(`${git.runPrefix}/head`)).toBe(facts.run.headCommit);
+      expect(refsAfter.get(`${git.runPrefix}/checkpoints/unit/alpha`)).toBe(alphaCp.commit);
+      expect(refsAfter.has(staleUnitRef)).toBe(false);
+      expect(refsAfter.has(staleCpRef)).toBe(false);
+      expect(refsAfter.get(archiveRef)).toBe(initRev.commit);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

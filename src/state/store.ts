@@ -647,6 +647,7 @@ export function saveUnitTasks(
     for (const task of tasks) {
       for (const dep of task.dependsOn) insertTaskDep.run(task.id, dep);
     }
+    db.prepare("DELETE FROM guidance WHERE scope = 'task' AND target_id NOT IN (SELECT id FROM tasks)").run();
 
     if (skippedSources.length) {
       const run = getRun(db);
