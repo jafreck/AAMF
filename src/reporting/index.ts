@@ -67,68 +67,66 @@ function markdownFence(content: string): string {
   return '`'.repeat(Math.max(3, maxRun + 1));
 }
 
-export class ReportGenerator {
-  generate(facts: RunFacts, format: 'json'): ReportJson;
-  generate(facts: RunFacts, format?: 'markdown'): string;
-  generate(facts: RunFacts, format: 'json' | 'markdown' = 'markdown'): ReportJson | string {
-    const unitCounts = countStatuses(facts.units);
-    const taskCounts = countStatuses(facts.tasks);
-    const json: ReportJson = {
-      runId: facts.run.id,
-      name: facts.run.name,
-      status: facts.run.status,
-      headCommit: facts.run.headCommit,
-      error: facts.run.error,
-      units: unitCounts,
-      tasks: taskCounts,
-      totals: facts.totals,
-      checkpoints: facts.checkpoints.map(cp => ({ name: cp.name, stage: cp.stage, commit: cp.commit })),
-      activeGuidance: facts.guidance
-        .filter(g => g.active)
-        .map(g => ({ id: g.id, scope: g.scope, targetId: g.targetId, body: g.body })),
-      recentEvents: facts.events.slice(-20).map(e => ({
-        id: e.id,
-        kind: e.kind,
-        target: e.target,
-        createdAt: e.createdAt,
-      })),
-    };
-    if (format === 'json') return json;
+export function generateReport(facts: RunFacts, format: 'json'): ReportJson;
+export function generateReport(facts: RunFacts, format?: 'markdown'): string;
+export function generateReport(facts: RunFacts, format: 'json' | 'markdown' = 'markdown'): ReportJson | string {
+  const unitCounts = countStatuses(facts.units);
+  const taskCounts = countStatuses(facts.tasks);
+  const json: ReportJson = {
+    runId: facts.run.id,
+    name: facts.run.name,
+    status: facts.run.status,
+    headCommit: facts.run.headCommit,
+    error: facts.run.error,
+    units: unitCounts,
+    tasks: taskCounts,
+    totals: facts.totals,
+    checkpoints: facts.checkpoints.map(cp => ({ name: cp.name, stage: cp.stage, commit: cp.commit })),
+    activeGuidance: facts.guidance
+      .filter(g => g.active)
+      .map(g => ({ id: g.id, scope: g.scope, targetId: g.targetId, body: g.body })),
+    recentEvents: facts.events.slice(-20).map(e => ({
+      id: e.id,
+      kind: e.kind,
+      target: e.target,
+      createdAt: e.createdAt,
+    })),
+  };
+  if (format === 'json') return json;
 
-    const lines = [
-      `# Migration Report: ${json.name}`,
-      '',
-      `- **Run ID:** \`${json.runId}\``,
-      `- **Status:** \`${json.status}\``,
-      `- **Head Commit:** \`${json.headCommit ?? 'none'}\``,
-      `- **Units:** ${unitCounts.done}/${unitCounts.total} done (${unitCounts.inProgress} in progress, ${unitCounts.paused} paused, ${unitCounts.failed} failed, ${unitCounts.pending} pending)`,
-      `- **Tasks:** ${taskCounts.done}/${taskCounts.total} done (${taskCounts.inProgress} in progress, ${taskCounts.paused} paused, ${taskCounts.failed} failed, ${taskCounts.pending} pending)`,
-      `- **Agent Calls:** ${facts.totals.calls} (${facts.totals.inputTokens} in / ${facts.totals.outputTokens} out, ${facts.totals.cost !== null ? `$${facts.totals.cost.toFixed(4)}` : '-'})`,
-    ];
-    if (json.error) {
-      const fence = markdownFence(json.error);
-      lines.push('', '## Error', '', fence, json.error, fence);
-    }
-    if (json.checkpoints.length) {
-      lines.push('', '## Checkpoints');
-      for (const cp of json.checkpoints) {
-        lines.push(`- \`${cp.name}\` (stage ${cp.stage}): \`${cp.commit.slice(0, 12)}\``);
-      }
-    }
-    if (json.activeGuidance.length) {
-      lines.push('', '## Active Guidance');
-      for (const item of json.activeGuidance) {
-        const label = item.targetId ? `${item.scope}:${item.targetId}` : item.scope;
-        lines.push(`- [#${item.id} ${label}] ${item.body}`);
-      }
-    }
-    if (json.recentEvents.length) {
-      lines.push('', '## Recent Events');
-      for (const event of json.recentEvents) {
-        const target = event.target ? ` (${event.target})` : '';
-        lines.push(`- [#${event.id}] \`${event.kind}\`${target} at ${new Date(event.createdAt).toISOString()}`);
-      }
-    }
-    return `${lines.join('\n')}\n`;
+  const lines = [
+    `# Migration Report: ${json.name}`,
+    '',
+    `- **Run ID:** \`${json.runId}\``,
+    `- **Status:** \`${json.status}\``,
+    `- **Head Commit:** \`${json.headCommit ?? 'none'}\``,
+    `- **Units:** ${unitCounts.done}/${unitCounts.total} done (${unitCounts.inProgress} in progress, ${unitCounts.paused} paused, ${unitCounts.failed} failed, ${unitCounts.pending} pending)`,
+    `- **Tasks:** ${taskCounts.done}/${taskCounts.total} done (${taskCounts.inProgress} in progress, ${taskCounts.paused} paused, ${taskCounts.failed} failed, ${taskCounts.pending} pending)`,
+    `- **Agent Calls:** ${facts.totals.calls} (${facts.totals.inputTokens} in / ${facts.totals.outputTokens} out, ${facts.totals.cost !== null ? `$${facts.totals.cost.toFixed(4)}` : '-'})`,
+  ];
+  if (json.error) {
+    const fence = markdownFence(json.error);
+    lines.push('', '## Error', '', fence, json.error, fence);
   }
+  if (json.checkpoints.length) {
+    lines.push('', '## Checkpoints');
+    for (const cp of json.checkpoints) {
+      lines.push(`- \`${cp.name}\` (stage ${cp.stage}): \`${cp.commit.slice(0, 12)}\``);
+    }
+  }
+  if (json.activeGuidance.length) {
+    lines.push('', '## Active Guidance');
+    for (const item of json.activeGuidance) {
+      const label = item.targetId ? `${item.scope}:${item.targetId}` : item.scope;
+      lines.push(`- [#${item.id} ${label}] ${item.body}`);
+    }
+  }
+  if (json.recentEvents.length) {
+    lines.push('', '## Recent Events');
+    for (const event of json.recentEvents) {
+      const target = event.target ? ` (${event.target})` : '';
+      lines.push(`- [#${event.id}] \`${event.kind}\`${target} at ${new Date(event.createdAt).toISOString()}`);
+    }
+  }
+  return `${lines.join('\n')}\n`;
 }

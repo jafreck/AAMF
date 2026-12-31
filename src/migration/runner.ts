@@ -615,7 +615,7 @@ function isReplanPassAbort(
   return false;
 }
 
-export async function migrateUnits(s: Services, stop: Stop, signal: AbortSignal): Promise<void> {
+async function migrateUnits(s: Services, stop: Stop, signal: AbortSignal): Promise<void> {
   s.onPhase?.('executing', 'Migrating units');
   const untilUnit = stop.startsWith('unit:') ? stop.slice(5) : undefined;
 

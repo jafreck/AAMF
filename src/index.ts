@@ -548,40 +548,36 @@ export async function main(argv: string[]): Promise<number> {
     ));
 
   cli.command('inspect [view] [id]')
-    .alias('status')
-    .description('Inspect run snapshot, views, or a single attempt')
-    .option('--view <view>', inspectViews.join(', '))
-    .action((view, item, opts) => {
+    .description(`Inspect run snapshot, a named view (${inspectViews.join(', ')}), or a single attempt (attempt <id>)`)
+    .action((view, item) => {
       const spec = config();
       const observations = backend.inspect(database(spec), {
         hasOracle: Boolean(spec.target.oracle),
         reviewMode: spec.checks.review,
       });
-      const selected = opts.view ?? view;
-      if (selected === undefined) {
+      if (view === undefined) {
         const snap = observations.snapshot();
         if (!jsonOutput()) console.log(formatSnapshotHuman(snap));
         else print(snap);
         return;
       }
-      if (selected === 'attempt') {
+      if (view === 'attempt') {
         const attemptId = z.coerce.number().int().positive().parse(item);
         const found = observations.attempt(attemptId);
         if (!found) throw new Error(`Unknown attempt: ${attemptId}`);
         print(found);
         return;
       }
-      const parsed = z.enum(inspectViews).safeParse(selected);
-      if (!parsed.success) throw new Error(`Invalid inspection view: ${selected}`);
+      const parsed = z.enum(inspectViews).safeParse(view);
+      if (!parsed.success) throw new Error(`Invalid inspection view: ${view}`);
       print(observations.inspect(parsed.data));
     });
 
   cli.command('report')
     .description('Render run summary as Markdown or JSON')
-    .option('--json', 'output JSON report')
-    .action(opts => {
+    .action(() => {
       const observations = backend.inspect(database(config()));
-      if (opts.json || cli.opts().json) {
+      if (cli.opts().json) {
         print(observations.report('json'));
       } else {
         console.log(observations.report('markdown'));
@@ -589,7 +585,6 @@ export async function main(argv: string[]): Promise<number> {
     });
 
   cli.command('ui')
-    .alias('visualize')
     .description('Launch the live RAA workbench UI and control plane')
     .option('--port <port>', 'localhost HTTP port', '0')
     .option('--open', 'open dashboard in the default browser')

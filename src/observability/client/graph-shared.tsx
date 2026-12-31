@@ -40,7 +40,7 @@ export function isActiveNodeStatus(status: string): boolean {
   return ACTIVE_NODE_STATUSES.has(status);
 }
 
-export function miniMapNodeColor(node: Node): string {
+function miniMapNodeColor(node: Node): string {
   if (node.data.searchRole === 'match') return '#f2cc60';
   if (node.data.searchRole === 'dim') return '#21262d';
   if (node.type === 'communityCard') {

@@ -6,7 +6,7 @@ import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { Sandbox } from '@cadre-dev/framework/sandbox';
 import { defaultCliForRuntime } from './agents/provider.ts';
-import { explain, type Spec } from './config.ts';
+import type { Spec } from './config.ts';
 import { probeSource } from './knowledge/index.ts';
 import { checkCapabilities, language, resolveCommands } from './languages/index.ts';
 import { containsPath, errorCode, nullDevice, preservesPosixMode, resolveExecutable } from './platform.ts';
@@ -191,7 +191,6 @@ export async function preflight(spec: Spec, skipIndex: boolean, signal: AbortSig
       agent,
       files: source.files.length,
       indexers: source.indexers,
-      settings: explain(spec),
     };
   } finally {
     await rm(scratch, { recursive: true, force: true });

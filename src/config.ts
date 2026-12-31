@@ -328,19 +328,6 @@ export function runIdentityDigest(spec: Spec): string {
   });
 }
 
-export function explain(spec: Spec) {
-  return {
-    name: spec.name,
-    source: { path: spec.source.path, languages: spec.source.languages },
-    target: { path: spec.target.path, language: spec.target.language },
-    stateDir: spec.stateDir,
-    checks: spec.checks,
-    budgets: spec.budgets,
-    runtime: spec.agents.runtime,
-    concurrency: spec.agents.concurrency,
-  };
-}
-
 export function parseConfig(input: unknown, baseDir = process.cwd()): Spec {
   const parsed = schema.safeParse(input);
   if (!parsed.success) throw new ConfigurationError(parsed.error.issues);

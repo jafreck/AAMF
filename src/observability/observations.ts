@@ -1,4 +1,4 @@
-import { ReportGenerator, type ReportJson } from '../reporting/index.ts';
+import { generateReport, type ReportJson } from '../reporting/index.ts';
 import {
   readAttemptById,
   readFacts,
@@ -15,7 +15,6 @@ import type { DashboardCapabilities, DashboardSnapshot, RunInvalidation } from '
 import { emptySnapshot, projectFacts } from './projection.ts';
 
 export const inspectViews = [
-  'overview',
   'units',
   'tasks',
   'guidance',
@@ -43,7 +42,6 @@ function inactiveInvalidation(availability: RunInvalidation['availability']): Ru
 export class RunObservations {
   readonly dbPath: string;
   private readonly capabilities?: DashboardCapabilities;
-  private readonly reporter = new ReportGenerator();
   private cachedLoreState: CachedLoreRunState | null = null;
 
   constructor(dbPath: string, capabilities?: DashboardCapabilities) {
@@ -120,8 +118,6 @@ export class RunObservations {
   inspect(view: InspectView): unknown {
     const facts = this.read();
     switch (view) {
-      case 'overview':
-        return this.reporter.generate(facts, 'json');
       case 'units':
         return facts.units;
       case 'tasks':
@@ -145,7 +141,7 @@ export class RunObservations {
   report(format?: 'markdown'): string;
   report(format: 'json' | 'markdown' = 'markdown'): ReportJson | string {
     const facts = this.read();
-    return format === 'json' ? this.reporter.generate(facts, 'json') : this.reporter.generate(facts, 'markdown');
+    return format === 'json' ? generateReport(facts, 'json') : generateReport(facts, 'markdown');
   }
 }
 
