@@ -22,29 +22,29 @@ async function readErrorMessage(res: Response): Promise<string> {
 }
 
 export interface ControlClient {
-  config(): Promise<ConfigDocument>;
-  preflight(skipIndex?: boolean): Promise<PreflightSummary>;
-  start(until?: Stop): Promise<ControlStateResponse>;
-  resume(until?: Stop): Promise<ControlStateResponse>;
-  cancel(): Promise<ControlStateResponse>;
-  previewRetry(target: string): Promise<RetryPreview>;
-  retry(
+  readonly config: () => Promise<ConfigDocument>;
+  readonly preflight: (skipIndex?: boolean) => Promise<PreflightSummary>;
+  readonly start: (until?: Stop) => Promise<ControlStateResponse>;
+  readonly resume: (until?: Stop) => Promise<ControlStateResponse>;
+  readonly cancel: () => Promise<ControlStateResponse>;
+  readonly previewRetry: (target: string) => Promise<RetryPreview>;
+  readonly retry: (
     target: string,
     options: { readonly until?: Stop; readonly model?: string; readonly guidance?: readonly string[] },
-  ): Promise<ControlStateResponse>;
-  replan(
+  ) => Promise<ControlStateResponse>;
+  readonly replan: (
     unitId: string,
     options: { readonly reason?: string; readonly guidance?: readonly string[] },
-  ): Promise<ControlStateResponse>;
-  addGuidance(input: {
+  ) => Promise<ControlStateResponse>;
+  readonly addGuidance: (input: {
     readonly scope: GuidanceScope;
     readonly targetId?: string | null;
     readonly body: string;
-  }): Promise<GuidanceRecord>;
-  toggleGuidance(id: number, active: boolean): Promise<GuidanceRecord>;
-  exportRef(source: string, ref: string, expected?: string): Promise<CheckpointRecord>;
-  taskCode(taskId: string): Promise<TaskCodePayload>;
-  taskCodeFile(taskId: string, side: 'source' | 'target', filePath: string): Promise<TaskCodeFileResponse>;
+  }) => Promise<GuidanceRecord>;
+  readonly toggleGuidance: (id: number, active: boolean) => Promise<GuidanceRecord>;
+  readonly exportRef: (source: string, ref: string, expected?: string) => Promise<CheckpointRecord>;
+  readonly taskCode: (taskId: string) => Promise<TaskCodePayload>;
+  readonly taskCodeFile: (taskId: string, side: 'source' | 'target', filePath: string) => Promise<TaskCodeFileResponse>;
 }
 
 export function createControlClient(token: string): ControlClient {

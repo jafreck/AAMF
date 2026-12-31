@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { build } from 'esbuild';
+import { build, transform } from 'esbuild';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = resolve(root, 'src/observability/client.generated.ts');
@@ -45,8 +45,15 @@ export async function bundle() {
   const jsFile = outputFiles.find(file => file.path.endsWith('.js'));
   if (!jsFile) throw new Error('The client bundle did not emit JavaScript');
   const cssFile = outputFiles.find(file => file.path.endsWith('.css'));
+  const dashboardCssSource = readFileSync(resolve(root, 'src/observability/client/dashboard.css'), 'utf8');
+  const { code: dashboardCss } = await transform(dashboardCssSource, {
+    loader: 'css',
+    minify: true,
+    legalComments: 'none',
+    logLevel: 'warning',
+  });
   const code = jsFile.text;
-  const css = cssFile?.text ?? '';
+  const css = `${cssFile?.text ?? ''}${dashboardCss}`;
   if (/<\/script|<!--/i.test(code)) throw new Error('The client bundle contains markup that would end its script element');
   if (/<\/style/i.test(css)) throw new Error('The client stylesheet contains markup that would end its style element');
   const next = `export const css: string = ${JSON.stringify(css)};\nconst client: string = ${JSON.stringify(code)};\nexport default client;\n`;

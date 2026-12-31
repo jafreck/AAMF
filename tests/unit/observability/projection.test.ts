@@ -163,7 +163,7 @@ describe('observability projection and reporting', () => {
     const html = renderDashboardPage(snapshot, null);
     expect(html).toContain('<title>RewriteAlmostAnything · demo &lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt; &amp; co</title>');
     expect(html).not.toContain('<title>RewriteAlmostAnything · demo <script>');
-    expect(html).toContain('[data-status="verifying"]');
+    expect(html).toContain('[data-status=verifying]');
   });
 
   it('projects setup, growing oracle/repair/review finalization chain, and live oracle status', () => {
