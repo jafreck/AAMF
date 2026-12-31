@@ -9,11 +9,10 @@ import {
   lorePathForRun,
   readLoreCommunityDetail,
   readLoreCommunityGraph,
-  releaseSource,
   reuseSource,
-  sourceManifest,
   validatePlan,
   validateUnitTaskPlan,
+  type BoundSource,
 } from '../../../src/knowledge/index.ts';
 import { canInlineTasks } from '../../../src/migration/planning.ts';
 import { claim, finish, open } from '../../../src/state/schema.ts';
@@ -157,8 +156,8 @@ function findLegacySplitCommunities(source: Source): {
 describe('real-Lore large-codebase scaling integration', () => {
   it('indexes real SCIP split-file communities, derives symbol-level plan deps, slices unitGraph/context, and joins SQLite v302 community ownership', async () => {
     const root = await mkdtemp(join(tmpdir(), 'raa-sys-lore-scaling-'));
-    let source: Source | undefined;
-    let reused: Source | null = null;
+    let source: BoundSource | undefined;
+    let reused: BoundSource | null = null;
     try {
       const sourceDir = join(root, 'source');
       const stateDir = join(root, 'state');
@@ -300,11 +299,11 @@ describe('real-Lore large-codebase scaling integration', () => {
       expect(orderClusterDetail.unitIds).toContain('orders');
       expect(orderClusterDetail.unitOwnership.find(o => o.unitId === 'orders')?.partialFiles[0]?.filePath).toBe('src/legacy.ts');
 
-      reused = await reuseSource(spec, { fingerprint: source.fingerprint, manifest: sourceManifest(source)! }, signal);
+      reused = await reuseSource(spec, { fingerprint: source.fingerprint, manifest: source.manifest }, signal);
       expect(reused?.fingerprint).toBe(source.fingerprint);
     } finally {
-      if (reused) await releaseSource(reused);
-      if (source) await releaseSource(source);
+      if (reused) reused.release();
+      if (source) source.release();
       await rm(root, { recursive: true, force: true });
     }
   });

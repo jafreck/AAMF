@@ -28,10 +28,6 @@ import {
 } from '../contracts.ts';
 import { isIgnoredPath, language } from '../languages/index.ts';
 
-export interface Evidence {
-  readonly lines: ReadonlyMap<string, number>;
-}
-
 export interface ValidateOptions {
   readonly lockedUnitIds?: ReadonlySet<string>;
 }
@@ -180,13 +176,8 @@ function checkTaskDagAndPaths(
   }
 }
 
-function lineCountFor(source: Source, evidence: Evidence | undefined, file: string): number | undefined {
-  return evidence?.lines.get(file) ?? source.lines.get(file);
-}
-
 function checkWholeFileCoverage(
   source: Source,
-  evidence: Evidence | undefined,
   file: string,
   union: readonly LineRange[],
   messages: {
@@ -207,7 +198,7 @@ function checkWholeFileCoverage(
     }
     return;
   }
-  const totalLines = lineCountFor(source, evidence, file);
+  const totalLines = source.lines.get(file);
   if (totalLines !== undefined && totalLines > 0 && !lineRangeCoveredBy({ start: 1, end: totalLines }, union)) {
     problems.push(messages.onIncompleteLines(totalLines));
   }
@@ -217,7 +208,6 @@ function resolveUnitScope(
   unit: Unit,
   source: Source,
   knownFiles: ReadonlySet<string>,
-  evidence: Evidence | undefined,
   problems: string[],
 ): ResolvedUnitScope {
   let wholeFiles = new Set<string>();
@@ -268,7 +258,7 @@ function resolveUnitScope(
           problems.push(`Unknown source in range of unit ${unit.id}: ${range.path}`);
           continue;
         }
-        const total = lineCountFor(source, evidence, range.path);
+        const total = source.lines.get(range.path);
         if (total !== undefined && range.end > total) {
           problems.push(`Range in unit ${unit.id} exceeds line count (${total}) of ${range.path}`);
         }
@@ -307,7 +297,7 @@ function resolveUnitScope(
   let sourceLines = 0;
   for (const file of ownedFiles) {
     if (wholeFiles.has(file)) {
-      sourceLines += lineCountFor(source, evidence, file) ?? 0;
+      sourceLines += source.lines.get(file) ?? 0;
     } else {
       const merged = partialRanges.get(file) ?? [];
       sourceLines += sumLineRanges(merged);
@@ -324,14 +314,14 @@ function resolveUnitScope(
   return { unit, hasExplicitScope, wholeFiles, partialRanges, ownedFiles, ownedRanges, sourceLines };
 }
 
-function summarizeOversizedUnit(scope: ResolvedUnitScope, source: Source, evidence: Evidence | undefined): string {
+function summarizeOversizedUnit(scope: ResolvedUnitScope, source: Source): string {
   const byDir = new Map<string, { files: number; lines: number }>();
   for (const file of scope.ownedFiles) {
     const dir = posixDirname(file);
     const entry = byDir.get(dir) ?? { files: 0, lines: 0 };
     entry.files += 1;
     entry.lines += scope.wholeFiles.has(file)
-      ? (lineCountFor(source, evidence, file) ?? 0)
+      ? (source.lines.get(file) ?? 0)
       : sumLineRanges(scope.partialRanges.get(file) ?? []);
     byDir.set(dir, entry);
   }
@@ -348,7 +338,6 @@ function validateTasksAgainstUnitScope(
   source: Source,
   knownFiles: ReadonlySet<string>,
   skippedFiles: ReadonlySet<string>,
-  evidence: Evidence | undefined,
   tasks: readonly Task[],
   problems: string[],
 ): void {
@@ -367,7 +356,7 @@ function validateTasksAgainstUnitScope(
         problems.push(`Range in task ${task.id} references unassigned source ${range.path}`);
         continue;
       }
-      const total = lineCountFor(source, evidence, range.path);
+      const total = source.lines.get(range.path);
       if (total !== undefined && range.end > total) {
         problems.push(`Range in task ${task.id} exceeds line count (${total}) of ${range.path}`);
       }
@@ -424,7 +413,6 @@ function validateTasksAgainstUnitScope(
     }
     checkWholeFileCoverage(
       source,
-      evidence,
       file,
       mergeLineRanges(assignedRaw),
       {
@@ -549,7 +537,6 @@ export function validate(
   spec: Spec,
   source: Source,
   input: Plan,
-  evidence?: Evidence,
   options: ValidateOptions = {},
 ): Plan {
   const plan = planSchema.parse(input);
@@ -585,7 +572,7 @@ export function validate(
   const skippedFiles = new Set(skippedMap.keys());
   checkSkippedSources(spec, source, skippedFiles, problems);
 
-  const scopes = plan.units.map(unit => resolveUnitScope(unit, source, knownFiles, evidence, problems));
+  const scopes = plan.units.map(unit => resolveUnitScope(unit, source, knownFiles, problems));
 
   const wholeOwnersList = new Map<string, string[]>();
   const partialOwners = new Map<string, Array<{ unitId: string; ranges: readonly LineRange[] }>>();
@@ -628,7 +615,6 @@ export function validate(
     if (!wholeOwnersList.has(file)) {
       checkWholeFileCoverage(
         source,
-        evidence,
         file,
         mergeLineRanges(entries.flatMap(entry => entry.ranges)),
         {
@@ -654,20 +640,20 @@ export function validate(
   for (const scope of scopes) {
     if (scope.ownedFiles.length > 1) {
       if (scope.ownedFiles.length > spec.planning.maxUnitFiles) {
-        const rollup = summarizeOversizedUnit(scope, source, evidence);
+        const rollup = summarizeOversizedUnit(scope, source);
         problems.push(
           `Unit ${scope.unit.id} exceeds maxUnitFiles (${scope.ownedFiles.length} > ${spec.planning.maxUnitFiles}). Split into smaller units. ${rollup}`.trim(),
         );
       }
       if (scope.sourceLines > spec.planning.maxUnitLines) {
-        const rollup = summarizeOversizedUnit(scope, source, evidence);
+        const rollup = summarizeOversizedUnit(scope, source);
         problems.push(
           `Unit ${scope.unit.id} exceeds maxUnitLines (${scope.sourceLines} > ${spec.planning.maxUnitLines}). Split into smaller units. ${rollup}`.trim(),
         );
       }
     }
     if (scope.unit.tasks.length) {
-      validateTasksAgainstUnitScope(scope, source, knownFiles, skippedFiles, evidence, scope.unit.tasks, problems);
+      validateTasksAgainstUnitScope(scope, source, knownFiles, skippedFiles, scope.unit.tasks, problems);
     }
   }
 
@@ -698,7 +684,7 @@ export function validate(
     let sourceLines = scope.sourceLines;
     if (promoted) {
       for (const file of promoted) {
-        sourceLines += (lineCountFor(source, evidence, file) ?? 0)
+        sourceLines += (source.lines.get(file) ?? 0)
           - sumLineRanges(scope.partialRanges.get(file) ?? []);
       }
     }
@@ -743,7 +729,6 @@ export function validateUnitTasks(
   unit: Unit,
   input: { readonly tasks: readonly Task[]; readonly skippedSources?: readonly SkippedSource[] },
   existingIds: ReadonlySet<string>,
-  evidence?: Evidence,
 ): ValidatedUnitTaskPlan {
   const parsed = unitTasksInputSchema.parse({
     tasks: input.tasks,
@@ -760,7 +745,7 @@ export function validateUnitTasks(
   }
   checkTaskDagAndPaths(spec, unit.id, unit.root, parsed.tasks, problems);
 
-  const scope = resolveUnitScope(unit, source, knownFiles, evidence, problems);
+  const scope = resolveUnitScope(unit, source, knownFiles, problems);
   const { expanded: newlySkippedMap, problems: skipProblems } = expandSkippedSources(
     parsed.skippedSources,
     source.files,
@@ -778,16 +763,15 @@ export function validateUnitTasks(
   for (const file of newlySkippedMap.keys()) allSkipped.add(file);
   checkSkippedSources(spec, source, allSkipped, problems);
 
-  validateTasksAgainstUnitScope(scope, source, knownFiles, allSkipped, evidence, parsed.tasks, problems);
+  validateTasksAgainstUnitScope(scope, source, knownFiles, allSkipped, parsed.tasks, problems);
 
   if (problems.length) throw new Error([...new Set(problems)].join('\n'));
   const remainingSources = scope.ownedFiles.filter(file => !newlySkippedMap.has(file));
-  const lineMap = evidence?.lines ?? source.lines;
   return {
     tasks: parsed.tasks,
     skippedSources: [...newlySkippedMap.values()].sort((a, b) => a.path.localeCompare(b.path)),
     remainingSources,
-    remainingSourceLines: countScopedLines(remainingSources, scope.ownedRanges, lineMap),
+    remainingSourceLines: countScopedLines(remainingSources, scope.ownedRanges, source.lines),
   };
 }
 

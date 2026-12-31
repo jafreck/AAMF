@@ -3,7 +3,7 @@ import { dirname, join } from 'node:path';
 import { Scheduler } from '@cadre-dev/framework/graph';
 import { parseConfig, type Spec } from '../../src/config.ts';
 import type { Plan, Revision, Source } from '../../src/contracts.ts';
-import { indexSource, releaseSource, sourceManifest } from '../../src/knowledge/index.ts';
+import { indexSource } from '../../src/knowledge/index.ts';
 import { migrationLanes } from '../../src/migration/graph.ts';
 import { CommitQueue, FileLockManager } from '../../src/migration/locks.ts';
 import type { Services } from '../../src/migration/services.ts';
@@ -230,7 +230,7 @@ export async function openSeededScenario(
   await git.setRef(`${git.runPrefix}/checkpoints/init`, initRev);
   setSourceBinding(writer, {
     fingerprint: source.fingerprint,
-    manifest: sourceManifest(source) ?? null,
+    manifest: source.manifest,
   });
   setRunHead(writer, initRev, 'init');
   recordCheckpoint(writer, { name: 'init', stage: 0, revision: initRev });
@@ -273,7 +273,7 @@ export async function openSeededScenario(
     initRev,
     async close() {
       finish(writer, 'paused');
-      await releaseSource(source);
+      source.release();
       await git[Symbol.asyncDispose]();
       db.close();
     },
