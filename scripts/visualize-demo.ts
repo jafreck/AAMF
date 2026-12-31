@@ -483,7 +483,7 @@ function createDemoControl(spec: Spec): ControlPlane {
     async cancel() {
       return status;
     },
-    previewRetry: target => backend.open(spec).previewRetry(target),
+    previewRetry: target => backend.open(spec).previewUndo(target),
     async retry() {
       throw new Error('Demo server runs without a live LLM provider; retry preview and guidance are fully interactive');
     },

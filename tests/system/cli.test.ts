@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -7,8 +8,9 @@ import { load } from '../../src/config.ts';
 import { main } from '../../src/index.ts';
 import { createProcessControlPlane, sanitizeSpecForDisplay } from '../../src/observability/control.ts';
 import { database } from '../../src/run.ts';
+import { queryRun, readFacts } from '../../src/state/read-model.ts';
 import { claim, finish, open } from '../../src/state/schema.ts';
-import { recordCheckpoint, savePlan, setRunHead } from '../../src/state/store.ts';
+import { recordCheckpoint, savePlan, setRunHead, updateTask, updateUnit } from '../../src/state/store.ts';
 import { openGit } from '../../src/workspace/index.ts';
 import { makeMultiUnitPlan } from '../shared/fixtures.ts';
 
@@ -258,6 +260,154 @@ describe('CLI guidance, inspect, and report commands', () => {
       await using git = await openGit(spec, runId, { readOnly: true });
       expect(await git.observeRef('refs/heads/migrated')).toBe(expectedCommit);
       expect(await git.observeRef('refs/tags/v1.0.0')).toBe(expectedCommit);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('previews blast radius for retry --dry-run and undo --dry-run without modifying state', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-cli-dry-run-'));
+    try {
+      await mkdir(join(root, 'source', 'src'), { recursive: true });
+      await writeFile(join(root, 'source', 'src', 'a.ts'), 'export const a = 1;\n', 'utf8');
+      await mkdir(join(root, 'target'), { recursive: true });
+      const cfgPath = join(root, 'migration.config.json');
+      await writeFile(cfgPath, JSON.stringify({
+        name: 'cli-dry-run-test',
+        stateDir: './state',
+        source: { path: './source', languages: ['typescript'] },
+        target: { path: './target', language: 'javascript' },
+      }), 'utf8');
+
+      const spec = load(cfgPath);
+      await mkdir(spec.stateDir, { recursive: true });
+      {
+        using db = open(database(spec));
+        const writer = claim(db, spec);
+        await using git = await openGit(spec, writer.runId);
+        const initRev = await git.initial();
+        setRunHead(writer, initRev, 'paused');
+        await git.setRef(`${git.runPrefix}/head`, initRev);
+        recordCheckpoint(writer, { name: 'init', stage: 0, revision: initRev });
+        savePlan(writer, makeMultiUnitPlan());
+        updateUnit(writer, 'alpha', { status: 'done' });
+        updateUnit(writer, 'beta', { status: 'done' });
+        updateUnit(writer, 'app', { status: 'done' });
+        updateTask(writer, 'alpha-a', { status: 'done' });
+        updateTask(writer, 'alpha-b', { status: 'done' });
+        updateTask(writer, 'beta-c', { status: 'done' });
+        updateTask(writer, 'app-main', { status: 'done' });
+        finish(writer, 'paused');
+      }
+
+      const readRefs = () => execFileSync('git', ['for-each-ref', '--format=%(refname) %(objectname)'], {
+        cwd: spec.target.path,
+        encoding: 'utf8',
+      });
+      const factsBefore = queryRun(database(spec), readFacts);
+      const refsBefore = readRefs();
+
+      const logs: string[] = [];
+      const origLog = console.log;
+      const origTtyDescriptor = Object.getOwnPropertyDescriptor(process.stdout, 'isTTY');
+      console.log = (msg?: unknown) => logs.push(typeof msg === 'string' ? msg : JSON.stringify(msg ?? ''));
+      try {
+        expect(await main(['--json', '-c', cfgPath, 'retry', 'task:alpha-b', '--dry-run'])).toBe(0);
+        const retryJson = JSON.parse(logs.at(-1)!);
+        expect(retryJson.mode).toBe('Dry-run');
+        expect(retryJson.executed).toBe(false);
+        expect(retryJson.undoPreview).toEqual({
+          targetKind: 'task',
+          unitId: 'alpha',
+          taskId: 'alpha-b',
+          invalidatedUnits: ['alpha', 'app'],
+          invalidatedTasks: ['alpha-b', 'app-main'],
+          preservedUnits: ['beta'],
+          preservedTasks: ['alpha-a', 'beta-c'],
+        });
+
+        expect(await main(['--json', '-c', cfgPath, 'undo', 'unit:alpha', '--dry-run'])).toBe(0);
+        const undoJson = JSON.parse(logs.at(-1)!);
+        expect(undoJson).toEqual({
+          targetKind: 'unit',
+          unitId: 'alpha',
+          taskId: null,
+          invalidatedUnits: ['alpha', 'app'],
+          invalidatedTasks: ['alpha-a', 'alpha-b', 'app-main'],
+          preservedUnits: ['beta'],
+          preservedTasks: ['beta-c'],
+        });
+
+        Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+
+        expect(await main(['-c', cfgPath, 'retry', 'task:alpha-b', '--dry-run'])).toBe(0);
+        const retryHuman = logs.at(-1)!;
+        expect(retryHuman).toContain('Dry-run preview (until: final)');
+        expect(retryHuman).toContain('Undo preview (task:alpha-b)');
+        expect(retryHuman).toContain('Invalidated units (2): alpha, app');
+        expect(retryHuman).toContain('Invalidated tasks (2): alpha-b, app-main');
+        expect(retryHuman).toContain('Preserved units   (1): beta');
+        expect(retryHuman).toContain('Preserved tasks   (2): alpha-a, beta-c');
+
+        expect(await main(['-c', cfgPath, 'undo', 'unit:alpha', '--dry-run'])).toBe(0);
+        const undoHuman = logs.at(-1)!;
+        expect(undoHuman).toContain('Undo preview (unit:alpha)');
+        expect(undoHuman).toContain('Invalidated units (2): alpha, app');
+        expect(undoHuman).toContain('Invalidated tasks (3): alpha-a, alpha-b, app-main');
+        expect(undoHuman).toContain('Preserved units   (1): beta');
+        expect(undoHuman).toContain('Preserved tasks   (1): beta-c');
+      } finally {
+        console.log = origLog;
+        if (origTtyDescriptor) {
+          Object.defineProperty(process.stdout, 'isTTY', origTtyDescriptor);
+        } else {
+          Object.defineProperty(process.stdout, 'isTTY', { value: undefined, configurable: true });
+        }
+      }
+
+      const factsAfter = queryRun(database(spec), readFacts);
+      const refsAfter = readRefs();
+      expect(factsAfter).toEqual(factsBefore);
+      expect(refsAfter).toBe(refsBefore);
+
+      const errOrigLog = console.log;
+      const errOrigErr = console.error;
+      const errLogs: string[] = [];
+      console.log = (msg?: unknown) => errLogs.push(typeof msg === 'string' ? msg : JSON.stringify(msg ?? ''));
+      console.error = () => {};
+      try {
+        expect(await main(['--json', '-c', cfgPath, 'undo', 'unit:missing', '--dry-run'])).toBe(1);
+        expect(await main(['--json', '-c', cfgPath, 'retry', 'unit:missing', '--dry-run'])).toBe(1);
+
+        {
+          using db = open(database(spec));
+          const writer = claim(db, spec);
+          updateUnit(writer, 'beta', { status: 'pending' });
+          updateTask(writer, 'beta-c', { status: 'pending' });
+          finish(writer, 'paused');
+        }
+        expect(await main(['--json', '-c', cfgPath, 'undo', 'task:app-main', '--dry-run'])).toBe(0);
+        expect(JSON.parse(errLogs.at(-1)!)).toEqual({
+          targetKind: 'task',
+          unitId: 'app',
+          taskId: 'app-main',
+          invalidatedUnits: ['app'],
+          invalidatedTasks: ['app-main'],
+          preservedUnits: ['alpha'],
+          preservedTasks: ['alpha-a', 'alpha-b'],
+        });
+
+        await rm(database(spec), { force: true });
+        expect(await main(['--json', '-c', cfgPath, 'undo', 'unit:alpha', '--dry-run'])).toBe(1);
+        expect(await main(['--json', '-c', cfgPath, 'retry', 'unit:alpha', '--dry-run'])).toBe(1);
+
+        await writeFile(database(spec), 'not a sqlite database', 'utf8');
+        expect(await main(['--json', '-c', cfgPath, 'undo', 'unit:alpha', '--dry-run'])).toBe(1);
+        expect(await main(['--json', '-c', cfgPath, 'retry', 'unit:alpha', '--dry-run'])).toBe(1);
+      } finally {
+        console.log = errOrigLog;
+        console.error = errOrigErr;
+      }
     } finally {
       await rm(root, { recursive: true, force: true });
     }

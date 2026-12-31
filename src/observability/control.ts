@@ -28,7 +28,7 @@ export interface PreflightReportLike {
 }
 
 export interface ControlPlaneRun {
-  previewRetry(target: string): RetryPreview;
+  previewUndo(target: string): RetryPreview;
   addGuidance(input: {
     readonly scope: GuidanceScope;
     readonly targetId?: string | null;
@@ -235,7 +235,7 @@ export function createProcessControlPlane(
       return currentStatus();
     },
     previewRetry(target) {
-      return runtimeBackend.open(spec).previewRetry(target);
+      return runtimeBackend.open(spec).previewUndo(target);
     },
     async retry(target, options) {
       const args = [

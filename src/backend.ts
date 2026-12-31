@@ -2,9 +2,9 @@ import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Spec } from './config.ts';
 import type { GuidanceRecord, GuidanceScope, Plan, Stop } from './contracts.ts';
+import type { RewindResult, UndoPreview, UndoResult } from './migration/recovery.ts';
+import type { DashboardCapabilities, TaskCodeFileResponse, TaskCodePayload } from './observability/model.ts';
 import { errorCode } from './platform.ts';
-import type { RewindResult, UndoResult } from './migration/recovery.ts';
-import type { DashboardCapabilities, RetryPreview, TaskCodeFileResponse, TaskCodePayload } from './observability/model.ts';
 import { createObservations, type RunObservations } from './observability/observations.ts';
 import { preflight as runPreflight } from './preflight.ts';
 import {
@@ -14,7 +14,7 @@ import {
   listRunGuidance,
   migrate,
   preview,
-  previewRetryTarget,
+  previewUndoTarget,
   readTaskCode,
   readTaskCodeFile,
   replan,
@@ -85,7 +85,7 @@ export interface MigrationRun {
   run(options?: RunOptions): Promise<CheckpointRecord | DryRunPreview>;
   resume(options?: RunOptions): Promise<CheckpointRecord | DryRunPreview>;
   retry(target: string, options?: RetryOptions): Promise<CheckpointRecord | DryRunPreview>;
-  previewRetry(target: string): RetryPreview;
+  previewUndo(target: string): UndoPreview;
   readTaskCode(taskId: string): Promise<TaskCodePayload>;
   readTaskCodeFile(taskId: string, side: 'source' | 'target', filePath: string): Promise<TaskCodeFileResponse>;
   undo(target: string, signal?: AbortSignal): Promise<UndoResult>;
@@ -146,8 +146,8 @@ class RuntimeRun implements MigrationRun {
     return this.execute({ retry: target, model: options.model, guidance: options.guidance }, options);
   }
 
-  previewRetry(target: string): RetryPreview {
-    return previewRetryTarget(this.spec, target);
+  previewUndo(target: string): UndoPreview {
+    return previewUndoTarget(this.spec, target);
   }
 
   readTaskCode(taskId: string): Promise<TaskCodePayload> {

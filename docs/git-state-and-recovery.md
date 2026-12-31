@@ -151,6 +151,10 @@ Guidance lives in the `guidance` table with three scopes (`global`, `unit`, `tas
 
 Unlike a linear rollback, `raa undo <target>` surgically removes a single task or unit (and only its transitive DAG dependents) while preserving independent sibling commits on both `head` and the affected unit branch.
 
+To inspect the blast radius without locking or modifying `run.db` or Git refs, pass `--dry-run`:
+- `raa undo <target> --dry-run` computes the `UndoPreview` (target, invalidated units/tasks, and preserved units/tasks) and prints it in human-readable or `--json` format.
+- `raa retry <target> --dry-run` includes the same `undoPreview` blast radius in its `DryRunPreview` output before any rollback or agent dispatch occurs.
+
 ```mermaid
 flowchart TD
   Cmd["raa undo {target}\n(unit:id | task:id | bare id)"] --> Resolve["resolveSelector()\nIdentify unit or task"]
@@ -181,9 +185,9 @@ flowchart TD
 
 | Command | Scope of Rollback | Sibling Work Preserved? | Archives Prior Ref? | Typical Use Case |
 |---|---|---|---|---|
-| `raa undo <unit\|task>` | Target + transitive DAG dependents (plus `final`) | **Yes** (sibling units and sibling tasks replayed via `merge-tree`) | Yes (`archive/undo-*`) | Discard a bad task or unit without losing parallel progress |
+| `raa undo <unit\|task>` | Target + transitive DAG dependents (plus `final`); pass `--dry-run` to preview without modifying state | **Yes** (sibling units and sibling tasks replayed via `merge-tree`) | Yes (`archive/undo-*`) | Discard a bad task or unit without losing parallel progress |
 | `raa rewind <checkpoint>` | Everything after checkpoint (`init`, `plan`, `skeleton`, `unit:<id>`); rewinding to `init` also clears the plan | Only ancestors of `<checkpoint>` | Yes (`archive/rewind-*`) | Reset wholesale to an earlier pipeline stage |
-| `raa retry <unit\|task>` | Same as `undo`, then immediately executes `resume` (with optional `--guidance` and `--model` override) | **Yes** | Yes (`archive/undo-*`) | Steer and re-run a failed or suboptimal unit/task in one command |
+| `raa retry <unit\|task>` | Same as `undo`, then immediately executes `resume` (with optional `--guidance` and `--model` override; `--dry-run` includes `undoPreview`) | **Yes** | Yes (`archive/undo-*`) | Steer and re-run a failed or suboptimal unit/task in one command |
 | `raa replan <unitId>` | Unfinished target unit (and any units modified/removed by `planPatch`) | **Yes** (all `done` and unchanged units kept intact) | No (`head` unchanged) | Reshape task breakdown or architecture mid-migration |
 
 ### Crash & Interrupt Recovery

@@ -30,6 +30,7 @@ import {
   formatRewindHuman,
   formatSnapshotHuman,
   formatUndoHuman,
+  formatUndoPreviewHuman,
 } from './observability/cli-format.ts';
 import {
   createProcessControlPlane,
@@ -236,10 +237,17 @@ export async function main(argv: string[]): Promise<number> {
 
   cli.command('undo <target>')
     .description('Selectively undo a task or unit and its dependents while preserving unrelated sibling work')
-    .action(target => controlled(
-      signal => backend.open(config()).undo(target, signal),
-      formatUndoHuman,
-    ));
+    .option('--dry-run', 'preview invalidated and preserved units/tasks without modifying state')
+    .action((target, opts) => {
+      if (opts.dryRun) {
+        emit(backend.open(config()).previewUndo(target), formatUndoPreviewHuman);
+        return;
+      }
+      return controlled(
+        signal => backend.open(config()).undo(target, signal),
+        formatUndoHuman,
+      );
+    });
 
   cli.command('rewind <checkpoint>')
     .description('Rewind migration head to a named checkpoint (init, plan, skeleton, unit:<id>)')

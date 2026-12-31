@@ -186,9 +186,9 @@ All commands accept `-c, --config <path>` (default `migration.config.json`) and 
 | `raa preflight` | Validate source, Git, sandbox confinement, indexers, toolchain, and runtime | `--skip-index` |
 | `raa run` | Start a fresh migration (runs preflight unless `--dry-run`) | `--until <boundary>`, `--dry-run`, `--ui`, `--ui-port <port>`, `--open` |
 | `raa resume` | Continue a paused, failed, or interrupted migration | `--until <boundary>`, `--dry-run`, `--ui`, `--ui-port <port>`, `--open` |
-| `raa undo <target>` | Selectively undo a task or unit and its dependents while preserving siblings | `<unit\|task\|unit:id\|task:id>` |
+| `raa undo <target>` | Selectively undo a task or unit and its dependents while preserving siblings (or preview blast radius with `--dry-run`) | `<unit\|task\|unit:id\|task:id>`, `--dry-run` |
 | `raa rewind <checkpoint>` | Reset migration head to `init`, `plan`, `skeleton`, or `unit:<id>` | - |
-| `raa retry <target>` | Undo target if committed, persist optional guidance, and re-run | `--until`, `--model`, `--guidance` (repeatable), `--dry-run`, `--ui`, `--ui-port`, `--open` |
+| `raa retry <target>` | Undo target if committed, persist optional guidance, and re-run (`--dry-run` includes the undo blast-radius preview) | `--until`, `--model`, `--guidance` (repeatable), `--dry-run`, `--ui`, `--ui-port`, `--open` |
 | `raa replan <unitId>` | Ask `planner` to patch an unfinished unit in SQLite | `--reason`, `--guidance` (repeatable) |
 | `raa guidance add <text>` | Add persistent active guidance to `run.db` | `--unit <id>` or `--task <id>` (omit for global) |
 | `raa guidance list` | List stored guidance entries | `--active` |

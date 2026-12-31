@@ -1,5 +1,5 @@
 import type { ConfigurationError } from '../config.ts';
-import type { GuidanceRecord, Plan, RewindResult, UndoResult } from '../contracts.ts';
+import type { GuidanceRecord, Plan, RewindResult, UndoPreview, UndoResult } from '../contracts.ts';
 import type { AttemptRecord, CheckpointRecord } from '../state/store.ts';
 import type { DashboardSnapshot, PreflightSummary } from './model.ts';
 import { formatCompactCount, formatCost, formatDuration, shortCommit } from './model.ts';
@@ -97,10 +97,29 @@ export function formatCheckpointHuman(record: CheckpointRecord, action: string):
   return `✓ ${action} reached checkpoint ${record.name} (stage ${record.stage}, commit ${shortCommit(record.commit, 10)})`;
 }
 
+function undoTargetLabel(target: Pick<UndoPreview, 'targetKind' | 'unitId' | 'taskId'>): string {
+  return target.targetKind === 'task' && target.taskId
+    ? `task:${target.taskId}`
+    : `unit:${target.unitId}`;
+}
+
+function formatIdList(items: readonly string[]): string {
+  return items.length ? items.join(', ') : 'none';
+}
+
+export function formatUndoPreviewHuman(preview: UndoPreview): string {
+  const target = undoTargetLabel(preview);
+  return [
+    `Undo preview (${target})`,
+    `  Invalidated units (${preview.invalidatedUnits.length}): ${formatIdList(preview.invalidatedUnits)}`,
+    `  Invalidated tasks (${preview.invalidatedTasks.length}): ${formatIdList(preview.invalidatedTasks)}`,
+    `  Preserved units   (${preview.preservedUnits.length}): ${formatIdList(preview.preservedUnits)}`,
+    `  Preserved tasks   (${preview.preservedTasks.length}): ${formatIdList(preview.preservedTasks)}`,
+  ].join('\n');
+}
+
 export function formatUndoHuman(result: UndoResult): string {
-  const target = result.targetKind === 'task' && result.taskId
-    ? `task:${result.taskId}`
-    : `unit:${result.unitId}`;
+  const target = undoTargetLabel(result);
   const lines = [
     `✓ Undid ${target} (head ${shortCommit(result.head.commit, 10)})`,
     `  Reset:      ${result.invalidatedUnits.length} unit(s), ${result.invalidatedTasks.length} task(s)`,
@@ -210,12 +229,17 @@ export function formatDryRunHuman(preview: {
   readonly runtime: string;
   readonly concurrency: number;
   readonly status?: string;
+  readonly undoPreview?: UndoPreview;
 }): string {
-  return [
+  const lines = [
     `Dry-run preview (until: ${preview.until})`,
     `  Target:      ${preview.target}`,
     `  Files:       ${preview.selectedFiles}`,
     `  Runtime:     ${preview.runtime} (concurrency ${preview.concurrency})`,
     ...(preview.status ? [`  Run status:  ${preview.status}`] : []),
-  ].join('\n');
+  ];
+  if (preview.undoPreview) {
+    lines.push('', formatUndoPreviewHuman(preview.undoPreview));
+  }
+  return lines.join('\n');
 }

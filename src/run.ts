@@ -121,6 +121,7 @@ export interface DryRunPreview {
   readonly concurrency: number;
   readonly head?: CheckpointRecord;
   readonly status?: string;
+  readonly undoPreview?: UndoPreview;
 }
 
 export async function preview(
@@ -148,18 +149,21 @@ export async function preview(
     concurrency: spec.agents.concurrency,
   };
   if (!existsSync(file)) return base;
-  if (runAvailability(file) !== 'ready') return base;
+  const availability = runAvailability(file);
+  if (availability !== 'ready') {
+    if (action !== 'run') throw new DomainError('bad_request', `Run state is ${availability}`);
+    return base;
+  }
   using db = open(file, true);
   return snapshot(db, () => {
     const run = getRun(db);
     if (action === 'run' && run) throw new Error('Run exists; use resume');
-    if (typeof action === 'object') {
-      previewUndo(db, action.retry);
-    }
+    const undoPreview = typeof action === 'object' ? previewUndo(db, action.retry) : undefined;
     return {
       ...base,
       status: run?.status,
       head: latestCheckpoint(db),
+      ...(undoPreview ? { undoPreview } : {}),
     };
   });
 }
@@ -425,7 +429,7 @@ export function listRunGuidance(spec: Spec, activeOnly = false): GuidanceRecord[
   return listGuidance(db, activeOnly);
 }
 
-export function previewRetryTarget(spec: Spec, target: string): UndoPreview {
+export function previewUndoTarget(spec: Spec, target: string): UndoPreview {
   const file = database(spec);
   if (!existsSync(file)) throw new DomainError('bad_request', 'No run exists');
   using db = open(file, true);
