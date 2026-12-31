@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import {
   AgentRunner,
   antigravity,
@@ -228,6 +228,12 @@ export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, 
       await Promise.all(Object.values(sharedCache).map(dir => mkdir(dir, { recursive: true, mode: 0o700 })));
       writableRoots.push(sharedCacheRoot);
     }
+    const localBinPath = grants.shell && adapterPack.env.localBinDirs.length
+      ? [
+          ...adapterPack.env.localBinDirs.map(dir => join(cwd, dir)),
+          agentEnv.PATH ?? process.env.PATH ?? '',
+        ].filter(Boolean).join(delimiter)
+      : undefined;
     try {
       await ensureReady(adapter);
       signal.throwIfAborted();
@@ -265,6 +271,7 @@ export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, 
         },
         env: {
           ...agentEnv,
+          ...(localBinPath ? { PATH: localBinPath } : {}),
           RAA_SOURCE_PATH: sourceRoot,
           RAA_INPUT_PATH: inputRoot,
           ...(oracleLogDir ? { RAA_ORACLE_LOG_DIR: oracleLogDir } : {}),

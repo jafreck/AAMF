@@ -51,6 +51,7 @@ function jvmAdapter(id: string, extensions: string, aliases = '') {
     },
     env: {
       cache: { MAVEN_USER_HOME: 'maven' },
+      sharedCache: { MAVEN_USER_HOME: 'maven' },
       resolveHostPaths: resolveJvmHostPaths,
     },
   });

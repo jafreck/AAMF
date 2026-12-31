@@ -394,4 +394,239 @@ describe('unified LanguageAdapter registry', () => {
 
     await expect(resolveJvmHostPaths({}, 'darwin', async () => undefined)).resolves.toEqual({});
   });
+
+  it('parses go.mod quoted directives and local replace, node workspace/link protocols, and Poetry/PEP-735 pyproject manifests', () => {
+    const spec = parseConfig({
+      name: 'manifest-parsers',
+      source: { path: './src', languages: ['typescript'] },
+      target: { path: './out', language: 'go' },
+    }, '/workspace');
+
+    const goParsed = language(spec, 'go').dependencies!.parse([
+      'module "example.com/app"',
+      'require ( "example.com/local" v0.0.0',
+      '  "example.com/ext" v1.2.3 )',
+      'replace ( "example.com/local" v0.0.0 => "./pkg/local"',
+      '  example.com/remote => example.com/other v1.0.0 )',
+    ].join('\n'), 'go.mod');
+    expect(goParsed.name).toBe('example.com/app');
+    expect(goParsed.dependencies).toEqual([
+      { name: 'example.com/local', local: './pkg/local' },
+      { name: 'example.com/ext' },
+    ]);
+
+    const nodeParsed = language(spec, 'typescript').dependencies!.parse(JSON.stringify({
+      name: 'web',
+      workspaces: { packages: ['packages/*'] },
+      dependencies: {
+        '@org/shared': 'workspace:*',
+        '@org/core': 'workspace:^',
+        'aliased-shared': 'workspace:@org/shared@~',
+        '@org/linked': 'link:../linked',
+        '@org/portal': 'portal:../portal',
+      },
+    }), 'package.json');
+    expect(nodeParsed.workspaceMembers).toEqual(['packages/*']);
+    expect(nodeParsed.dependencies).toEqual([
+      { name: '@org/shared', workspace: true },
+      { name: '@org/core', workspace: true },
+      { name: '@org/shared', alias: 'aliased-shared', workspace: true },
+      { name: '@org/linked', local: '../linked' },
+      { name: '@org/portal', local: '../portal' },
+    ]);
+
+    const pyParsed = language(spec, 'python').dependencies!.parse([
+      '[tool.poetry]',
+      'name = "demo"',
+      '[tool.poetry.dependencies]',
+      'python = "^3.12"',
+      'requests = "^2.32"',
+      'core = { path = "../core" }',
+      'helper = [{ path = "../helper", python = ">=3.11" }]',
+      '[tool.poetry.dev-dependencies]',
+      'mypy = "^1.10"',
+      '[tool.poetry.group.lint.dependencies]',
+      'ruff = "^0.5"',
+      '[dependency-groups]',
+      'dev = ["pytest>=8.0"]',
+    ].join('\n'), 'pyproject.toml');
+    expect(pyParsed.name).toBe('demo');
+    expect(pyParsed.dependencies).toEqual(expect.arrayContaining([
+      { name: 'requests' },
+      { name: 'core', local: '../core' },
+      { name: 'helper', local: '../helper' },
+      { name: 'mypy' },
+      { name: 'ruff' },
+      { name: 'pytest' },
+    ]));
+
+    expect(() => language(spec, 'python').dependencies!.parse([
+      '[tool.poetry]',
+      'name = "demo"',
+      '[tool.poetry.dependencies]',
+      'broken = { path = "" }',
+    ].join('\n'), 'pyproject.toml')).toThrow();
+  });
+
+  it('enforces checkDependencyPolicy for Node workspaces, Poetry local paths/dev-deps, and Go local replaces', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-lang-ws-policy-'));
+    try {
+      await mkdir(join(root, 'node-mono/packages/shared'), { recursive: true });
+      await mkdir(join(root, 'node-mono/packages/web'), { recursive: true });
+      await mkdir(join(root, 'node-mono/outside/rogue'), { recursive: true });
+      await writeFile(
+        join(root, 'node-mono/package.json'),
+        JSON.stringify({ name: 'mono', private: true, workspaces: ['packages/*', '!packages/excluded'] }),
+      );
+      await writeFile(
+        join(root, 'node-mono/packages/shared/package.json'),
+        JSON.stringify({ name: '@org/shared', version: '1.0.0' }),
+      );
+      await writeFile(
+        join(root, 'node-mono/packages/web/package.json'),
+        JSON.stringify({
+          name: '@org/web',
+          dependencies: {
+            '@org/shared': 'workspace:*',
+            'shared-alias': 'workspace:@org/shared@^',
+          },
+        }),
+      );
+      await writeFile(
+        join(root, 'node-mono/outside/rogue/package.json'),
+        JSON.stringify({ name: '@org/rogue', version: '1.0.0' }),
+      );
+
+      const nodeRoot = join(root, 'node-mono');
+      const nodeFiles = [
+        'package.json',
+        'packages/shared/package.json',
+        'packages/web/package.json',
+        'outside/rogue/package.json',
+      ];
+      const nodeSpec = parseConfig({
+        name: 'node-ws',
+        source: { path: nodeRoot, languages: ['typescript'] },
+        target: { path: nodeRoot, language: 'typescript' },
+        policy: { allowExternalDependencies: false, prohibitedDependencies: ['@org/shared'] },
+      }, nodeRoot);
+
+      const okArray = await checkDependencyPolicy(nodeSpec, language(nodeSpec, 'typescript'), nodeRoot, nodeFiles);
+      expect(okArray.ok, okArray.output).toBe(true);
+
+      await writeFile(
+        join(nodeRoot, 'package.json'),
+        JSON.stringify({ name: 'mono', private: true, workspaces: { packages: ['packages/*'] } }),
+      );
+      const okObject = await checkDependencyPolicy(nodeSpec, language(nodeSpec, 'typescript'), nodeRoot, nodeFiles);
+      expect(okObject.ok, okObject.output).toBe(true);
+
+      await writeFile(
+        join(nodeRoot, 'packages/web/package.json'),
+        JSON.stringify({ name: '@org/web', dependencies: { '@org/rogue': 'workspace:*' } }),
+      );
+      const nonMember = await checkDependencyPolicy(nodeSpec, language(nodeSpec, 'typescript'), nodeRoot, nodeFiles);
+      expect(nonMember.ok).toBe(false);
+      expect(nonMember.output).toContain('@org/rogue');
+
+      await writeFile(
+        join(nodeRoot, 'packages/web/package.json'),
+        JSON.stringify({ name: '@org/web', dependencies: { '@org/shared': '^1.0.0' } }),
+      );
+      const externalSemver = await checkDependencyPolicy(nodeSpec, language(nodeSpec, 'typescript'), nodeRoot, nodeFiles);
+      expect(externalSemver.ok).toBe(false);
+      expect(externalSemver.output).toContain('prohibited dependency @org/shared');
+
+      await writeFile(
+        join(nodeRoot, 'packages/web/package.json'),
+        JSON.stringify({ name: '@org/web', dependencies: { '@org/shared': 'workspace:~' } }),
+      );
+      await writeFile(
+        join(nodeRoot, 'outside/rogue/package.json'),
+        JSON.stringify({ name: '@org/rogue', dependencies: { '@org/shared': 'workspace:*' } }),
+      );
+      const rogueConsumer = await checkDependencyPolicy(nodeSpec, language(nodeSpec, 'typescript'), nodeRoot, nodeFiles);
+      expect(rogueConsumer.ok).toBe(false);
+      expect(rogueConsumer.output).toContain('outside/rogue/package.json');
+
+      const pyRoot = join(root, 'py-mono');
+      await mkdir(join(pyRoot, 'libs/core'), { recursive: true });
+      await mkdir(join(pyRoot, 'apps/api'), { recursive: true });
+      await writeFile(join(pyRoot, 'libs/core/pyproject.toml'), '[tool.poetry]\nname = "core"\n');
+      await writeFile(
+        join(pyRoot, 'apps/api/pyproject.toml'),
+        [
+          '[tool.poetry]',
+          'name = "api"',
+          '[tool.poetry.dependencies]',
+          'python = "^3.12"',
+          'core = [{ path = "../../libs/core", python = ">=3.11" }]',
+          '[tool.poetry.dev-dependencies]',
+          'pytest = "^8.0"',
+        ].join('\n'),
+      );
+      const pySpec = parseConfig({
+        name: 'py-poetry',
+        source: { path: pyRoot, languages: ['typescript'] },
+        target: { path: pyRoot, language: 'python' },
+        policy: { allowExternalDependencies: false, allowedDependencies: ['pytest'] },
+      }, pyRoot);
+      const pyOk = await checkDependencyPolicy(
+        pySpec,
+        language(pySpec, 'python'),
+        pyRoot,
+        ['libs/core/pyproject.toml', 'apps/api/pyproject.toml'],
+      );
+      expect(pyOk.ok, pyOk.output).toBe(true);
+
+      await writeFile(
+        join(pyRoot, 'apps/api/pyproject.toml'),
+        [
+          '[tool.poetry]',
+          'name = "api"',
+          '[tool.poetry.dependencies]',
+          'core = { path = "" }',
+        ].join('\n'),
+      );
+      const pyEmptyPath = await checkDependencyPolicy(
+        pySpec,
+        language(pySpec, 'python'),
+        pyRoot,
+        ['libs/core/pyproject.toml', 'apps/api/pyproject.toml'],
+      );
+      expect(pyEmptyPath.ok).toBe(false);
+      expect(pyEmptyPath.output).toContain('Invalid manifest');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps build artifact caches out of sharedCache and lets custom.cacheEnv override sharedCache keys', () => {
+    const baseSpec = parseConfig({
+      name: 'cache-check',
+      source: { path: './src', languages: ['typescript'] },
+      target: { path: './out', language: 'rust' },
+    }, '/workspace');
+
+    expect(language(baseSpec, 'rust').env.sharedCache).toEqual({ CARGO_HOME: 'cargo' });
+    expect(language(baseSpec, 'go').env.sharedCache).toEqual({ GOMODCACHE: 'go-mod' });
+    expect(language(baseSpec, 'cpp').env.sharedCache).toEqual({});
+    expect(language(baseSpec, 'zig').env.sharedCache).toEqual({});
+    expect(language(baseSpec, 'elixir').env.sharedCache).toEqual({ HEX_HOME: 'hex' });
+
+    const overrideSpec = parseConfig({
+      name: 'cache-override',
+      source: { path: './src', languages: ['typescript'] },
+      target: { path: './out', language: 'python' },
+      languages: {
+        python: { cacheEnv: { PIP_CACHE_DIR: 'custom-pip' } },
+        go: { cacheEnv: { GOMODCACHE: 'custom-gomod' } },
+      },
+    }, '/workspace');
+
+    expect(language(overrideSpec, 'python').env.cache.PIP_CACHE_DIR).toBe('custom-pip');
+    expect(language(overrideSpec, 'python').env.sharedCache).toEqual({});
+    expect(language(overrideSpec, 'go').env.cache.GOMODCACHE).toBe('custom-gomod');
+    expect(language(overrideSpec, 'go').env.sharedCache).toEqual({});
+  });
 });

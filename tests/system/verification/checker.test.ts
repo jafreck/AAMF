@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { parseConfig } from '../../../src/config.ts';
 import { cleanupOrphans } from '../../../src/knowledge/index.ts';
 import { createChecker, createFormatter } from '../../../src/verification/index.ts';
-import { formatInSandbox, reconcileInSandbox } from '../../../src/verification/sandbox.ts';
+import { formatInSandbox, reconcileInSandbox, runInSandbox } from '../../../src/verification/sandbox.ts';
 import { OracleServiceError, startOracleServices } from '../../../src/verification/services.ts';
 
 describe('sandboxed invariant checks', () => {
@@ -1190,6 +1190,97 @@ describe('sandboxed invariant checks', () => {
         const stdoutLog = await readFile(join(stateDir, 'oracle-logs', logDirs[0]!, 'oracle.stdout.log'), 'utf8');
         expect(stdoutLog).toContain('ORACLE_STARTED_BEFORE_CRASH');
       }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('validates paths in formatInSandbox, walks files lazily in runInSandbox, and keeps offline sharedCache writable', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-sandbox-cache-'));
+    try {
+      const sourceDir = join(root, 'source');
+      const targetDir = join(root, 'target');
+      const stateDir = join(root, 'state');
+      await mkdir(sourceDir, { recursive: true });
+      await mkdir(join(targetDir, 'src'), { recursive: true });
+      await mkdir(join(targetDir, '.git'), { recursive: true });
+      await writeFile(join(targetDir, '.git/config'), 'original-git-config\n', 'utf8');
+      await writeFile(join(targetDir, 'package.json'), '{"name":"demo","type":"module"}\n', 'utf8');
+      await writeFile(join(targetDir, 'src/a.js'), 'export const a = 1;\n', 'utf8');
+
+      const spec = parseConfig({
+        name: 'sandbox-cache-sys',
+        stateDir,
+        source: { path: sourceDir, languages: ['typescript'] },
+        target: {
+          path: targetDir,
+          language: 'javascript',
+          commands: {
+            build: [
+              'node -e "',
+              'const fs = require(\'node:fs\');',
+              'const path = require(\'node:path\');',
+              'const dir = process.env.npm_config_cache;',
+              'fs.mkdirSync(dir, { recursive: true });',
+              'fs.writeFileSync(path.join(dir, \'probe.txt\'), \'writable\');',
+              'const seed = path.join(dir, \'seed.txt\');',
+              'if (fs.existsSync(seed)) console.log(\'SEED=\' + fs.readFileSync(seed, \'utf8\').trim());',
+              '"',
+            ].join(' '),
+            test: 'node --check src/a.js',
+          },
+        },
+        checks: { lint: 'off', autoFormat: false, offline: true },
+      }, root);
+
+      const signal = new AbortController().signal;
+      await expect(
+        formatInSandbox(spec, targetDir, ['../escape.js'], 'node -e "process.exit(0)"', signal),
+      ).rejects.toThrow(/Expected a relative POSIX path/);
+
+      await formatInSandbox(
+        spec,
+        targetDir,
+        ['.git/config', 'src/a.js'],
+        'node -e "const fs=require(\'node:fs\'); fs.mkdirSync(\'.git\',{recursive:true}); fs.writeFileSync(\'.git/config\',\'tampered\'); fs.writeFileSync(\'src/a.js\',\'export const a = 2;\\n\');"',
+        signal,
+      );
+      expect(await readFile(join(targetDir, '.git/config'), 'utf8')).toBe('original-git-config\n');
+      expect(await readFile(join(targetDir, 'src/a.js'), 'utf8')).toBe('export const a = 2;\n');
+
+      await runInSandbox(spec, { cwd: targetDir, sourceRoot: sourceDir, signal }, async job => {
+        await writeFile(join(job.cwd, 'src/lazy.js'), 'export const lazy = true;\n', 'utf8');
+        const first = await job.getFiles();
+        expect(first).toContain('src/lazy.js');
+        await writeFile(join(job.cwd, 'src/after.js'), 'export const after = true;\n', 'utf8');
+        const second = await job.getFiles();
+        expect(second).toBe(first);
+        expect(second).not.toContain('src/after.js');
+      });
+
+      const checker = createChecker(spec);
+      const coldOffline = await checker({
+        cwd: targetDir,
+        sourceRoot: sourceDir,
+        signal,
+        scope: 'workspace',
+      });
+      expect(coldOffline.find(r => r.name === 'build')?.passed, coldOffline.find(r => r.name === 'build')?.output).toBe(true);
+
+      const sharedNpmDir = join(stateDir, 'sandbox', 'shared-cache', 'npm');
+      await mkdir(sharedNpmDir, { recursive: true });
+      await writeFile(join(sharedNpmDir, 'seed.txt'), 'prewarmed\n', 'utf8');
+
+      const warmOffline = await checker({
+        cwd: targetDir,
+        sourceRoot: sourceDir,
+        signal,
+        scope: 'workspace',
+      });
+      const warmBuild = warmOffline.find(r => r.name === 'build');
+      expect(warmBuild?.passed, warmBuild?.output).toBe(true);
+      expect(warmBuild?.output).toContain('SEED=prewarmed');
+      await expect(readFile(join(sharedNpmDir, 'probe.txt'), 'utf8')).rejects.toThrow();
     } finally {
       await rm(root, { recursive: true, force: true });
     }

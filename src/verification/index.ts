@@ -1,4 +1,6 @@
-import { dirname } from 'node:path/posix';
+import { readdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import { dirname, join as posixJoin } from 'node:path/posix';
 import type { Spec } from '../config.ts';
 import { packageName, type CheckName, type CheckRequest, type CheckResult, type CheckRunner, type Unit } from '../contracts.ts';
 import {
@@ -8,6 +10,7 @@ import {
   resolveCommands,
   type ParsedPackageManifest,
 } from '../languages/index.ts';
+import { errorCode } from '../platform.ts';
 import { formatInSandbox, reconcileInSandbox, runInSandbox, type SandboxJob } from './sandbox.ts';
 
 const MAX_OUTPUT_BYTES = 32 * 1024;
@@ -199,12 +202,32 @@ export function createChecker(spec: Spec): CheckRunner {
       const scoped = request.scope === 'unit';
       const hasDepPolicy = !spec.policy.allowExternalDependencies || spec.policy.prohibitedDependencies.length > 0;
 
+      const unitPath = request.unit ? assertSafeUnitPath(request.unit.root) : undefined;
       let parsedManifests: Map<string, ParsedPackageManifest> | undefined;
       let manifestError: string | undefined;
+      let repoFiles: readonly string[] | undefined;
       const manifestStart = performance.now();
-      if (job.adapter.dependencies && (hasDepPolicy || (request.unit && !request.unit.packageName))) {
+      if (job.adapter.dependencies && hasDepPolicy) {
         try {
-          parsedManifests = await readManifests(job.adapter, job.cwd, job.files);
+          repoFiles = await job.getFiles();
+          parsedManifests = await readManifests(job.adapter, job.cwd, repoFiles);
+        } catch (error) {
+          manifestError = error instanceof Error ? error.message : String(error);
+        }
+      } else if (job.adapter.dependencies && request.unit && !request.unit.packageName) {
+        try {
+          const unitDir = unitPath === '.' ? job.cwd : join(job.cwd, unitPath!);
+          const entries = await readdir(unitDir, { withFileTypes: true }).catch((error: unknown) => {
+            const code = errorCode(error);
+            if (code === 'ENOENT' || code === 'ENOTDIR') return [];
+            throw error;
+          });
+          const localFiles = entries
+            .filter(entry => entry.isFile())
+            .map(entry => (unitPath === '.' ? entry.name : posixJoin(unitPath!, entry.name)));
+          if (localFiles.length) {
+            parsedManifests = await readManifests(job.adapter, job.cwd, localFiles);
+          }
         } catch (error) {
           manifestError = error instanceof Error ? error.message : String(error);
         }
@@ -213,7 +236,6 @@ export function createChecker(spec: Spec): CheckRunner {
       const unitPkg = request.unit
         ? resolveUnitPackage(request.unit, parsedManifests, manifestError)
         : undefined;
-      const unitPath = request.unit ? assertSafeUnitPath(request.unit.root) : undefined;
       const vars: Record<string, string> = {
         RAA_SCOPE: request.scope,
         ...(request.unit
@@ -249,7 +271,7 @@ export function createChecker(spec: Spec): CheckRunner {
         emitCheck('start', 'dependencies');
         const depResult = manifestError
           ? { ok: false, output: manifestError }
-          : await checkDependencyPolicy(spec, job.adapter, job.cwd, job.files, parsedManifests);
+          : await checkDependencyPolicy(spec, job.adapter, job.cwd, repoFiles ?? await job.getFiles(), parsedManifests);
         const depCheck: CheckResult = {
           name: 'dependencies',
           passed: depResult.ok,

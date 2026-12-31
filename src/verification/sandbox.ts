@@ -239,8 +239,8 @@ export interface SandboxJobResult extends SandboxExecResult {
 
 export interface SandboxJob {
   readonly cwd: string;
-  readonly files: readonly string[];
   readonly adapter: LanguageAdapter;
+  getFiles(): Promise<readonly string[]>;
   exec(
     command: string,
     vars?: Record<string, string | undefined>,
@@ -320,7 +320,6 @@ async function withSandbox<T>(
     );
     const sharedCacheSource = join(state, 'sandbox', 'shared-cache');
     const sharedCacheStat = options.sharedCache
-      && !spec.checks.offline
       && Object.keys(adapter.env.sharedCache).length > 0
       ? await statIfPresent(sharedCacheSource)
       : undefined;
@@ -477,13 +476,18 @@ export async function resolveLanguageHostPaths(
 }
 
 const ORACLE_SUMMARY_BUFFER_BYTES = 32 * 1024;
+const NON_ORACLE_MAX_BUFFER_BYTES = 8 * 1024 * 1024;
+const MAX_ORACLE_LOG_BYTES = 128 * 1024 * 1024;
 
 interface OracleLogStream {
   write(chunk: string): void;
   close(): Promise<void>;
 }
 
-async function openExclusiveLogStream(filePath: string): Promise<OracleLogStream> {
+export async function openExclusiveLogStream(
+  filePath: string,
+  maxBytes = MAX_ORACLE_LOG_BYTES,
+): Promise<OracleLogStream> {
   const noFollow = typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0;
   const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | noFollow;
   const handle = await open(filePath, flags, 0o600);
@@ -493,11 +497,20 @@ async function openExclusiveLogStream(filePath: string): Promise<OracleLogStream
     streamError ??= error;
   });
   let closed = false;
+  let bytesWritten = 0;
+  let truncated = false;
   return {
     write(chunk: string) {
-      if (!closed && !stream.destroyed && !stream.writableEnded) {
-        stream.write(chunk, 'utf8');
+      if (closed || stream.destroyed || stream.writableEnded || truncated) return;
+      const chunkBytes = Buffer.byteLength(chunk, 'utf8');
+      if (bytesWritten + chunkBytes > maxBytes) {
+        truncated = true;
+        const limitLabel = maxBytes >= 1024 * 1024 ? `${Math.round(maxBytes / (1024 * 1024))}MB` : `${maxBytes}B`;
+        stream.write(`\n... [oracle log truncated at ${limitLabel} limit] ...\n`, 'utf8');
+        return;
       }
+      bytesWritten += chunkBytes;
+      stream.write(chunk, 'utf8');
     },
     close() {
       if (closed) return Promise.resolve();
@@ -547,11 +560,14 @@ export async function runInSandbox<T>(
       if (oracleSocketDir) await mkdir(oracleSocketDir, { recursive: true, mode: 0o700 });
     },
   }, async ctx => {
-    const files = await listFiles(ctx.cwd, ctx.adapter);
+    let cachedFiles: Promise<readonly string[]> | undefined;
     return fn({
       cwd: ctx.cwd,
-      files,
       adapter: ctx.adapter,
+      getFiles() {
+        cachedFiles ??= listFiles(ctx.cwd, ctx.adapter);
+        return cachedFiles;
+      },
       async exec(command, vars, options = {}) {
         let oracleLogDir: string | undefined;
         let stdoutLog: OracleLogStream | undefined;
@@ -627,7 +643,7 @@ export async function runInSandbox<T>(
                   else stderrLog?.write(chunk);
                 }
               : undefined,
-            maxBuffer: oracleLogDir ? ORACLE_SUMMARY_BUFFER_BYTES : undefined,
+            maxBuffer: oracleLogDir ? ORACLE_SUMMARY_BUFFER_BYTES : NON_ORACLE_MAX_BUFFER_BYTES,
             vars: {
               ...languageHostPaths.env,
               RAA_SOURCE_PATH: options.oracle ? spec.source.path : env.sourceRoot,
@@ -665,6 +681,13 @@ export async function runInSandbox<T>(
   });
 }
 
+function isSafeGitPath(value: string): boolean {
+  if (/[\0\\:\r\n*?]/.test(value)) return false;
+  const parts = value.split('/');
+  return parts.every(part => part && part !== '.' && part !== '..')
+    && parts.some(part => part.toLowerCase() === '.git');
+}
+
 export async function formatInSandbox(
   spec: Spec,
   cwd: string,
@@ -673,11 +696,26 @@ export async function formatInSandbox(
   signal: AbortSignal,
 ): Promise<void> {
   if (!targetPaths.length) return;
+  const formatAll = targetPaths.includes('.');
+  const validatedPaths: string[] = [];
+  for (const raw of new Set(targetPaths)) {
+    if (raw === '.' || isSafeGitPath(raw)) continue;
+    validatedPaths.push(relPath.parse(raw));
+  }
+  if (!formatAll && !validatedPaths.length) return;
   await withSandbox(spec, 'fmt-', cwd, signal, {}, async ctx => {
-    const existing = new Set(await listFiles(ctx.cwd, ctx.adapter));
-    const allowed = targetPaths.includes('.') ? [...existing] : targetPaths.filter(file => existing.has(file));
+    let allowed: string[];
+    if (formatAll) {
+      allowed = await listFiles(ctx.cwd, ctx.adapter);
+    } else {
+      allowed = [];
+      for (const file of validatedPaths) {
+        if (isIgnoredPath(ctx.adapter, file)) continue;
+        if ((await statIfPresent(join(ctx.cwd, file)))?.isFile()) allowed.push(file);
+      }
+    }
     if (!allowed.length) return;
-    const result = await ctx.exec(command);
+    const result = await ctx.exec(command, { maxBuffer: NON_ORACLE_MAX_BUFFER_BYTES });
     signal.throwIfAborted();
     if (result.timedOut || result.cancelled || result.signal || result.exitCode !== 0) return;
     for (const file of allowed) {
@@ -711,6 +749,7 @@ export async function reconcileInSandbox(
       const result = await ctx.exec(command, {
         vars,
         writableRoots: options?.readOnly ? [] : [ctx.cwd],
+        maxBuffer: NON_ORACLE_MAX_BUFFER_BYTES,
       });
       signal.throwIfAborted();
       if (result.timedOut || result.cancelled || result.signal) {
