@@ -1,22 +1,12 @@
 import { DatabaseSync } from 'node:sqlite';
 import { DomainError } from './contracts.ts';
-import { lstatIfPresentSync, resolveCanonicalPathSync } from './fs.ts';
-import { normalizeComparablePath } from './platform.ts';
+import { lstatIfPresentSync, normalizeComparablePath, resolveCanonicalPathSync } from './fs.ts';
+import { isSqliteBusyError } from './sqlite.ts';
 
 const inProcessLocks = new Set<string>();
 
 function resolveLockKey(file: string): string {
   return normalizeComparablePath(resolveCanonicalPathSync(file, { allowUnresolvable: true }));
-}
-
-export function sqliteErrorCode(error: unknown): number | undefined {
-  return error && typeof error === 'object' && 'errcode' in error && typeof error.errcode === 'number'
-    ? error.errcode : undefined;
-}
-
-export function isSqliteBusyError(error: unknown): boolean {
-  const code = sqliteErrorCode(error);
-  return code !== undefined && ((code & 0xff) === 5 || (code & 0xff) === 6);
 }
 
 export function acquireAdvisoryLock(file: string, label: string): () => void {

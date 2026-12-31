@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'vitest';
-import { isSqliteBusyError } from '../../../src/advisory-lock.ts';
 import { readFacts } from '../../../src/state/read-model.ts';
 import { claim, finish, open } from '../../../src/state/schema.ts';
 import {
@@ -278,15 +277,6 @@ describe('relational SQLite plan and guidance store', () => {
       db.prepare("INSERT INTO attempts(session_id, scope, kind, started_at) VALUES(?, 'bogus', 'check', 1)")
         .run(writer.session),
     ).toThrow(/CHECK constraint failed/);
-  });
-
-  it('classifies SQLite busy and locked error codes including extended codes', () => {
-    expect(isSqliteBusyError({ errcode: 5 })).toBe(true);
-    expect(isSqliteBusyError({ errcode: 6 })).toBe(true);
-    expect(isSqliteBusyError({ errcode: 261 })).toBe(true);
-    expect(isSqliteBusyError({ errcode: 262 })).toBe(true);
-    expect(isSqliteBusyError({ errcode: 10 })).toBe(false);
-    expect(isSqliteBusyError({ errcode: 14 })).toBe(false);
   });
 
   it('prunes orphaned task-scoped guidance in saveUnitTasks while keeping surviving task, unit, and global guidance', () => {

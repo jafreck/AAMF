@@ -10,7 +10,8 @@ import {
   resolveExecutable,
 } from '../../../src/fs.ts';
 import { language } from '../../../src/languages/index.ts';
-import { errorCode, verifyConfinement } from '../../../src/platform.ts';
+import { verifyConfinement } from '../../../src/confinement.ts';
+import { errorCode } from '../../../src/platform.ts';
 import { targetTools } from '../../../src/preflight.ts';
 import { trimOutput } from '../../../src/verification/index.ts';
 import {

@@ -1,11 +1,10 @@
 import { isUtf8 } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, readFile, realpath, rename, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { matchesGlob } from 'node:path/posix';
-import { DatabaseSync } from 'node:sqlite';
 import { addAbortSignal } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import {
@@ -20,6 +19,7 @@ import {
 } from '@jafreck/lore';
 import { z } from 'zod';
 import { absolute, type Spec } from '../config.ts';
+import { DEFAULT_IO_CONCURRENCY, runBounded, traverseBounded } from '../concurrency.ts';
 import {
   canonical,
   isGlobPath,
@@ -46,13 +46,8 @@ import {
   withTempDir,
 } from '../fs.ts';
 import { sourceAdapters } from '../languages/index.ts';
-import {
-  DEFAULT_IO_CONCURRENCY,
-  errorCode,
-  preservesPosixMode,
-  runBounded,
-  traverseBounded,
-} from '../platform.ts';
+import { errorCode, preservesPosixMode } from '../platform.ts';
+import { promoteWalDatabase, sqlitePrimaryCode } from '../sqlite.ts';
 import { deliverables } from './assets.ts';
 import { indexerConfiguration } from './indexers.ts';
 import { validate, validateUnitTasks, type Evidence, type ValidateOptions } from './plan.ts';
@@ -139,30 +134,10 @@ function isRecoverableLoreError(error: unknown): boolean {
     return true;
   }
   if (code === 'ERR_SQLITE_ERROR') {
-    const errcode = error && typeof error === 'object' && 'errcode' in error && typeof error.errcode === 'number'
-      ? error.errcode
-      : undefined;
-    return errcode === undefined || recoverableSqliteErrCodes.has(errcode & 0xff);
+    const primary = sqlitePrimaryCode(error);
+    return primary === undefined || recoverableSqliteErrCodes.has(primary);
   }
   return false;
-}
-
-export async function promoteLoreDatabase(staging: string, target: string): Promise<void> {
-  const db = new DatabaseSync(staging);
-  try {
-    db.exec('PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;');
-  } finally {
-    db.close();
-  }
-  await Promise.all([
-    rm(`${staging}-wal`, { force: true }),
-    rm(`${staging}-shm`, { force: true }),
-  ]);
-  await rename(staging, target);
-  await Promise.all([
-    rm(`${target}-wal`, { force: true }),
-    rm(`${target}-shm`, { force: true }),
-  ]);
 }
 
 export function loreStructuralDigest(
@@ -1171,7 +1146,7 @@ export async function indexSource(
     }
     const persistedRoot = snapshotPathFor(state, fingerprint)!;
     await promoteSnapshot(staged, persistedRoot);
-    await promoteLoreDatabase(staging, dbPath);
+    await promoteWalDatabase(staging, dbPath);
     await removeTree(run);
     return createSourceSnapshot({
       root: persistedRoot,
