@@ -527,6 +527,8 @@ export const CLI_SCENARIOS: readonly Scenario[] = [
       await mkdir(encSrc, { recursive: true });
       await writeFile(join(encSrc, 'locked.txt'), 'decrypted-by-bsdunzip\n');
       await writeFile(join(encSrc, 'zc-locked.txt'), 'decrypted-zipcrypt-by-bsdunzip\n');
+      await utimes(join(encSrc, 'locked.txt'), 1700000000, 1700000000);
+      await utimes(join(encSrc, 'zc-locked.txt'), 1700000000, 1700000000);
       const encZip = join(workDir, 'enc-aes256.zip');
       mustExec(exec, binaries.bsdtar, ['-cf', encZip, '--format', 'zip', '--options', 'zip:encryption=aes256', '--passphrase', 'unzip-secret-password', '-C', encSrc, 'locked.txt'], { label: 'create aes256 zip', caseId, phaseId: 'enc-create' });
       const encOk = mustExec(exec, binaries.bsdunzip, ['-P', 'unzip-secret-password', '-p', encZip, 'locked.txt'], { label: 'bsdunzip -P aes256', caseId, phaseId: 'enc-decrypt' });

@@ -274,6 +274,7 @@ export interface ProducedArchive {
   passphrase?: string;
   wrongPassphrase?: string;
   crossExtract?: boolean;
+  stripDiskTimes?: boolean;
   cliInterop?: 'bsdtar' | 'bsdcpio' | 'bsdcat' | 'bsdunzip';
   cliMember?: string;
 }

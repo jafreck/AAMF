@@ -224,11 +224,36 @@ function stripCfgTestBlocks(masked: string): string {
   return chars.join('');
 }
 
+function stripTomlComment(raw: string): string {
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (quote === '"') {
+      if (ch === '\\') {
+        i += 1;
+      } else if (ch === '"') {
+        quote = null;
+      }
+    } else if (quote === "'") {
+      if (ch === "'") quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '#') {
+      return raw.slice(0, i);
+    }
+  }
+  return raw;
+}
+
+function decodeTomlString(match: RegExpExecArray): string {
+  return match[1] !== undefined ? match[1].replace(/\\(["\\])/g, '$1') : match[2];
+}
+
 function declaredCrateRootPaths(manifest: string): string[] {
   const paths: string[] = [];
   let section = '';
   for (const raw of manifest.split(/\r?\n/)) {
-    const line = raw.replace(/#.*$/, '');
+    const line = stripTomlComment(raw);
     const header = /^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*$/.exec(line);
     if (header) {
       section = header[1].trim();
@@ -236,15 +261,31 @@ function declaredCrateRootPaths(manifest: string): string[] {
     }
     if (section !== 'lib' && section !== 'bin') continue;
     const entry = /^\s*path\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')/.exec(line);
-    if (entry) paths.push((entry[1] ?? entry[2]).replace(/\\(["\\])/g, '$1'));
+    if (entry) paths.push(decodeTomlString(entry));
   }
   return paths;
+}
+
+function declaredPackageName(manifest: string): string | null {
+  let section = '';
+  for (const raw of manifest.split(/\r?\n/)) {
+    const line = stripTomlComment(raw);
+    const header = /^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*$/.exec(line);
+    if (header) {
+      section = header[1].trim();
+      continue;
+    }
+    if (section !== 'package') continue;
+    const entry = /^\s*name\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')\s*$/.exec(line);
+    if (entry) return decodeTomlString(entry);
+  }
+  return null;
 }
 
 function declaredCustomBuildScript(manifest: string): string | null {
   let section = '';
   for (const raw of manifest.split(/\r?\n/)) {
-    const line = raw.replace(/#.*$/, '');
+    const line = stripTomlComment(raw);
     const header = /^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*$/.exec(line);
     if (header) {
       section = header[1].trim();
@@ -252,7 +293,7 @@ function declaredCustomBuildScript(manifest: string): string | null {
     }
     if (section !== 'package') continue;
     const entry = /^\s*build\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')/.exec(line);
-    if (entry) return (entry[1] ?? entry[2]).replace(/\\(["\\])/g, '$1');
+    if (entry) return decodeTomlString(entry);
   }
   return null;
 }
@@ -272,7 +313,7 @@ function declaredDependencyPaths(manifest: string): string[] {
     name.startsWith('patch.') ||
     /\.dependencies(?:\.|$)|\.dev-dependencies(?:\.|$)|\.build-dependencies(?:\.|$)/.test(name);
   for (const raw of manifest.split(/\r?\n/)) {
-    const line = raw.replace(/#.*$/, '');
+    const line = stripTomlComment(raw);
     const header = /^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*$/.exec(line);
     if (header) {
       section = header[1].trim();
@@ -281,7 +322,7 @@ function declaredDependencyPaths(manifest: string): string[] {
     if (!isDepSection(section)) continue;
     const inlineMatches = line.matchAll(/\bpath\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')/g);
     for (const match of inlineMatches) {
-      paths.push((match[1] ?? match[2]).replace(/\\(["\\])/g, '$1'));
+      paths.push(decodeTomlString(match));
     }
   }
   return paths;
@@ -296,24 +337,43 @@ function isProductionSourceRelative(rel: string, crateRoots: ReadonlySet<string>
   return rel.endsWith('.rs') && !/(?:^|\/)(?:tests|benches|examples)\//.test(rel);
 }
 
-function parseCargoLockPackages(content: string): string[] {
-  const names: string[] = [];
+interface CargoLockPackage {
+  readonly name: string;
+  readonly source: string | null;
+}
+
+function parseCargoLockPackages(content: string): CargoLockPackage[] {
+  const packages: CargoLockPackage[] = [];
   let inPackage = false;
+  let name: string | null = null;
+  let source: string | null = null;
+  const flush = (): void => {
+    if (name !== null) packages.push({ name, source });
+    name = null;
+    source = null;
+  };
   for (const raw of content.split(/\r?\n/)) {
-    const line = raw.replace(/#.*$/, '').trim();
-    if (line === '[[package]]') {
+    const line = stripTomlComment(raw).trim();
+    if (/^\[\[\s*package\s*\]\]$/.test(line)) {
+      flush();
       inPackage = true;
       continue;
     }
     if (line.startsWith('[')) {
+      flush();
       inPackage = false;
       continue;
     }
     if (!inPackage) continue;
-    const match = /^name\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')$/.exec(line);
-    if (match) names.push(match[1] ?? match[2]);
+    const nameMatch = /^name\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')$/.exec(line);
+    if (nameMatch) name = decodeTomlString(nameMatch);
+    if (/^source\s*=/.test(line)) {
+      const sourceMatch = /^source\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')$/.exec(line);
+      source = sourceMatch ? decodeTomlString(sourceMatch) : '<unparsed>';
+    }
   }
-  return names;
+  flush();
+  return packages;
 }
 
 export async function auditCandidateWorkspace(target: string): Promise<AuditSummary> {
@@ -347,10 +407,13 @@ export async function auditCandidateWorkspace(target: string): Promise<AuditSumm
 
   const fileSet = new Set(allFiles);
   const crateRoots = new Set<string>();
+  const firstPartyPackages = new Set<string>();
   for (const rel of allFiles) {
     if (isCrateRootRelative(rel)) crateRoots.add(rel);
     if (rel === 'Cargo.toml' || rel.endsWith('/Cargo.toml')) {
       const manifest = await readFile(join(resolvedTarget, rel), 'utf8');
+      const pkgName = declaredPackageName(manifest);
+      if (pkgName) firstPartyPackages.add(normalizeCrateName(pkgName));
       const base = rel === 'Cargo.toml' ? '' : rel.slice(0, -'/Cargo.toml'.length);
       const customBuild = declaredCustomBuildScript(manifest);
       if (customBuild !== null) {
@@ -461,16 +524,17 @@ export async function auditCandidateWorkspace(target: string): Promise<AuditSumm
     });
   }
   const lockPackages = parseCargoLockPackages(await readFile(lockPath, 'utf8'));
-  for (const pkgName of lockPackages) {
-    const normalized = normalizeCrateName(pkgName);
-    if (prohibitedSet.has(normalized)) {
-      throw new MismatchError(`Cargo.lock contains prohibited crate ${pkgName}`, {
+  for (const pkg of lockPackages) {
+    const normalized = normalizeCrateName(pkg.name);
+    const isFirstParty = pkg.source === null && firstPartyPackages.has(normalized);
+    if (!isFirstParty && prohibitedSet.has(normalized)) {
+      throw new MismatchError(`Cargo.lock contains prohibited crate ${pkg.name}`, {
         caseId: 'workspace-safety-and-policy',
         phaseId: 'prohibited-lockfile-crate',
       });
     }
     if (normalized.endsWith('-sys') && !ALLOWED_SYS_CRATES.has(normalized)) {
-      throw new MismatchError(`Cargo.lock contains prohibited native -sys crate ${pkgName}`, {
+      throw new MismatchError(`Cargo.lock contains prohibited native -sys crate ${pkg.name}`, {
         caseId: 'workspace-safety-and-policy',
         phaseId: 'prohibited-sys-crate',
       });

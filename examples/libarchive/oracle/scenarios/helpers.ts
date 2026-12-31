@@ -199,7 +199,7 @@ export function stripVolatileFields(
 ): NormalizedInspectResult {
   const fmt = options.format ?? res.format ?? '';
   const isWallClock = fmt === 'iso9660' || fmt === 'xar' || fmt === 'warc';
-  const stripDisk = Boolean(options.stripDiskTimes) || options.cliInterop === 'bsdtar' || options.cliInterop === 'bsdcpio';
+  const stripDisk = Boolean(options.stripDiskTimes) || options.cliInterop === 'bsdtar' || options.cliInterop === 'bsdcpio' || options.cliInterop === 'bsdunzip';
   if (!isWallClock && !stripDisk) return res;
   return {
     ...res,
@@ -377,7 +377,7 @@ export async function verifyBidirectionalInterop(
     const normOpts = {
       format: candArchive.format ?? refExpected.format ?? undefined,
       cliInterop: candArchive.cliInterop,
-      stripDiskTimes: candArchive.cliInterop === 'bsdtar' || candArchive.cliInterop === 'bsdcpio',
+      stripDiskTimes: candArchive.stripDiskTimes,
     };
     const rustVsRefBaseline = firstDiff(
       stripVolatileFields(refExpected, normOpts),

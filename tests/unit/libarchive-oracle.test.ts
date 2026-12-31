@@ -26,8 +26,14 @@ import { buildReferenceBinaries, verifyReferenceIdentity } from '../../examples/
 import {
   compareMutationalFuzz,
   normalizeFormatName,
+  stripVolatileFields,
 } from '../../examples/libarchive/oracle/scenarios/index.ts';
-import { COVERAGE_CATEGORIES, type BinarySet, type ExecFn } from '../../examples/libarchive/oracle/types.ts';
+import {
+  COVERAGE_CATEGORIES,
+  type BinarySet,
+  type ExecFn,
+  type NormalizedInspectResult,
+} from '../../examples/libarchive/oracle/types.ts';
 import {
   assertZipWireMetadata,
   createMulberry32,
@@ -686,6 +692,72 @@ it('detects mutational fuzz regressions while allowing stricter safe rejection',
       { results: { a: { status: 'ok', entries: [] } } },
     ),
   ).toContain('candidate accepted corrupted input rejected by reference');
+  const detailedDiff = compareMutationalFuzz(
+    { results: { a: { status: 'error', entries: [], error: 'truncated zip header', mutBytes: 128, seedBytes: 256 } } },
+    { results: { a: { status: 'ok', entries: [] } } },
+  );
+  expect(detailedDiff).toContain('ref error="truncated zip header"');
+  expect(detailedDiff).toContain('mutBytes=128');
+  expect(detailedDiff).toContain('seedBytes=256');
+
+  const inspectSample: NormalizedInspectResult = {
+    status: 'ok',
+    format: 'tar-pax',
+    filters: [],
+    entries: [
+      {
+        pathname: 'file.txt',
+        filetype: 'file',
+        mode: 0o644,
+        nlink: 1,
+        size: 5,
+        uid: 1000,
+        gid: 1000,
+        uname: null,
+        gname: null,
+        mtime: 1700000000,
+        mtime_nsec: 123,
+        atime: 1700000100,
+        atime_nsec: 456,
+        ctime: 1700000200,
+        ctime_nsec: 789,
+        symlink: null,
+        hardlink: null,
+        rdevmajor: 0,
+        rdevminor: 0,
+        is_encrypted: false,
+        is_metadata_encrypted: false,
+        fflags: null,
+        acl: null,
+        acl_default: null,
+        xattrs: [],
+        sparse: [],
+        data_bytes: 5,
+        sha256: 'abc',
+      },
+    ],
+  };
+  expect(stripVolatileFields(inspectSample, { format: 'tar-pax' }).entries[0]).toMatchObject({
+    atime: 1700000100,
+    ctime: 1700000200,
+    mtime: 1700000000,
+  });
+  expect(stripVolatileFields(inspectSample, { format: 'tar-pax', stripDiskTimes: true }).entries[0]).toMatchObject({
+    atime: null,
+    atime_nsec: 0,
+    ctime: null,
+    ctime_nsec: 0,
+    mtime: 1700000000,
+    mtime_nsec: 123,
+  });
+  expect(stripVolatileFields(inspectSample, { format: 'zip', cliInterop: 'bsdunzip' }).entries[0]).toMatchObject({
+    atime: null,
+    atime_nsec: 0,
+    ctime: null,
+    ctime_nsec: 0,
+    mtime: 1700000000,
+    mtime_nsec: 123,
+  });
 });
 
 it('audits candidate workspace for #![forbid(unsafe_code)], zero unsafe/FFI, no shell-outs, and prohibited Cargo.lock crates', async () => {
@@ -724,6 +796,56 @@ it('audits candidate workspace for #![forbid(unsafe_code)], zero unsafe/FFI, no 
     'version = 4\n\n[[package]]\nname = "libarchive-cli"\nversion = "0.1.0"\n\n[[package]]\nname = "cc"\nversion = "1.0.0"\n',
   );
   await expect(auditCandidateWorkspace(ws)).rejects.toThrow(MismatchError);
+
+  await mkdir(join(ws, 'crates', 'libarchive', 'src'), { recursive: true });
+  await writeFile(
+    join(ws, 'crates', 'libarchive', 'Cargo.toml'),
+    '[package]\nname = "libarchive"\nversion = "0.1.0"\nedition = "2021"\n',
+  );
+  await writeFile(join(ws, 'crates', 'libarchive', 'src', 'lib.rs'), '#![forbid(unsafe_code)]\n');
+  await writeFile(
+    join(ws, 'Cargo.lock'),
+    'version = 4\n\n[[package]]\nname = "libarchive-cli"\nversion = "0.1.0"\n\n[[package]]\nname = "libarchive"\nversion = "0.1.0"\n',
+  );
+  expect((await auditCandidateWorkspace(ws)).crateRoots).toBe(2);
+
+  await writeFile(
+    join(ws, 'Cargo.lock'),
+    'version = 4\n\n[[package]]\nname = "libarchive-cli"\nversion = "0.1.0"\n\n[[package]]\nname = "libarchive"\nversion = "0.1.0"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n',
+  );
+  await expect(auditCandidateWorkspace(ws)).rejects.toThrow(MismatchError);
+
+  await writeFile(
+    join(ws, 'Cargo.lock'),
+    'version = 4\n\n[[package]]\nname = "libarchive-cli"\nversion = "0.1.0"\n\n[[package]]\nname = "libarchive"\nversion = "0.1.0"\nsource = "git+https://github.com/example/libarchive?branch=main#0123456789abcdef"\n',
+  );
+  await expect(auditCandidateWorkspace(ws)).rejects.toThrow(MismatchError);
+
+  await writeFile(
+    join(ws, 'Cargo.lock'),
+    'version = 4\n\n[[package]]\nname = "libarchive-cli"\nversion = "0.1.0"\n\n[[package]]\nname = "libarchive"\nversion = "0.1.0"\nsource = """registry+https://github.com/rust-lang/crates.io-index"""\n',
+  );
+  await expect(auditCandidateWorkspace(ws)).rejects.toThrow(MismatchError);
+
+  await writeFile(
+    join(ws, 'Cargo.lock'),
+    'version = 4\n\n[[package]]\nname = "libarchive-cli"\nversion = "0.1.0"\n\n[[package]]\nname = "zstd"\nversion = "0.13.0"\n',
+  );
+  await expect(auditCandidateWorkspace(ws)).rejects.toThrow(MismatchError);
+
+  await mkdir(join(ws, 'crates', 'libarchive-sys', 'src'), { recursive: true });
+  await writeFile(
+    join(ws, 'crates', 'libarchive-sys', 'Cargo.toml'),
+    '[package]\nname = "libarchive-sys"\nversion = "0.1.0"\nedition = "2021"\n',
+  );
+  await writeFile(join(ws, 'crates', 'libarchive-sys', 'src', 'lib.rs'), '#![forbid(unsafe_code)]\n');
+  await writeFile(
+    join(ws, 'Cargo.lock'),
+    'version = 4\n\n[[package]]\nname = "libarchive-cli"\nversion = "0.1.0"\n\n[[package]]\nname = "libarchive-sys"\nversion = "0.1.0"\n',
+  );
+  await expect(auditCandidateWorkspace(ws)).rejects.toThrow(MismatchError);
+  await rm(join(ws, 'crates', 'libarchive-sys'), { recursive: true, force: true });
+  await rm(join(ws, 'crates', 'libarchive'), { recursive: true, force: true });
 
   await writeFile(
     join(ws, 'Cargo.lock'),
