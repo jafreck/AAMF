@@ -129,13 +129,13 @@ const sourceSchema = z.strictObject({
   );
 });
 
-const oracleNetworkSchema = z.enum(['none', 'loopback', 'unix-socket']);
+export const oracleNetworkSchema = z.enum(['none', 'loopback', 'unix-socket']);
 export type OracleNetwork = z.infer<typeof oracleNetworkSchema>;
 
-const oracleConfinementSchema = z.enum(['confined', 'none']);
+export const oracleConfinementSchema = z.enum(['confined', 'none']);
 export type OracleConfinement = z.infer<typeof oracleConfinementSchema>;
 
-const oracleServiceSchema = z.strictObject({
+export const oracleServiceSchema = z.strictObject({
   name: z.string().regex(/^[A-Za-z][A-Za-z0-9_.-]{0,63}$/).describe('Unique service name identifier.'),
   command: text.describe('Shell command used to start the background service.'),
   readyTimeoutMs: timeout.optional().describe('Maximum time in milliseconds to wait for the service to become ready.'),
@@ -143,8 +143,7 @@ const oracleServiceSchema = z.strictObject({
 }).describe('Background service launched alongside oracle verification.');
 export type OracleService = z.infer<typeof oracleServiceSchema>;
 
-const oracleSchema = z.strictObject({
-  command: text.describe('Shell command invoked to verify target behavior (receives $RAA_SOURCE_PATH with target cwd).'),
+const oracleCommonFields = {
   timeoutMs: timeout.optional().describe('Maximum time in milliseconds allowed for an oracle verification run.'),
   readablePaths: z.array(text).optional().describe('Additional host paths mounted read-only into a confined oracle sandbox (must not overlap stateDir).'),
   network: oracleNetworkSchema.optional().describe('Network access granted to a confined oracle: "none", "loopback", or "unix-socket".'),
@@ -153,7 +152,12 @@ const oracleSchema = z.strictObject({
     services => new Set(services.map(item => item.name)).size === services.length,
     'Duplicate oracle service name',
   ).optional().describe('Background services started before the oracle runs (requires network: "loopback" when confined).'),
-}).describe('External verification oracle command and optional supporting services run against the target.').superRefine((value, ctx) => {
+};
+
+function refineOracleServices(
+  value: { readonly services?: readonly OracleService[]; readonly confinement: OracleConfinement; readonly network?: OracleNetwork },
+  ctx: z.RefinementCtx,
+): void {
   if (value.services?.length && value.confinement !== 'none' && value.network !== 'loopback') {
     ctx.addIssue({
       code: 'custom',
@@ -161,7 +165,46 @@ const oracleSchema = z.strictObject({
       message: 'oracle services require network: loopback when confined',
     });
   }
-});
+}
+
+const manualOracleSchema = z.strictObject({
+  command: text.describe('Shell command invoked to verify target behavior (receives $RAA_SOURCE_PATH with target cwd).'),
+  ...oracleCommonFields,
+}).describe('External verification oracle command and optional supporting services run against the target.').superRefine(refineOracleServices);
+
+const managedOracleSchema = z.strictObject({
+  dir: text.describe('Directory for the managed differential oracle repository, relative to the config file (must not overlap stateDir, source.path, or target.path).'),
+  auto: z.union([z.literal(true), z.literal('certify-only')]).describe('Auto-build and certify the differential oracle (true), or certify an existing oracle without invoking agents ("certify-only").'),
+  language: langName.default('typescript').describe('Language pack used to author and check the generated oracle harness (defaults to "typescript").'),
+  sourceBuild: text.optional().describe('Optional shell command run once per source fingerprint in a read-only-source sandbox to build source artifacts into $RAA_SOURCE_BUILD_DIR.'),
+  ...oracleCommonFields,
+}).describe('Managed differential oracle directory built and certified as an integrated run stage.').superRefine(refineOracleServices);
+
+const oracleSchema = z.union([manualOracleSchema, managedOracleSchema])
+  .describe('External verification oracle command or managed differential oracle configuration.');
+
+export type ManualOracleConfig = z.infer<typeof manualOracleSchema>;
+export type ManagedOracleConfig = z.infer<typeof managedOracleSchema>;
+export type OracleConfig = z.infer<typeof oracleSchema>;
+
+export interface RuntimeOracleConfig {
+  readonly command: string;
+  readonly timeoutMs?: number;
+  readonly readablePaths?: readonly string[];
+  readonly managedReadablePaths?: readonly string[];
+  readonly network?: OracleNetwork;
+  readonly confinement: OracleConfinement;
+  readonly services?: readonly OracleService[];
+  readonly extraEnv?: Readonly<Record<string, string>>;
+}
+
+export function isManagedOracle(oracle: OracleConfig | undefined): oracle is ManagedOracleConfig {
+  return oracle !== undefined && 'dir' in oracle;
+}
+
+export function isManualOracle(oracle: OracleConfig | undefined): oracle is ManualOracleConfig {
+  return oracle !== undefined && 'command' in oracle;
+}
 
 const targetSchema = z.strictObject({
   path: text.describe('Path to the target repository root, relative to the config file (bound to run identity).'),
@@ -299,6 +342,22 @@ export function parseConfig(input: unknown, baseDir = process.cwd()): Spec {
   spec.source.path = absolute(baseDir, spec.source.path);
   spec.target.path = absolute(baseDir, spec.target.path);
   spec.stateDir = absolute(baseDir, spec.stateDir);
+  if (isManagedOracle(spec.target.oracle)) {
+    const oracleDir = absolute(baseDir, spec.target.oracle.dir);
+    for (const [label, root] of [
+      ['stateDir', spec.stateDir],
+      ['source.path', spec.source.path],
+      ['target.path', spec.target.path],
+    ] as const) {
+      if (fsPathsOverlap(root, oracleDir)) {
+        throw new ConfigurationError([{
+          path: ['target', 'oracle', 'dir'],
+          message: `Oracle dir cannot overlap ${label}: ${oracleDir}`,
+        }]);
+      }
+    }
+    spec.target.oracle.dir = oracleDir;
+  }
   if (spec.target.oracle?.readablePaths) {
     const resolved = [...new Set(spec.target.oracle.readablePaths.map(entry => absolute(baseDir, entry)))];
     for (const entry of resolved) {

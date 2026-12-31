@@ -25,10 +25,12 @@ import {
   type AttemptScope,
   type AttemptStatus,
   type CheckpointRecord,
+  type CheckpointRepo,
   type EventKind,
   type EventRecord,
   type RunRecord,
   type RunStatus,
+  type WorkStage,
 } from './records.ts';
 import * as sql from './sql.generated.ts';
 import { atomic, write, type Statements, type Writer } from './transaction.ts';
@@ -61,10 +63,21 @@ export function setRunHead(writer: Writer, rev: Revision, status?: RunStatus): v
   write(writer, db => writeRunHeadRow(db, writer.runId, rev, Date.now(), status));
 }
 
-export function syncConfigGuidance(writer: Writer, entries: readonly string[]): void {
+export function setOracleHead(writer: Writer, rev: Revision): void {
+  write(writer, db => writeOracleHeadRow(db, writer.runId, rev, Date.now()));
+}
+
+export function setOracleDigest(writer: Writer, oracleDigest: string | null): void {
+  write(writer, db => {
+    db.prepare('UPDATE runs SET oracle_digest = ?, updated_at = ? WHERE id = ?')
+      .run(oracleDigest, Date.now(), writer.runId);
+  });
+}
+
+function syncGlobalGuidanceByOrigin(writer: Writer, origin: 'config' | 'oracle', entries: readonly string[]): void {
   write(writer, db => {
     const desired = new Set(entries);
-    const existing = listGuidance(db).filter(item => item.scope === 'global' && item.origin === 'config');
+    const existing = listGuidance(db).filter(item => item.scope === 'global' && item.origin === origin);
     const byBody = new Map(existing.map(item => [item.body, item]));
     const now = Date.now();
     const updateActive = db.prepare('UPDATE guidance SET active = ? WHERE id = ?');
@@ -73,12 +86,20 @@ export function syncConfigGuidance(writer: Writer, entries: readonly string[]): 
       if (item.active !== wantActive) updateActive.run(wantActive ? 1 : 0, item.id);
     }
     const insert = db.prepare(
-      "INSERT INTO guidance(scope, target_id, body, active, origin, created_at) VALUES('global', NULL, ?, 1, 'config', ?)",
+      "INSERT INTO guidance(scope, target_id, body, active, origin, created_at) VALUES('global', NULL, ?, 1, ?, ?)",
     );
     for (const body of desired) {
-      if (!byBody.has(body)) insert.run(body, now);
+      if (!byBody.has(body)) insert.run(body, origin, now);
     }
   });
+}
+
+export function syncConfigGuidance(writer: Writer, entries: readonly string[]): void {
+  syncGlobalGuidanceByOrigin(writer, 'config', entries);
+}
+
+export function syncOracleGuidance(writer: Writer, entries: readonly string[]): void {
+  syncGlobalGuidanceByOrigin(writer, 'oracle', entries);
 }
 
 export function addGuidance(
@@ -127,9 +148,14 @@ export function listGuidance(db: Statements, activeOnly = false): GuidanceRecord
   return rows.map(mapGuidance);
 }
 
-export function activeGuidanceFor(db: Statements, unitId?: string, taskId?: string): string[] {
+export function activeGuidanceFor(
+  db: Statements,
+  unitId?: string,
+  taskId?: string,
+  options?: { readonly excludeOracle?: boolean },
+): string[] {
   return db.prepare(sql.READ_ACTIVE_GUIDANCE)
-    .all(unitId ?? null, unitId ?? null, taskId ?? null, taskId ?? null)
+    .all(options?.excludeOracle ? 1 : 0, unitId ?? null, unitId ?? null, taskId ?? null, taskId ?? null)
     .map(raw => bodyRowSchema.parse(raw).body);
 }
 
@@ -266,17 +292,25 @@ export function totalTokensUsed(db: Statements): number {
 function writeCheckpointRow(
   db: DatabaseSync,
   session: string,
-  input: { readonly name: string; readonly stage: number; readonly revision: Revision; readonly unitId?: string | null },
+  input: {
+    readonly name: string;
+    readonly stage: number;
+    readonly revision: Revision;
+    readonly unitId?: string | null;
+    readonly repo?: CheckpointRepo;
+  },
   now: number,
 ): CheckpointRecord {
+  const repo: CheckpointRepo = input.repo ?? (input.stage === 1 ? 'oracle' : 'target');
   db.prepare(
-    'INSERT OR REPLACE INTO checkpoints(name, stage, commit_sha, tree_sha, unit_id, created_at) VALUES(?, ?, ?, ?, ?, ?)',
-  ).run(input.name, input.stage, input.revision.commit, input.revision.tree, input.unitId ?? null, now);
+    'INSERT OR REPLACE INTO checkpoints(name, stage, repo, commit_sha, tree_sha, unit_id, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)',
+  ).run(input.name, input.stage, repo, input.revision.commit, input.revision.tree, input.unitId ?? null, now);
   db.prepare("INSERT INTO events(session_id, kind, target, to_commit, created_at) VALUES(?, 'checkpoint', ?, ?, ?)")
     .run(session, input.name, input.revision.commit, now);
   return {
     name: input.name,
     stage: input.stage,
+    repo,
     commit: input.revision.commit,
     tree: input.revision.tree,
     unitId: input.unitId ?? null,
@@ -300,9 +334,25 @@ function writeRunHeadRow(
   }
 }
 
+function writeOracleHeadRow(
+  db: DatabaseSync,
+  runId: string,
+  rev: Revision,
+  now: number,
+): void {
+  db.prepare('UPDATE runs SET oracle_head_commit = ?, oracle_head_tree = ?, updated_at = ? WHERE id = ?')
+    .run(rev.commit, rev.tree, now, runId);
+}
+
 export function recordCheckpoint(
   writer: Writer,
-  input: { readonly name: string; readonly stage: number; readonly revision: Revision; readonly unitId?: string | null },
+  input: {
+    readonly name: string;
+    readonly stage: number;
+    readonly revision: Revision;
+    readonly unitId?: string | null;
+    readonly repo?: CheckpointRepo;
+  },
 ): CheckpointRecord {
   return write(writer, db => writeCheckpointRow(db, writer.session, input, Date.now()));
 }
@@ -314,13 +364,19 @@ export function recordHeadAndCheckpoint(
     readonly stage: number;
     readonly revision: Revision;
     readonly unitId?: string | null;
+    readonly repo?: CheckpointRepo;
     readonly runStatus?: RunStatus;
   },
 ): CheckpointRecord {
+  const checkpointRepo: CheckpointRepo = input.repo ?? (input.stage === 1 ? 'oracle' : 'target');
   return write(writer, db => {
     const now = Date.now();
-    writeRunHeadRow(db, writer.runId, input.revision, now, input.runStatus);
-    return writeCheckpointRow(db, writer.session, input, now);
+    if (checkpointRepo === 'oracle') {
+      writeOracleHeadRow(db, writer.runId, input.revision, now);
+    } else {
+      writeRunHeadRow(db, writer.runId, input.revision, now, input.runStatus);
+    }
+    return writeCheckpointRow(db, writer.session, { ...input, repo: checkpointRepo }, now);
   });
 }
 
@@ -331,15 +387,26 @@ export function recordMergedUnitState(
     readonly mergeAttemptId: number;
     readonly baseHead: Revision;
     readonly finalRev: Revision;
+    readonly stage?: WorkStage;
+    readonly checkpointName?: string;
+    readonly checkpointStage?: number;
   },
 ): void {
+  const stage: WorkStage = input.stage ?? 'migration';
+  const repo: CheckpointRepo = stage === 'oracle' ? 'oracle' : 'target';
+  const checkpointName = input.checkpointName ?? (stage === 'oracle' ? `oracle:unit:${input.unitId}` : `unit:${input.unitId}`);
+  const checkpointStage = input.checkpointStage ?? (stage === 'oracle' ? 1 : 4);
   write(writer, db => {
     const now = Date.now();
-    writeRunHeadRow(db, writer.runId, input.finalRev, now, 'running');
+    if (stage === 'oracle') {
+      writeOracleHeadRow(db, writer.runId, input.finalRev, now);
+    } else {
+      writeRunHeadRow(db, writer.runId, input.finalRev, now, 'running');
+    }
     writeCheckpointRow(
       db,
       writer.session,
-      { name: `unit:${input.unitId}`, stage: 3, revision: input.finalRev, unitId: input.unitId },
+      { name: checkpointName, stage: checkpointStage, repo, revision: input.finalRev, unitId: input.unitId },
       now,
     );
     const mergedCommit = input.finalRev.tree === input.baseHead.tree ? null : input.finalRev.commit;
@@ -360,6 +427,7 @@ export function applyRecoveryState(
     readonly resetUnits?: readonly string[];
     readonly deleteCheckpoints?: readonly string[];
     readonly clearAllPlanState?: boolean;
+    readonly clearMigrationPlanState?: boolean;
     readonly head?: { readonly revision: Revision; readonly status?: RunStatus };
   },
 ): string[] {
@@ -387,7 +455,14 @@ export function applyRecoveryState(
       db.prepare('DELETE FROM tasks').run();
       db.prepare('DELETE FROM unit_deps').run();
       db.prepare('DELETE FROM units').run();
-      db.prepare("DELETE FROM guidance WHERE scope IN ('unit', 'task')").run();
+      db.prepare("DELETE FROM guidance WHERE scope IN ('unit', 'task') OR origin = 'oracle'").run();
+      db.prepare(
+        "UPDATE runs SET architecture = NULL, oracle_architecture = NULL, oracle_digest = NULL, oracle_head_commit = NULL, oracle_head_tree = NULL, skipped_sources_json = '[]', updated_at = ? WHERE id = ?",
+      ).run(now, writer.runId);
+    } else if (options.clearMigrationPlanState) {
+      db.prepare("DELETE FROM units WHERE stage = 'migration'").run();
+      db.prepare("DELETE FROM guidance WHERE scope = 'unit' AND target_id NOT IN (SELECT id FROM units)").run();
+      db.prepare("DELETE FROM guidance WHERE scope = 'task' AND target_id NOT IN (SELECT id FROM tasks)").run();
       db.prepare("UPDATE runs SET architecture = NULL, skipped_sources_json = '[]', updated_at = ? WHERE id = ?")
         .run(now, writer.runId);
     }

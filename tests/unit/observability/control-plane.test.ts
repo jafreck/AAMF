@@ -143,7 +143,7 @@ describe('telemetry, live workers, unpriced cost, and CLI formatters', () => {
     expect(formatLiveSummaryLine({ availability: 'ready', live: snap.live, summary }, 'http://127.0.0.1:4173'))
       .toContain('1 active');
     expect(formatGuidanceHuman([])).toBe('No guidance recorded.');
-    expect(formatCheckpointHuman({ name: 'final', stage: 4, commit: 'a'.repeat(40), tree: 'b'.repeat(40), unitId: null, createdAt: 1 }, 'run'))
+    expect(formatCheckpointHuman({ name: 'final', stage: 5, repo: 'target', commit: 'a'.repeat(40), tree: 'b'.repeat(40), unitId: null, createdAt: 1 }, 'run'))
       .toContain('✓ run reached checkpoint final');
   });
 

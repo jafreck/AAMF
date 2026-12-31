@@ -1,3 +1,4 @@
 SELECT COUNT(*) AS total
 FROM units
-WHERE (? IS NULL OR status = ?)
+WHERE stage = 'migration'
+  AND (? IS NULL OR status = ?)

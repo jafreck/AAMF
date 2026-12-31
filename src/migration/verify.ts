@@ -26,7 +26,7 @@ import {
 import { recordUnitBranch } from './ref-sync.ts';
 import { dispatchAttempt, toTaskRef, toUnitRef, upstreamContractsFor } from './dispatch.ts';
 import type { DiffStatEntry, Git } from '../workspace/index.ts';
-import { MigrationPausedError, type Services } from './services.ts';
+import { MigrationPausedError, type Services, type StageContext } from './services.ts';
 
 export const UNIT_RAW_CONTEXT_MAX_FILES = 20;
 export const UNIT_RAW_CONTEXT_MAX_LINES = 4_000;
@@ -116,12 +116,16 @@ export async function formatAndReconcile(
   signal: AbortSignal,
   unitId?: string,
   kind = 'check',
+  stage?: Pick<StageContext, 'git' | 'format' | 'reconcile'>,
 ): Promise<Revision> {
-  if (!s.format && !s.reconcile) return rev;
-  return s.git.checkout(rev, async cwd => {
-    if (s.format && paths.length) await s.format(cwd, paths, signal);
-    if (s.reconcile) await s.reconcile(cwd, signal);
-    const { revision } = await s.git.commitWorktree(cwd, rev, label, { unitId, kind });
+  const format = stage ? stage.format : s.format;
+  const reconcile = stage ? stage.reconcile : s.reconcile;
+  if (!format && !reconcile) return rev;
+  const git = stage?.git ?? s.git;
+  return git.checkout(rev, async cwd => {
+    if (format && paths.length) await format(cwd, paths, signal);
+    if (reconcile) await reconcile(cwd, signal);
+    const { revision } = await git.commitWorktree(cwd, rev, label, { unitId, kind });
     return revision;
   });
 }
@@ -141,25 +145,29 @@ export async function runCheckAndRepair(
     readonly priority?: number;
     readonly pauseMode?: 'branch' | 'reverify' | 'post-merge';
     readonly onRevision?: (revision: Revision) => Promise<void>;
+    readonly stage?: StageContext;
   },
   signal: AbortSignal,
 ): Promise<{ readonly passed: boolean; readonly revision: Revision; readonly checks: readonly CheckResult[] }> {
+  const git = params.stage?.git ?? s.git;
+  const checkRunner = params.stage?.check ?? s.check;
+  const workflow = params.stage?.workflow ?? 'migration';
   const maxRepairs = s.spec.budgets.maxRepairAttempts;
   const pauseMode = params.pauseMode ?? 'branch';
   const formatKind = params.scope === 'workspace' ? 'finalize' : 'check';
   const repairKind = params.scope === 'workspace' ? 'finalize' : 'repair';
   const attemptScope: AttemptScope = params.scope === 'scaffold'
-    ? 'setup'
+    ? (params.stage?.scaffoldAttemptScope ?? 'setup')
     : params.scope === 'workspace'
-      ? 'finalization'
-      : 'unit';
+      ? (params.stage?.finalAttemptScope ?? 'finalization')
+      : (params.stage?.unitAttemptScope ?? 'unit');
   const priorRepairs = params.unit ? (getUnit(s.writer.db, params.unit.id)?.repairAttempts ?? 0) : 0;
   let current = params.subject;
   let lastFormatted = params.scope === 'workspace' || pauseMode !== 'branch' ? params.subject : params.base;
 
   for (let round = 0; round <= maxRepairs; round++) {
     signal.throwIfAborted();
-    const changed = await s.git.changed(lastFormatted, current);
+    const changed = await git.changed(lastFormatted, current);
     if (changed.length) {
       current = await formatAndReconcile(
         s,
@@ -169,13 +177,14 @@ export async function runCheckAndRepair(
         signal,
         params.unit?.id,
         formatKind,
+        params.stage,
       );
       lastFormatted = current;
       await params.onRevision?.(current);
     }
 
     if (params.scope === 'workspace') {
-      s.onPhase?.('finalizing', 'Running workspace checks');
+      s.onPhase?.('finalizing', workflow === 'oracle' ? 'Certifying oracle' : 'Running workspace checks');
     }
     const checkAttemptId = startAttempt(s.writer, {
       unitId: params.unit?.id ?? null,
@@ -186,8 +195,8 @@ export async function runCheckAndRepair(
     let checks: CheckResult[];
     let latestChecks: readonly CheckResult[] = [];
     try {
-      checks = await s.git.checkout(current, cwd => s.scheduler.runSlot(
-        () => s.check({
+      checks = await git.checkout(current, cwd => s.scheduler.runSlot(
+        () => checkRunner({
           cwd,
           sourceRoot: s.source.root,
           signal,
@@ -244,13 +253,13 @@ export async function runCheckAndRepair(
           if (pauseMode === 'reverify') {
             updateUnit(s.writer, params.unit.id, { repairAttempts: totalRepairs });
           } else if (pauseMode === 'post-merge') {
-            await recordUnitBranch(s, params.unit.id, current, {
+            await recordUnitBranch({ writer: s.writer, git }, params.unit.id, current, {
               status: 'paused',
               baseCommit: params.base.commit,
               repairAttempts: totalRepairs,
             });
           } else {
-            await recordUnitBranch(s, params.unit.id, current, {
+            await recordUnitBranch({ writer: s.writer, git }, params.unit.id, current, {
               status: 'paused',
               repairAttempts: totalRepairs,
             });
@@ -264,14 +273,16 @@ export async function runCheckAndRepair(
     if (params.unit) {
       const nextRepairs = priorRepairs + round + 1;
       if (pauseMode === 'branch') {
-        await recordUnitBranch(s, params.unit.id, current, { repairAttempts: nextRepairs });
+        await recordUnitBranch({ writer: s.writer, git }, params.unit.id, current, { repairAttempts: nextRepairs });
       } else {
         updateUnit(s.writer, params.unit.id, { repairAttempts: nextRepairs });
       }
     }
 
-    const guidance = activeGuidanceFor(s.writer.db, params.unit?.id);
-    const diff = await boundedTargetDiff(s.git, params.base, current, params.unit ? [params.unit.root] : undefined);
+    const guidance = activeGuidanceFor(s.writer.db, params.unit?.id, undefined, {
+      excludeOracle: params.stage?.excludeOracleGuidance,
+    });
+    const diff = await boundedTargetDiff(git, params.base, current, params.unit ? [params.unit.root] : undefined);
     const sourceContext = params.unit
       ? await loadUnitSourceContext(s.source, params.plan, params.unit)
       : undefined;
@@ -281,12 +292,15 @@ export async function runCheckAndRepair(
     if (params.scope === 'workspace') {
       s.onPhase?.('finalizing', `Repairing workspace (attempt ${round + 1})`);
     }
-    current = await s.git.checkout(current, async cwd => {
-      const verifyMcp = params.scope === 'workspace' && s.startVerifyMcp
+    const useVerifyMcp = Boolean(
+      s.startVerifyMcp && (params.scope === 'workspace' || params.stage?.enableVerifyMcpOnAllScopes),
+    );
+    current = await git.checkout(current, async cwd => {
+      const verifyMcp = useVerifyMcp && s.startVerifyMcp
         ? await s.startVerifyMcp({
             cwd,
             sourceRoot: s.source.root,
-            check: s.check,
+            check: checkRunner,
             signal,
             oracleLogDirs,
             includeOracle: params.includeOracle,
@@ -312,6 +326,7 @@ export async function runCheckAndRepair(
           verifyMcp,
           signal,
           assignment: {
+            ...(workflow === 'oracle' ? { workflow } : {}),
             role: 'worker',
             job: 'repair',
             workId: `${params.name}:repair:${round + 1}`,
@@ -327,7 +342,7 @@ export async function runCheckAndRepair(
             ...(Object.keys(details).length ? { details } : {}),
           },
         });
-        const { revision } = await s.git.commitWorktree(cwd, current, `${params.name}:repair:${round + 1}`, {
+        const { revision } = await git.commitWorktree(cwd, current, `${params.name}:repair:${round + 1}`, {
           unitId: params.unit?.id,
           attemptId,
           kind: repairKind,
@@ -355,11 +370,16 @@ export async function runReviewLoop(
     readonly task?: Task;
     readonly priority?: number;
     readonly onRevision?: (revision: Revision) => Promise<void>;
+    readonly stage?: StageContext;
   },
   signal: AbortSignal,
 ): Promise<{ readonly passed: boolean; readonly revision: Revision; readonly openFindings: readonly Issue[] }> {
+  const git = params.stage?.git ?? s.git;
+  const workflow = params.stage?.workflow ?? 'migration';
   const maxRounds = s.spec.budgets.maxReviewRounds;
-  const attemptScope: AttemptScope = params.scope === 'workspace' ? 'finalization' : 'unit';
+  const attemptScope: AttemptScope = params.scope === 'workspace'
+    ? (params.stage?.finalAttemptScope ?? 'finalization')
+    : (params.stage?.unitAttemptScope ?? 'unit');
   const priorReviews = params.unit && params.scope === 'unit'
     ? (getUnit(s.writer.db, params.unit.id)?.reviewRounds ?? 0)
     : 0;
@@ -377,13 +397,15 @@ export async function runReviewLoop(
       : params.unit
         ? [params.unit.root]
         : undefined;
-    const diff = await boundedTargetDiff(s.git, params.base, current, diffPaths);
+    const diff = await boundedTargetDiff(git, params.base, current, diffPaths);
     const sourceContext = params.task
       ? await s.source.context(params.task.sources, params.task.ranges)
       : params.unit
         ? await loadUnitSourceContext(s.source, params.plan, params.unit, true)
         : JSON.stringify(s.source.communityGraph());
-    const guidance = activeGuidanceFor(s.writer.db, params.unit?.id, params.task?.id);
+    const guidance = activeGuidanceFor(s.writer.db, params.unit?.id, params.task?.id, {
+      excludeOracle: params.stage?.excludeOracleGuidance,
+    });
     const unitRef = params.unit ? toUnitRef(params.unit) : undefined;
     const taskRef = params.task ? toTaskRef(params.task) : undefined;
     const upstreamContracts = params.unit ? upstreamContractsFor(params.plan, params.unit) : undefined;
@@ -391,7 +413,7 @@ export async function runReviewLoop(
     if (params.scope === 'workspace') {
       s.onPhase?.('finalizing', `Reviewing workspace (round ${round + 1})`);
     }
-    const { output } = await s.git.checkout(current, cwd => dispatchAttempt(s, {
+    const { output } = await git.checkout(current, cwd => dispatchAttempt(s, {
       kind: 'review',
       scope: attemptScope,
       unitId: params.unit?.id ?? null,
@@ -401,6 +423,7 @@ export async function runReviewLoop(
       priority: params.priority,
       signal,
       assignment: {
+        ...(workflow === 'oracle' ? { workflow } : {}),
         role: 'reviewer',
         job: 'review',
         workId: `${params.name}:review:${round + 1}`,
@@ -439,7 +462,7 @@ export async function runReviewLoop(
           throw new MigrationPausedError('task', params.task.id, round, detail);
         }
         if (params.unit) {
-          await recordUnitBranch(s, params.unit.id, current, {
+          await recordUnitBranch({ writer: s.writer, git }, params.unit.id, current, {
             status: 'paused',
             reviewRounds: priorReviews + round,
           });
@@ -450,7 +473,7 @@ export async function runReviewLoop(
     }
 
     if (params.unit && params.scope === 'unit') {
-      await recordUnitBranch(s, params.unit.id, current, { reviewRounds: priorReviews + round + 1 });
+      await recordUnitBranch({ writer: s.writer, git }, params.unit.id, current, { reviewRounds: priorReviews + round + 1 });
     }
 
     const fixScope = params.scope === 'task'
@@ -468,7 +491,7 @@ export async function runReviewLoop(
     if (params.scope === 'workspace') {
       s.onPhase?.('finalizing', `Fixing workspace review findings (round ${round + 1})`);
     }
-    current = await s.git.checkout(current, async cwd => {
+    current = await git.checkout(current, async cwd => {
       const { attemptId } = await dispatchAttempt(s, {
         kind: 'repair',
         scope: attemptScope,
@@ -479,6 +502,7 @@ export async function runReviewLoop(
         priority: params.priority,
         signal,
         assignment: {
+          ...(workflow === 'oracle' ? { workflow } : {}),
           role: 'worker',
           job: 'repair',
           workId: `${params.name}:review-fix:${round + 1}`,
@@ -494,7 +518,7 @@ export async function runReviewLoop(
           findings: actionable,
         },
       });
-      const { revision } = await s.git.commitWorktree(cwd, current, commitMessage, {
+      const { revision } = await git.commitWorktree(cwd, current, commitMessage, {
         unitId: params.unit?.id,
         taskId: params.task?.id,
         attemptId,
@@ -518,6 +542,7 @@ export async function runReviewLoop(
           includeFormatCheck: params.scope === 'workspace',
           priority: params.priority,
           onRevision: params.onRevision,
+          stage: params.stage,
         },
         signal,
       );

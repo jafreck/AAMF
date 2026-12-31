@@ -3,7 +3,7 @@ import { lstat, mkdir, realpath } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { acquireAdvisoryLock } from '../advisory-lock.ts';
-import type { Spec } from '../config.ts';
+import { isManagedOracle, type Spec } from '../config.ts';
 import { errorCode, preservesPosixMode } from '../platform.ts';
 import { repository } from './repository.ts';
 
@@ -103,6 +103,14 @@ export async function lock(spec: Spec, options: { session?: boolean } = {}): Pro
     const key = createHash('sha256').update(common).digest('hex');
     const lockDir = await targetLockDirectory();
     releases.push(acquireAdvisoryLock(join(lockDir, `${key}.lock`), 'Workspace'));
+    if (isManagedOracle(spec.target.oracle)) {
+      await mkdir(spec.target.oracle.dir, { recursive: true });
+      const oracleRepo = await repository(spec, spec.target.oracle.dir);
+      const oracleKey = createHash('sha256').update(oracleRepo.common).digest('hex');
+      if (oracleKey !== key) {
+        releases.push(acquireAdvisoryLock(join(lockDir, `${oracleKey}.lock`), 'Oracle workspace'));
+      }
+    }
     return release;
   } catch (error) {
     await release();

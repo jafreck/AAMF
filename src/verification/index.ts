@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import { dirname, join as posixJoin } from 'node:path/posix';
 import type { SandboxExecResult } from '@cadre-dev/framework/sandbox';
-import type { Spec } from '../config.ts';
+import { isManualOracle, type RuntimeOracleConfig, type Spec } from '../config.ts';
 import { packageName, type CheckName, type CheckRequest, type CheckResult, type CheckRunner, type Unit } from '../contracts.ts';
 import { readdirIfPresent } from '../fs.ts';
 import {
@@ -201,10 +201,19 @@ export function createReconciler(spec: Spec) {
   return (cwd: string, signal: AbortSignal) => reconcileInSandbox(spec, cwd, signal, reconcile);
 }
 
-export function createChecker(spec: Spec): CheckRunner {
+export function createChecker(
+  spec: Spec,
+  resolveOracle?: () => Promise<RuntimeOracleConfig | undefined> | RuntimeOracleConfig | undefined,
+): CheckRunner {
   const commands = resolveCommands(spec);
   return async (request: CheckRequest): Promise<CheckResult[]> => {
     const results: CheckResult[] = [];
+    const needOracle = request.scope === 'workspace' && request.includeOracle !== false && Boolean(spec.target.oracle);
+    const runtimeOracle: RuntimeOracleConfig | undefined = needOracle
+      ? (resolveOracle
+          ? await resolveOracle()
+          : (isManualOracle(spec.target.oracle) ? spec.target.oracle : undefined))
+      : undefined;
     let targetHostPaths: Awaited<ReturnType<typeof resolveLanguageHostPaths>> | undefined;
     let oracleHostPaths: Awaited<ReturnType<typeof resolveLanguageHostPaths>> | undefined;
     await withSandboxSession(spec, request.signal, {
@@ -350,11 +359,10 @@ export function createChecker(spec: Spec): CheckRunner {
         );
       }
 
-      if (request.scope === 'workspace' && request.includeOracle !== false && spec.target.oracle) {
+      if (request.scope === 'workspace' && request.includeOracle !== false && runtimeOracle) {
         request.signal.throwIfAborted();
         emitCheck('start', 'oracle');
         const start = performance.now();
-        const oracle = spec.target.oracle;
         const oracleVars = request.oracleFilter
           ? { ...vars, RAA_ORACLE_FILTER: request.oracleFilter }
           : vars;
@@ -364,38 +372,44 @@ export function createChecker(spec: Spec): CheckRunner {
           [...spec.source.languages, spec.target.language],
         );
         const oracleReadableRoots = await resolveReadablePathRoots(
-          [spec.source.path, ...(oracle.readablePaths ?? [])],
+          [spec.source.path, ...(runtimeOracle.readablePaths ?? [])],
           spec.stateDir,
         );
         const { value: execResult, logDir } = await withOracleLogs(spec.stateDir, 'run-', async logs =>
-          withOracleServices(oracle.services, {
+          withOracleServices(runtimeOracle.services, {
             filter: oracleVars.RAA_ORACLE_FILTER,
             cwd: session.cwd,
             env: {
               ...hostPaths.env,
+              ...runtimeOracle.extraEnv,
               RAA_SOURCE_PATH: spec.source.path,
               RAA_TARGET_PATH: session.cwd,
               RAA_ORACLE_LOG_DIR: logs.logDir,
             },
             signal: request.signal,
-            confinement: oracle.confinement,
-            network: oracle.network,
+            confinement: runtimeOracle.confinement,
+            network: runtimeOracle.network,
             onCrash: () => logs.keep(),
           }, async services => {
-            const res = await session.exec(oracle.command, {
+            const res = await session.exec(runtimeOracle.command, {
               defaultVars: services?.env,
               vars: {
                 ...hostPaths.env,
+                ...runtimeOracle.extraEnv,
                 RAA_SOURCE_PATH: spec.source.path,
                 RAA_TARGET_PATH: session.cwd,
                 RAA_ORACLE_LOG_DIR: logs.logDir,
                 ...oracleVars,
               },
-              managedReadableRoots: [...oracleReadableRoots, ...hostPaths.roots],
+              managedReadableRoots: [
+                ...oracleReadableRoots,
+                ...hostPaths.roots,
+                ...(runtimeOracle.managedReadablePaths ?? []),
+              ],
               extraWritableRoots: [logs.logDir],
-              timeoutMs: oracle.timeoutMs,
-              network: oracle.network,
-              confinement: oracle.confinement,
+              timeoutMs: runtimeOracle.timeoutMs,
+              network: runtimeOracle.network,
+              confinement: runtimeOracle.confinement,
               forwardHostPorts: services?.ports,
               signal: services?.signal,
               onOutput: logs.onOutput,

@@ -22,9 +22,12 @@ import {
   savePlan,
   saveUnitTasks,
   setGuidanceActive,
+  setOracleDigest,
+  setOracleHead,
   setSourceBinding,
   startAttempt,
   syncConfigGuidance,
+  syncOracleGuidance,
   totalTokensUsed,
   updateAttemptChecks,
   updateTask,
@@ -566,5 +569,66 @@ describe('relational SQLite plan and guidance store', () => {
     finishAttempt(writer, a3, { status: 'failed' });
     const r3 = listAttempts(db, { unitId: 'alpha' }).find(a => a.id === a3)!;
     expect(r3.durationMs).toBe(0);
+  });
+
+  it('isolates oracle and migration plans, units, attempts, checkpoints, oracle digest, and origin=oracle guidance', () => {
+    const spec = makeSpec('/tmp/store-oracle-stage', { guidance: ['Config rule'] });
+    using db = open(':memory:');
+    const writer = claim(db, spec);
+    syncConfigGuidance(writer, spec.guidance);
+
+    const oraclePlan = {
+      architecture: 'Oracle differential suite layout',
+      skippedSources: [],
+      units: [
+        {
+          id: 'oracle-smoke',
+          root: 'suites/smoke',
+          contract: 'Smoke parity',
+          dependsOn: [],
+          sources: ['a.ts'],
+          tasks: [],
+        },
+      ],
+    };
+    savePlan(writer, oraclePlan, 'oracle');
+    setOracleHead(writer, { commit: '1'.repeat(40), tree: '2'.repeat(40) });
+    setOracleDigest(writer, 'digest-abc');
+    syncOracleGuidance(writer, ['Oracle invariant A', 'Oracle invariant B']);
+    recordCheckpoint(writer, {
+      name: 'oracle',
+      stage: 1,
+      repo: 'oracle',
+      revision: { commit: '1'.repeat(40), tree: '2'.repeat(40) },
+    });
+
+    const migrationPlan = makeMultiUnitPlan();
+    savePlan(writer, migrationPlan, 'migration');
+
+    expect(loadPlan(db, 'oracle')?.architecture).toBe('Oracle differential suite layout');
+    expect(loadPlan(db, 'oracle')?.units.map(u => u.id)).toEqual(['oracle-smoke']);
+    expect(loadPlan(db, 'migration')?.units.map(u => u.id)).toEqual(['alpha', 'beta', 'app']);
+    expect(listUnits(db, 'oracle').map(u => ({ id: u.id, stage: u.stage }))).toEqual([
+      { id: 'oracle-smoke', stage: 'oracle' },
+    ]);
+    expect(listUnits(db, 'migration').map(u => ({ id: u.id, stage: u.stage }))).toEqual([
+      { id: 'alpha', stage: 'migration' },
+      { id: 'beta', stage: 'migration' },
+      { id: 'app', stage: 'migration' },
+    ]);
+
+    const oracleStageAttempt = startAttempt(writer, { scope: 'oracle', kind: 'plan', role: 'planner' });
+    const oracleUnitAttempt = startAttempt(writer, { scope: 'oracle-unit', unitId: 'oracle-smoke', kind: 'task', role: 'worker' });
+    finishAttempt(writer, oracleStageAttempt, { status: 'passed' });
+    finishAttempt(writer, oracleUnitAttempt, { status: 'passed' });
+
+    expect(activeGuidanceFor(db)).toEqual(['Config rule', 'Oracle invariant A', 'Oracle invariant B']);
+    expect(activeGuidanceFor(db, undefined, undefined, { excludeOracle: true })).toEqual(['Config rule']);
+
+    const run = getRun(db)!;
+    expect(run.oracleHeadCommit).toBe('1'.repeat(40));
+    expect(run.oracleDigest).toBe('digest-abc');
+    expect(run.oracleArchitecture).toBe('Oracle differential suite layout');
+    expect(readFacts(db)!.checkpoints.find(c => c.name === 'oracle')?.repo).toBe('oracle');
   });
 });

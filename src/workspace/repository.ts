@@ -121,13 +121,13 @@ export function runner(spec: Spec, defaultGitDir?: string, defaultCwd = spec.tar
   });
 }
 
-export async function repository(spec: Spec) {
-  const targetPath = await realpath(spec.target.path);
+export async function repository(spec: Spec, repoPath = spec.target.path) {
+  const targetPath = await realpath(repoPath);
   const directory = join(targetPath, '.git');
   const stat = await lstatIfPresent(directory);
   if (!stat) return { gitDir: directory, common: directory, exists: false };
   if (!stat.isDirectory() && !stat.isFile()) throw new Error(`Invalid Git directory: ${directory}`);
-  const lines = (await runner(spec, directory)(['rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir']))
+  const lines = (await runner(spec, directory, targetPath)(['rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir']))
     .stdout
     .toString('utf8')
     .trim()

@@ -12,7 +12,9 @@ import {
   setRunHead,
   updateUnit,
   type CheckpointRecord,
+  type CheckpointRepo,
   type RunStatus,
+  type WorkStage,
 } from '../state/store.ts';
 import type { Statements } from '../state/transaction.ts';
 import type { Git } from '../workspace/index.ts';
@@ -27,7 +29,7 @@ export function headRef(runPrefix: string): string {
 }
 
 export function checkpointRef(runPrefix: string, name: string): string {
-  const suffix = name.startsWith('unit:') ? `unit/${name.slice(5)}` : name;
+  const suffix = name.includes(':') ? name.replaceAll(':', '/') : name;
   return `${runPrefix}/checkpoints/${suffix}`;
 }
 
@@ -52,6 +54,7 @@ export async function recordCheckpointRef(
     readonly stage: number;
     readonly revision: Revision;
     readonly unitId?: string | null;
+    readonly repo?: CheckpointRepo;
   },
 ): Promise<CheckpointRecord> {
   await s.git.setRef(checkpointRef(s.git.runPrefix, input.name), input.revision);
@@ -65,6 +68,7 @@ export async function advanceHeadCheckpoint(
     readonly stage: number;
     readonly revision: Revision;
     readonly unitId?: string | null;
+    readonly repo?: CheckpointRepo;
     readonly runStatus?: RunStatus;
   },
 ): Promise<CheckpointRecord> {
@@ -90,11 +94,16 @@ export async function recordMergedUnit(
     readonly mergeAttemptId: number;
     readonly baseHead: Revision;
     readonly finalRev: Revision;
+    readonly stage?: WorkStage;
+    readonly checkpointName?: string;
+    readonly checkpointStage?: number;
   },
 ): Promise<void> {
+  const stage: WorkStage = input.stage ?? 'migration';
+  const checkpointName = input.checkpointName ?? (stage === 'oracle' ? `oracle:unit:${input.unitId}` : `unit:${input.unitId}`);
   await s.git.setRef(headRef(s.git.runPrefix), input.finalRev);
-  await s.git.setRef(checkpointRef(s.git.runPrefix, `unit:${input.unitId}`), input.finalRev);
-  recordMergedUnitState(s.writer, input);
+  await s.git.setRef(checkpointRef(s.git.runPrefix, checkpointName), input.finalRev);
+  recordMergedUnitState(s.writer, { ...input, stage, checkpointName });
 }
 
 export async function setHeadRef(
@@ -125,6 +134,7 @@ export async function applyRecovery(
     readonly deleteUnitRefs?: readonly string[];
     readonly deleteCheckpoints?: readonly string[];
     readonly clearAllPlanState?: boolean;
+    readonly clearMigrationPlanState?: boolean;
     readonly head?: { readonly revision: Revision; readonly status?: RunStatus };
   },
 ): Promise<string[]> {
@@ -139,18 +149,21 @@ export async function applyRecovery(
   return resetTaskIds;
 }
 
-export async function reconcileGitRefs(db: Statements, git: Git): Promise<void> {
+export async function reconcileGitRefs(db: Statements, git: Git, stage: WorkStage = 'migration'): Promise<void> {
   const run = getRun(db);
   if (!run) return;
   const existing = await git.listRefs(git.runPrefix);
   const desired = new Map<string, string>();
-  if (run.headCommit) {
-    desired.set(headRef(git.runPrefix), run.headCommit);
+  const expectedRepo: CheckpointRepo = stage === 'oracle' ? 'oracle' : 'target';
+  const headCommit = stage === 'oracle' ? run.oracleHeadCommit : run.headCommit;
+  if (headCommit) {
+    desired.set(headRef(git.runPrefix), headCommit);
   }
   for (const cp of listCheckpoints(db)) {
+    if (cp.repo !== expectedRepo) continue;
     desired.set(checkpointRef(git.runPrefix, cp.name), cp.commit);
   }
-  for (const unit of listUnits(db)) {
+  for (const unit of listUnits(db, stage)) {
     if (unit.branchCommit) {
       desired.set(unitRef(git.runPrefix, unit.id), unit.branchCommit);
     }

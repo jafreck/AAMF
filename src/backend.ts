@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import type { Spec } from './config.ts';
+import type { OracleConfinement, Spec } from './config.ts';
 import type { GuidanceRecord, GuidanceScope, Plan, Stop } from './contracts.ts';
 import { isExistingDirSync } from './fs.ts';
 import type { RewindResult, UndoPreview, UndoResult } from './migration/recovery.ts';
@@ -8,8 +8,10 @@ import { createObservations, type RunObservations } from './observability/observ
 import { preflight as runPreflight } from './preflight.ts';
 import {
   addRunGuidance,
+  certifyRunOracle,
   database,
   deliver,
+  inspectRunOracle,
   listRunGuidance,
   migrate,
   preview,
@@ -79,6 +81,15 @@ export interface ExportOptions {
   readonly signal?: AbortSignal;
 }
 
+export interface OracleCertifyOptions {
+  readonly filter?: string;
+  readonly confinement?: OracleConfinement;
+  readonly signal?: AbortSignal;
+}
+
+export type OracleCertifyReport = Awaited<ReturnType<typeof certifyRunOracle>>;
+export type OracleInspectReport = Awaited<ReturnType<typeof inspectRunOracle>>;
+
 export interface MigrationRun {
   readonly observations: RunObservations;
   run(options?: RunOptions): Promise<CheckpointRecord | DryRunPreview>;
@@ -94,6 +105,8 @@ export interface MigrationRun {
   setGuidanceActive(id: number, active: boolean): Promise<GuidanceRecord>;
   listGuidance(activeOnly?: boolean): GuidanceRecord[];
   export(source: string, options: ExportOptions): Promise<CheckpointRecord>;
+  certifyOracle(options?: OracleCertifyOptions): Promise<OracleCertifyReport>;
+  inspectOracle(): Promise<OracleInspectReport>;
 }
 
 export interface MigrationBackend {
@@ -179,6 +192,18 @@ class RuntimeRun implements MigrationRun {
   export(source: string, options: ExportOptions) {
     if (!options.ref.startsWith('refs/')) throw new Error('Expected a full destination Git ref');
     return deliver(this.spec, source, options.ref, options.expected, options.signal);
+  }
+
+  certifyOracle(options: OracleCertifyOptions = {}): Promise<OracleCertifyReport> {
+    return certifyRunOracle(
+      this.spec,
+      { filter: options.filter, confinement: options.confinement },
+      signalOf(options),
+    );
+  }
+
+  inspectOracle(): Promise<OracleInspectReport> {
+    return inspectRunOracle(this.spec);
   }
 }
 
