@@ -1,8 +1,8 @@
-import { lstatSync, readFileSync, realpathSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { digest, globPath, id, immutable, isGlobPath, path, scope } from './contracts.ts';
-import { containsPath, errorCode } from './platform.ts';
+import { fsPathsOverlap, resolveCanonicalPathSync } from './fs.ts';
 
 const positive = z.int().positive();
 const timeout = positive.max(2_147_483_647);
@@ -279,25 +279,8 @@ export class ConfigurationError extends Error {
   }
 }
 
-function isMissingEntry(target: string): boolean {
-  try {
-    lstatSync(target);
-    return false;
-  } catch (error) {
-    if (errorCode(error) === 'ENOENT') return true;
-    throw error;
-  }
-}
-
 export function absolute(root: string, value: string): string {
-  const target = resolve(root, value);
-  try {
-    return realpathSync(target);
-  } catch (error) {
-    const parent = dirname(target);
-    if (parent === target || errorCode(error) !== 'ENOENT' || !isMissingEntry(target)) throw error;
-    return resolve(absolute(root, parent), basename(target));
-  }
+  return resolveCanonicalPathSync(resolve(root, value));
 }
 
 export function runIdentityDigest(spec: Spec): string {
@@ -319,7 +302,7 @@ export function parseConfig(input: unknown, baseDir = process.cwd()): Spec {
   if (spec.target.oracle?.readablePaths) {
     const resolved = [...new Set(spec.target.oracle.readablePaths.map(entry => absolute(baseDir, entry)))];
     for (const entry of resolved) {
-      if (containsPath(spec.stateDir, entry) || containsPath(entry, spec.stateDir)) {
+      if (fsPathsOverlap(spec.stateDir, entry)) {
         throw new ConfigurationError([{
           path: ['target', 'oracle', 'readablePaths'],
           message: `Oracle readablePaths cannot overlap stateDir: ${entry}`,

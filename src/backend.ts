@@ -1,10 +1,9 @@
-import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Spec } from './config.ts';
 import type { GuidanceRecord, GuidanceScope, Plan, Stop } from './contracts.ts';
+import { isExistingDirSync } from './fs.ts';
 import type { RewindResult, UndoPreview, UndoResult } from './migration/recovery.ts';
 import type { DashboardCapabilities, TaskCodeFileResponse, TaskCodePayload } from './observability/model.ts';
-import { errorCode } from './platform.ts';
 import { createObservations, type RunObservations } from './observability/observations.ts';
 import { preflight as runPreflight } from './preflight.ts';
 import {
@@ -107,12 +106,7 @@ const stopOf = (options?: RunOptions): Stop => options?.until ?? 'final';
 const signalOf = (options?: { readonly signal?: AbortSignal }) => options?.signal ?? new AbortController().signal;
 
 function observationPath(target: string): string {
-  try {
-    return statSync(target).isDirectory() ? join(target, 'run.db') : target;
-  } catch (error) {
-    if (errorCode(error) === 'ENOENT') return target;
-    throw error;
-  }
+  return isExistingDirSync(target) ? join(target, 'run.db') : target;
 }
 
 class RuntimeRun implements MigrationRun {

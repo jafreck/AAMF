@@ -1,24 +1,21 @@
 import { constants, type WriteStream } from 'node:fs';
-import {
-  chmod,
-  copyFile,
-  lstat,
-  mkdir,
-  mkdtemp,
-  open,
-  readdir,
-  readFile,
-  readlink,
-  realpath,
-  rm,
-  symlink,
-  writeFile,
-} from 'node:fs/promises';
+import { chmod, copyFile, lstat, mkdir, open, readdir, readFile, readlink, realpath, symlink, writeFile } from 'node:fs/promises';
 import { basename, delimiter, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { Sandbox, type NetworkPolicy, type SandboxExecResult } from '@cadre-dev/framework/sandbox';
 import { cloneDirCow } from '@cadre-dev/workspace';
 import type { OracleConfinement, OracleNetwork, Spec } from '../config.ts';
 import { path as relPath, type Environment } from '../contracts.ts';
+import {
+  containsPath,
+  createTempDir,
+  fsPathsOverlap,
+  lstatIfPresent,
+  realpathIfPresent,
+  removeTree as removeDirectoryTree,
+  resolveCanonicalPath,
+  unlinkIfPresent,
+  withTempDir,
+} from '../fs.ts';
 import {
   cacheEnvironment,
   isIgnoredPath,
@@ -28,8 +25,15 @@ import {
   type LanguageAdapter,
   type SandboxCommandRunner,
 } from '../languages/index.ts';
-import { containsPath, errorCode, preservesPosixMode, removeTree as removeDirectoryTree, verifyConfinement } from '../platform.ts';
+import { errorCode, preservesPosixMode, verifyConfinement } from '../platform.ts';
 import { sanitizeServiceHostEnv, selectOracleServices, startOracleServices, type OracleServiceCluster } from './services.ts';
+
+const DEFAULT_MAX_LOG_BYTES = 128 * 1024 * 1024;
+
+interface ExclusiveLogStream {
+  write(chunk: string): void;
+  close(): Promise<void>;
+}
 
 const SHELL_BUILTINS = new Set([
   'assoc', 'break', 'call', 'cd', 'chdir', 'cls', 'color', 'copy', 'date', 'del', 'dir',
@@ -85,6 +89,18 @@ export function directCommand(command: string): { command: string; args: string[
   return { command: executable, args: tokens.slice(1) };
 }
 
+function warnRemoveTreeFailure(root: string, error: unknown): void {
+  process.emitWarning(`Failed to remove sandbox directory ${root}: ${error instanceof Error ? error.message : String(error)}`);
+}
+
+async function removeTree(root: string) {
+  try {
+    await removeDirectoryTree(root);
+  } catch (error) {
+    warnRemoveTreeFailure(root, error);
+  }
+}
+
 async function assertSafeSymlink(
   entryPath: string,
   srcRoot: string,
@@ -131,20 +147,7 @@ async function canonicalizeExcludePath(item: string): Promise<string> {
   const resolved = resolve(item);
   const parent = dirname(resolved);
   if (parent === resolved) return resolved;
-  const tail: string[] = [basename(resolved)];
-  let ancestor = parent;
-  for (;;) {
-    try {
-      const canonicalAncestor = await realpath(ancestor);
-      return join(canonicalAncestor, ...tail);
-    } catch (error) {
-      if (errorCode(error) !== 'ENOENT') throw error;
-      const next = dirname(ancestor);
-      if (next === ancestor) return join(ancestor, ...tail);
-      tail.unshift(basename(ancestor));
-      ancestor = next;
-    }
-  }
+  return join(await resolveCanonicalPath(parent, { allowUnresolvable: true }), basename(resolved));
 }
 
 async function assertSafeSymlinks(
@@ -201,32 +204,72 @@ export async function cloneDirectory(
   await walk(canonicalSrc, dest);
 }
 
-async function removeTree(root: string) {
-  try {
-    await removeDirectoryTree(root);
-  } catch (error) {
-    process.emitWarning(`Failed to remove sandbox directory ${root}: ${error instanceof Error ? error.message : String(error)}`);
-  }
-}
-
-async function statIfPresent(target: string) {
-  try {
-    return await lstat(target);
-  } catch (error) {
-    if (errorCode(error) === 'ENOENT') return undefined;
-    throw error;
-  }
+export async function openExclusiveLogStream(
+  filePath: string,
+  maxBytes = DEFAULT_MAX_LOG_BYTES,
+): Promise<ExclusiveLogStream> {
+  const noFollow = typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0;
+  const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | noFollow;
+  const handle = await open(filePath, flags, 0o600);
+  const stream: WriteStream = handle.createWriteStream({ autoClose: true });
+  let streamError: Error | undefined;
+  stream.on('error', error => {
+    streamError ??= error;
+  });
+  let closed = false;
+  let bytesWritten = 0;
+  let truncated = false;
+  return {
+    write(chunk: string) {
+      if (closed || stream.destroyed || stream.writableEnded || truncated) return;
+      const chunkBytes = Buffer.byteLength(chunk, 'utf8');
+      if (bytesWritten + chunkBytes > maxBytes) {
+        truncated = true;
+        const limitLabel = maxBytes >= 1024 * 1024 ? `${Math.round(maxBytes / (1024 * 1024))}MB` : `${maxBytes}B`;
+        stream.write(`\n... [oracle log truncated at ${limitLabel} limit] ...\n`, 'utf8');
+        return;
+      }
+      bytesWritten += chunkBytes;
+      stream.write(chunk, 'utf8');
+    },
+    close() {
+      if (closed) return Promise.resolve();
+      closed = true;
+      return new Promise<void>((resolveClose, rejectClose) => {
+        if (streamError) {
+          rejectClose(streamError);
+          return;
+        }
+        if (stream.writableFinished || stream.destroyed) {
+          resolveClose();
+          return;
+        }
+        const onFinish = (): void => {
+          stream.off('error', onError);
+          resolveClose();
+        };
+        const onError = (error: Error): void => {
+          stream.off('finish', onFinish);
+          rejectClose(error);
+        };
+        stream.once('finish', onFinish);
+        stream.once('error', onError);
+        stream.end();
+      });
+    },
+  };
 }
 
 async function listFiles(root: string, adapter?: LanguageAdapter): Promise<string[]> {
   const result: string[] = [];
-  async function walk(dir: string) {
-    for (const entry of await readdir(join(root, dir), { withFileTypes: true })) {
-      if (!dir && entry.name === '.git') continue;
-      const rel = dir ? posix.join(dir, entry.name) : entry.name;
-      if (adapter && isIgnoredPath(adapter, rel, entry.isDirectory())) continue;
-      if (entry.isDirectory()) await walk(rel);
-      else if (entry.isFile() || entry.isSymbolicLink()) result.push(rel);
+  async function walk(rel: string): Promise<void> {
+    const dir = rel ? join(root, rel) : root;
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      const nextRel = rel ? posix.join(rel, entry.name) : entry.name;
+      const isDir = entry.isDirectory();
+      if (nextRel === '.git' || (adapter && isIgnoredPath(adapter, nextRel, isDir))) continue;
+      if (isDir) await walk(nextRel);
+      else if (entry.isFile() || entry.isSymbolicLink()) result.push(nextRel);
     }
   }
   await walk('');
@@ -298,9 +341,7 @@ async function withSandbox<T>(
   signal.throwIfAborted();
   const state = resolve(spec.stateDir);
   const base = join(state, 'checks');
-  await mkdir(base, { recursive: true, mode: 0o700 });
-  const root = await mkdtemp(join(base, prefix));
-  try {
+  return withTempDir(base, prefix, async root => {
     const cwd = join(root, 'tree');
     const scratch = join(root, 'scratch');
     await mkdir(cwd);
@@ -316,7 +357,7 @@ async function withSandbox<T>(
     const sharedCacheSource = join(state, 'sandbox', 'shared-cache');
     const sharedCacheStat = options.sharedCache
       && Object.keys(adapter.env.sharedCache).length > 0
-      ? await statIfPresent(sharedCacheSource)
+      ? await lstatIfPresent(sharedCacheSource)
       : undefined;
     if (sharedCacheStat?.isSymbolicLink()) {
       throw new Error(`Refusing to clone symlinked shared cache: ${sharedCacheSource}`);
@@ -341,7 +382,7 @@ async function withSandbox<T>(
     });
     await verifyConfinement(sandbox, state, `sandbox:${spec.target.path}:${spec.source.path}`);
     let unconfinedSandbox: Sandbox | undefined;
-    return await fn({
+    return fn({
       root,
       cwd,
       scratch,
@@ -402,9 +443,9 @@ async function withSandbox<T>(
         });
       },
     });
-  } finally {
-    await removeTree(root);
-  }
+  }, {
+    onCleanupError: warnRemoveTreeFailure,
+  });
 }
 
 async function resolveReadablePathRoots(
@@ -412,27 +453,15 @@ async function resolveReadablePathRoots(
   stateDir: string,
   options: { readonly ignoreMissing?: boolean } = {},
 ): Promise<string[]> {
-  const canonicalState = await realpath(resolve(stateDir)).catch((error: unknown) => {
-    if (errorCode(error) === 'ENOENT') return resolve(stateDir);
-    throw error;
-  });
+  const canonicalState = await resolveCanonicalPath(stateDir, { allowUnresolvable: true });
   const roots: string[] = [];
   for (const rawPath of paths) {
     const resolved = resolve(rawPath);
-    let canonical: string;
-    try {
-      canonical = await realpath(resolved);
-    } catch (error) {
-      const code = errorCode(error);
-      if (options.ignoreMissing && (code === 'ENOENT' || code === 'ENOTDIR')) continue;
-      throw error;
-    }
-    if (
-      containsPath(canonicalState, resolved)
-      || containsPath(resolved, canonicalState)
-      || containsPath(canonicalState, canonical)
-      || containsPath(canonical, canonicalState)
-    ) {
+    const canonical = options.ignoreMissing
+      ? await realpathIfPresent(resolved)
+      : await realpath(resolved);
+    if (canonical === undefined) continue;
+    if (fsPathsOverlap(canonicalState, resolved) || fsPathsOverlap(canonicalState, canonical)) {
       throw new Error(`Readable path cannot overlap stateDir: ${rawPath}`);
     }
     roots.push(resolved);
@@ -468,68 +497,6 @@ export async function resolveLanguageHostPaths(
 
 const ORACLE_SUMMARY_BUFFER_BYTES = 32 * 1024;
 const NON_ORACLE_MAX_BUFFER_BYTES = 8 * 1024 * 1024;
-const MAX_ORACLE_LOG_BYTES = 128 * 1024 * 1024;
-
-interface OracleLogStream {
-  write(chunk: string): void;
-  close(): Promise<void>;
-}
-
-export async function openExclusiveLogStream(
-  filePath: string,
-  maxBytes = MAX_ORACLE_LOG_BYTES,
-): Promise<OracleLogStream> {
-  const noFollow = typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0;
-  const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | noFollow;
-  const handle = await open(filePath, flags, 0o600);
-  const stream: WriteStream = handle.createWriteStream({ autoClose: true });
-  let streamError: Error | undefined;
-  stream.on('error', error => {
-    streamError ??= error;
-  });
-  let closed = false;
-  let bytesWritten = 0;
-  let truncated = false;
-  return {
-    write(chunk: string) {
-      if (closed || stream.destroyed || stream.writableEnded || truncated) return;
-      const chunkBytes = Buffer.byteLength(chunk, 'utf8');
-      if (bytesWritten + chunkBytes > maxBytes) {
-        truncated = true;
-        const limitLabel = maxBytes >= 1024 * 1024 ? `${Math.round(maxBytes / (1024 * 1024))}MB` : `${maxBytes}B`;
-        stream.write(`\n... [oracle log truncated at ${limitLabel} limit] ...\n`, 'utf8');
-        return;
-      }
-      bytesWritten += chunkBytes;
-      stream.write(chunk, 'utf8');
-    },
-    close() {
-      if (closed) return Promise.resolve();
-      closed = true;
-      return new Promise<void>((resolveClose, rejectClose) => {
-        if (streamError) {
-          rejectClose(streamError);
-          return;
-        }
-        if (stream.writableFinished || stream.destroyed) {
-          resolveClose();
-          return;
-        }
-        const onFinish = (): void => {
-          stream.off('error', onError);
-          resolveClose();
-        };
-        const onError = (error: Error): void => {
-          stream.off('finish', onFinish);
-          rejectClose(error);
-        };
-        stream.once('finish', onFinish);
-        stream.once('error', onError);
-        stream.end();
-      });
-    },
-  };
-}
 
 export async function runInSandbox<T>(
   spec: Spec,
@@ -560,8 +527,8 @@ export async function runInSandbox<T>(
       },
       async exec(command, vars, options = {}) {
         let oracleLogDir: string | undefined;
-        let stdoutLog: OracleLogStream | undefined;
-        let stderrLog: OracleLogStream | undefined;
+        let stdoutLog: ExclusiveLogStream | undefined;
+        let stderrLog: ExclusiveLogStream | undefined;
         let oracleReadableRoots: string[] = [];
         let services: OracleServiceCluster | undefined;
         let result: SandboxExecResult;
@@ -582,8 +549,7 @@ export async function runInSandbox<T>(
               [spec.source.path, ...(spec.target.oracle?.readablePaths ?? [])],
               spec.stateDir,
             );
-            await mkdir(oracleLogsBase, { recursive: true, mode: 0o700 });
-            oracleLogDir = await mkdtemp(join(oracleLogsBase, 'run-'));
+            oracleLogDir = await createTempDir(oracleLogsBase, 'run-');
             [stdoutLog, stderrLog] = await Promise.all([
               openExclusiveLogStream(join(oracleLogDir, 'oracle.stdout.log')),
               openExclusiveLogStream(join(oracleLogDir, 'oracle.stderr.log')),
@@ -697,7 +663,7 @@ export async function formatInSandbox(
       allowed = [];
       for (const file of validatedPaths) {
         if (isIgnoredPath(ctx.adapter, file)) continue;
-        if ((await statIfPresent(join(ctx.cwd, file)))?.isFile()) allowed.push(file);
+        if ((await lstatIfPresent(join(ctx.cwd, file)))?.isFile()) allowed.push(file);
       }
     }
     if (!allowed.length) return;
@@ -706,9 +672,9 @@ export async function formatInSandbox(
     if (result.timedOut || result.cancelled || result.signal || result.exitCode !== 0) return;
     for (const file of allowed) {
       const src = join(ctx.cwd, file);
-      if (!(await statIfPresent(src))?.isFile()) continue;
+      if (!(await lstatIfPresent(src))?.isFile()) continue;
       const dst = join(cwd, file);
-      const dstStat = await statIfPresent(dst);
+      const dstStat = await lstatIfPresent(dst);
       if (dstStat && !dstStat.isFile()) {
         throw new Error(`Refusing to overwrite non-file path during formatting: ${file}`);
       }
@@ -750,14 +716,14 @@ export async function reconcileInSandbox(
       const file = relPath.parse(raw);
       const src = join(ctx.cwd, file);
       const dst = join(cwd, file);
-      const srcStat = await statIfPresent(src);
-      const dstStat = await statIfPresent(dst);
+      const srcStat = await lstatIfPresent(src);
+      const dstStat = await lstatIfPresent(dst);
       if (dstStat && !dstStat.isFile()) {
         throw new Error(`Refusing to modify non-file path during lockfile reconciliation: ${file}`);
       }
       if (!srcStat) {
         if (dstStat) {
-          await rm(dst, { force: true });
+          await unlinkIfPresent(dst);
           updated.push(file);
         }
         continue;

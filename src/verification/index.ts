@@ -1,8 +1,8 @@
-import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { dirname, join as posixJoin } from 'node:path/posix';
 import type { Spec } from '../config.ts';
 import { packageName, type CheckName, type CheckRequest, type CheckResult, type CheckRunner, type Unit } from '../contracts.ts';
+import { readdirIfPresent } from '../fs.ts';
 import {
   checkDependencyPolicy,
   language,
@@ -10,7 +10,6 @@ import {
   resolveCommands,
   type ParsedPackageManifest,
 } from '../languages/index.ts';
-import { errorCode } from '../platform.ts';
 import { formatInSandbox, reconcileInSandbox, runInSandbox, type SandboxJob } from './sandbox.ts';
 
 const MAX_OUTPUT_BYTES = 32 * 1024;
@@ -217,11 +216,7 @@ export function createChecker(spec: Spec): CheckRunner {
       } else if (job.adapter.dependencies && request.unit && !request.unit.packageName) {
         try {
           const unitDir = unitPath === '.' ? job.cwd : join(job.cwd, unitPath!);
-          const entries = await readdir(unitDir, { withFileTypes: true }).catch((error: unknown) => {
-            const code = errorCode(error);
-            if (code === 'ENOENT' || code === 'ENOTDIR') return [];
-            throw error;
-          });
+          const entries = await readdirIfPresent(unitDir, { withFileTypes: true });
           const localFiles = entries
             .filter(entry => entry.isFile())
             .map(entry => (unitPath === '.' ? entry.name : posixJoin(unitPath!, entry.name)));

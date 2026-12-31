@@ -4,7 +4,7 @@ import { join, posix } from 'node:path';
 import ts from 'typescript';
 import { expect, it } from 'vitest';
 import { z } from 'zod';
-import { toPosixPath } from '../../src/platform.ts';
+import { toPosixPath } from '../../src/fs.ts';
 
 type Layer =
   | 'shared'
@@ -24,7 +24,7 @@ type Layer =
   | 'backend'
   | 'entry';
 
-const sharedFiles = new Set(['config.ts', 'contracts.ts', 'platform.ts', 'advisory-lock.ts']);
+const sharedFiles = new Set(['config.ts', 'contracts.ts', 'fs.ts', 'platform.ts', 'advisory-lock.ts']);
 const runFiles = new Set(['run.ts', 'preflight.ts']);
 
 const dirLayers: Readonly<Record<string, Layer>> = {

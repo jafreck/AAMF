@@ -1,6 +1,5 @@
-import { existsSync } from 'node:fs';
-import { mkdir, open as openFile, realpath, rename, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { Scheduler } from '@cadre-dev/framework/graph';
 import { createDispatch } from './agents/index.ts';
@@ -38,8 +37,8 @@ import { CommitQueue, FileLockManager } from './migration/locks.ts';
 import { previewUndo, replanUnit, rewindTarget, undoTarget, type RewindResult, type UndoResult } from './migration/recovery.ts';
 import { execute } from './migration/runner.ts';
 import { MigrationPausedError, type RecoverySession, type Services, type UndoServices } from './migration/services.ts';
+import { atomicWriteFile, readBoundedPreview, statIfPresentSync } from './fs.ts';
 import { checkPaths } from './preflight.ts';
-import { containsPath, errorCode } from './platform.ts';
 import { generateReport } from './reporting/index.ts';
 import { openLiveSession } from './state/live.ts';
 import { queryRun, readRunSummary, readTaskContext, runAvailability } from './state/read-model.ts';
@@ -100,10 +99,7 @@ async function writeSessionReport(spec: Spec, db: DatabaseSync, session: string)
     ['json', JSON.stringify(generateReport(summary, 'json'), null, 2)],
     ['md', generateReport(summary, 'markdown')],
   ] as const) {
-    const target = join(directory, `${session}.${ext}`);
-    const staged = `${target}.tmp`;
-    await writeFile(staged, content, { mode: 0o600 });
-    await rename(staged, target);
+    await atomicWriteFile(join(directory, `${session}.${ext}`), content);
   }
   return directory;
 }
@@ -132,7 +128,7 @@ export async function preview(
 ): Promise<DryRunPreview> {
   options.signal?.throwIfAborted();
   const file = database(spec);
-  if (action !== 'run' && !existsSync(file)) throw new Error('No run to resume');
+  if (action !== 'run' && !statIfPresentSync(file)) throw new Error('No run to resume');
   checkCapabilities(spec);
   await checkPaths(spec);
   const probed = await probeSource(spec, true, options.signal);
@@ -148,7 +144,7 @@ export async function preview(
     runtime: spec.agents.runtime,
     concurrency: spec.agents.concurrency,
   };
-  if (!existsSync(file)) return base;
+  if (!statIfPresentSync(file)) return base;
   const availability = runAvailability(file);
   if (availability !== 'ready') {
     if (action !== 'run') throw new DomainError('bad_request', `Run state is ${availability}`);
@@ -214,7 +210,7 @@ async function withRunSession<T>(
 ): Promise<T> {
   signal.throwIfAborted();
   const file = database(spec);
-  if (mode === 'existing' && !existsSync(file)) throw new Error('No run exists; start with run');
+  if (mode === 'existing' && !statIfPresentSync(file)) throw new Error('No run exists; start with run');
   const release = await lock(spec, { session: true });
   try {
     signal.throwIfAborted();
@@ -410,35 +406,35 @@ export async function addRunGuidance(
   input: { readonly scope: GuidanceScope; readonly targetId?: string | null; readonly body: string },
 ): Promise<GuidanceRecord> {
   const file = database(spec);
-  if (!existsSync(file)) throw new DomainError('bad_request', 'No run exists; start with run');
+  if (!statIfPresentSync(file)) throw new DomainError('bad_request', 'No run exists; start with run');
   using db = open(file);
   return addGuidance(db, { ...input, origin: 'operator' });
 }
 
 export async function toggleRunGuidance(spec: Spec, guidanceId: number, active: boolean): Promise<GuidanceRecord> {
   const file = database(spec);
-  if (!existsSync(file)) throw new DomainError('bad_request', 'No run exists');
+  if (!statIfPresentSync(file)) throw new DomainError('bad_request', 'No run exists');
   using db = open(file);
   return setGuidanceActive(db, guidanceId, active);
 }
 
 export function listRunGuidance(spec: Spec, activeOnly = false): GuidanceRecord[] {
   const file = database(spec);
-  if (!existsSync(file)) throw new DomainError('bad_request', 'No run exists');
+  if (!statIfPresentSync(file)) throw new DomainError('bad_request', 'No run exists');
   using db = open(file, true);
   return listGuidance(db, activeOnly);
 }
 
 export function previewUndoTarget(spec: Spec, target: string): UndoPreview {
   const file = database(spec);
-  if (!existsSync(file)) throw new DomainError('bad_request', 'No run exists');
+  if (!statIfPresentSync(file)) throw new DomainError('bad_request', 'No run exists');
   using db = open(file, true);
   return snapshot(db, () => previewUndo(db, target));
 }
 
 const MAX_CODE_PREVIEW_BYTES = 256 * 1024;
 
-function decodePreviewBuffer(filePath: string, raw: Buffer | null): CodeFileContent {
+function decodePreviewBuffer(filePath: string, raw: Buffer | null, alreadyTruncated = false): CodeFileContent {
   if (raw === null) {
     return { path: filePath, content: null, missing: true, binary: false, truncated: false };
   }
@@ -446,40 +442,17 @@ function decodePreviewBuffer(filePath: string, raw: Buffer | null): CodeFileCont
   if (sample.includes(0)) {
     return { path: filePath, content: null, missing: false, binary: true, truncated: false };
   }
-  const truncated = raw.length > MAX_CODE_PREVIEW_BYTES;
-  const slice = truncated ? raw.subarray(0, MAX_CODE_PREVIEW_BYTES) : raw;
+  const truncated = alreadyTruncated || raw.length > MAX_CODE_PREVIEW_BYTES;
+  const slice = raw.length > MAX_CODE_PREVIEW_BYTES ? raw.subarray(0, MAX_CODE_PREVIEW_BYTES) : raw;
   return { path: filePath, content: slice.toString('utf8'), missing: false, binary: false, truncated };
 }
 
 async function readSourcePreviewFile(sourceRoot: string, relPath: string): Promise<CodeFileContent> {
-  const missing: CodeFileContent = { path: relPath, content: null, missing: true, binary: false, truncated: false };
-  const abs = resolve(sourceRoot, relPath);
-  if (!containsPath(sourceRoot, abs)) return missing;
-  let realRoot: string;
-  let realAbs: string;
-  try {
-    [realRoot, realAbs] = await Promise.all([realpath(sourceRoot), realpath(abs)]);
-  } catch (error) {
-    const code = errorCode(error);
-    if (code === 'ENOENT' || code === 'ENOTDIR') return missing;
-    throw error;
+  const preview = await readBoundedPreview(sourceRoot, relPath, MAX_CODE_PREVIEW_BYTES);
+  if (preview === null) {
+    return { path: relPath, content: null, missing: true, binary: false, truncated: false };
   }
-  if (!containsPath(realRoot, realAbs)) return missing;
-  let handle: Awaited<ReturnType<typeof openFile>> | null = null;
-  try {
-    handle = await openFile(realAbs, 'r');
-    const info = await handle.stat();
-    if (!info.isFile()) return missing;
-    const buffer = Buffer.allocUnsafe(MAX_CODE_PREVIEW_BYTES + 1);
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-    return decodePreviewBuffer(relPath, buffer.subarray(0, bytesRead));
-  } catch (error) {
-    const code = errorCode(error);
-    if (code === 'ENOENT' || code === 'EISDIR' || code === 'ENOTDIR') return missing;
-    throw error;
-  } finally {
-    await handle?.close();
-  }
+  return decodePreviewBuffer(relPath, preview.bytes, preview.truncated);
 }
 
 function loadTaskCodeRecord(spec: Spec, taskId: string) {
@@ -590,7 +563,7 @@ export async function deliver(
 ): Promise<CheckpointRecord> {
   signal?.throwIfAborted();
   const file = database(spec);
-  if (!existsSync(file)) throw new DomainError('bad_request', 'No run to export');
+  if (!statIfPresentSync(file)) throw new DomainError('bad_request', 'No run to export');
   const release = await lock(spec);
   try {
     using db = open(file);

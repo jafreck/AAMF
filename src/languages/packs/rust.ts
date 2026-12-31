@@ -1,8 +1,9 @@
-import { readFile, rm } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { basename, dirname } from 'node:path/posix';
 import { parse } from 'smol-toml';
 import { z } from 'zod';
+import { unlinkIfPresent } from '../../fs.ts';
 import type { DependencyEntry } from '../contract.ts';
 import { attributes, defineAdapter, nonEmpty } from './shared.ts';
 
@@ -88,7 +89,7 @@ export const rustAdapter = defineAdapter({
         const lockAbs = join(cwd, lockfile);
         const content = await readFile(lockAbs, 'utf8');
         if (CONFLICT_MARKER.test(content)) {
-          await rm(lockAbs, { force: true });
+          await unlinkIfPresent(lockAbs);
         }
         const manifestFlag = dir === '.' ? '' : ` --manifest-path "${manifestPath}"`;
         const result = await run(`cargo update --workspace${manifestFlag} --offline`);

@@ -1,6 +1,5 @@
-import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { errorCode } from '../platform.ts';
+import { readTextFileIfPresent } from '../fs.ts';
 import {
   SemanticCorrection,
   type Accounting,
@@ -230,12 +229,7 @@ export function hasConflictMarkers(content: string): boolean {
 async function remainingConflictFiles(cwd: string, conflicts: readonly string[]): Promise<string[]> {
   const remaining: string[] = [];
   for (const file of conflicts) {
-    let content: string | undefined;
-    try {
-      content = await readFile(join(cwd, file), 'utf8');
-    } catch (error) {
-      if (errorCode(error) !== 'ENOENT') throw error;
-    }
+    const content = await readTextFileIfPresent(join(cwd, file));
     if (content !== undefined && hasConflictMarkers(content)) {
       remaining.push(file);
     }

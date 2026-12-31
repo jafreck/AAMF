@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process';
-import { lstat, realpath } from 'node:fs/promises';
+import { realpath } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import type { Spec } from '../config.ts';
+import { lstatIfPresent } from '../fs.ts';
 import { nullDevice } from '../platform.ts';
 
 interface GitExecResult {
@@ -123,9 +124,7 @@ export function runner(spec: Spec, defaultGitDir?: string, defaultCwd = spec.tar
 export async function repository(spec: Spec) {
   const targetPath = await realpath(spec.target.path);
   const directory = join(targetPath, '.git');
-  const stat = await lstat(directory).catch((error: NodeJS.ErrnoException) => {
-    if (error.code !== 'ENOENT') throw error;
-  });
+  const stat = await lstatIfPresent(directory);
   if (!stat) return { gitDir: directory, common: directory, exists: false };
   if (!stat.isDirectory() && !stat.isFile()) throw new Error(`Invalid Git directory: ${directory}`);
   const lines = (await runner(spec, directory)(['rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir']))

@@ -23,7 +23,8 @@ import {
   sourceRetrieval,
 } from '../../../src/knowledge/index.ts';
 import { projectInputs } from '../../../src/knowledge/project.ts';
-import { containsPath, ensureDirectories, makeWritableRecursive, preservesPosixMode, removeTree } from '../../../src/platform.ts';
+import { containsPath, ensureDirectories, makeWritableRecursive, removeTree } from '../../../src/fs.ts';
+import { preservesPosixMode } from '../../../src/platform.ts';
 
 const sha256 = (value: Buffer | string) => createHash('sha256').update(value).digest('hex');
 

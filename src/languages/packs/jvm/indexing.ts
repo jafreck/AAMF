@@ -1,7 +1,7 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { SaxesParser } from 'saxes';
-import { errorCode } from '../../../platform.ts';
+import { readTextFileIfPresent, statIfPresent } from '../../../fs.ts';
 
 function mavenProfiles(text: string) {
   const parser = new SaxesParser({ xmlns: false });
@@ -34,13 +34,7 @@ function mavenProfiles(text: string) {
 }
 
 async function hasRootPom(root: string) {
-  try {
-    await readFile(join(root, 'pom.xml'));
-    return true;
-  } catch (error) {
-    if (errorCode(error) === 'ENOENT') return false;
-    throw error;
-  }
+  return (await statIfPresent(join(root, 'pom.xml')))?.isFile() ?? false;
 }
 
 export async function jvmConflictExclusions(root: string): Promise<readonly string[]> {
@@ -49,13 +43,8 @@ export async function jvmConflictExclusions(root: string): Promise<readonly stri
 }
 
 export async function prepareJvmMirror(root: string, mirrorRoot: string, files: readonly string[], signal: AbortSignal) {
-  let text: string;
-  try {
-    text = await readFile(join(root, 'pom.xml'), 'utf8');
-  } catch (error) {
-    if (errorCode(error) === 'ENOENT') return;
-    throw error;
-  }
+  const text = await readTextFileIfPresent(join(root, 'pom.xml'));
+  if (text === undefined) return;
   const selectedPrefixes = new Set<string>();
   for (const file of files) {
     selectedPrefixes.add(file);
@@ -74,14 +63,9 @@ export async function prepareJvmMirror(root: string, mirrorRoot: string, files: 
   const directory = join(mirrorRoot, '.mvn');
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const file = join(directory, 'maven.config');
-  let prior = '';
-  try {
-    prior = await readFile(file, 'utf8');
-  } catch (error) {
-    if (errorCode(error) !== 'ENOENT') throw error;
-  }
+  const prior = await readTextFileIfPresent(file) ?? '';
   const line = `-P${profiles.join(',')}`;
   if (prior.split(/\r?\n/u).some(entry => entry.trim() === line)) return;
   const content = prior.trimEnd();
-  await writeFile(file, `${content ? `${content}\n` : ''}${line}\n`, { signal });
+  await writeFile(file, `${content ? `${content}\n` : ''}${line}\n`, { encoding: 'utf8', signal });
 }

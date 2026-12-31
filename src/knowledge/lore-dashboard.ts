@@ -1,4 +1,3 @@
-import { statSync } from 'node:fs';
 import {
   CommunityNotFoundError,
   openLore,
@@ -21,7 +20,7 @@ import {
   type FileUnitOwnership,
   type LineRange,
 } from '../contracts.ts';
-import { errorCode } from '../platform.ts';
+import { statIfPresentSync } from '../fs.ts';
 
 const COMMUNITY_CACHE_LIMIT = 16;
 const MAX_COMMUNITY_DETAIL_FILES = 200;
@@ -79,25 +78,16 @@ function lruSet<V>(cache: Map<string, V>, key: string, value: V, limit: number):
 }
 
 function statCacheKey(dbPath: string): string | null {
-  try {
-    const info = statSync(dbPath);
-    let walPart = '';
-    try {
-      const wal = statSync(`${dbPath}-wal`);
-      walPart = `\0${wal.mtimeMs}\0${wal.size}`;
-    } catch (error) {
-      if (errorCode(error) !== 'ENOENT') throw error;
-    }
-    const fileKey = `${dbPath}\0${info.dev}\0${info.ino}\0${info.mtimeMs}\0${info.size}${walPart}`;
-    evictStaleDbEntries(dbPath, fileKey);
-    return fileKey;
-  } catch (error) {
-    if (errorCode(error) === 'ENOENT') {
-      evictStaleDbEntries(dbPath, null);
-      return null;
-    }
-    throw error;
+  const info = statIfPresentSync(dbPath);
+  if (!info) {
+    evictStaleDbEntries(dbPath, null);
+    return null;
   }
+  const wal = statIfPresentSync(`${dbPath}-wal`);
+  const walPart = wal ? `\0${wal.mtimeMs}\0${wal.size}` : '';
+  const fileKey = `${dbPath}\0${info.dev}\0${info.ino}\0${info.mtimeMs}\0${info.size}${walPart}`;
+  evictStaleDbEntries(dbPath, fileKey);
+  return fileKey;
 }
 
 function withValidatedLore<T>(dbPath: string, fn: (lore: LoreIndex) => T): T {
