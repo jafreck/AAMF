@@ -1,5 +1,7 @@
-import { resolve } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it, onTestFinished } from 'vitest';
 import { ConfigurationError, load, parseConfig, runIdentityDigest } from '../../src/config.ts';
 
 describe('config schema', () => {
@@ -73,12 +75,21 @@ describe('config schema', () => {
     }, '/workspace')).toThrow(ConfigurationError);
   });
 
-  it('loads shipped example migration configs cleanly', () => {
-    const weekday = load(resolve('examples/weekday/migration.config.json'));
-    expect(weekday.name).toBe('weekday');
-    const celeborn = load(resolve('examples/celeborn-worker/migration.config.json'));
-    expect(celeborn.name).toBe('celeborn-worker-rs');
-    expect(celeborn.target.language).toBe('rust');
+  it('loads a migration config file from disk and resolves relative paths against its directory', () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'raa-config-load-')));
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+    const configPath = join(dir, 'migration.config.json');
+    writeFileSync(configPath, JSON.stringify({
+      name: 'sample',
+      stateDir: './state',
+      source: { path: './source', languages: ['typescript'] },
+      target: { path: './target', language: 'rust' },
+    }), 'utf8');
+    const loaded = load(configPath);
+    expect(loaded.name).toBe('sample');
+    expect(loaded.source.path).toBe(join(dir, 'source'));
+    expect(loaded.target.path).toBe(join(dir, 'target'));
+    expect(loaded.stateDir).toBe(join(dir, 'state'));
   });
 
   it('supports relative parent oracle.assetsPath and parseConfig(spec) round-trips', () => {
