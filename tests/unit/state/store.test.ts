@@ -5,6 +5,7 @@ import { claim, finish, open } from '../../../src/state/schema.ts';
 import {
   activeGuidanceFor,
   addGuidance,
+  applyRecoveryState,
   applyPlanUpdate,
   finishAttempt,
   getRun,
@@ -18,7 +19,6 @@ import {
   loadPlan,
   recordCheckpoint,
   recordEvent,
-  resetUnitAndTasks,
   resolveSelector,
   savePlan,
   saveUnitTasks,
@@ -423,7 +423,7 @@ describe('relational SQLite plan and guidance store', () => {
     expect('sourceManifest' in readFacts(db)!.run).toBe(false);
   });
 
-  it('resets unit and all its tasks atomically via resetUnitAndTasks without affecting other units', () => {
+  it('resets unit and all its tasks atomically via applyRecoveryState without affecting other units', () => {
     const spec = makeSpec('/tmp/store-reset-unit');
     using db = open(':memory:');
     const writer = claim(db, spec);
@@ -444,7 +444,7 @@ describe('relational SQLite plan and guidance store', () => {
     updateUnit(writer, 'beta', { status: 'done', mergedCommit: rev.commit });
     updateTask(writer, 'beta-c', { status: 'done', commitSha: rev.commit, attempts: 1 });
 
-    const resetIds = resetUnitAndTasks(writer, 'alpha');
+    const resetIds = applyRecoveryState(writer, { resetUnits: ['alpha'] });
     expect(resetIds).toEqual(['alpha-a', 'alpha-b']);
 
     const alpha = getUnit(db, 'alpha')!;
@@ -465,7 +465,7 @@ describe('relational SQLite plan and guidance store', () => {
 
     expect(getUnit(db, 'beta')?.status).toBe('done');
     expect(getTask(db, 'beta-c')?.status).toBe('done');
-    expect(() => resetUnitAndTasks(writer, 'unknown-unit')).toThrow('Unknown unit: unknown-unit');
+    expect(() => applyRecoveryState(writer, { resetUnits: ['unknown-unit'] })).toThrow('Unknown unit: unknown-unit');
   });
 
   it('updates task commits in batch and rolls back on unknown task ID', () => {

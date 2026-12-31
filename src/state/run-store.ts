@@ -12,6 +12,7 @@ import {
 } from '../contracts.ts';
 import {
   bodyRowSchema,
+  idRowSchema,
   mapAttempt,
   mapCheckpoint,
   mapEvent,
@@ -57,15 +58,7 @@ export function setSourceBinding(
 }
 
 export function setRunHead(writer: Writer, rev: Revision, status?: RunStatus): void {
-  write(writer, db => {
-    if (status) {
-      db.prepare('UPDATE runs SET head_commit = ?, head_tree = ?, status = ?, updated_at = ? WHERE id = ?')
-        .run(rev.commit, rev.tree, status, Date.now(), writer.runId);
-    } else {
-      db.prepare('UPDATE runs SET head_commit = ?, head_tree = ?, updated_at = ? WHERE id = ?')
-        .run(rev.commit, rev.tree, Date.now(), writer.runId);
-    }
-  });
+  write(writer, db => writeRunHeadRow(db, writer.runId, rev, Date.now(), status));
 }
 
 export function syncConfigGuidance(writer: Writer, entries: readonly string[]): void {
@@ -270,25 +263,139 @@ export function totalTokensUsed(db: Statements): number {
   return totalRowSchema.parse(row).total;
 }
 
+function writeCheckpointRow(
+  db: DatabaseSync,
+  session: string,
+  input: { readonly name: string; readonly stage: number; readonly revision: Revision; readonly unitId?: string | null },
+  now: number,
+): CheckpointRecord {
+  db.prepare(
+    'INSERT OR REPLACE INTO checkpoints(name, stage, commit_sha, tree_sha, unit_id, created_at) VALUES(?, ?, ?, ?, ?, ?)',
+  ).run(input.name, input.stage, input.revision.commit, input.revision.tree, input.unitId ?? null, now);
+  db.prepare("INSERT INTO events(session_id, kind, target, to_commit, created_at) VALUES(?, 'checkpoint', ?, ?, ?)")
+    .run(session, input.name, input.revision.commit, now);
+  return {
+    name: input.name,
+    stage: input.stage,
+    commit: input.revision.commit,
+    tree: input.revision.tree,
+    unitId: input.unitId ?? null,
+    createdAt: now,
+  };
+}
+
+function writeRunHeadRow(
+  db: DatabaseSync,
+  runId: string,
+  rev: Revision,
+  now: number,
+  status?: RunStatus,
+): void {
+  if (status) {
+    db.prepare('UPDATE runs SET head_commit = ?, head_tree = ?, status = ?, updated_at = ? WHERE id = ?')
+      .run(rev.commit, rev.tree, status, now, runId);
+  } else {
+    db.prepare('UPDATE runs SET head_commit = ?, head_tree = ?, updated_at = ? WHERE id = ?')
+      .run(rev.commit, rev.tree, now, runId);
+  }
+}
+
 export function recordCheckpoint(
   writer: Writer,
   input: { readonly name: string; readonly stage: number; readonly revision: Revision; readonly unitId?: string | null },
 ): CheckpointRecord {
+  return write(writer, db => writeCheckpointRow(db, writer.session, input, Date.now()));
+}
+
+export function recordHeadAndCheckpoint(
+  writer: Writer,
+  input: {
+    readonly name: string;
+    readonly stage: number;
+    readonly revision: Revision;
+    readonly unitId?: string | null;
+    readonly runStatus?: RunStatus;
+  },
+): CheckpointRecord {
   return write(writer, db => {
     const now = Date.now();
-    db.prepare(
-      'INSERT OR REPLACE INTO checkpoints(name, stage, commit_sha, tree_sha, unit_id, created_at) VALUES(?, ?, ?, ?, ?, ?)',
-    ).run(input.name, input.stage, input.revision.commit, input.revision.tree, input.unitId ?? null, now);
-    db.prepare("INSERT INTO events(session_id, kind, target, to_commit, created_at) VALUES(?, 'checkpoint', ?, ?, ?)")
-      .run(writer.session, input.name, input.revision.commit, now);
-    return {
-      name: input.name,
-      stage: input.stage,
-      commit: input.revision.commit,
-      tree: input.revision.tree,
-      unitId: input.unitId ?? null,
-      createdAt: now,
-    };
+    writeRunHeadRow(db, writer.runId, input.revision, now, input.runStatus);
+    return writeCheckpointRow(db, writer.session, input, now);
+  });
+}
+
+export function recordMergedUnitState(
+  writer: Writer,
+  input: {
+    readonly unitId: string;
+    readonly mergeAttemptId: number;
+    readonly baseHead: Revision;
+    readonly finalRev: Revision;
+  },
+): CheckpointRecord {
+  return write(writer, db => {
+    const now = Date.now();
+    writeRunHeadRow(db, writer.runId, input.finalRev, now, 'running');
+    const cp = writeCheckpointRow(
+      db,
+      writer.session,
+      { name: `unit:${input.unitId}`, stage: 3, revision: input.finalRev, unitId: input.unitId },
+      now,
+    );
+    const mergedCommit = input.finalRev.tree === input.baseHead.tree ? null : input.finalRev.commit;
+    const unitResult = db.prepare(
+      "UPDATE units SET status = 'done', merged_commit = ?, needs_reverify = 0, updated_at = ? WHERE id = ?",
+    ).run(mergedCommit, now, input.unitId);
+    if (!unitResult.changes) throw new Error(`Unknown unit: ${input.unitId}`);
+    const attemptResult = db.prepare(
+      "UPDATE attempts SET status = 'passed', result_commit = ?, summary = ?, duration_ms = MAX(0, ? - started_at), ended_at = ? WHERE id = ?",
+    ).run(input.finalRev.commit, `Merged unit ${input.unitId}`, now, now, input.mergeAttemptId);
+    if (!attemptResult.changes) throw new Error(`Unknown attempt: ${input.mergeAttemptId}`);
+    return cp;
+  });
+}
+
+export function applyRecoveryState(
+  writer: Writer,
+  options: {
+    readonly resetUnits?: readonly string[];
+    readonly deleteCheckpoints?: readonly string[];
+    readonly clearAllPlanState?: boolean;
+    readonly head?: { readonly revision: Revision; readonly status?: RunStatus };
+  },
+): string[] {
+  return write(writer, db => {
+    const now = Date.now();
+    const resetTaskIds: string[] = [];
+    for (const unitId of options.resetUnits ?? []) {
+      const taskIds = db.prepare('SELECT id FROM tasks WHERE unit_id = ? ORDER BY order_index, id')
+        .all(unitId)
+        .map(raw => idRowSchema.parse(raw).id);
+      const result = db.prepare(
+        "UPDATE units SET status = 'pending', base_commit = NULL, branch_commit = NULL, merged_commit = NULL, needs_reverify = 0, repair_attempts = 0, review_rounds = 0, updated_at = ? WHERE id = ?",
+      ).run(now, unitId);
+      if (!result.changes) throw new Error(`Unknown unit: ${unitId}`);
+      db.prepare(
+        "UPDATE tasks SET status = 'pending', base_commit = NULL, commit_sha = NULL, attempts = 0, updated_at = ? WHERE unit_id = ?",
+      ).run(now, unitId);
+      resetTaskIds.push(...taskIds);
+    }
+    for (const name of options.deleteCheckpoints ?? []) {
+      db.prepare('DELETE FROM checkpoints WHERE name = ?').run(name);
+    }
+    if (options.clearAllPlanState) {
+      db.prepare('DELETE FROM task_deps').run();
+      db.prepare('DELETE FROM tasks').run();
+      db.prepare('DELETE FROM unit_deps').run();
+      db.prepare('DELETE FROM units').run();
+      db.prepare("DELETE FROM guidance WHERE scope IN ('unit', 'task')").run();
+      db.prepare("UPDATE runs SET architecture = NULL, skipped_sources_json = '[]', updated_at = ? WHERE id = ?")
+        .run(now, writer.runId);
+    }
+    if (options.head) {
+      writeRunHeadRow(db, writer.runId, options.head.revision, now, options.head.status);
+    }
+    return resetTaskIds;
   });
 }
 

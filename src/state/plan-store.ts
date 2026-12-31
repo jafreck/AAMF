@@ -377,23 +377,6 @@ export function updateTask(
   });
 }
 
-export function resetUnitAndTasks(writer: Writer, unitId: string): string[] {
-  return write(writer, db => {
-    const now = Date.now();
-    const taskIds = db.prepare('SELECT id FROM tasks WHERE unit_id = ? ORDER BY order_index, id')
-      .all(unitId)
-      .map(raw => idRowSchema.parse(raw).id);
-    const result = db.prepare(
-      "UPDATE units SET status = 'pending', base_commit = NULL, branch_commit = NULL, merged_commit = NULL, needs_reverify = 0, repair_attempts = 0, review_rounds = 0, updated_at = ? WHERE id = ?",
-    ).run(now, unitId);
-    if (!result.changes) throw new Error(`Unknown unit: ${unitId}`);
-    db.prepare(
-      "UPDATE tasks SET status = 'pending', base_commit = NULL, commit_sha = NULL, attempts = 0, updated_at = ? WHERE unit_id = ?",
-    ).run(now, unitId);
-    return taskIds;
-  });
-}
-
 export function updateTaskCommitsBatch(
   writer: Writer,
   updates: readonly { readonly id: string; readonly baseCommit?: string; readonly commitSha?: string }[],

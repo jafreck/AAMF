@@ -11,12 +11,12 @@ import {
   getRun,
   listWorkIds,
   loadPlan,
-  recordCheckpoint,
   savePlan,
   saveUnitTasks,
   TaskIdCollisionError,
   updateUnit,
 } from '../state/store.ts';
+import { recordCheckpointRef } from './ref-sync.ts';
 import {
   createSingleValidator,
   dispatchAttempt,
@@ -27,8 +27,8 @@ import {
 } from './dispatch.ts';
 import { MigrationPausedError, type Services } from './services.ts';
 
-export const INLINE_TASKS_MAX_FILES = 20;
-export const INLINE_TASKS_MAX_LINES = 5_000;
+const INLINE_TASKS_MAX_FILES = 20;
+const INLINE_TASKS_MAX_LINES = 5_000;
 const MAX_PROMPT_RESERVED_IDS = 200;
 const MAX_SCOPED_TARGET_FILES = 500;
 
@@ -103,8 +103,7 @@ export async function planMigration(s: Services, signal: AbortSignal): Promise<v
     }
     const finalPlan = once.resolve(output)!;
     savePlan(s.writer, finalPlan);
-    await s.git.setRef(`${s.git.runPrefix}/checkpoints/plan`, base);
-    recordCheckpoint(s.writer, { name: 'plan', stage: 1, revision: base });
+    await recordCheckpointRef(s, { name: 'plan', stage: 1, revision: base });
     return { ok: true, value: undefined };
   });
 }
