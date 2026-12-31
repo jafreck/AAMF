@@ -18,10 +18,12 @@ import {
   loadPlan,
   recordCheckpoint,
   recordEvent,
+  resetUnitAndTasks,
   resolveSelector,
   setRunHead,
   transitiveDependents,
   updateTask,
+  updateTaskCommitsBatch,
   updateUnit,
   type UnitRecord,
 } from '../state/store.ts';
@@ -38,23 +40,10 @@ async function resetUnitState(
   unitId: string,
   options: { readonly deleteCheckpointRef?: boolean } = {},
 ): Promise<string[]> {
-  updateUnit(s.writer, unitId, {
-    status: 'pending',
-    baseCommit: null,
-    branch: null,
-    mergedCommit: null,
-    needsReverify: false,
-    repairAttempts: 0,
-    reviewRounds: 0,
-  });
+  const resetTaskIds = resetUnitAndTasks(s.writer, unitId);
   await s.git.deleteRef(`${s.git.runPrefix}/units/${unitId}`);
   if (options.deleteCheckpointRef) {
     await s.git.deleteRef(`${s.git.runPrefix}/checkpoints/unit/${unitId}`);
-  }
-  const resetTaskIds: string[] = [];
-  for (const member of listTasks(s.writer.db, unitId)) {
-    resetTaskIds.push(member.id);
-    updateTask(s.writer, member.id, { status: 'pending', baseCommit: null, commitSha: null, attempts: 0 });
   }
   return resetTaskIds;
 }
@@ -80,17 +69,20 @@ function remapTaskCommits(
   } else {
     for (const [orig, next] of byOrigCommit) baseMap.set(orig, next);
   }
+  const batch: { readonly id: string; readonly baseCommit?: string; readonly commitSha?: string }[] = [];
   for (const member of listTasks(s.writer.db, unitId)) {
     if (skipTaskIds?.has(member.id)) continue;
     const nextBase = member.baseCommit ? baseMap.get(member.baseCommit) : undefined;
     const nextSha = member.commitSha ? byOrigCommit.get(member.commitSha) : undefined;
     if (nextBase !== undefined || nextSha !== undefined) {
-      updateTask(s.writer, member.id, {
+      batch.push({
+        id: member.id,
         ...(nextBase !== undefined ? { baseCommit: nextBase } : {}),
         ...(nextSha !== undefined ? { commitSha: nextSha } : {}),
       });
     }
   }
+  updateTaskCommitsBatch(s.writer, batch);
 }
 
 export type { UndoPreview };
@@ -661,7 +653,7 @@ export async function replanUnit(
     ),
   );
   const guidance = activeGuidanceFor(db, unitId);
-  const recentAttempts = listAttempts(db, { unitId }).slice(-5).map(a => ({
+  const recentAttempts = listAttempts(db, { unitId, limit: 5 }).map(a => ({
     kind: a.kind,
     status: a.status,
     summary: a.summary,

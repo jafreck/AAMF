@@ -62,7 +62,6 @@ export interface RunRecord {
   readonly headCommit: string | null;
   readonly headTree: string | null;
   readonly sourceFingerprint: string | null;
-  readonly sourceManifest: string | null;
   readonly architecture: string | null;
   readonly skippedSources: readonly SkippedSource[];
   readonly error: string | null;
@@ -81,7 +80,6 @@ export interface UnitRecord {
   readonly status: UnitStatus;
   readonly baseCommit: string | null;
   readonly branchCommit: string | null;
-  readonly branchTree: string | null;
   readonly mergedCommit: string | null;
   readonly needsReverify: boolean;
   readonly repairAttempts: number;
@@ -166,7 +164,6 @@ const runRowSchema = z.object({
   head_commit: z.string().nullable(),
   head_tree: z.string().nullable(),
   source_fingerprint: z.string().nullable(),
-  source_manifest: z.string().nullable(),
   architecture: z.string().nullable(),
   skipped_sources_json: z.string(),
   error: z.string().nullable(),
@@ -185,7 +182,6 @@ const unitRowSchema = z.object({
   status: z.enum(['pending', 'running', 'verifying', 'reviewing', 'done', 'paused', 'failed']),
   base_commit: z.string().nullable(),
   branch_commit: z.string().nullable(),
-  branch_tree: z.string().nullable(),
   merged_commit: z.string().nullable(),
   needs_reverify: z.number(),
   repair_attempts: z.number(),
@@ -272,7 +268,8 @@ const unitDepRowSchema = z.object({ unit_id: z.string(), depends_on: z.string() 
 const taskDepRowSchema = z.object({ task_id: z.string(), depends_on: z.string() });
 const dependsOnRowSchema = z.object({ depends_on: z.string() });
 const idRowSchema = z.object({ id: z.string() });
-const startedAtRowSchema = z.object({ started_at: z.number() });
+const bodyRowSchema = z.object({ body: z.string() });
+const sourceManifestRowSchema = z.object({ source_manifest: z.string().nullable() });
 const totalRowSchema = z.object({ total: z.number() });
 
 export function mapRun(raw: unknown): RunRecord {
@@ -287,7 +284,6 @@ export function mapRun(raw: unknown): RunRecord {
     headCommit: row.head_commit,
     headTree: row.head_tree,
     sourceFingerprint: row.source_fingerprint,
-    sourceManifest: row.source_manifest,
     architecture: row.architecture,
     skippedSources: z.array(skippedSourceSchema).parse(JSON.parse(row.skipped_sources_json)),
     error: row.error,
@@ -309,7 +305,6 @@ export function mapUnit(raw: unknown, depsByUnit: ReadonlyMap<string, readonly s
     status: row.status,
     baseCommit: row.base_commit,
     branchCommit: row.branch_commit,
-    branchTree: row.branch_tree,
     mergedCommit: row.merged_commit,
     needsReverify: row.needs_reverify === 1,
     repairAttempts: row.repair_attempts,
@@ -415,6 +410,11 @@ export function getRun(db: Statements): RunRecord | undefined {
   return row ? mapRun(row) : undefined;
 }
 
+export function getSourceManifest(db: Statements): string | null {
+  const row = db.prepare('SELECT source_manifest FROM runs LIMIT 1').get();
+  return row ? sourceManifestRowSchema.parse(row).source_manifest : null;
+}
+
 export function setSourceBinding(
   writer: Writer,
   input: { readonly fingerprint: string; readonly manifest: string | null },
@@ -478,11 +478,19 @@ export function getUnit(db: Statements, unitId: string): UnitRecord | undefined 
 }
 
 export function listTasks(db: Statements, unitId?: string): TaskRecord[] {
-  const deps = readTaskDepsMap(db);
-  const rows = unitId === undefined
-    ? db.prepare(sql.READ_TASKS).all()
-    : db.prepare('SELECT * FROM tasks WHERE unit_id = ? ORDER BY order_index, id').all(unitId);
-  return rows.map(row => mapTask(row, deps));
+  if (unitId === undefined) {
+    const deps = readTaskDepsMap(db);
+    return db.prepare(sql.READ_TASKS).all().map(row => mapTask(row, deps));
+  }
+  const deps = new Map<string, string[]>();
+  for (const raw of db.prepare(sql.READ_UNIT_TASK_DEPS).all(unitId)) {
+    const { task_id, depends_on } = taskDepRowSchema.parse(raw);
+    const list = deps.get(task_id);
+    if (list) list.push(depends_on);
+    else deps.set(task_id, [depends_on]);
+  }
+  return db.prepare('SELECT * FROM tasks WHERE unit_id = ? ORDER BY order_index, id').all(unitId)
+    .map(row => mapTask(row, deps));
 }
 
 export function getTask(db: Statements, taskId: string): TaskRecord | undefined {
@@ -547,9 +555,8 @@ function writePlan(
   write(writer, db => {
     const now = Date.now();
     const preserved = options.preservedUnitIds;
-    const existingUnits = preserved?.size ? new Map(listUnits(db).map(u => [u.id, u])) : undefined;
-    const existingTasks = preserved?.size ? new Map(listTasks(db).map(t => [t.id, t])) : undefined;
-    db.prepare('DELETE FROM units').run();
+    const keptIds = new Set<string>();
+
     if (options.status) {
       db.prepare('UPDATE runs SET architecture = ?, skipped_sources_json = ?, status = ?, updated_at = ? WHERE id = ?')
         .run(plan.architecture, JSON.stringify(plan.skippedSources), options.status, now, writer.runId);
@@ -557,55 +564,76 @@ function writePlan(
       db.prepare('UPDATE runs SET architecture = ?, skipped_sources_json = ?, updated_at = ? WHERE id = ?')
         .run(plan.architecture, JSON.stringify(plan.skippedSources), now, writer.runId);
     }
+
+    if (preserved?.size) {
+      const nextIds = new Set(plan.units.map(u => u.id));
+      const deleteUnit = db.prepare('DELETE FROM units WHERE id = ?');
+      for (const raw of db.prepare('SELECT id FROM units').all()) {
+        const id = idRowSchema.parse(raw).id;
+        if (preserved.has(id) && nextIds.has(id)) keptIds.add(id);
+        else deleteUnit.run(id);
+      }
+    } else {
+      db.prepare('DELETE FROM units').run();
+    }
+
     const insertUnit = db.prepare(sql.INSERT_UNIT);
-    const insertUnitDep = db.prepare('INSERT INTO unit_deps(unit_id, depends_on) VALUES(?, ?)');
+    const updateUnitPlan = db.prepare(
+      'UPDATE units SET root = ?, package_name = ?, contract = ?, sources_json = ?, ranges_json = ?, source_lines = ?, order_index = ?, updated_at = ? WHERE id = ?',
+    );
+    const selectUnitDeps = db.prepare('SELECT depends_on FROM unit_deps WHERE unit_id = ?');
+    const deleteUnitDep = db.prepare('DELETE FROM unit_deps WHERE unit_id = ? AND depends_on = ?');
+    const insertUnitDep = db.prepare('INSERT OR IGNORE INTO unit_deps(unit_id, depends_on) VALUES(?, ?)');
     const insertTask = db.prepare(sql.INSERT_TASK);
     const insertTaskDep = db.prepare('INSERT INTO task_deps(task_id, depends_on) VALUES(?, ?)');
+
     plan.units.forEach((unit, unitIndex) => {
-      const prior = preserved?.has(unit.id) ? existingUnits?.get(unit.id) : undefined;
       const derived = !unit.sources?.length && unit.tasks.length > 0
         ? deriveUnitScopeFromTasks(unit.tasks)
         : undefined;
       const unitSources = unit.sources?.length ? [...new Set(unit.sources)].sort() : (derived?.sources ?? []);
       const resolvedRanges = unit.ranges?.length ? unit.ranges : derived?.ranges;
       const unitRanges = resolvedRanges?.length ? JSON.stringify(resolvedRanges) : null;
-      const sourceLines = unit.sourceLines ?? 0;
-      insertUnit.run(
-        unit.id, unit.root, unit.packageName ?? null, unit.contract,
-        JSON.stringify(unitSources),
-        unitRanges,
-        sourceLines,
-        prior?.status ?? 'pending',
-        prior?.baseCommit ?? null,
-        prior?.branchCommit ?? null,
-        prior?.branchTree ?? null,
-        prior?.mergedCommit ?? null,
-        prior?.needsReverify ? 1 : 0,
-        prior?.repairAttempts ?? 0,
-        prior?.reviewRounds ?? 0,
-        unitIndex,
-        now,
-      );
-    });
-    for (const unit of plan.units) {
-      for (const dep of unit.dependsOn) insertUnitDep.run(unit.id, dep);
-      unit.tasks.forEach((task, taskIndex) => {
-        const prior = preserved?.has(unit.id) ? existingTasks?.get(task.id) : undefined;
-        insertTask.run(
-          task.id, unit.id, task.description, JSON.stringify(task.sources), JSON.stringify(task.paths),
-          task.ranges ? JSON.stringify(task.ranges) : null, task.estimatedLines ?? null,
-          prior?.status ?? 'pending',
-          prior?.baseCommit ?? null,
-          prior?.commitSha ?? null,
-          prior?.attempts ?? 0,
-          taskIndex,
-          now,
+      if (keptIds.has(unit.id)) {
+        updateUnitPlan.run(
+          unit.root, unit.packageName ?? null, unit.contract,
+          JSON.stringify(unitSources), unitRanges, unit.sourceLines ?? 0,
+          unitIndex, now, unit.id,
         );
-      });
-      for (const task of unit.tasks) {
-        for (const dep of task.dependsOn) insertTaskDep.run(task.id, dep);
+      } else {
+        insertUnit.run(
+          unit.id, unit.root, unit.packageName ?? null, unit.contract,
+          JSON.stringify(unitSources),
+          unitRanges,
+          unit.sourceLines ?? 0,
+          'pending', null, null, null, 0, 0, 0, unitIndex, now,
+        );
+      }
+    });
+
+    for (const unit of plan.units) {
+      if (keptIds.has(unit.id)) {
+        const nextDeps = new Set(unit.dependsOn);
+        for (const raw of selectUnitDeps.all(unit.id)) {
+          const dep = dependsOnRowSchema.parse(raw).depends_on;
+          if (!nextDeps.has(dep)) deleteUnitDep.run(unit.id, dep);
+        }
+      }
+      for (const dep of unit.dependsOn) insertUnitDep.run(unit.id, dep);
+      if (!keptIds.has(unit.id)) {
+        unit.tasks.forEach((task, taskIndex) => {
+          insertTask.run(
+            task.id, unit.id, task.description, JSON.stringify(task.sources), JSON.stringify(task.paths),
+            task.ranges ? JSON.stringify(task.ranges) : null, task.estimatedLines ?? null,
+            'pending', null, null, 0, taskIndex, now,
+          );
+        });
+        for (const task of unit.tasks) {
+          for (const dep of task.dependsOn) insertTaskDep.run(task.id, dep);
+        }
       }
     }
+
     db.prepare("DELETE FROM guidance WHERE scope = 'unit' AND target_id NOT IN (SELECT id FROM units)").run();
     db.prepare("DELETE FROM guidance WHERE scope = 'task' AND target_id NOT IN (SELECT id FROM tasks)").run();
   });
@@ -684,26 +712,40 @@ export function updateUnit(
   },
 ): void {
   write(writer, db => {
-    const current = getUnit(db, unitId);
-    if (!current) throw new Error(`Unknown unit: ${unitId}`);
-    const branchCommit = patch.branch === undefined ? current.branchCommit : patch.branch?.commit ?? null;
-    const branchTree = patch.branch === undefined ? current.branchTree : patch.branch?.tree ?? null;
-    db.prepare(
-      `UPDATE units SET status = ?, base_commit = ?, branch_commit = ?, branch_tree = ?,
-       merged_commit = ?, needs_reverify = ?, repair_attempts = ?, review_rounds = ?, updated_at = ?
-       WHERE id = ?`,
-    ).run(
-      patch.status ?? current.status,
-      patch.baseCommit === undefined ? current.baseCommit : patch.baseCommit,
-      branchCommit,
-      branchTree,
-      patch.mergedCommit === undefined ? current.mergedCommit : patch.mergedCommit,
-      (patch.needsReverify ?? current.needsReverify) ? 1 : 0,
-      patch.repairAttempts ?? current.repairAttempts,
-      patch.reviewRounds ?? current.reviewRounds,
-      Date.now(),
-      unitId,
-    );
+    const sets: string[] = [];
+    const values: (string | number | null)[] = [];
+    if (patch.status !== undefined) {
+      sets.push('status = ?');
+      values.push(patch.status);
+    }
+    if (patch.baseCommit !== undefined) {
+      sets.push('base_commit = ?');
+      values.push(patch.baseCommit);
+    }
+    if (patch.branch !== undefined) {
+      sets.push('branch_commit = ?');
+      values.push(patch.branch?.commit ?? null);
+    }
+    if (patch.mergedCommit !== undefined) {
+      sets.push('merged_commit = ?');
+      values.push(patch.mergedCommit);
+    }
+    if (patch.needsReverify !== undefined) {
+      sets.push('needs_reverify = ?');
+      values.push(patch.needsReverify ? 1 : 0);
+    }
+    if (patch.repairAttempts !== undefined) {
+      sets.push('repair_attempts = ?');
+      values.push(patch.repairAttempts);
+    }
+    if (patch.reviewRounds !== undefined) {
+      sets.push('review_rounds = ?');
+      values.push(patch.reviewRounds);
+    }
+    sets.push('updated_at = ?');
+    values.push(Date.now(), unitId);
+    const result = db.prepare(`UPDATE units SET ${sets.join(', ')} WHERE id = ?`).run(...values);
+    if (!result.changes) throw new Error(`Unknown unit: ${unitId}`);
   });
 }
 
@@ -718,18 +760,68 @@ export function updateTask(
   },
 ): void {
   write(writer, db => {
-    const current = getTask(db, taskId);
-    if (!current) throw new Error(`Unknown task: ${taskId}`);
+    const sets: string[] = [];
+    const values: (string | number | null)[] = [];
+    if (patch.status !== undefined) {
+      sets.push('status = ?');
+      values.push(patch.status);
+    }
+    if (patch.baseCommit !== undefined) {
+      sets.push('base_commit = ?');
+      values.push(patch.baseCommit);
+    }
+    if (patch.commitSha !== undefined) {
+      sets.push('commit_sha = ?');
+      values.push(patch.commitSha);
+    }
+    if (patch.attempts !== undefined) {
+      sets.push('attempts = ?');
+      values.push(patch.attempts);
+    }
+    sets.push('updated_at = ?');
+    values.push(Date.now(), taskId);
+    const result = db.prepare(`UPDATE tasks SET ${sets.join(', ')} WHERE id = ?`).run(...values);
+    if (!result.changes) throw new Error(`Unknown task: ${taskId}`);
+  });
+}
+
+export function resetUnitAndTasks(writer: Writer, unitId: string): string[] {
+  return write(writer, db => {
+    const now = Date.now();
+    const taskIds = db.prepare('SELECT id FROM tasks WHERE unit_id = ? ORDER BY order_index, id')
+      .all(unitId)
+      .map(raw => idRowSchema.parse(raw).id);
+    const result = db.prepare(
+      "UPDATE units SET status = 'pending', base_commit = NULL, branch_commit = NULL, merged_commit = NULL, needs_reverify = 0, repair_attempts = 0, review_rounds = 0, updated_at = ? WHERE id = ?",
+    ).run(now, unitId);
+    if (!result.changes) throw new Error(`Unknown unit: ${unitId}`);
     db.prepare(
-      'UPDATE tasks SET status = ?, base_commit = ?, commit_sha = ?, attempts = ?, updated_at = ? WHERE id = ?',
-    ).run(
-      patch.status ?? current.status,
-      patch.baseCommit === undefined ? current.baseCommit : patch.baseCommit,
-      patch.commitSha === undefined ? current.commitSha : patch.commitSha,
-      patch.attempts ?? current.attempts,
-      Date.now(),
-      taskId,
-    );
+      "UPDATE tasks SET status = 'pending', base_commit = NULL, commit_sha = NULL, attempts = 0, updated_at = ? WHERE unit_id = ?",
+    ).run(now, unitId);
+    return taskIds;
+  });
+}
+
+export function updateTaskCommitsBatch(
+  writer: Writer,
+  updates: readonly { readonly id: string; readonly baseCommit?: string; readonly commitSha?: string }[],
+): void {
+  if (!updates.length) return;
+  write(writer, db => {
+    const now = Date.now();
+    const stmtBoth = db.prepare('UPDATE tasks SET base_commit = ?, commit_sha = ?, updated_at = ? WHERE id = ?');
+    const stmtBase = db.prepare('UPDATE tasks SET base_commit = ?, updated_at = ? WHERE id = ?');
+    const stmtSha = db.prepare('UPDATE tasks SET commit_sha = ?, updated_at = ? WHERE id = ?');
+    for (const item of updates) {
+      const result = item.baseCommit !== undefined && item.commitSha !== undefined
+        ? stmtBoth.run(item.baseCommit, item.commitSha, now, item.id)
+        : item.baseCommit !== undefined
+          ? stmtBase.run(item.baseCommit, now, item.id)
+          : item.commitSha !== undefined
+            ? stmtSha.run(item.commitSha, now, item.id)
+            : undefined;
+      if (result && !result.changes) throw new Error(`Unknown task: ${item.id}`);
+    }
   });
 }
 
@@ -800,13 +892,9 @@ export function listGuidance(db: Statements, activeOnly = false): GuidanceRecord
 }
 
 export function activeGuidanceFor(db: Statements, unitId?: string, taskId?: string): string[] {
-  const all = listGuidance(db, true);
-  return all
-    .filter(item =>
-      item.scope === 'global'
-      || (unitId !== undefined && item.scope === 'unit' && item.targetId === unitId)
-      || (taskId !== undefined && item.scope === 'task' && item.targetId === taskId))
-    .map(item => item.body);
+  return db.prepare(sql.READ_ACTIVE_GUIDANCE)
+    .all(unitId ?? null, unitId ?? null, taskId ?? null, taskId ?? null)
+    .map(raw => bodyRowSchema.parse(raw).body);
 }
 
 export function startAttempt(
@@ -885,9 +973,6 @@ export function finishAttempt(
 ): void {
   write(writer, db => {
     const now = Date.now();
-    const rawStarted = db.prepare('SELECT started_at FROM attempts WHERE id = ?').get(attemptId);
-    const started = rawStarted === undefined ? undefined : startedAtRowSchema.parse(rawStarted);
-    const duration = input.durationMs ?? (started ? Math.max(0, now - started.started_at) : 0);
     db.prepare(sql.FINISH_ATTEMPT).run(
       input.status,
       input.resultCommit ?? null,
@@ -900,26 +985,39 @@ export function finishAttempt(
       input.usage?.cacheRead ?? null,
       input.usage?.cacheWrite ?? null,
       input.usage?.cost ?? null,
-      duration,
+      input.durationMs ?? null,
+      now,
       now,
       attemptId,
     );
   });
 }
 
-export function listAttempts(db: Statements, filter?: { readonly unitId?: string; readonly taskId?: string }): AttemptRecord[] {
-  if (filter?.unitId !== undefined && filter?.taskId !== undefined) {
-    return db.prepare('SELECT * FROM attempts WHERE unit_id = ? AND task_id = ? ORDER BY id')
-      .all(filter.unitId, filter.taskId)
-      .map(mapAttempt);
+export function listAttempts(
+  db: Statements,
+  filter?: { readonly unitId?: string; readonly taskId?: string; readonly limit?: number },
+): AttemptRecord[] {
+  const conditions: string[] = [];
+  const params: (string | number)[] = [];
+  if (filter?.unitId !== undefined) {
+    conditions.push('unit_id = ?');
+    params.push(filter.unitId);
   }
   if (filter?.taskId !== undefined) {
-    return db.prepare('SELECT * FROM attempts WHERE task_id = ? ORDER BY id').all(filter.taskId).map(mapAttempt);
+    conditions.push('task_id = ?');
+    params.push(filter.taskId);
   }
-  if (filter?.unitId !== undefined) {
-    return db.prepare('SELECT * FROM attempts WHERE unit_id = ? ORDER BY id').all(filter.unitId).map(mapAttempt);
+  const where = conditions.length ? ` WHERE ${conditions.join(' AND ')}` : '';
+  if (filter?.limit !== undefined) {
+    const limit = Number.isFinite(filter.limit) ? Math.max(0, Math.trunc(filter.limit)) : 0;
+    if (limit === 0) return [];
+    return db.prepare(`SELECT * FROM attempts${where} ORDER BY id DESC LIMIT ?`)
+      .all(...params, limit)
+      .reverse()
+      .map(mapAttempt);
   }
-  return db.prepare(sql.READ_ATTEMPTS).all().map(mapAttempt);
+  const query = where ? `SELECT * FROM attempts${where} ORDER BY id` : sql.READ_ATTEMPTS;
+  return db.prepare(query).all(...params).map(mapAttempt);
 }
 
 export function totalTokensUsed(db: Statements): number {

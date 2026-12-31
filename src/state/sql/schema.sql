@@ -127,8 +127,10 @@ CREATE TABLE events (
   created_at INTEGER NOT NULL
 ) STRICT;
 
-CREATE INDEX idx_tasks_unit ON tasks(unit_id, order_index);
-CREATE INDEX idx_guidance_scope ON guidance(scope, target_id, active);
-CREATE INDEX idx_attempts_unit_task ON attempts(unit_id, task_id, id);
-CREATE INDEX idx_attempts_session ON attempts(session_id, id);
-CREATE INDEX idx_events_kind ON events(kind, id);
+CREATE INDEX IF NOT EXISTS idx_tasks_unit ON tasks(unit_id, order_index);
+CREATE INDEX IF NOT EXISTS idx_guidance_active ON guidance(active, id);
+CREATE INDEX IF NOT EXISTS idx_attempts_unit ON attempts(unit_id, id);
+CREATE INDEX IF NOT EXISTS idx_attempts_unit_task ON attempts(unit_id, task_id, id);
+CREATE INDEX IF NOT EXISTS idx_attempts_task ON attempts(task_id, id);
+CREATE INDEX IF NOT EXISTS idx_attempts_session ON attempts(session_id, id);
+CREATE INDEX IF NOT EXISTS idx_events_kind ON events(kind, id);
