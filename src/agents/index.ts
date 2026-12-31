@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { RateLimitGate, type AgentResponse, type PhysicalExecMiddleware } from '@cadre-dev/framework/agent';
 import { executeWithRetry } from '@cadre-dev/framework/graph';
@@ -15,6 +15,7 @@ import {
   type DispatchEnvironment,
   type InvocationDiagnostics,
 } from '../contracts.ts';
+import { withTempDir } from '../fs.ts';
 import { buildPrompt, materializePrompt, type PromptAttachment } from './prompt.ts';
 import {
   createEventLogger,
@@ -36,16 +37,12 @@ async function withAttachments<T>(
   fn: (dir?: string) => Promise<T>,
 ): Promise<T> {
   if (!attachments.length) return fn(undefined);
-  const dir = join(stateDir, `raa-input-${randomUUID()}`);
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  try {
+  return withTempDir(stateDir, 'raa-input-', async dir => {
     for (const file of attachments) {
-      await writeFile(join(dir, file.name), file.content, { mode: 0o400 });
+      await writeFile(join(dir, file.name), file.content, { encoding: 'utf8', mode: 0o400 });
     }
-    return await fn(dir);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
+    return fn(dir);
+  });
 }
 
 interface JsonObjectSpan {

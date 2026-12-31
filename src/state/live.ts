@@ -1,8 +1,9 @@
-import { readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { readFileSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { probeAdvisoryLock } from '../advisory-lock.ts';
 import { checkNameSchema, type CheckName } from '../contracts.ts';
+import { atomicWriteFileSync } from '../fs.ts';
 import { errorCode } from '../platform.ts';
 
 const sessionLockPath = (runDbFile: string) => join(dirname(runDbFile), 'session.lock');
@@ -42,14 +43,6 @@ const liveStatusSchema = z.strictObject({
   pid: z.number(),
 });
 
-function unlinkIfExists(filePath: string): void {
-  try {
-    unlinkSync(filePath);
-  } catch (error) {
-    if (errorCode(error) !== 'ENOENT') throw error;
-  }
-}
-
 function probeSessionLock(runDbFile: string): boolean | undefined {
   return probeAdvisoryLock(sessionLockPath(runDbFile));
 }
@@ -63,7 +56,6 @@ export function openLiveSession(
   const target = liveStatusPath(runDbFile);
   return {
     report(activity) {
-      const staged = `${target}.${pid}.tmp`;
       const payload: LiveStatus = {
         ...activity,
         runId: identity.runId,
@@ -73,20 +65,13 @@ export function openLiveSession(
         pid,
       };
       try {
-        writeFileSync(staged, JSON.stringify(payload), { mode: 0o600 });
-        renameSync(staged, target);
+        atomicWriteFileSync(target, JSON.stringify(payload));
       } catch (error) {
-        try {
-          unlinkIfExists(staged);
-        } catch (cleanupError) {
-          process.emitWarning(`Failed to clean up staged live status: ${String(cleanupError)}`, { code: 'RAA_LIVE_STATUS' });
-        }
         process.emitWarning(`Failed to update live status: ${String(error)}`, { code: 'RAA_LIVE_STATUS' });
       }
     },
     close() {
-      unlinkIfExists(target);
-      unlinkIfExists(`${target}.${pid}.tmp`);
+      rmSync(target, { force: true });
     },
   };
 }

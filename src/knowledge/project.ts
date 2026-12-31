@@ -1,18 +1,22 @@
-import { constants, readFileSync, realpathSync, statSync } from 'node:fs';
+import { constants, readFileSync } from 'node:fs';
 import { copyFile, mkdir, readdir, realpath, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { matchesGlob } from 'node:path/posix';
 import type { Spec } from '../config.ts';
 import { path } from '../contracts.ts';
+import {
+  ensureDirectories,
+  isExistingDirSync,
+  isExistingFileSync,
+  resolveCanonicalPathSync,
+  toPosixPath,
+} from '../fs.ts';
 import { isMetadataFile, language, sourceAdapters, type LanguageAdapter } from '../languages/index.ts';
 import {
   DEFAULT_IO_CONCURRENCY,
-  ensureDirectories,
-  errorCode,
   normalizeComparablePath,
   preservesPosixMode,
   runBounded,
-  toPosixPath,
   traverseBounded,
 } from '../platform.ts';
 import { defaultIndexers } from './indexers.ts';
@@ -39,36 +43,8 @@ function resolveAdapters(spec: Pick<Spec, 'languages'>, languages: readonly stri
   })).values()];
 }
 
-function isMissingFsError(error: unknown): boolean {
-  const code = errorCode(error);
-  return code === 'ENOENT' || code === 'ENOTDIR';
-}
-
 function canonicalFilePath(filePath: string): string {
-  try {
-    return realpathSync(filePath);
-  } catch (error) {
-    if (isMissingFsError(error)) return filePath;
-    throw error;
-  }
-}
-
-function isExistingDir(dirPath: string): boolean {
-  try {
-    return statSync(dirPath).isDirectory();
-  } catch (error) {
-    if (isMissingFsError(error)) return false;
-    throw error;
-  }
-}
-
-function isExistingFile(filePath: string): boolean {
-  try {
-    return statSync(filePath).isFile();
-  } catch (error) {
-    if (isMissingFsError(error)) return false;
-    throw error;
-  }
+  return resolveCanonicalPathSync(filePath, { allowUnresolvable: true });
 }
 
 function splitCommandLine(command: string): string[] {
@@ -116,7 +92,7 @@ function splitCommandLine(command: string): string[] {
 function hasCompleteResponseFiles(args: readonly string[], workingDirectory: string): boolean {
   for (const arg of args) {
     if (!arg.startsWith('@') || arg.length === 1) continue;
-    if (!isExistingFile(resolve(workingDirectory, arg.slice(1)))) return false;
+    if (!isExistingFileSync(resolve(workingDirectory, arg.slice(1)))) return false;
   }
   return true;
 }
@@ -126,7 +102,7 @@ function inspectCompilationDatabase(compdbPath: string): {
   readonly viableEntries: number;
   readonly entries: readonly CompilationEntry[];
 } | null {
-  if (!isExistingFile(compdbPath)) return null;
+  if (!isExistingFileSync(compdbPath)) return null;
   let raw: unknown;
   try {
     raw = JSON.parse(readFileSync(compdbPath, 'utf8'));
@@ -150,9 +126,9 @@ function inspectCompilationDatabase(compdbPath: string): {
     }
     if (!directory || !file || !args?.length) continue;
     const workingDirectory = resolve(baseDir, directory);
-    if (!isExistingDir(workingDirectory)) continue;
+    if (!isExistingDirSync(workingDirectory)) continue;
     const resolvedFile = canonicalFilePath(resolve(workingDirectory, file));
-    if (!isExistingFile(resolvedFile)) continue;
+    if (!isExistingFileSync(resolvedFile)) continue;
     viableEntries++;
     entries.push({
       filePath: resolvedFile,

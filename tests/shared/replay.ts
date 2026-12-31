@@ -18,7 +18,7 @@ import {
   type Environment,
   type Usage,
 } from '../../src/contracts.ts';
-import { containsPath } from '../../src/platform.ts';
+import { containsPath } from '../../src/fs.ts';
 
 const count = z.int().nonnegative().optional();
 const fixtureSchema = z.strictObject({

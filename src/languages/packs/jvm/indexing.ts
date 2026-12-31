@@ -1,6 +1,7 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { SaxesParser } from 'saxes';
+import { readTextFileIfPresent } from '../../../fs.ts';
 import { errorCode } from '../../../platform.ts';
 
 function mavenProfiles(text: string) {
@@ -35,10 +36,10 @@ function mavenProfiles(text: string) {
 
 async function hasRootPom(root: string) {
   try {
-    await readFile(join(root, 'pom.xml'));
-    return true;
+    return (await stat(join(root, 'pom.xml'))).isFile();
   } catch (error) {
-    if (errorCode(error) === 'ENOENT') return false;
+    const code = errorCode(error);
+    if (code === 'ENOENT' || code === 'ENOTDIR') return false;
     throw error;
   }
 }
@@ -49,13 +50,8 @@ export async function jvmConflictExclusions(root: string): Promise<readonly stri
 }
 
 export async function prepareJvmMirror(root: string, mirrorRoot: string, files: readonly string[], signal: AbortSignal) {
-  let text: string;
-  try {
-    text = await readFile(join(root, 'pom.xml'), 'utf8');
-  } catch (error) {
-    if (errorCode(error) === 'ENOENT') return;
-    throw error;
-  }
+  const text = await readTextFileIfPresent(join(root, 'pom.xml'), { signal });
+  if (text === undefined) return;
   const selectedPrefixes = new Set<string>();
   for (const file of files) {
     selectedPrefixes.add(file);
@@ -74,14 +70,9 @@ export async function prepareJvmMirror(root: string, mirrorRoot: string, files: 
   const directory = join(mirrorRoot, '.mvn');
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const file = join(directory, 'maven.config');
-  let prior = '';
-  try {
-    prior = await readFile(file, 'utf8');
-  } catch (error) {
-    if (errorCode(error) !== 'ENOENT') throw error;
-  }
+  const prior = await readTextFileIfPresent(file, { signal }) ?? '';
   const line = `-P${profiles.join(',')}`;
   if (prior.split(/\r?\n/u).some(entry => entry.trim() === line)) return;
   const content = prior.trimEnd();
-  await writeFile(file, `${content ? `${content}\n` : ''}${line}\n`, { signal });
+  await writeFile(file, `${content ? `${content}\n` : ''}${line}\n`, { encoding: 'utf8', signal });
 }

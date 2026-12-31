@@ -1,8 +1,9 @@
-import { lstat, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { matchesGlob } from 'node:path/posix';
 import type { Spec } from '../config.ts';
 import { findOverlappingPaths, isGlobPath, path } from '../contracts.ts';
+import { lstatIfPresent } from '../fs.ts';
 import { preservesPosixMode } from '../platform.ts';
 
 export interface DeliverableAsset {
@@ -69,9 +70,7 @@ export async function copyAssets(
     let file = cwd;
     for (const part of asset.target.split('/')) {
       file = join(file, part);
-      const metadata = await lstat(file).catch((error: NodeJS.ErrnoException) => {
-        if (error.code !== 'ENOENT') throw error;
-      });
+      const metadata = await lstatIfPresent(file);
       if (!metadata) break;
       if (metadata.isSymbolicLink() || (file === dest ? !metadata.isFile() : !metadata.isDirectory())) {
         throw new Error(`Invalid asset destination: ${asset.target}`);

@@ -20,8 +20,9 @@ import {
 import { Sandbox } from '@cadre-dev/framework/sandbox';
 import type { ModelRoute, Spec } from '../config.ts';
 import type { AgentAssignment, DispatchEnvironment } from '../contracts.ts';
+import { ensureDirectories, removeTree } from '../fs.ts';
 import { cacheEnvironment, language, sharedCacheEnvironment } from '../languages/index.ts';
-import { removeTree, verifyConfinement } from '../platform.ts';
+import { verifyConfinement } from '../platform.ts';
 import type { BuiltPrompt } from './prompt.ts';
 import { ROLES, type RoleGrants } from './roles.ts';
 
@@ -222,7 +223,7 @@ export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, 
       : undefined;
     const sharedCache = sharedCacheRoot ? sharedCacheEnvironment(adapterPack, sharedCacheRoot) : undefined;
     if (sharedCacheRoot && sharedCache) {
-      await Promise.all(Object.values(sharedCache).map(dir => mkdir(dir, { recursive: true, mode: 0o700 })));
+      await ensureDirectories(Object.values(sharedCache), 0o700);
       writableRoots.push(sharedCacheRoot);
     }
     const localBinPath = grants.shell && adapterPack.env.localBinDirs.length

@@ -1,13 +1,13 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { createReadStream } from 'node:fs';
-import { lstat, readdir, realpath } from 'node:fs/promises';
+import { lstat, readdir } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { Socket } from 'node:net';
-import { isAbsolute, join, posix, resolve } from 'node:path';
+import { join, posix, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { z } from 'zod';
 import type { CheckResult, VerifyMcpOptions, VerifyMcpServer } from '../contracts.ts';
-import { containsPath, errorCode, normalizeComparablePath } from '../platform.ts';
+import { openConfinedRead, resolveCanonicalPath } from '../fs.ts';
+import { errorCode, normalizeComparablePath } from '../platform.ts';
 import { sliceHeadUtf8 } from './index.ts';
 
 const PROTOCOL_VERSION = '2025-03-26';
@@ -127,11 +127,7 @@ async function listFilesRecursive(
 }
 
 async function canonicalKey(dir: string): Promise<string> {
-  const canonical = await realpath(resolve(dir)).catch((error: unknown) => {
-    if (errorCode(error) === 'ENOENT') return resolve(dir);
-    throw error;
-  });
-  return normalizeComparablePath(canonical);
+  return normalizeComparablePath(await resolveCanonicalPath(dir, { allowUnresolvable: true }));
 }
 
 async function resolveAllowedLogDir(
@@ -156,31 +152,9 @@ async function readSafeLogSlice(
   relFile: string,
   options: { readonly offsetLine: number; readonly limitLines: number; readonly contains?: string },
 ) {
-  if (
-    !relFile
-    || relFile.includes('\0')
-    || relFile.includes('\\')
-    || isAbsolute(relFile)
-    || relFile.split('/').some(part => part === '' || part === '.' || part === '..')
-  ) {
-    throw new Error(`Invalid relative log path: ${relFile}`);
-  }
-  const canonicalRoot = await realpath(allowedDir);
-  const candidate = resolve(canonicalRoot, relFile);
-  if (!containsPath(canonicalRoot, candidate)) {
-    throw new Error(`Path escapes oracle log directory: ${relFile}`);
-  }
-  const canonicalFile = await realpath(candidate);
-  if (!containsPath(canonicalRoot, canonicalFile)) {
-    throw new Error(`Symlink escapes oracle log directory: ${relFile}`);
-  }
-  const info = await lstat(canonicalFile);
-  if (!info.isFile()) {
-    throw new Error(`Log target is not a regular file: ${relFile}`);
-  }
-
-  const stream = createReadStream(canonicalFile, { encoding: 'utf8' });
-  const reader = createInterface({ input: stream, crlfDelay: Infinity });
+  const handle = await openConfinedRead(allowedDir, relFile);
+  let stream: ReturnType<typeof handle.createReadStream> | undefined;
+  let reader: ReturnType<typeof createInterface> | undefined;
 
   let totalLines = 0;
   let matchedLines = 0;
@@ -192,6 +166,8 @@ async function readSafeLogSlice(
   const endMatch = options.offsetLine + options.limitLines - 1;
 
   try {
+    stream = handle.createReadStream({ encoding: 'utf8', autoClose: true });
+    reader = createInterface({ input: stream, crlfDelay: Infinity });
     for await (const rawLine of reader) {
       totalLines += 1;
       if (options.contains !== undefined && !rawLine.includes(options.contains)) continue;
@@ -219,8 +195,16 @@ async function readSafeLogSlice(
       returnedLines += 1;
     }
   } finally {
-    reader.close();
-    stream.destroy();
+    reader?.close();
+    if (stream) {
+      if (!stream.closed) {
+        const closed = new Promise<void>(resolveClose => stream!.once('close', resolveClose));
+        stream.destroy();
+        await closed;
+      }
+    } else {
+      await handle.close();
+    }
   }
 
   return {
