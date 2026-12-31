@@ -13,7 +13,7 @@ import {
   type Unit,
   type Usage,
 } from '../contracts.ts';
-import { sourceRetrieval } from '../knowledge/index.ts';
+import { isBoundSource } from '../knowledge/index.ts';
 import { isLockfile, language } from '../languages/index.ts';
 import {
   activeGuidanceFor,
@@ -127,7 +127,7 @@ export async function dispatchAttempt(
           cwd: params.cwd,
           sourceRoot: s.source?.root ?? s.spec.source.path,
           signal,
-          retrieval: s.source ? sourceRetrieval(s.source) : undefined,
+          retrieval: s.source && isBoundSource(s.source) ? s.source.retrieval : undefined,
           verifyMcp: params.verifyMcp,
           oracleLogDir: params.oracleLogDir,
           validateResponse: params.validate,

@@ -8,7 +8,7 @@ import {
   type Unit,
 } from '../contracts.ts';
 import { copyAssets, deliverables } from '../knowledge/assets.ts';
-import { readBoundFile, sourceAssetFiles, sourceManifest } from '../knowledge/index.ts';
+import { isBoundSource } from '../knowledge/index.ts';
 import {
   activeGuidanceFor,
   finishAttempt,
@@ -643,7 +643,7 @@ async function initialize(s: Services): Promise<void> {
   const first = await s.git.initial();
   setSourceBinding(s.writer, {
     fingerprint: s.source.fingerprint,
-    manifest: sourceManifest(s.source) ?? null,
+    manifest: isBoundSource(s.source) ? s.source.manifest : null,
   });
   await advanceHeadCheckpoint(s, { name: 'init', stage: 0, revision: first, runStatus: 'init' });
 }
@@ -657,10 +657,12 @@ async function scaffold(s: Services, signal: AbortSignal): Promise<void> {
   if (!planCp) throw new Error('Scaffolding requires plan checkpoint');
   let base: Revision = { commit: planCp.commit, tree: planCp.tree };
 
-  const assets = deliverables(s.spec, sourceAssetFiles(s.source));
+  const boundSource = isBoundSource(s.source) ? s.source : undefined;
+  const assets = deliverables(s.spec, boundSource?.assetFiles);
   if (assets.length) {
+    if (!boundSource) throw new Error('Deliverable assets require a bound source snapshot');
     base = await s.git.checkout(base, async cwd => {
-      await copyAssets((file, sig) => readBoundFile(s.source, file, sig), assets, cwd, signal);
+      await copyAssets((file, sig) => boundSource.readFile(file, sig), assets, cwd, signal);
       const { revision } = await s.git.commitWorktree(cwd, base, 'scaffold:deliverables', { kind: 'scaffold' });
       return revision;
     });
