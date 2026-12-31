@@ -78,6 +78,66 @@ describe('React Flow dashboard HTTP and SSE server', () => {
         expect(html).toContain('<title>RewriteAlmostAnything · sample</title>');
         expect(html).toContain('[data-status="verifying"]');
 
+        const jsRes = await fetch(`${baseUrl}/app.js`);
+        expect(jsRes.status).toBe(200);
+        expect(jsRes.headers.get('cache-control')).toBe('no-cache');
+        const etag = jsRes.headers.get('etag');
+        expect(etag).toBeTruthy();
+        expect((await jsRes.text()).length).toBeGreaterThan(0);
+
+        const js304Res = await fetch(`${baseUrl}/app.js`, { headers: { 'if-none-match': etag! } });
+        expect(js304Res.status).toBe(304);
+        expect(js304Res.headers.get('cache-control')).toBe('no-cache');
+        expect(js304Res.headers.get('etag')).toBe(etag);
+        expect(await js304Res.text()).toBe('');
+
+        const summaryRes = await fetch(`${baseUrl}/api/summary`);
+        expect(summaryRes.status).toBe(200);
+        expect(summaryRes.headers.get('cache-control')).toBe('no-store');
+        const summary = await summaryRes.json() as {
+          availability: string;
+          summary: { units: { total: number }; totals: { calls: number }; activeGuidance: unknown[] } | null;
+        };
+        expect(summary.availability).toBe('ready');
+        expect(summary.summary?.units.total).toBe(3);
+        expect(summary.summary?.totals.calls).toBe(1);
+        expect(summary.summary?.activeGuidance).toHaveLength(1);
+
+        const unitsPage1Res = await fetch(`${baseUrl}/api/units?limit=2&offset=0`);
+        expect(unitsPage1Res.status).toBe(200);
+        const unitsPage1 = await unitsPage1Res.json() as { items: { id: string }[]; total: number; hasMore: boolean };
+        expect(unitsPage1.total).toBe(3);
+        expect(unitsPage1.hasMore).toBe(true);
+        expect(unitsPage1.items.map(u => u.id)).toEqual(['alpha', 'beta']);
+
+        const unitsPage2Res = await fetch(`${baseUrl}/api/units?limit=2&offset=2&status=`);
+        expect(unitsPage2Res.status).toBe(200);
+        const unitsPage2 = await unitsPage2Res.json() as {
+          items: { id: string; dependsOn: string[] }[];
+          total: number;
+          hasMore: boolean;
+        };
+        expect(unitsPage2.total).toBe(3);
+        expect(unitsPage2.hasMore).toBe(false);
+        expect(unitsPage2.items.map(u => u.id)).toEqual(['app']);
+        expect(unitsPage2.items[0]!.dependsOn).toEqual(['alpha', 'beta']);
+
+        const attemptsPageRes = await fetch(`${baseUrl}/api/attempts?unit=alpha&task=&status=passed&limit=10&offset=0`);
+        expect(attemptsPageRes.status).toBe(200);
+        const attemptsPage = await attemptsPageRes.json() as {
+          items: { id: number; unitId: string }[];
+          total: number;
+          hasMore: boolean;
+        };
+        expect(attemptsPage.total).toBe(1);
+        expect(attemptsPage.hasMore).toBe(false);
+        expect(attemptsPage.items.map(a => a.id)).toEqual([1]);
+
+        for (const badQuery of ['?offset=', '?limit=', '?limit=0', '?limit=1e2', '?offset=-1', '?offset=01']) {
+          expect((await fetch(`${baseUrl}/api/units${badQuery}`)).status).toBe(400);
+          expect((await fetch(`${baseUrl}/api/attempts${badQuery}`)).status).toBe(400);
+        }
+
         const snapRes = await fetch(`${baseUrl}/api/snapshot`);
         expect(snapRes.status).toBe(200);
         expect(snapRes.headers.get('cache-control')).toBe('no-store');
@@ -691,12 +751,16 @@ describe('React Flow dashboard HTTP and SSE server', () => {
         expect(detailRes.status).toBe(200);
         const detail = await detailRes.json() as DashboardLoreCommunityDetail;
         expect(detail.id).toBe(entryRoot.id);
+        expect(detail.totalWholeFiles).toBe(detail.wholeFiles.length);
+        expect(detail.totalPartialFiles).toBe(detail.partialFiles.length);
         expect(detail.hasEntryPoint).toBe(true);
         expect(detail.hasSplitFile).toBe(true);
         expect(detail.unitIds).toEqual(['unit-alpha', 'unit-beta']);
         const alphaOwner = detail.unitOwnership.find(o => o.unitId === 'unit-alpha');
         const betaOwner = detail.unitOwnership.find(o => o.unitId === 'unit-beta');
         expect(alphaOwner?.wholeFiles).toContain('d0/s0/f1.ts');
+        expect(alphaOwner?.totalWholeFiles).toBe(alphaOwner?.wholeFiles.length);
+        expect(alphaOwner?.totalPartialFiles).toBe(1);
         expect(alphaOwner?.partialFiles).toEqual([{ filePath: 'd0/s0/f0.ts', ranges: [{ start: 1, end: 1 }] }]);
         expect(betaOwner?.partialFiles).toEqual([{ filePath: 'd0/s0/f0.ts', ranges: [{ start: 2, end: 2 }] }]);
 

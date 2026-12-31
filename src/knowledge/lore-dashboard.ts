@@ -23,7 +23,8 @@ import {
 } from '../contracts.ts';
 import { errorCode } from '../platform.ts';
 
-const COMMUNITY_CACHE_LIMIT = 128;
+const COMMUNITY_CACHE_LIMIT = 16;
+const MAX_COMMUNITY_DETAIL_FILES = 200;
 
 interface CachedCommunityEntry {
   readonly graph: CommunityGraphResult;
@@ -338,17 +339,24 @@ export function readLoreCommunityDetail(
     .sort(([a], [b]) => compareText(a, b))
     .map(([unitId, bucket]) => ({
       unitId,
-      wholeFiles: [...bucket.wholeFiles].sort(),
+      wholeFiles: [...bucket.wholeFiles].sort().slice(0, MAX_COMMUNITY_DETAIL_FILES),
+      totalWholeFiles: bucket.wholeFiles.size,
       partialFiles: [...bucket.partialFiles.entries()]
         .sort(([a], [b]) => compareText(a, b))
+        .slice(0, MAX_COMMUNITY_DETAIL_FILES)
         .map(([filePath, rawRanges]) => ({
           filePath,
           ranges: mergeLineRanges(rawRanges),
         })),
+      totalPartialFiles: bucket.partialFiles.size,
     }));
 
   return {
     ...resolved,
+    wholeFiles: resolved.wholeFiles.slice(0, MAX_COMMUNITY_DETAIL_FILES),
+    partialFiles: resolved.partialFiles.slice(0, MAX_COMMUNITY_DETAIL_FILES),
+    totalWholeFiles: resolved.wholeFiles.length,
+    totalPartialFiles: resolved.partialFiles.length,
     hasEntryPoint,
     hasSplitFile,
     unitIds: unitOwnership.map(item => item.unitId),

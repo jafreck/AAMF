@@ -42,7 +42,7 @@ import { checkPaths } from './preflight.ts';
 import { containsPath, errorCode } from './platform.ts';
 import { generateReport } from './reporting/index.ts';
 import { openLiveSession } from './state/live.ts';
-import { queryRun, readFacts, readTaskContext, runAvailability } from './state/read-model.ts';
+import { queryRun, readRunSummary, readTaskContext, runAvailability } from './state/read-model.ts';
 import { claim, finish, open, snapshot } from './state/schema.ts';
 import {
   addGuidance,
@@ -92,13 +92,13 @@ function applyModelOverride(spec: Spec, modelName?: string): Spec {
 }
 
 async function writeSessionReport(spec: Spec, db: DatabaseSync, session: string): Promise<string> {
-  const facts = readFacts(db);
-  if (!facts) return join(spec.stateDir, 'reports');
+  const summary = readRunSummary(db);
+  if (!summary) return join(spec.stateDir, 'reports');
   const directory = join(spec.stateDir, 'reports');
   await mkdir(directory, { recursive: true, mode: 0o700 });
   for (const [ext, content] of [
-    ['json', JSON.stringify(generateReport(facts, 'json'), null, 2)],
-    ['md', generateReport(facts, 'markdown')],
+    ['json', JSON.stringify(generateReport(summary, 'json'), null, 2)],
+    ['md', generateReport(summary, 'markdown')],
   ] as const) {
     const target = join(directory, `${session}.${ext}`);
     const staged = `${target}.tmp`;

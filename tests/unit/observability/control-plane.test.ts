@@ -3,7 +3,7 @@ import { previewUndo } from '../../../src/migration/recovery.ts';
 import {
   formatCheckpointHuman,
   formatGuidanceHuman,
-  formatLiveStatusLine,
+  formatLiveSummaryLine,
   formatPreflightHuman,
   formatSnapshotHuman,
 } from '../../../src/observability/cli-format.ts';
@@ -14,7 +14,13 @@ import {
 } from '../../../src/observability/client/stages.ts';
 import { formatCost } from '../../../src/observability/model.ts';
 import { projectFacts } from '../../../src/observability/projection.ts';
-import { readFacts } from '../../../src/state/read-model.ts';
+import {
+  readAttemptsPage,
+  readFacts,
+  readFailedAttempts,
+  readRunSummary,
+  readUnitsPage,
+} from '../../../src/state/read-model.ts';
 import { claim, finish, open } from '../../../src/state/schema.ts';
 import {
   finishAttempt,
@@ -114,7 +120,9 @@ describe('telemetry, live workers, unpriced cost, and CLI formatters', () => {
       .toContain('✓ Preflight passed');
     expect(formatPreflightHuman({ ok: false, error: 'Missing git' })).toContain('✗ Preflight failed: Missing git');
     expect(formatSnapshotHuman(snap)).toContain('Units:        1/3 done');
-    expect(formatLiveStatusLine(snap, 'http://127.0.0.1:4173')).toContain('1 active');
+    const summary = readRunSummary(db)!;
+    expect(formatLiveSummaryLine({ availability: 'ready', live: snap.live, summary }, 'http://127.0.0.1:4173'))
+      .toContain('1 active');
     expect(formatGuidanceHuman([])).toBe('No guidance recorded.');
     expect(formatCheckpointHuman({ name: 'final', stage: 4, commit: 'a'.repeat(40), tree: 'b'.repeat(40), unitId: null, createdAt: 1 }, 'run'))
       .toContain('✓ run reached checkpoint final');
@@ -151,5 +159,72 @@ describe('telemetry, live workers, unpriced cost, and CLI formatters', () => {
     const t1 = computeRunTelemetry(crashedSnap, facts.run.createdAt + 60_000);
     const t2 = computeRunTelemetry(crashedSnap, facts.run.createdAt + 600_000);
     expect(t1.elapsedMs).toBe(t2.elapsedMs);
+  });
+
+  it('reads paginated units, paginated attempts, failed attempts, and run summary accurately', () => {
+    const spec = makeSpec('/tmp/obs-read-model');
+    using db = open(':memory:');
+    const writer = claim(db, spec);
+    savePlan(writer, makeMultiUnitPlan());
+    const rev = { commit: '1'.repeat(40), tree: '2'.repeat(40) };
+    setRunHead(writer, rev, 'running');
+    recordCheckpoint(writer, { name: 'init', stage: 0, revision: rev });
+    updateUnit(writer, 'alpha', { status: 'done' });
+    updateUnit(writer, 'beta', { status: 'failed' });
+    updateTask(writer, 'alpha-a', { status: 'done' });
+    updateTask(writer, 'beta-c', { status: 'failed' });
+
+    const passedId = startAttempt(writer, { unitId: 'alpha', taskId: 'alpha-a', kind: 'task', role: 'worker', model: 'sonnet' });
+    finishAttempt(writer, passedId, { status: 'passed', summary: 'alpha ok', usage: { input: 100, output: 50, cost: 0.01 } });
+    const failedId = startAttempt(writer, { unitId: 'beta', taskId: 'beta-c', kind: 'task', role: 'worker', model: 'sonnet' });
+    finishAttempt(writer, failedId, { status: 'failed', summary: 'beta err', diagnostics: 'compile failed', usage: { input: 200, output: 75, cost: 0.02 } });
+    const pausedId = startAttempt(writer, { unitId: 'beta', taskId: 'beta-c', kind: 'repair', role: 'worker', model: 'sonnet' });
+    finishAttempt(writer, pausedId, { status: 'paused', summary: 'budget reached' });
+    const activeId = startAttempt(writer, { unitId: 'app', taskId: 'app-main', kind: 'task', role: 'worker', model: 'sonnet' });
+
+    const summary = readRunSummary(db)!;
+    expect(summary.units).toEqual({ total: 3, done: 1, inProgress: 0, paused: 0, failed: 1, pending: 1 });
+    expect(summary.tasks).toEqual({ total: 4, done: 1, inProgress: 0, paused: 0, failed: 1, pending: 2 });
+    expect(summary.totals.calls).toBe(4);
+    expect(summary.totals.inputTokens).toBe(300);
+    expect(summary.totals.outputTokens).toBe(125);
+    expect(summary.totals.cost).toBeCloseTo(0.03);
+    expect(summary.activeCount).toBe(1);
+    expect(summary.checkpoints).toHaveLength(1);
+
+    const unitsPage1 = readUnitsPage(db, { limit: 2, offset: 0 });
+    expect(unitsPage1.total).toBe(3);
+    expect(unitsPage1.hasMore).toBe(true);
+    expect(unitsPage1.items.map(u => u.id)).toEqual(['alpha', 'beta']);
+
+    const unitsPage2 = readUnitsPage(db, { limit: 2, offset: 2 });
+    expect(unitsPage2.total).toBe(3);
+    expect(unitsPage2.hasMore).toBe(false);
+    expect(unitsPage2.items.map(u => u.id)).toEqual(['app']);
+    expect(unitsPage2.items[0]!.dependsOn).toEqual(['alpha', 'beta']);
+
+    const failedUnits = readUnitsPage(db, { status: 'failed' });
+    expect(failedUnits.total).toBe(1);
+    expect(failedUnits.hasMore).toBe(false);
+    expect(failedUnits.items.map(u => u.id)).toEqual(['beta']);
+
+    const attemptsPage1 = readAttemptsPage(db, { limit: 2, offset: 0 });
+    expect(attemptsPage1.total).toBe(4);
+    expect(attemptsPage1.hasMore).toBe(true);
+    expect(attemptsPage1.items.map(a => a.id)).toEqual([activeId, pausedId]);
+
+    const attemptsPage2 = readAttemptsPage(db, { limit: 2, offset: 2 });
+    expect(attemptsPage2.total).toBe(4);
+    expect(attemptsPage2.hasMore).toBe(false);
+    expect(attemptsPage2.items.map(a => a.id)).toEqual([failedId, passedId]);
+
+    const betaAttempts = readAttemptsPage(db, { unitId: 'beta', status: 'failed' });
+    expect(betaAttempts.total).toBe(1);
+    expect(betaAttempts.hasMore).toBe(false);
+    expect(betaAttempts.items.map(a => a.id)).toEqual([failedId]);
+
+    const failed = readFailedAttempts(db);
+    expect(failed.map(a => a.id)).toEqual([failedId, pausedId]);
+    expect(failed[0]!.diagnostics).toBe('compile failed');
   });
 });

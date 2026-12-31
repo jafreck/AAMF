@@ -43,6 +43,57 @@ export interface CostTotals {
   readonly cost: number | null;
 }
 
+export interface StatusCounts {
+  readonly total: number;
+  readonly done: number;
+  readonly inProgress: number;
+  readonly paused: number;
+  readonly failed: number;
+  readonly pending: number;
+}
+
+export interface RunSummary {
+  readonly marker: RunMarker;
+  readonly run: RunRecord;
+  readonly units: StatusCounts;
+  readonly tasks: StatusCounts;
+  readonly totals: CostTotals;
+  readonly activeCount: number;
+  readonly checkpoints: readonly CheckpointRecord[];
+  readonly activeGuidance: readonly GuidanceRecord[];
+  readonly recentEvents: readonly EventRecord[];
+}
+
+export interface AttemptSummaryRecord {
+  readonly id: number;
+  readonly sessionId: string;
+  readonly unitId: string | null;
+  readonly taskId: string | null;
+  readonly scope: AttemptRecord['scope'];
+  readonly kind: AttemptRecord['kind'];
+  readonly role: AttemptRecord['role'];
+  readonly model: string | null;
+  readonly promptHash: string | null;
+  readonly baseCommit: string | null;
+  readonly resultCommit: string | null;
+  readonly status: AttemptRecord['status'];
+  readonly summary: string | null;
+  readonly inputTokens: number | null;
+  readonly outputTokens: number | null;
+  readonly cacheRead: number | null;
+  readonly cacheWrite: number | null;
+  readonly cost: number | null;
+  readonly durationMs: number | null;
+  readonly startedAt: number;
+  readonly endedAt: number | null;
+}
+
+export interface PageResult<T> {
+  readonly items: readonly T[];
+  readonly total: number;
+  readonly hasMore: boolean;
+}
+
 export interface RunFacts {
   readonly marker: RunMarker;
   readonly run: RunRecord;
@@ -57,7 +108,224 @@ export interface RunFacts {
 
 const versionRow = z.object({ user_version: z.number() });
 const unchangedRow = z.object({ id: z.string(), revision: z.number(), owner: z.string().nullable() });
+const statusCountRow = z.object({ status: z.string(), count: z.number() });
+const totalCountRow = z.object({ total: z.number() });
+const unitIdRow = z.object({ id: z.string() });
+const unitDepRow = z.object({ unit_id: z.string(), depends_on: z.string() });
+const costTotalsRow = z.object({
+  calls: z.number(),
+  input_tokens: z.number(),
+  output_tokens: z.number(),
+  cache_read: z.number(),
+  cache_write: z.number(),
+  cost: z.number().nullable(),
+  active_count: z.number(),
+});
+const attemptSummaryRow = z.object({
+  id: z.number(),
+  session_id: z.string(),
+  unit_id: z.string().nullable(),
+  task_id: z.string().nullable(),
+  scope: z.enum(['setup', 'unit', 'finalization']),
+  kind: z.enum(['plan', 'plan-unit', 'replan', 'scaffold', 'task', 'check', 'repair', 'review', 'conflict', 'merge']),
+  role: z.enum(['planner', 'worker', 'reviewer']).nullable(),
+  model: z.string().nullable(),
+  prompt_hash: z.string().nullable(),
+  base_commit: z.string().nullable(),
+  result_commit: z.string().nullable(),
+  status: z.enum(['running', 'passed', 'failed', 'paused', 'cancelled', 'interrupted']),
+  summary: z.string().nullable(),
+  input_tokens: z.number().nullable(),
+  output_tokens: z.number().nullable(),
+  cache_read: z.number().nullable(),
+  cache_write: z.number().nullable(),
+  cost: z.number().nullable(),
+  duration_ms: z.number().nullable(),
+  started_at: z.number(),
+  ended_at: z.number().nullable(),
+});
 const unreadableSqliteCodes = new Set([1, 3, 10, 11, 14, 26]);
+
+function aggregateStatusCounts(rows: readonly unknown[]): StatusCounts {
+  let total = 0;
+  let done = 0;
+  let inProgress = 0;
+  let paused = 0;
+  let failed = 0;
+  let pending = 0;
+  for (const raw of rows) {
+    const { status, count } = statusCountRow.parse(raw);
+    total += count;
+    switch (status) {
+      case 'done':
+        done += count;
+        break;
+      case 'running':
+      case 'verifying':
+      case 'reviewing':
+        inProgress += count;
+        break;
+      case 'paused':
+        paused += count;
+        break;
+      case 'failed':
+        failed += count;
+        break;
+      default:
+        pending += count;
+        break;
+    }
+  }
+  return { total, done, inProgress, paused, failed, pending };
+}
+
+export function readCostTotals(db: Statements): CostTotals & { readonly activeCount: number } {
+  const row = costTotalsRow.parse(db.prepare(sql.READ_COST_TOTALS).get());
+  return {
+    calls: row.calls,
+    inputTokens: row.input_tokens,
+    outputTokens: row.output_tokens,
+    cacheRead: row.cache_read,
+    cacheWrite: row.cache_write,
+    cost: row.cost,
+    activeCount: row.active_count,
+  };
+}
+
+export function readRunSummary(db: Statements, recentEventLimit = 20): RunSummary | null {
+  const rawRun = db.prepare(sql.READ_RUN).get();
+  if (!rawRun) return null;
+  const run = mapRun(rawRun);
+  const units = aggregateStatusCounts(db.prepare(sql.READ_UNIT_STATUS_COUNTS).all());
+  const tasks = aggregateStatusCounts(db.prepare(sql.READ_TASK_STATUS_COUNTS).all());
+  const costRow = readCostTotals(db);
+  const checkpoints = db.prepare(sql.READ_CHECKPOINTS).all().map(mapCheckpoint);
+  const activeGuidance = db.prepare(sql.READ_ACTIVE_GUIDANCE_LIST).all().map(mapGuidance);
+  const recentEvents = db.prepare(sql.READ_RECENT_EVENTS).all(recentEventLimit).reverse().map(mapEvent);
+  return {
+    marker: { runId: run.id, revision: run.revision },
+    run,
+    units,
+    tasks,
+    totals: {
+      calls: costRow.calls,
+      inputTokens: costRow.inputTokens,
+      outputTokens: costRow.outputTokens,
+      cacheRead: costRow.cacheRead,
+      cacheWrite: costRow.cacheWrite,
+      cost: costRow.cost,
+    },
+    activeCount: costRow.activeCount,
+    checkpoints,
+    activeGuidance,
+    recentEvents,
+  };
+}
+
+export function readUnitsList(db: Statements): UnitRecord[] {
+  const deps = readUnitDepsMap(db);
+  return db.prepare(sql.READ_UNITS).all().map(row => mapUnit(row, deps));
+}
+
+export function readTasksList(db: Statements): TaskRecord[] {
+  const deps = readTaskDepsMap(db);
+  return db.prepare(sql.READ_TASKS).all().map(row => mapTask(row, deps));
+}
+
+export function readGuidanceList(db: Statements): GuidanceRecord[] {
+  return db.prepare(sql.READ_GUIDANCE).all().map(mapGuidance);
+}
+
+export function readCheckpointsList(db: Statements): CheckpointRecord[] {
+  return db.prepare(sql.READ_CHECKPOINTS).all().map(mapCheckpoint);
+}
+
+export function readEventsList(db: Statements): EventRecord[] {
+  return db.prepare(sql.READ_EVENTS).all().map(mapEvent);
+}
+
+export function readAttemptsList(db: Statements): AttemptRecord[] {
+  return db.prepare(sql.READ_ATTEMPTS).all().map(mapAttempt);
+}
+
+export function readFailedAttempts(db: Statements): AttemptRecord[] {
+  return db.prepare(sql.READ_FAILED_ATTEMPTS).all().map(mapAttempt);
+}
+
+function readUnitDepsForIds(db: Statements, unitIds: readonly string[]): Map<string, string[]> {
+  const deps = new Map<string, string[]>();
+  if (!unitIds.length) return deps;
+  for (const raw of db.prepare(sql.READ_UNIT_DEPS_FOR_IDS).all(JSON.stringify(unitIds))) {
+    const row = unitDepRow.parse(raw);
+    const list = deps.get(row.unit_id);
+    if (list) list.push(row.depends_on);
+    else deps.set(row.unit_id, [row.depends_on]);
+  }
+  return deps;
+}
+
+export function readUnitsPage(
+  db: Statements,
+  options: { readonly status?: string; readonly limit?: number; readonly offset?: number } = {},
+): PageResult<UnitRecord> {
+  const limit = Math.max(1, Math.min(500, Math.trunc(options.limit ?? 100)));
+  const offset = Math.max(0, Math.trunc(options.offset ?? 0));
+  const status = options.status ?? null;
+  const { total } = totalCountRow.parse(db.prepare(sql.READ_UNITS_COUNT).get(status, status));
+  const rawRows = db.prepare(sql.READ_UNITS_PAGE).all(status, status, limit, offset);
+  const deps = readUnitDepsForIds(db, rawRows.map(raw => unitIdRow.parse(raw).id));
+  const items = rawRows.map(row => mapUnit(row, deps));
+  return { items, total, hasMore: offset + items.length < total };
+}
+
+export function readAttemptsPage(
+  db: Statements,
+  options: {
+    readonly unitId?: string;
+    readonly taskId?: string;
+    readonly status?: string;
+    readonly limit?: number;
+    readonly offset?: number;
+  } = {},
+): PageResult<AttemptSummaryRecord> {
+  const limit = Math.max(1, Math.min(500, Math.trunc(options.limit ?? 100)));
+  const offset = Math.max(0, Math.trunc(options.offset ?? 0));
+  const unitId = options.unitId ?? null;
+  const taskId = options.taskId ?? null;
+  const status = options.status ?? null;
+  const { total } = totalCountRow.parse(
+    db.prepare(sql.READ_ATTEMPTS_COUNT).get(unitId, unitId, taskId, taskId, status, status),
+  );
+  const items = db.prepare(sql.READ_ATTEMPTS_PAGE)
+    .all(unitId, unitId, taskId, taskId, status, status, limit, offset)
+    .map(raw => {
+      const row = attemptSummaryRow.parse(raw);
+      return {
+        id: row.id,
+        sessionId: row.session_id,
+        unitId: row.unit_id,
+        taskId: row.task_id,
+        scope: row.scope,
+        kind: row.kind,
+        role: row.role,
+        model: row.model,
+        promptHash: row.prompt_hash,
+        baseCommit: row.base_commit,
+        resultCommit: row.result_commit,
+        status: row.status,
+        summary: row.summary,
+        inputTokens: row.input_tokens,
+        outputTokens: row.output_tokens,
+        cacheRead: row.cache_read,
+        cacheWrite: row.cache_write,
+        cost: row.cost,
+        durationMs: row.duration_ms,
+        startedAt: row.started_at,
+        endedAt: row.ended_at,
+      };
+    });
+  return { items, total, hasMore: offset + items.length < total };
+}
 
 export function readHeadMarker(db: Statements): (RunMarker & { readonly owner: string | null }) | null {
   const row = db.prepare(sql.READ_UNCHANGED).get();

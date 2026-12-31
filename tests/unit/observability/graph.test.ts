@@ -344,7 +344,7 @@ describe('observability graph model', () => {
     const setupDone = makeSetup({ status: 'done' });
     const finPending = makeFinalization({ status: 'pending', attemptIds: [] });
     const finVerifying = makeFinalization({ status: 'verifying', attemptIds: [1] });
-    const runA = { id: 'run-a', name: 'a', status: 'running', headCommit: null, architecture: null, skippedSources: [], error: null, createdAt: 0, updatedAt: 0 };
+    const runA = { id: 'run-a', name: 'a', status: 'running', headCommit: null, sourceFingerprint: null, architecture: null, skippedSources: [], error: null, createdAt: 0, updatedAt: 0 };
     const runB = { ...runA, id: 'run-b' };
 
     const initial = createContainerExpansionState({

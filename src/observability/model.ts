@@ -127,6 +127,7 @@ export interface DashboardSnapshot {
     readonly name: string;
     readonly status: string;
     readonly headCommit: string | null;
+    readonly sourceFingerprint: string | null;
     readonly architecture: string | null;
     readonly skippedSources: readonly SkippedSource[];
     readonly error: string | null;
