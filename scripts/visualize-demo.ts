@@ -6,6 +6,7 @@ import { indexCodebase } from '@jafreck/lore';
 import { createBackend, type ControlPlane, type ControlStatus } from '../src/backend.ts';
 import { parseConfig, type Spec } from '../src/config.ts';
 import { planSchema } from '../src/contracts.ts';
+import { sanitizeSpecForDisplay } from '../src/index.ts';
 import { readLoreCommunityGraph } from '../src/knowledge/index.ts';
 import { serve } from '../src/observability/server.ts';
 import { claim, finish, open } from '../src/state/schema.ts';
@@ -458,7 +459,7 @@ function createDemoControl(spec: Spec): ControlPlane {
     }),
     configDocument: () => ({
       path: null,
-      config: { ...spec },
+      config: sanitizeSpecForDisplay(spec),
     }),
     status: () => status,
     async preflight() {

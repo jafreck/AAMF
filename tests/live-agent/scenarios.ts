@@ -204,7 +204,7 @@ export async function openSeededScenario(
     },
     guidance: [...(options.guidance ?? ['Use pure ESM JavaScript with node:test and zero external packages.'])],
     checks: { lint: 'off', autoFormat: false, review: 'unit', offline: true },
-    policy: { allowExternalDependencies: false },
+    dependencies: 'none',
     agents: {
       runtime: env.runtime,
       concurrency: 1,

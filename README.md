@@ -136,9 +136,7 @@ Create a `migration.config.json` (simplified from [weekday/migration.config.json
     "Structure the target as a 3-crate Cargo workspace with zero external crates.",
     "Preserve exact CLI subcommands, flags, camelCase JSON output, validation, and exit codes."
   ],
-  "policy": {
-    "allowExternalDependencies": false
-  },
+  "dependencies": "none",
   "checks": {
     "lint": "hard",
     "offline": true
@@ -150,7 +148,8 @@ Create a `migration.config.json` (simplified from [weekday/migration.config.json
       "default": {
         "model": "gemini-helium-medium",
         "effort": "medium"
-      }
+      },
+      "reviewer": "gemini-helium-medium"
     }
   }
 }
@@ -206,13 +205,14 @@ Only `name`, `source.path`, `target.path`, and `stateDir` are bound to run ident
 
 | Section | Key Fields & Defaults |
 |---|---|
-| Top-level | `name` (required ID), `stateDir` (`".raa"`), `guidance` (`string \| string[]`) |
+| Top-level | `$schema` (optional, stripped on parse), `name` (required ID), `stateDir` (`".raa"`), `guidance` (`string \| string[]`) |
 | `source` | `path`, `languages` (`string \| string[]`), `include` (`["**/*"]`), `exclude` (`[".git"]`), `entryPoints`, `assets` (paths or globs, `role: "deliverable" \| "reference"`, `targetPath`), `indexing` (`exclude`, `indexers` per-language SCIP overrides) |
 | `target` | `path`, `language`, `commands` (`build`, `test`, `lint`, `format`: string, `{ workspace, unit? }`, or `false` to disable), `oracle` (`command`, `timeoutMs`, `readablePaths`, `network: "none" \| "loopback" \| "unix-socket"`, `confinement: "confined" \| "none"`, `services`), `git` (`autoInit: true`) |
-| `policy` | `allowExternalDependencies` (`true`), `allowedDependencies`, `prohibitedDependencies` |
-| `checks` | `lint` (`"advisory"` \| `"hard"` \| `"off"`), `autoFormat` (`true`), `review` (`"unit"` \| `"task"` \| `"none"`), `offline` (`false`), `timeoutMs` (`300000`) |
-| `budgets` | `maxRepairAttempts` (`3`), `maxReviewRounds` (`2`), `maxReplans` (`5`), `maxUnitFiles` (`100`), `maxUnitLines` (`25000`), `onExhausted` (`"pause"` \| `"continue"`), `tokenBudget` (optional) |
-| `agents` | `runtime` (`"copilot"` \| `"claude-code"` \| `"deepseek"` \| `"antigravity"`), `cliCommand`, `extraArgs`, `env`, `concurrency` (`4`), `timeoutMs` (`600000`), `inactivityTimeoutMs`, `progressTimeoutMs`, `transportRetries` (`1`), `schemaRetries` (`2`), `models` (`default`, `planner`, `worker`, `reviewer`, `escalate: { onAttempt, ... }`; each route accepts `model`, `effort`, and `context: "long_context" \| null` for Copilot's long-context tier) |
+| `dependencies` | `"allow-all"` (default), `"none"`, `{ allow: string[] }`, or `{ deny: string[] }` |
+| `checks` | `lint` (`"advisory"` \| `"hard"` \| `"off"`; `"hard"` cannot combine with `target.commands.lint: false`), `autoFormat` (`true`), `review` (`"unit"` \| `"task"` \| `"none"`), `offline` (`false`), `timeoutMs` (`300000`) |
+| `planning` | `maxUnitFiles` (`100`), `maxUnitLines` (`25000`) |
+| `budgets` | `maxRepairAttempts` (`3`), `maxReviewRounds` (`2`), `maxReplans` (`5`), `onExhausted` (`"pause"` \| `"continue"`), `tokenBudget` (optional) |
+| `agents` | `runtime` (`"copilot"` \| `"claude-code"` \| `"deepseek"` \| `"antigravity"`), `cliCommand`, `extraArgs`, `env`, `concurrency` (`4`), `timeoutMs` (`600000`), `inactivityTimeoutMs`, `progressTimeoutMs`, `transportRetries` (`1`), `schemaRetries` (`2`), `models` (`default`, `planner`, `worker`, `reviewer` accept a model string or `{ model?, effort?, context?: "long_context" \| null }`; `escalate: { onAttempt, ... }`) |
 | `languages` | Custom or overridden `LanguageAdapter` definitions (`aliases`, `extensions`, `ignorePatterns`, `build`, `test`, `lint`, `format`, `lockfiles`, `cacheEnv`); configure custom source SCIP indexers under `source.indexing.indexers` |
 
 ## Programmatic API

@@ -10,7 +10,7 @@ Every language pack implements `LanguageAdapter` (`src/languages/contract.ts`), 
 - **`format`**: Optional `{ fix?, check? }` commands for auto-formatting changed files and workspace format checks.
 - **`scip`**: Optional SCIP source indexer command, project metadata filenames/matchers, compilation database hook (`compile_commands.json`), and mirror preparation hook (JVM conflict exclusions).
 - **`lockfile`**: Lockfile filenames plus optional `reconcile(cwd, files, run, offline)` hook (used automatically after edits and when a 3-way merge conflicts only on lockfiles).
-- **`dependencies`**: Manifest matcher and parser (`ParsedPackageManifest`) enforcing `policy.allowExternalDependencies`, `allowedDependencies`, and `prohibitedDependencies`.
+- **`dependencies`**: Manifest matcher and parser (`ParsedPackageManifest`) enforcing `dependencies` (`"allow-all"`, `"none"`, `{ allow }`, or `{ deny }`).
 - **`env`**: Isolated per-sandbox `cache` env vars, optional `sharedCache` env vars (cloned CoW into check sandboxes when online), `offline` flags, `localBinDirs` prepended to `PATH`, and optional `resolveHostPaths` hooks (for host toolchains such as macOS `JAVA_HOME` inside confined oracles).
 
 ### Command Resolution & Customization

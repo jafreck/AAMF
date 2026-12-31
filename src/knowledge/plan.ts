@@ -653,16 +653,16 @@ export function validate(
 
   for (const scope of scopes) {
     if (scope.ownedFiles.length > 1) {
-      if (scope.ownedFiles.length > spec.budgets.maxUnitFiles) {
+      if (scope.ownedFiles.length > spec.planning.maxUnitFiles) {
         const rollup = summarizeOversizedUnit(scope, source, evidence);
         problems.push(
-          `Unit ${scope.unit.id} exceeds maxUnitFiles (${scope.ownedFiles.length} > ${spec.budgets.maxUnitFiles}). Split into smaller units. ${rollup}`.trim(),
+          `Unit ${scope.unit.id} exceeds maxUnitFiles (${scope.ownedFiles.length} > ${spec.planning.maxUnitFiles}). Split into smaller units. ${rollup}`.trim(),
         );
       }
-      if (scope.sourceLines > spec.budgets.maxUnitLines) {
+      if (scope.sourceLines > spec.planning.maxUnitLines) {
         const rollup = summarizeOversizedUnit(scope, source, evidence);
         problems.push(
-          `Unit ${scope.unit.id} exceeds maxUnitLines (${scope.sourceLines} > ${spec.budgets.maxUnitLines}). Split into smaller units. ${rollup}`.trim(),
+          `Unit ${scope.unit.id} exceeds maxUnitLines (${scope.sourceLines} > ${spec.planning.maxUnitLines}). Split into smaller units. ${rollup}`.trim(),
         );
       }
     }

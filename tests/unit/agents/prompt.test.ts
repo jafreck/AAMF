@@ -57,11 +57,17 @@ describe('3-role agents and prompt builder', () => {
         runtime: 'copilot',
         models: {
           default: { model: 'gpt-5', context: 'long_context' },
+          worker: 'claude-sonnet-4-6',
           reviewer: { context: null },
         },
       },
     });
-    expect(resolveModelRoute(copilotSpec.agents, { role: 'worker', attempt: 1 }).context).toBe('long_context');
+    expect(resolveModelRoute(copilotSpec.agents, { role: 'planner', attempt: 1 }).context).toBe('long_context');
+    expect(resolveModelRoute(copilotSpec.agents, { role: 'worker', attempt: 1 })).toEqual({
+      model: 'claude-sonnet-4-6',
+      effort: undefined,
+      context: 'long_context',
+    });
     expect(resolveModelRoute(copilotSpec.agents, { role: 'reviewer', attempt: 1 }).context).toBeNull();
   });
 
@@ -137,6 +143,8 @@ describe('3-role agents and prompt builder', () => {
     expect(emptyMatch).not.toBeNull();
     const emptyProject = JSON.parse(emptyMatch![1]) as Record<string, unknown>;
     expect('assets' in emptyProject).toBe(false);
+    expect(emptyProject.dependencies).toBe('allow-all');
+    expect('policy' in emptyProject).toBe(false);
     expect(built.system).not.toBe(withoutAssets.system);
     expect(built.system).toContain('targetPath');
     expect(withoutAssets.system).not.toContain('targetPath');

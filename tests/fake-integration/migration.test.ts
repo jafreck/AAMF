@@ -856,7 +856,7 @@ describe('end-to-end migration engine', () => {
       const spec = makeSpec(root, {
         checks: { review: 'none' },
         budgets: { maxRepairAttempts: 2, onExhausted: 'pause' },
-        policy: { allowExternalDependencies: false },
+        dependencies: 'none',
         agents: { concurrency: 1 },
       });
       const source = makeSource(root, {

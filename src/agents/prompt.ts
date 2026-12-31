@@ -148,7 +148,7 @@ export function buildPrompt(
     sourceLanguages: spec.source.languages,
     targetLanguage: spec.target.language,
     commands,
-    policy: spec.policy,
+    dependencies: spec.dependencies,
     ...(spec.source.assets.length ? { assets: spec.source.assets } : {}),
   })) ?? [];
 

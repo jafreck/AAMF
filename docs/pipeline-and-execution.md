@@ -47,7 +47,7 @@ flowchart TD
 Before saving a plan (or applying a `planPatch` during replan), RAA enforces deterministic invariants:
 - **Unique IDs:** All unit IDs and task IDs are globally unique.
 - **Acyclic DAGs:** Both the unit graph (`unit.dependsOn`) and each unit's task graph (`task.dependsOn`) must be valid acyclic DAGs (`planDag`).
-- **Disjoint unit roots & size budgets:** No two units may have overlapping `root` paths, and each unit must stay within `budgets.maxUnitFiles` (default `100`) and `budgets.maxUnitLines` (default `25000`).
+- **Disjoint unit roots & size budgets:** No two units may have overlapping `root` paths, and each unit must stay within `planning.maxUnitFiles` (default `100`) and `planning.maxUnitLines` (default `25000`).
 - **Unified unit scope & JIT `plan-unit`:** For small sources (<= 20 files and <= 5,000 lines), `planner` may emit inline `tasks` directly in Stage 1. For larger codebases, units declare ownership via Lore community IDs (`clusters`), file paths/globs (`sources` / `excludeSources`), or explicit split-file line `ranges`, and RAA dispatches `planner` with job `plan-unit` just-in-time before executing each unit.
 - **Task path confinement & concurrency safety:** Every `task.paths` entry must stay inside its `unit.root`, must not target adapter-ignored build artifacts or deliverable asset paths, and any two tasks with overlapping target paths must be ordered by `dependsOn`.
 - **Complete source accounting:** Every indexed source file (and every line range of split files) must be owned by a unit/task or listed in `skippedSources` (with a non-empty reason), never both; configured `entryPoints` cannot be skipped; optional `ranges` must reference assigned sources within actual line counts.

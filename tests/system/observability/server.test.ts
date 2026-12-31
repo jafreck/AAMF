@@ -8,6 +8,7 @@ import { acquireAdvisoryLock } from '../../../src/advisory-lock.ts';
 import { createBackend, type ControlPlane, type ControlStatus } from '../../../src/backend.ts';
 import { parseConfig } from '../../../src/config.ts';
 import { DomainError, type DashboardLoreCommunityDetail, type DashboardLoreGraph } from '../../../src/contracts.ts';
+import { sanitizeSpecForDisplay } from '../../../src/index.ts';
 import { serve } from '../../../src/observability/server.ts';
 import { openLiveSession } from '../../../src/state/live.ts';
 import { claim, finish, open } from '../../../src/state/schema.ts';
@@ -209,7 +210,7 @@ describe('React Flow dashboard HTTP and SSE server', () => {
         },
         configDocument: {
           path: join(root, 'migration.config.json'),
-          config: { name: spec.name, source: { path: spec.source.path } },
+          config: sanitizeSpecForDisplay(spec),
         },
       });
       try {
@@ -389,7 +390,7 @@ describe('React Flow dashboard HTTP and SSE server', () => {
         }),
         configDocument: () => ({
           path: join(root, 'migration.config.json'),
-          config: { name: spec.name, source: { path: spec.source.path }, target: { path: spec.target.path } },
+          config: sanitizeSpecForDisplay(spec),
         }),
         status: () => status,
         preflight: async () => ({ ok: true, node: process.version, files: 1, indexers: ['ts'], commands: [] }),

@@ -131,18 +131,16 @@ describe('CLI guidance, inspect, and report commands', () => {
       }), 'utf8');
 
       const spec = load(cfgPath);
-      const sanitized = sanitizeSpecForDisplay(spec) as {
-        agents: { env: Record<string, string> };
-        source: { indexing: { indexers: { typescript: { env: Record<string, string> } } } };
-      };
+      const sanitized = sanitizeSpecForDisplay(spec);
       expect(sanitized.agents.env.API_TOKEN).toBe('[redacted]');
-      expect(sanitized.source.indexing.indexers.typescript.env.INDEX_SECRET).toBe('[redacted]');
+      expect(sanitized.source.indexing.indexers.typescript?.env.INDEX_SECRET).toBe('[redacted]');
+      expect(sanitized.dependencies).toBe('allow-all');
+      expect(sanitized.planning).toEqual({ maxUnitFiles: 100, maxUnitLines: 25_000 });
 
       const backend = createBackend();
       const processControl = createProcessControlPlane(cfgPath, spec, backend);
       expect(processControl.configDocument().path).toBe(cfgPath);
-      const docAgents = processControl.configDocument().config.agents as { env: Record<string, string> };
-      expect(docAgents.env.API_TOKEN).toBe('[redacted]');
+      expect(processControl.configDocument().config.agents.env.API_TOKEN).toBe('[redacted]');
     } finally {
       await rm(root, { recursive: true, force: true });
     }

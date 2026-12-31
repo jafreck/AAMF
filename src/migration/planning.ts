@@ -68,8 +68,8 @@ export async function planMigration(s: Services, signal: AbortSignal): Promise<v
     canInlineTasks: inline,
     ...(inline ? { sourceFiles: s.source.files } : { totalFiles: s.source.files.length }),
     entryPoints: s.spec.source.entryPoints,
-    maxUnitFiles: s.spec.budgets.maxUnitFiles,
-    maxUnitLines: s.spec.budgets.maxUnitLines,
+    maxUnitFiles: s.spec.planning.maxUnitFiles,
+    maxUnitLines: s.spec.planning.maxUnitLines,
   };
 
   await retrySemanticPlan(maxAttempts, 'No valid plan produced', signal, async (attempt, previousError) => {

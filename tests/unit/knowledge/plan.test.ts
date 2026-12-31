@@ -302,7 +302,7 @@ describe('plan validator, Lore deps, and unit task validation', () => {
   });
 
   it('enforces maxUnitFiles and maxUnitLines on multi-file units with directory rollup', () => {
-    const tightSpec = makeSpec('/tmp/budget-test', { budgets: { maxUnitFiles: 2, maxUnitLines: 10 } });
+    const tightSpec = makeSpec('/tmp/budget-test', { planning: { maxUnitFiles: 2, maxUnitLines: 10 } });
     const manyFiles = makeSource('/tmp/budget-test', {
       'src/a/f1.ts': 'export const a = 1;\n',
       'src/a/f2.ts': 'export const b = 2;\n',
@@ -471,7 +471,7 @@ describe('plan validator, Lore deps, and unit task validation', () => {
   });
 
   it('rethrows fatal resolveCommunity errors, enforces maxUnitLines, rejects bare excludeSources, and merges cluster+range slices', () => {
-    const spec = makeSpec('/tmp/plan-misc', { budgets: { maxUnitLines: 5 } });
+    const spec = makeSpec('/tmp/plan-misc', { planning: { maxUnitLines: 5 } });
     const { source, commA, commB, commHelper } = makeSplitMegaFileSource('/tmp/plan-misc');
 
     const brokenSource: Source = {

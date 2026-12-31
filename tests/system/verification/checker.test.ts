@@ -55,7 +55,7 @@ describe('sandboxed invariant checks', () => {
           },
         },
         checks: { lint: 'advisory' },
-        policy: { allowExternalDependencies: false },
+        dependencies: 'none',
       }, root);
 
       const checker = createChecker(spec);
@@ -129,7 +129,7 @@ describe('sandboxed invariant checks', () => {
           },
         },
         checks: { lint: 'off', autoFormat: false },
-        policy: { allowExternalDependencies: false },
+        dependencies: 'none',
       }, root);
 
       const checker = createChecker(spec);
@@ -239,7 +239,7 @@ describe('sandboxed invariant checks', () => {
           },
         },
         checks: { lint: 'hard', autoFormat: true },
-        policy: { allowExternalDependencies: false },
+        dependencies: 'none',
       }, root);
 
       const checker = createChecker(spec);

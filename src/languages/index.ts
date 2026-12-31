@@ -297,8 +297,8 @@ export async function checkDependencyPolicy(
   files: readonly string[],
   preparsed?: Map<string, ParsedPackageManifest>,
 ): Promise<{ ok: boolean; output: string }> {
-  const { allowExternalDependencies, allowedDependencies, prohibitedDependencies } = spec.policy;
-  if (allowExternalDependencies && !prohibitedDependencies.length) {
+  const policy = spec.dependencies;
+  if (policy === 'allow-all') {
     return { ok: true, output: 'No dependency restrictions configured' };
   }
   if (!adapter.dependencies) {
@@ -318,8 +318,12 @@ export async function checkDependencyPolicy(
     }
   }
   const normalizeDep = (name: string) => (adapter.dependencies?.normalizeName ? adapter.dependencies.normalizeName(name) : name.toLowerCase());
-  const forbidden = new Set(prohibitedDependencies.map(normalizeDep));
-  const allowed = new Set(allowedDependencies.map(normalizeDep));
+  const denied = typeof policy === 'object' && 'deny' in policy
+    ? new Set(policy.deny.map(normalizeDep))
+    : undefined;
+  const allowed = typeof policy === 'object' && 'allow' in policy
+    ? new Set(policy.allow.map(normalizeDep))
+    : undefined;
   const packageNamesByDir = new Map<string, Set<string>>();
   for (const [file, manifest] of parsed) {
     if (!manifest.name) continue;
@@ -380,9 +384,12 @@ export async function checkDependencyPolicy(
     const isLocal = isVerifiedLocalPath(manifestFile, dep)
       || Boolean(workspaceLocalDeps?.has(normalizeDep(dep.alias ?? dep.name)))
       || Boolean(workspaceMemberNames?.has(key));
-    if (!isLocal && forbidden.has(key)) {
-      violations.push(`${manifestFile}: prohibited dependency ${dep.name}`);
-    } else if (!isLocal && !allowExternalDependencies && !allowed.has(key)) {
+    if (isLocal) return;
+    if (denied) {
+      if (denied.has(key)) {
+        violations.push(`${manifestFile}: prohibited dependency ${dep.name}`);
+      }
+    } else if (policy === 'none' || (allowed && !allowed.has(key))) {
       violations.push(`${manifestFile}: external dependency not allowed: ${dep.name}`);
     }
   };
