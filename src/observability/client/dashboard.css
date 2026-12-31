@@ -1,4 +1,3 @@
-export const style: string = `
 :root {
   color-scheme: dark;
   font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
@@ -422,4 +421,3 @@ html, body, #app { margin: 0; height: 100%; background: var(--bg-canvas); color:
   .flow-pane .react-flow__minimap { display: none; }
   .coverage-split { grid-template-columns: 1fr; }
 }
-`;

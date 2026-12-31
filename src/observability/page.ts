@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import client, { css as clientCss } from './client.generated.ts';
 import type { ControlBootstrap, DashboardLoreGraph, DashboardSnapshot } from './model.ts';
-import { style as dashboardCss } from './style.ts';
 
 export const clientBundleJs = client;
 export const clientBundleEtag = `"${createHash('sha256').update(client).digest('hex').slice(0, 16)}"`;
@@ -28,7 +27,7 @@ export function renderDashboardPage(
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>RewriteAlmostAnything · ${escapeHtml(titleName)}</title>
-<style>${clientCss}${dashboardCss}</style></head>
+<style>${clientCss}</style></head>
 <body><div id="app"><noscript>Enable JavaScript to view the RAA dashboard.</noscript></div>
 <script type="application/json" id="snapshot">${encoded(snapshot)}</script>${loreTag}${controlTag}
 <script src="/app.js"></script></body></html>`;
