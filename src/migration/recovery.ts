@@ -21,7 +21,6 @@ import {
   resetUnitAndTasks,
   resolveSelector,
   setRunHead,
-  transitiveDependents,
   updateTask,
   updateTaskCommitsBatch,
   updateUnit,
@@ -29,6 +28,7 @@ import {
 } from '../state/store.ts';
 import type { CommitRecord, ReplayConflictContext, ReplayOutcome } from '../workspace/index.ts';
 import { createSingleValidator, dispatchAttempt, resolveMergeConflict, retrySemanticPlan, toUnitRef } from './dispatch.ts';
+import { transitiveDependents } from './graph.ts';
 import { listScopedTargetFiles } from './planning.ts';
 import { ReplanBudgetExhaustedError, type RecoverySession, type Services, type UndoServices } from './services.ts';
 
