@@ -8,6 +8,8 @@ import {
   expandableContainerIds,
   expandableUnitIds,
   FINALIZATION_NODE_ID,
+  ORACLE_NODE_ID,
+  oracleSuiteNodeId,
   reconcileContainerExpansion,
   SETUP_NODE_ID,
   stageStepNodeId,
@@ -23,6 +25,7 @@ import {
 import type { DashboardLoreGraph } from '../../../src/contracts.ts';
 import type {
   DashboardFinalization,
+  DashboardOracleStage,
   DashboardSetup,
   DashboardStageStep,
   DashboardTask,
@@ -67,7 +70,7 @@ function makeTask(overrides: Partial<DashboardTask> & { readonly id: string; rea
   };
 }
 
-function makeStep(overrides: Partial<DashboardStageStep> & { readonly id: string; readonly stage: 'setup' | 'finalization' }): DashboardStageStep {
+function makeStep(overrides: Partial<DashboardStageStep> & { readonly id: string; readonly stage: 'setup' | 'oracle' | 'finalization' }): DashboardStageStep {
   return {
     kind: 'check',
     label: overrides.id,
@@ -344,7 +347,7 @@ describe('observability graph model', () => {
     const setupDone = makeSetup({ status: 'done' });
     const finPending = makeFinalization({ status: 'pending', attemptIds: [] });
     const finVerifying = makeFinalization({ status: 'verifying', attemptIds: [1] });
-    const runA = { id: 'run-a', name: 'a', status: 'running', headCommit: null, sourceFingerprint: null, architecture: null, skippedSources: [], error: null, createdAt: 0, updatedAt: 0 };
+    const runA = { id: 'run-a', name: 'a', status: 'running', headCommit: null, oracleHeadCommit: null, oracleDigest: null, sourceFingerprint: null, architecture: null, skippedSources: [], error: null, createdAt: 0, updatedAt: 0 };
     const runB = { ...runA, id: 'run-b' };
 
     const initial = createContainerExpansionState({
@@ -629,5 +632,65 @@ describe('observability ELK layout', () => {
     expect(layout.bounds).not.toBeNull();
     expect(layout.bounds!.width).toBeGreaterThan(0);
     expect(layout.bounds!.height).toBeGreaterThan(0);
+  });
+
+  it('places the collapsible Oracle stage ahead of Setup with parallel suite DAG edges inside', () => {
+    const oracle: DashboardOracleStage = {
+      active: true,
+      status: 'done',
+      action: 'built',
+      digest: '1234567890abcdef',
+      architecture: 'Node differential harness',
+      checkpointCommit: 'a'.repeat(40),
+      suiteTotal: 3,
+      suiteDone: 3,
+      negativeControlExitCode: 1,
+      traceability: null,
+      repairCount: 0,
+      reviewCount: 1,
+      cost: 0.02,
+      steps: [
+        makeStep({ id: 'oracle:plan', stage: 'oracle', kind: 'plan', label: 'Oracle Plan' }),
+        makeStep({ id: 'oracle:spine', stage: 'oracle', kind: 'scaffold', label: 'Oracle Spine' }),
+        makeStep({ id: 'oracle:certify', stage: 'oracle', kind: 'oracle', label: 'Full Certify' }),
+        makeStep({ id: 'oracle:review', stage: 'oracle', kind: 'review', label: 'Oracle Review' }),
+      ],
+      suites: [
+        makeUnit({ id: 'oracle-smoke', root: 'suites/smoke' }),
+        makeUnit({ id: 'oracle-math', root: 'suites/math', dependsOn: ['oracle-smoke'] }),
+        makeUnit({ id: 'oracle-io', root: 'suites/io', dependsOn: ['oracle-smoke'] }),
+      ],
+      tasks: [],
+      attemptIds: [1, 2],
+    };
+    const snapshot = {
+      oracle,
+      setup: makeSetup(),
+      finalization: makeFinalization(),
+      units: [makeUnit({ id: 'alpha' })],
+      tasks: [],
+    };
+
+    expect(expandableContainerIds(snapshot)).toContain(ORACLE_NODE_ID);
+    const model = buildGraphModel(snapshot, new Set([ORACLE_NODE_ID]), new Set(), 'oracle-math');
+    expect(model.oracleEntry).not.toBeNull();
+    expect(model.oracleEntry?.expanded).toBe(true);
+    expect(model.oracleEntry?.suites.map(s => s.id)).toEqual(['oracle-smoke', 'oracle-math', 'oracle-io']);
+    expect(model.stageEdges).toContainEqual({
+      id: 'stage:oracle->setup',
+      source: ORACLE_NODE_ID,
+      target: SETUP_NODE_ID,
+    });
+    expect(model.oracleEntry?.intraEdges).toEqual(expect.arrayContaining([
+      { id: 'oracle:oracle:plan->oracle:spine', source: stageStepNodeId('oracle:plan'), target: stageStepNodeId('oracle:spine') },
+      { id: 'oracle:pre->oracle-smoke', source: stageStepNodeId('oracle:spine'), target: oracleSuiteNodeId('oracle-smoke') },
+      { id: 'oracle-suite:oracle-smoke->oracle-math', source: oracleSuiteNodeId('oracle-smoke'), target: oracleSuiteNodeId('oracle-math') },
+      { id: 'oracle-suite:oracle-smoke->oracle-io', source: oracleSuiteNodeId('oracle-smoke'), target: oracleSuiteNodeId('oracle-io') },
+      { id: 'oracle:oracle-math->post', source: oracleSuiteNodeId('oracle-math'), target: stageStepNodeId('oracle:certify') },
+      { id: 'oracle:oracle-io->post', source: oracleSuiteNodeId('oracle-io'), target: stageStepNodeId('oracle:certify') },
+      { id: 'oracle:oracle:certify->oracle:review', source: stageStepNodeId('oracle:certify'), target: stageStepNodeId('oracle:review') },
+    ]));
+    expect(model.matchedNodeIds.has(oracleSuiteNodeId('oracle-math'))).toBe(true);
+    expect(model.ancestorMatchCounts.get(ORACLE_NODE_ID)).toBe(1);
   });
 });

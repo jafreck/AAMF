@@ -48,10 +48,22 @@ export function formatSnapshotHuman(snapshot: DashboardSnapshot): string {
   const tasksDone = snapshot.tasks.filter(t => t.status === 'done').length;
   const activeCount = snapshot.attempts.filter(a => a.status === 'running').length;
   const totalTokens = snapshot.totals.inputTokens + snapshot.totals.outputTokens;
+  const oracleLine = snapshot.oracle.active
+    ? [
+        `  Oracle:       ${snapshot.oracle.status}`,
+        snapshot.oracle.action ? ` (${snapshot.oracle.action})` : '',
+        snapshot.oracle.digest ? ` · ${shortCommit(snapshot.oracle.digest, 10)}` : '',
+        snapshot.oracle.suiteTotal ? ` · ${snapshot.oracle.suiteDone}/${snapshot.oracle.suiteTotal} suites` : '',
+        snapshot.oracle.traceability
+          ? ` · ${snapshot.oracle.traceability.mappedCommunities}/${snapshot.oracle.traceability.totalCommunities} communities`
+          : '',
+      ].join('')
+    : null;
   const lines = [
     `RAA · ${snapshot.run.name}`,
     `  Status:       ${snapshot.live.active ? `${snapshot.live.phase ?? 'running'} (live)` : snapshot.run.status}`,
     `  Head:         ${shortCommit(snapshot.run.headCommit, 12)}`,
+    ...(oracleLine ? [oracleLine] : []),
     `  Setup:        ${snapshot.setup.status} (${snapshot.setup.doneCount}/${snapshot.setup.totalCount})`,
     `  Units:        ${unitsDone}/${snapshot.units.length} done`,
     `  Tasks:        ${tasksDone}/${snapshot.tasks.length} done${activeCount ? ` · ${activeCount} active` : ''}`,

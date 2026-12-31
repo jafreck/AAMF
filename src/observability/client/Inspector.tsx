@@ -100,6 +100,18 @@ function RunOverviewInspector({
             <span>Activity</span><span>{snapshot.live.detail}</span>
           </>
         ) : null}
+        {snapshot.oracle.active ? (
+          <>
+            <span>Oracle Stage</span>
+            <span>
+              <button type="button" className="pill-btn" onClick={() => onSelect({ kind: 'oracle' })}>
+                <span className="pill" data-status={snapshot.oracle.status}>
+                  ◆ {snapshot.oracle.action ?? snapshot.oracle.status}
+                </span>
+              </button>
+            </span>
+          </>
+        ) : null}
         <span>Setup</span>
         <span>
           <button type="button" className="pill-btn" onClick={() => onSelect({ kind: 'setup' })}>
@@ -201,6 +213,139 @@ function RunOverviewInspector({
   );
 }
 
+function OracleInspector({
+  snapshot,
+  onSelect,
+}: {
+  readonly snapshot: DashboardSnapshot;
+  readonly onSelect: (selection: Selection) => void;
+}) {
+  const oracle = snapshot.oracle;
+  const oracleAttempts = snapshot.attempts.filter(a => a.scope === 'oracle' || a.scope === 'oracle-unit').reverse();
+  const oracleGuidance = snapshot.guidance.filter(g => g.active && g.origin === 'oracle');
+  return (
+    <InspectorShell title="Stage 1: Differential Oracle" actionLabel="Close" onAction={() => onSelect(null)}>
+      <div className="kv tabular-nums">
+        <span>Status</span><strong>{oracle.status}</strong>
+        <span>Action</span><strong>{oracle.action ?? 'in-progress'}</strong>
+        <span>Digest</span><code>{shortCommit(oracle.digest, 12)}</code>
+        <span>Suites</span><strong>{oracle.suiteDone}/{oracle.suiteTotal}</strong>
+        {oracle.negativeControlExitCode !== null ? (
+          <>
+            <span>Negative Control</span><code>exit {oracle.negativeControlExitCode}</code>
+          </>
+        ) : null}
+        {oracle.traceability ? (
+          <>
+            <span>Communities</span>
+            <strong>{oracle.traceability.mappedCommunities}/{oracle.traceability.totalCommunities}</strong>
+            <span>Entry Points</span>
+            <strong>{oracle.traceability.mappedEntryPoints}/{oracle.traceability.totalEntryPoints}</strong>
+          </>
+        ) : null}
+        <span>Repairs / Reviews</span><span>{oracle.repairCount} / {oracle.reviewCount}</span>
+        <span>Commit</span><code>{shortCommit(oracle.checkpointCommit, 12)}</code>
+        <span>Cost</span><span>{formatCost(oracle.cost)}</span>
+      </div>
+      {oracle.architecture ? (
+        <>
+          <h4>Oracle Architecture</h4>
+          <p className="prose">{oracle.architecture}</p>
+        </>
+      ) : null}
+      {oracle.traceability?.unmappedCommunities.length ? (
+        <>
+          <h4>Unmapped Communities ({oracle.traceability.unmappedCommunities.length})</h4>
+          <ul className="compact-list">
+            {oracle.traceability.unmappedCommunities.map(id => (
+              <li key={id}><code>{id}</code></li>
+            ))}
+          </ul>
+        </>
+      ) : null}
+      {oracle.suites.length ? (
+        <>
+          <h4>Oracle Suites ({oracle.suites.length})</h4>
+          <ul className="compact-list">
+            {oracle.suites.map(suite => (
+              <li key={suite.id}>
+                <button type="button" className="link-btn" onClick={() => onSelect({ kind: 'oracle-suite', id: suite.id })}>
+                  {suite.id}
+                </button>{' '}
+                <span className="pill" data-status={suite.status}>{suite.status}</span>{' '}
+                <code>{suite.root}</code>
+              </li>
+            ))}
+          </ul>
+        </>
+      ) : null}
+      <StageStepList title="Stage Steps" stage="oracle" steps={oracle.steps} showMeta onSelect={onSelect} />
+      <GuidanceList guidance={oracleGuidance} />
+      <AttemptList title="Oracle Attempts" attempts={oracleAttempts} onSelect={onSelect} showDuration />
+    </InspectorShell>
+  );
+}
+
+function OracleSuiteInspector({
+  snapshot,
+  suiteId,
+  onSelect,
+}: {
+  readonly snapshot: DashboardSnapshot;
+  readonly suiteId: string;
+  readonly onSelect: (selection: Selection) => void;
+}) {
+  const suite = snapshot.oracle.suites.find(u => u.id === suiteId);
+  if (!suite) {
+    return (
+      <MissingEntity
+        title="Oracle Suite Not Found"
+        message={`Oracle suite ${suiteId} is no longer in the current plan.`}
+        onClose={() => onSelect({ kind: 'oracle' })}
+      />
+    );
+  }
+  const tasks = snapshot.oracle.tasks.filter(t => t.unitId === suite.id);
+  const attemptsAsc = snapshot.attempts.filter(a => a.unitId === suite.id);
+  const attempts = [...attemptsAsc].reverse();
+  const latestCheckAttempt = attempts.find(a => a.kind === 'check' && a.checks.length);
+  const reviewFindings = latestReviewFindings(attemptsAsc);
+  return (
+    <InspectorShell title={`Oracle Suite: ${suite.id}`} actionLabel="Oracle" onAction={() => onSelect({ kind: 'oracle' })}>
+      <div className="kv tabular-nums">
+        <span>Status</span><strong>{suite.status}</strong>
+        <span>Root</span><code>{suite.root}</code>
+        <span>Tasks</span><strong>{suite.taskDone}/{suite.taskTotal}</strong>
+        <span>Sources</span><span>{suite.sources.length}</span>
+        <span>Depends On</span><span>{suite.dependsOn.join(', ') || 'none'}</span>
+        <span>Repairs / Reviews</span><span>{suite.repairAttempts} / {suite.reviewRounds}</span>
+        <span>Cost</span><span>{formatCost(suite.cost)}</span>
+      </div>
+      {suite.contract ? (
+        <>
+          <h4>Suite Contract</h4>
+          <p className="prose">{suite.contract}</p>
+        </>
+      ) : null}
+      {tasks.length ? (
+        <>
+          <h4>Tasks ({tasks.length})</h4>
+          <ul className="compact-list">
+            {tasks.map(t => (
+              <li key={t.id}>
+                <code>{t.id}</code> <span className="pill" data-status={t.status}>{t.status}</span> · {t.description}
+              </li>
+            ))}
+          </ul>
+        </>
+      ) : null}
+      <CheckMatrix title="Latest Certification Checks" checks={latestCheckAttempt?.checks ?? []} />
+      <FindingsList title="Latest Review Findings" findings={reviewFindings} />
+      <AttemptList title="Attempts" attempts={attempts} onSelect={onSelect} showTaskPrefix showDuration />
+    </InspectorShell>
+  );
+}
+
 function SetupInspector({
   snapshot,
   onSelect,
@@ -268,10 +413,10 @@ function StageStepInspector({
   onSelect,
 }: {
   readonly step: DashboardStageStep;
-  readonly stage: 'setup' | 'finalization';
+  readonly stage: 'setup' | 'oracle' | 'finalization';
   readonly onSelect: (selection: Selection) => void;
 }) {
-  const parentLabel = stage === 'setup' ? 'Setup' : 'Finalization';
+  const parentLabel = stage === 'setup' ? 'Setup' : stage === 'oracle' ? 'Oracle' : 'Finalization';
   const { attemptId } = step;
   const hasFailedCheck = step.checks.some(c => !c.passed);
   return (
@@ -680,12 +825,20 @@ function InspectorContent({
     return <RunOverviewInspector snapshot={snapshot} config={config} actions={actions} onSelect={onSelect} />;
   }
   switch (selection.kind) {
+    case 'oracle':
+      return <OracleInspector snapshot={snapshot} onSelect={onSelect} />;
+    case 'oracle-suite':
+      return <OracleSuiteInspector key={selection.id} snapshot={snapshot} suiteId={selection.id} onSelect={onSelect} />;
     case 'setup':
       return <SetupInspector snapshot={snapshot} onSelect={onSelect} />;
     case 'finalization':
       return <FinalizationInspector snapshot={snapshot} onSelect={onSelect} />;
     case 'stage-step': {
-      const steps = selection.stage === 'setup' ? snapshot.setup.steps : snapshot.finalization.steps;
+      const steps = selection.stage === 'setup'
+        ? snapshot.setup.steps
+        : selection.stage === 'oracle'
+          ? snapshot.oracle.steps
+          : snapshot.finalization.steps;
       const step = steps.find(s => s.id === selection.id);
       if (!step) {
         return (

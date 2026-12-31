@@ -13,6 +13,8 @@ import {
   buildGraphModel,
   FINALIZATION_NODE_ID,
   GRAPH_GEOMETRY,
+  ORACLE_NODE_ID,
+  oracleSuiteNodeId,
   SETUP_NODE_ID,
   stageStepNodeId,
   taskNodeId,
@@ -285,6 +287,8 @@ export function FlowGraph({
 
   const unitById = useMemo(() => new Map<string, DashboardUnit>(snapshot.units.map(u => [u.id, u])), [snapshot.units]);
   const taskById = useMemo(() => new Map<string, DashboardTask>(snapshot.tasks.map(t => [t.id, t])), [snapshot.tasks]);
+  const oracleStepById = useMemo(() => new Map<string, DashboardStageStep>(snapshot.oracle.steps.map(s => [s.id, s])), [snapshot.oracle.steps]);
+  const oracleSuiteById = useMemo(() => new Map<string, DashboardUnit>(snapshot.oracle.suites.map(u => [u.id, u])), [snapshot.oracle.suites]);
   const setupStepById = useMemo(() => new Map<string, DashboardStageStep>(snapshot.setup.steps.map(s => [s.id, s])), [snapshot.setup.steps]);
   const finStepById = useMemo(() => new Map<string, DashboardStageStep>(snapshot.finalization.steps.map(s => [s.id, s])), [snapshot.finalization.steps]);
 
@@ -342,7 +346,7 @@ export function FlowGraph({
       box: NodeLayout,
       steps: readonly DashboardStageStep[],
       byId: ReadonlyMap<string, DashboardStageStep>,
-      stage: 'setup' | 'finalization',
+      stage: 'setup' | 'oracle' | 'finalization',
     ) => {
       for (const entryStep of steps) {
         const step = byId.get(entryStep.id) ?? entryStep;
@@ -362,6 +366,59 @@ export function FlowGraph({
         }));
       }
     };
+
+    if (activeModel.oracleEntry) {
+      const box = committed.layout.nodes.get(ORACLE_NODE_ID);
+      if (box) {
+        const oracle = snapshot.oracle;
+        const expanded = activeModel.oracleEntry.expanded;
+        const subtitle = oracle.action === 'reused'
+          ? 'Reused'
+          : oracle.action === 'recertified'
+            ? 'Re-certified'
+            : 'Stage 1';
+        const metaRight = oracle.digest
+          ? shortCommit(oracle.digest, 8)
+          : oracle.suiteTotal > 0
+            ? `${oracle.suiteDone}/${oracle.suiteTotal} suites`
+            : `${oracle.steps.length} steps`;
+        computedNodes.push(buildContainerNode(box, {
+          selection: { kind: 'oracle' },
+          containerId: ORACLE_NODE_ID,
+          title: '◆ Oracle',
+          subtitle,
+          status: oracle.status,
+          metaRight,
+          metaRightMono: Boolean(oracle.digest),
+          flags: stageFlags(oracle.repairCount, oracle.reviewCount),
+          toggleable: activeModel.oracleEntry.toggleable,
+          expanded,
+          dashed: true,
+          isSelected: selected?.kind === 'oracle',
+          searchRole: containerSearchRole(ORACLE_NODE_ID),
+          searchChildMatches: !expanded && searchActive ? (ancestorMatchCounts.get(ORACLE_NODE_ID) ?? 0) : 0,
+        }));
+        if (expanded) {
+          emitSteps(box, activeModel.oracleEntry.steps, oracleStepById, 'oracle');
+          for (const entrySuite of activeModel.oracleEntry.suites) {
+            const suite = oracleSuiteById.get(entrySuite.id) ?? entrySuite;
+            const nodeId = oracleSuiteNodeId(suite.id);
+            const pos = box.children.get(nodeId) ?? fallbackPos;
+            computedNodes.push(buildLeafNode(nodeId, box.id, pos, GRAPH_GEOMETRY.stepWidth, GRAPH_GEOMETRY.stepHeight, {
+              selection: { kind: 'oracle-suite', id: suite.id },
+              title: suite.id,
+              status: suite.status,
+              statusLabel: suite.status,
+              metaLeft: suite.root,
+              metaRight: suite.taskTotal > 0 ? `${suite.taskDone}/${suite.taskTotal}` : 'suite',
+              isOracle: true,
+              isSelected: selected?.kind === 'oracle-suite' && selected.id === suite.id,
+              searchRole: leafSearchRole(nodeId),
+            }));
+          }
+        }
+      }
+    }
 
     if (activeModel.setupEntry) {
       const box = committed.layout.nodes.get(SETUP_NODE_ID);
@@ -483,6 +540,7 @@ export function FlowGraph({
 
     const intraTaskEdges = activeModel.entries.flatMap(entry => entry.intraTaskEdges);
     const intraStepEdges = [
+      ...(activeModel.oracleEntry?.intraEdges ?? []),
       ...(activeModel.setupEntry?.intraStepEdges ?? []),
       ...(activeModel.finalizationEntry?.intraStepEdges ?? []),
     ];
@@ -500,8 +558,11 @@ export function FlowGraph({
     model.searchActive,
     model.matchedNodeIds,
     model.ancestorMatchCounts,
+    snapshot.oracle,
     snapshot.setup,
     snapshot.finalization,
+    oracleStepById,
+    oracleSuiteById,
     setupStepById,
     finStepById,
     unitById,
@@ -519,7 +580,7 @@ export function FlowGraph({
     });
   }, [overScaleLimit, model.searchActive, model.entries, model.matchedNodeIds, model.ancestorMatchCounts]);
 
-  if (!model.setupEntry && !model.entries.length && !model.finalizationEntry) {
+  if (!model.oracleEntry && !model.setupEntry && !model.entries.length && !model.finalizationEntry) {
     return <div className="empty-pane">No stages, units, or tasks match the current view.</div>;
   }
 

@@ -1,6 +1,13 @@
-import type { RunFacts, RunSummary, StatusCounts } from '../state/read-model.ts';
+import {
+  parseOracleEventDetail,
+  type CostTotals,
+  type OracleRunSummary,
+  type RunFacts,
+  type RunSummary,
+  type StatusCounts,
+} from '../state/read-model.ts';
 
-export type { StatusCounts };
+export type { OracleRunSummary, StatusCounts };
 
 export interface ReportJson {
   readonly runId: string;
@@ -11,6 +18,7 @@ export interface ReportJson {
   readonly units: StatusCounts;
   readonly tasks: StatusCounts;
   readonly totals: RunFacts['totals'];
+  readonly oracle: OracleRunSummary | null;
   readonly checkpoints: readonly { readonly name: string; readonly stage: number; readonly commit: string }[];
   readonly activeGuidance: readonly { readonly id: number; readonly scope: string; readonly targetId: string | null; readonly body: string }[];
   readonly recentEvents: readonly { readonly id: number; readonly kind: string; readonly target: string | null; readonly createdAt: number }[];
@@ -64,14 +72,63 @@ function isRunSummary(input: RunFacts | RunSummary): input is RunSummary {
   return !Array.isArray(input.units);
 }
 
+function summarizeAttemptCosts(attempts: RunFacts['attempts']): CostTotals {
+  let calls = 0;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cacheRead = 0;
+  let cacheWrite = 0;
+  let cost = 0;
+  let priced = false;
+  for (const attempt of attempts) {
+    if (attempt.role) calls++;
+    inputTokens += attempt.inputTokens ?? 0;
+    outputTokens += attempt.outputTokens ?? 0;
+    cacheRead += attempt.cacheRead ?? 0;
+    cacheWrite += attempt.cacheWrite ?? 0;
+    if (attempt.cost !== null) {
+      cost += attempt.cost;
+      priced = true;
+    }
+  }
+  return { calls, inputTokens, outputTokens, cacheRead, cacheWrite, cost: priced ? cost : null };
+}
+
 function factsToSummary(facts: RunFacts): RunSummary {
+  const migrationUnits = facts.units.filter(u => u.stage === 'migration');
+  const migrationUnitIds = new Set(migrationUnits.map(u => u.id));
+  const migrationTasks = facts.tasks.filter(t => migrationUnitIds.has(t.unitId));
+  const oracleUnits = facts.units.filter(u => u.stage === 'oracle');
+  const oracleAttempts = facts.attempts.filter(a => a.scope === 'oracle' || a.scope === 'oracle-unit');
+  const latestOracleEvent = [...facts.events].reverse().find(e => e.kind === 'oracle') ?? null;
+  const detail = latestOracleEvent ? parseOracleEventDetail(latestOracleEvent.detail) : null;
+  const oracleTotals = summarizeAttemptCosts(oracleAttempts);
+  const hasOracleState = Boolean(
+    facts.run.oracleDigest
+    || facts.run.oracleHeadCommit
+    || oracleUnits.length > 0
+    || oracleTotals.calls > 0
+    || latestOracleEvent,
+  );
+  const oracle: OracleRunSummary | null = hasOracleState
+    ? {
+        action: detail?.action ?? null,
+        digest: facts.run.oracleDigest ?? detail?.oracleDigest ?? null,
+        headCommit: facts.run.oracleHeadCommit,
+        suites: countStatuses(oracleUnits),
+        totals: oracleTotals,
+        negativeControlExitCode: detail?.negativeControlExitCode ?? null,
+        traceability: detail?.traceability ?? null,
+      }
+    : null;
   return {
     marker: facts.marker,
     run: facts.run,
-    units: countStatuses(facts.units),
-    tasks: countStatuses(facts.tasks),
+    units: countStatuses(migrationUnits),
+    tasks: countStatuses(migrationTasks),
     totals: facts.totals,
     activeCount: facts.attempts.filter(a => a.status === 'running').length,
+    oracle,
     checkpoints: facts.checkpoints,
     activeGuidance: facts.guidance.filter(g => g.active),
     recentEvents: facts.events.slice(-20),
@@ -90,6 +147,24 @@ function formatReportMarkdown(json: ReportJson): string {
     `- **Tasks:** ${taskCounts.done}/${taskCounts.total} done (${taskCounts.inProgress} in progress, ${taskCounts.paused} paused, ${taskCounts.failed} failed, ${taskCounts.pending} pending)`,
     `- **Agent Calls:** ${totals.calls} (${totals.inputTokens} in / ${totals.outputTokens} out, ${totals.cost !== null ? `$${totals.cost.toFixed(4)}` : '-'})`,
   ];
+  if (json.oracle) {
+    const o = json.oracle;
+    lines.push('', '## Oracle');
+    lines.push(`- **Action:** \`${o.action ?? 'in-progress'}\``);
+    lines.push(`- **Digest:** \`${o.digest ? o.digest.slice(0, 12) : 'none'}\``);
+    lines.push(`- **Suites:** ${o.suites.done}/${o.suites.total} done`);
+    if (o.negativeControlExitCode !== null) {
+      lines.push(`- **Negative Control Exit:** \`${o.negativeControlExitCode}\``);
+    }
+    if (o.traceability) {
+      lines.push(
+        `- **Community Coverage:** ${o.traceability.mappedCommunities}/${o.traceability.totalCommunities} communities (${o.traceability.mappedEntryPoints}/${o.traceability.totalEntryPoints} entry points)`,
+      );
+    }
+    lines.push(
+      `- **Oracle Agent Calls:** ${o.totals.calls} (${o.totals.inputTokens} in / ${o.totals.outputTokens} out, ${o.totals.cost !== null ? `$${o.totals.cost.toFixed(4)}` : '-'})`,
+    );
+  }
   if (json.error) {
     const fence = markdownFence(json.error);
     lines.push('', '## Error', '', fence, json.error, fence);
@@ -130,6 +205,7 @@ export function generateReport(input: RunFacts | RunSummary, format: 'json' | 'm
     units: summary.units,
     tasks: summary.tasks,
     totals: summary.totals,
+    oracle: summary.oracle,
     checkpoints: summary.checkpoints.map(cp => ({ name: cp.name, stage: cp.stage, commit: cp.commit })),
     activeGuidance: summary.activeGuidance.map(g => ({
       id: g.id,

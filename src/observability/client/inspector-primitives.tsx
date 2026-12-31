@@ -122,7 +122,7 @@ export function StageStepList({
   onSelect,
 }: {
   readonly title: string;
-  readonly stage: 'setup' | 'finalization';
+  readonly stage: 'setup' | 'oracle' | 'finalization';
   readonly steps: readonly DashboardStageStep[];
   readonly showMeta?: boolean;
   readonly onSelect: (selection: Selection) => void;
