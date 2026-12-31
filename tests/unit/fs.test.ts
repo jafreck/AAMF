@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { containsPath, fsPathsOverlap, toPosixPath } from '../../src/fs.ts';
-import { normalizeComparablePath } from '../../src/platform.ts';
+import { containsPath, fsPathsOverlap, normalizeComparablePath, toPosixPath } from '../../src/fs.ts';
 
 describe('fs path normalization and containment', () => {
   it('normalizes POSIX separators and evaluates containment and overlap across platforms', () => {

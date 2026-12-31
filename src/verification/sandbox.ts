@@ -18,6 +18,7 @@ import { basename, delimiter, dirname, isAbsolute, join, posix, relative, resolv
 import { Sandbox, type NetworkPolicy, type SandboxExecResult } from '@cadre-dev/framework/sandbox';
 import { cloneDirCow } from '@cadre-dev/workspace';
 import type { OracleConfinement, OracleNetwork, Spec } from '../config.ts';
+import { verifyConfinement } from '../confinement.ts';
 import { path as relPath, type Environment } from '../contracts.ts';
 import {
   containsPath,
@@ -37,7 +38,7 @@ import {
   type LanguageAdapter,
   type SandboxCommandRunner,
 } from '../languages/index.ts';
-import { errorCode, preservesPosixMode, verifyConfinement } from '../platform.ts';
+import { errorCode, preservesPosixMode } from '../platform.ts';
 import { sanitizeServiceHostEnv, selectOracleServices, startOracleServices, type OracleServiceCluster } from './services.ts';
 
 const SHELL_BUILTINS = new Set([

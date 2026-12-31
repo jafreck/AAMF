@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
-import { acquireAdvisoryLock, isSqliteBusyError, probeAdvisoryLock } from '../../../src/advisory-lock.ts';
-import { promoteLoreDatabase } from '../../../src/knowledge/index.ts';
+import { acquireAdvisoryLock, probeAdvisoryLock } from '../../../src/advisory-lock.ts';
+import { isSqliteBusyError, promoteWalDatabase } from '../../../src/sqlite.ts';
 import { readHeadMarker, runAvailability } from '../../../src/state/read-model.ts';
 import { claim, finish, open, SCHEMA_VERSION } from '../../../src/state/schema.ts';
 import { getRun } from '../../../src/state/store.ts';
@@ -146,7 +146,7 @@ describe('advisory locks', () => {
     });
   });
 
-  it('checkpoints staging WAL and preserves concurrent old readers during promoteLoreDatabase', async () => {
+  it('checkpoints staging WAL and preserves concurrent old readers during promoteWalDatabase', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'raa-system-lore-wal-'));
     try {
       const target = join(dir, 'lore.db');
@@ -167,7 +167,7 @@ describe('advisory locks', () => {
         expect(existsSync(`${staging}-wal`)).toBe(true);
       }
 
-      await promoteLoreDatabase(staging, target);
+      await promoteWalDatabase(staging, target);
 
       expect(existsSync(staging)).toBe(false);
       expect(existsSync(`${staging}-wal`)).toBe(false);
@@ -180,6 +180,34 @@ describe('advisory locks', () => {
       using promoted = new DatabaseSync(target, { readOnly: true });
       expect(promoted.prepare('SELECT val FROM items').all()).toEqual([{ val: 'v2-from-wal' }]);
       expect(promoted.prepare('PRAGMA journal_mode').get()).toEqual({ journal_mode: 'delete' });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects promoteWalDatabase without replacing target when an active reader blocks WAL checkpoint', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'raa-system-wal-busy-'));
+    try {
+      const target = join(dir, 'lore.db');
+      const staging = join(dir, 'lore.staging.db');
+
+      {
+        using initial = new DatabaseSync(target);
+        initial.exec("CREATE TABLE items (val TEXT); INSERT INTO items VALUES ('original');");
+      }
+
+      using stagingWriter = new DatabaseSync(staging);
+      stagingWriter.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE items (val TEXT); INSERT INTO items VALUES ('v1');");
+      using stagingReader = new DatabaseSync(staging, { readOnly: true });
+      stagingReader.exec('BEGIN');
+      expect(stagingReader.prepare('SELECT val FROM items').all()).toEqual([{ val: 'v1' }]);
+      stagingWriter.exec("INSERT INTO items VALUES ('v2-uncheckpointed');");
+
+      await expect(promoteWalDatabase(staging, target)).rejects.toThrow(/Failed to checkpoint SQLite WAL before promotion/);
+      expect(existsSync(staging)).toBe(true);
+
+      using existingTarget = new DatabaseSync(target, { readOnly: true });
+      expect(existingTarget.prepare('SELECT val FROM items').all()).toEqual([{ val: 'original' }]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

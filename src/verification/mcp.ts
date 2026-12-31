@@ -6,8 +6,8 @@ import { join, posix, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { z } from 'zod';
 import type { CheckResult, VerifyMcpOptions, VerifyMcpServer } from '../contracts.ts';
-import { openConfinedRead, resolveCanonicalPath } from '../fs.ts';
-import { errorCode, normalizeComparablePath } from '../platform.ts';
+import { normalizeComparablePath, openConfinedRead, resolveCanonicalPath } from '../fs.ts';
+import { errorCode } from '../platform.ts';
 import { sliceHeadUtf8 } from './index.ts';
 
 const PROTOCOL_VERSION = '2025-03-26';

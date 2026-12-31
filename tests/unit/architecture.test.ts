@@ -24,7 +24,16 @@ type Layer =
   | 'backend'
   | 'entry';
 
-const sharedFiles = new Set(['config.ts', 'contracts.ts', 'fs.ts', 'platform.ts', 'advisory-lock.ts']);
+const sharedFiles = new Set([
+  'advisory-lock.ts',
+  'concurrency.ts',
+  'config.ts',
+  'confinement.ts',
+  'contracts.ts',
+  'fs.ts',
+  'platform.ts',
+  'sqlite.ts',
+]);
 const runFiles = new Set(['run.ts', 'preflight.ts']);
 
 const dirLayers: Readonly<Record<string, Layer>> = {
@@ -65,6 +74,7 @@ const allowedTypeOnlyLayers: Partial<Readonly<Record<Layer, readonly Layer[]>>> 
 
 const forbiddenExternals: Partial<Readonly<Record<Layer, ReadonlySet<string>>>> = {
   backend: new Set(['commander', 'node:process', 'process']),
+  knowledge: new Set(['node:sqlite', 'sqlite']),
   migration: new Set(['node:sqlite', 'sqlite', 'node:child_process', 'child_process', '@cadre-dev/framework/sandbox']),
   observability: new Set(['node:sqlite', 'sqlite']),
   reporting: new Set(['node:sqlite', 'sqlite']),
