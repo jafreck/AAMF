@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { parseConfig } from '../../../src/config.ts';
 import { cleanupOrphans } from '../../../src/knowledge/index.ts';
 import { createChecker, createFormatter } from '../../../src/verification/index.ts';
-import { formatInSandbox, reconcileInSandbox, runInSandbox } from '../../../src/verification/sandbox.ts';
+import { formatInSandbox, reconcileInSandbox, withSandboxSession } from '../../../src/verification/sandbox.ts';
 import { OracleServiceError, startOracleServices } from '../../../src/verification/services.ts';
 
 describe('sandboxed invariant checks', () => {
@@ -532,6 +532,7 @@ describe('sandboxed invariant checks', () => {
         });
 
         const sneakLink = join(root, 'sneak-link');
+        const serviceStartedMarker = join(root, 'should-not-start-service.txt');
         const escapeSpec = parseConfig({
           name: 'oracle-readable-escape',
           stateDir,
@@ -544,12 +545,20 @@ describe('sandboxed invariant checks', () => {
               command: oracleCmd,
               readablePaths: [sneakLink],
               network: 'loopback',
+              services: [
+                {
+                  name: 'sentinel',
+                  command: `node -e "require('node:fs').writeFileSync(${JSON.stringify(serviceStartedMarker)}, 'started')"`,
+                  readyTimeoutMs: 5_000,
+                },
+              ],
             },
           },
           checks: { lint: 'off', autoFormat: false },
         }, root);
-        await symlink(stateDir, sneakLink);
+        await symlink(stateDir, sneakLink, 'dir');
         await expect(createChecker(escapeSpec)(req)).rejects.toThrow('cannot overlap stateDir');
+        await expect(readFile(serviceStartedMarker, 'utf8')).rejects.toThrow();
       }
     } finally {
       if (previousJavaHome === undefined) delete process.env.JAVA_HOME;
@@ -1174,7 +1183,7 @@ describe('sandboxed invariant checks', () => {
     }
   });
 
-  it('validates paths in formatInSandbox, walks files lazily in runInSandbox, and keeps offline sharedCache writable', async () => {
+  it('validates paths in formatInSandbox, walks files lazily in withSandboxSession, and keeps offline sharedCache writable', async () => {
     const root = await mkdtemp(join(tmpdir(), 'raa-sys-sandbox-cache-'));
     try {
       const sourceDir = join(root, 'source');
@@ -1227,12 +1236,15 @@ describe('sandboxed invariant checks', () => {
       expect(await readFile(join(targetDir, '.git/config'), 'utf8')).toBe('original-git-config\n');
       expect(await readFile(join(targetDir, 'src/a.js'), 'utf8')).toBe('export const a = 2;\n');
 
-      await runInSandbox(spec, { cwd: targetDir, sourceRoot: sourceDir, signal }, async job => {
-        await writeFile(join(job.cwd, 'src/lazy.js'), 'export const lazy = true;\n', 'utf8');
-        const first = await job.getFiles();
+      await withSandboxSession(spec, signal, {
+        workspace: { kind: 'clone', sourceCwd: targetDir },
+        sharedCache: true,
+      }, async session => {
+        await writeFile(join(session.cwd, 'src/lazy.js'), 'export const lazy = true;\n', 'utf8');
+        const first = await session.getFiles();
         expect(first).toContain('src/lazy.js');
-        await writeFile(join(job.cwd, 'src/after.js'), 'export const after = true;\n', 'utf8');
-        const second = await job.getFiles();
+        await writeFile(join(session.cwd, 'src/after.js'), 'export const after = true;\n', 'utf8');
+        const second = await session.getFiles();
         expect(second).toBe(first);
         expect(second).not.toContain('src/after.js');
       });

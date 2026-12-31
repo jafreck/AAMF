@@ -2,7 +2,7 @@ import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { trackProcess } from '@cadre-dev/framework/sandbox';
 import { z } from 'zod';
-import type { OracleService } from '../config.ts';
+import type { OracleConfinement, OracleNetwork, OracleService } from '../config.ts';
 import { errorCode } from '../platform.ts';
 
 const DEFAULT_READY_TIMEOUT_MS = 120_000;
@@ -553,5 +553,45 @@ export async function startOracleServices(
   } catch (error) {
     await closeAll();
     throw error;
+  }
+}
+
+export async function withOracleServices<T>(
+  services: readonly OracleService[] | undefined,
+  options: {
+    readonly filter?: string;
+    readonly cwd: string;
+    readonly env?: Readonly<Record<string, string | undefined>>;
+    readonly signal: AbortSignal;
+    readonly confinement?: OracleConfinement;
+    readonly network?: OracleNetwork;
+    readonly onCrash?: () => void;
+  },
+  fn: (cluster: OracleServiceCluster | undefined) => Promise<T>,
+): Promise<T> {
+  const selected = selectOracleServices(services ?? [], options.filter);
+  if (!selected.length) return fn(undefined);
+  if (options.confinement !== 'none' && options.network !== 'loopback') {
+    throw new Error('Oracle services require network: loopback when confined');
+  }
+  const cluster = await startOracleServices(selected, {
+    cwd: options.cwd,
+    env: sanitizeServiceHostEnv(process.env, options.env),
+    signal: options.signal,
+  });
+  try {
+    const result = await fn(cluster);
+    if (cluster.signal.aborted && !options.signal.aborted) {
+      options.onCrash?.();
+      cluster.signal.throwIfAborted();
+    }
+    return result;
+  } catch (error) {
+    if (cluster.signal.aborted && !options.signal.aborted) {
+      options.onCrash?.();
+    }
+    throw error;
+  } finally {
+    await cluster.close();
   }
 }
