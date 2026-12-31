@@ -1,10 +1,18 @@
 import { WorktreeManager } from '@cadre-dev/workspace';
-import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile as readFsFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import type { Spec } from '../config.ts';
 import { id, path, type Revision } from '../contracts.ts';
+import {
+  copyFileIfPresent,
+  ensureDir,
+  lstatIfPresent,
+  readdirIfPresent,
+  readTextFileIfPresent,
+  unlinkIfPresent,
+  withTempDir,
+  writeTextFile,
+} from '../fs.ts';
 import { isIgnoredPath, language } from '../languages/index.ts';
-import { errorCode } from '../platform.ts';
 import { workspaceDirectory } from './lock.ts';
 import { repository, runner } from './repository.ts';
 
@@ -154,7 +162,7 @@ export async function openGit(
   const stateDir = resolve(spec.stateDir);
 
   if (!options.readOnly) {
-    await mkdir(spec.target.path, { recursive: true });
+    await ensureDir(spec.target.path);
   }
   const { gitDir, common, exists } = await repository(spec);
   if (!exists) {
@@ -171,15 +179,11 @@ export async function openGit(
   const text = async (...args: string[]) => (await run(args)).stdout.toString('utf8').trimEnd();
 
   for (const marker of ['objects/info/alternates', 'info/grafts']) {
-    const found = await lstat(join(common, marker)).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== 'ENOENT') throw error;
-    });
-    if (found) throw new Error(`Target Git history must be self-contained: ${marker}`);
+    if (await lstatIfPresent(join(common, marker))) {
+      throw new Error(`Target Git history must be self-contained: ${marker}`);
+    }
   }
-  const packs = await readdir(join(common, 'objects/pack')).catch((error: NodeJS.ErrnoException) => {
-    if (error.code !== 'ENOENT') throw error;
-    return [];
-  });
+  const packs = await readdirIfPresent(join(common, 'objects/pack'));
   if (packs.some(name => name.endsWith('.promisor'))) throw new Error('Partial target Git repository');
   if (await text('rev-parse', '--is-shallow-repository') !== 'false') {
     throw new Error('Shallow target Git repository');
@@ -387,22 +391,12 @@ export async function openGit(
 
   async function resolveWorktreeIndexPath(cwd: string): Promise<string | null> {
     const dotGit = join(cwd, '.git');
-    let info;
-    try {
-      info = await lstat(dotGit);
-    } catch (error) {
-      if (errorCode(error) === 'ENOENT') return null;
-      throw error;
-    }
+    const info = await lstatIfPresent(dotGit);
+    if (!info) return null;
     if (info.isDirectory()) return join(dotGit, 'index');
     if (info.isFile()) {
-      let content: string;
-      try {
-        content = await readFsFile(dotGit, 'utf8');
-      } catch (error) {
-        if (errorCode(error) === 'ENOENT') return null;
-        throw error;
-      }
+      const content = await readTextFileIfPresent(dotGit);
+      if (content === undefined) return null;
       const match = /^gitdir:\s*(.+)$/m.exec(content);
       if (match?.[1]) return join(resolve(cwd, match[1].trim()), 'index');
     }
@@ -411,26 +405,12 @@ export async function openGit(
 
   async function seedStageIndex(cwd: string, parentTree: string, indexFile: string): Promise<void> {
     const warmIndex = await resolveWorktreeIndexPath(cwd);
-    if (warmIndex) {
-      let copied = false;
-      try {
-        await copyFile(warmIndex, indexFile);
-        copied = true;
-      } catch (error) {
-        if (errorCode(error) !== 'ENOENT') throw error;
-      }
-      if (copied) {
-        const writeTree = await run(['write-tree'], { cwd, workTree: cwd, indexFile, allowExitCodes: [1, 128] });
-        if (writeTree.exitCode === 0 && writeTree.stdout.toString('utf8').trim() === parentTree) return;
-        await rm(indexFile, { force: true });
-      }
+    if (warmIndex && await copyFileIfPresent(warmIndex, indexFile)) {
+      const writeTree = await run(['write-tree'], { cwd, workTree: cwd, indexFile, allowExitCodes: [1, 128] });
+      if (writeTree.exitCode === 0 && writeTree.stdout.toString('utf8').trim() === parentTree) return;
+      await unlinkIfPresent(indexFile);
     }
     await run(['read-tree', parentTree], { cwd, workTree: cwd, indexFile });
-  }
-
-  async function createStageDir(): Promise<string> {
-    await mkdir(stateDir, { recursive: true, mode: 0o700 });
-    return mkdtemp(join(stateDir, 'raa-stage-'));
   }
 
   async function commitWorktree(
@@ -439,11 +419,10 @@ export async function openGit(
     message: string,
     trailers?: CommitTrailers,
   ): Promise<{ readonly revision: Revision; readonly changed: readonly string[] }> {
-    const tempDir = await createStageDir();
-    try {
+    return withTempDir(stateDir, 'raa-stage-', async tempDir => {
       const indexFile = join(tempDir, 'index');
       const excludeFile = join(tempDir, 'exclude');
-      await writeFile(excludeFile, `${adapter.ignorePatterns.join('\n')}\n`, 'utf8');
+      await writeTextFile(excludeFile, `${adapter.ignorePatterns.join('\n')}\n`);
       const wtOptions = { cwd, workTree: cwd, indexFile };
       await seedStageIndex(cwd, parent.tree, indexFile);
       await run(['-c', `core.excludesFile=${excludeFile}`, 'add', '-A'], wtOptions);
@@ -463,9 +442,7 @@ export async function openGit(
       await assertRegularTreeDiff(parent.tree, tree);
       const revision = await commitTree(tree, message, parent, { runId, ...trailers });
       return { revision, changed: diffPaths };
-    } finally {
-      await rm(tempDir, { recursive: true, force: true });
-    }
+    });
   }
 
   async function merge(

@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, realpath } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { acquireAdvisoryLock } from '../advisory-lock.ts';
 import type { Spec } from '../config.ts';
+import { createDir, ensureDir, lstatPath, realpathPath } from '../fs.ts';
 import { errorCode, preservesPosixMode } from '../platform.ts';
 import { repository } from './repository.ts';
 
@@ -51,14 +51,14 @@ function candidateLockDirectories(options: LockDirectoryOptions): readonly strin
 
 async function ensurePrivateDirectory(rawDir: string, uid: number | undefined): Promise<string> {
   const parent = dirname(rawDir);
-  await mkdir(parent, { recursive: true, mode: 0o700 });
-  const dir = join(await realpath(parent), basename(rawDir));
+  await ensureDir(parent, 0o700);
+  const dir = join(await realpathPath(parent), basename(rawDir));
   try {
-    await mkdir(dir, { mode: 0o700 });
+    await createDir(dir, 0o700);
   } catch (error) {
     if (errorCode(error) !== 'EEXIST') throw error;
   }
-  const info = await lstat(dir);
+  const info = await lstatPath(dir);
   if (
     !info.isDirectory()
     || (uid !== undefined && info.uid !== uid)
@@ -93,12 +93,12 @@ export async function lock(spec: Spec, options: { session?: boolean } = {}): Pro
     while (releases.length) releases.pop()!();
   };
   try {
-    await mkdir(spec.stateDir, { recursive: true });
+    await ensureDir(spec.stateDir);
     releases.push(acquireAdvisoryLock(join(spec.stateDir, 'run.lock'), 'Workspace'));
     if (options.session) {
       releases.push(acquireAdvisoryLock(join(spec.stateDir, 'session.lock'), 'Migration session'));
     }
-    await mkdir(spec.target.path, { recursive: true });
+    await ensureDir(spec.target.path);
     const { common } = await repository(spec);
     const key = createHash('sha256').update(common).digest('hex');
     const lockDir = await targetLockDirectory();

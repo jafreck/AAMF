@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
-import { readFileSync } from 'node:fs';
 import type { Server } from 'node:http';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,6 +15,7 @@ import {
 } from './backend.ts';
 import { ConfigurationError, load } from './config.ts';
 import { stopSchema, type Stop } from './contracts.ts';
+import { readTextFileSync } from './fs.ts';
 import {
   formatAttemptHuman,
   formatCheckpointHuman,
@@ -42,7 +42,7 @@ import {
 import { serve } from './observability/server.ts';
 
 const version = z.object({ version: z.string() })
-  .parse(JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))).version;
+  .parse(JSON.parse(readTextFileSync(new URL('../package.json', import.meta.url)))).version;
 const backend = createBackend();
 const cliEntrypoint = fileURLToPath(import.meta.url);
 

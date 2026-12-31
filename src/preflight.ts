@@ -1,67 +1,56 @@
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
-import { access, lstat, mkdir, realpath, rm, stat, statfs } from 'node:fs/promises';
-import { basename, delimiter, dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { Sandbox } from '@cadre-dev/framework/sandbox';
 import { defaultCliForRuntime } from './agents/provider.ts';
 import type { Spec } from './config.ts';
+import {
+  accessPath,
+  containsPath,
+  hasDiskSpace,
+  lstatIfPresent,
+  pathsOverlap,
+  realpathPath,
+  resolveCanonicalPath,
+  resolveExecutable,
+  resolveExistingDirectoryAnchor,
+  statPath,
+  withTempDir,
+} from './fs.ts';
 import { probeSource } from './knowledge/index.ts';
 import { checkCapabilities, language, resolveCommands } from './languages/index.ts';
-import { containsPath, errorCode, nullDevice, preservesPosixMode, resolveExecutable } from './platform.ts';
+import { nullDevice } from './platform.ts';
 import { isShellBuiltin } from './verification/sandbox.ts';
 
 const exec = promisify(execFile);
 
-async function location(input: string) {
-  const parts: string[] = [];
-  let root = resolve(input);
-  for (;;) {
-    try {
-      await lstat(root);
-      break;
-    } catch (error) {
-      if (errorCode(error) !== 'ENOENT' || root === dirname(root)) throw error;
-      parts.unshift(basename(root));
-      root = dirname(root);
-    }
-  }
-  if (!(await stat(root)).isDirectory()) throw new Error(`Not a directory: ${root}`);
-  const existing = await realpath(root);
-  return { existing, path: join(existing, ...parts) };
-}
-
 export async function checkPaths(spec: Spec) {
   const [source, target, state] = await Promise.all([
-    location(spec.source.path),
-    location(spec.target.path),
-    location(spec.stateDir),
+    resolveExistingDirectoryAnchor(spec.source.path),
+    resolveExistingDirectoryAnchor(spec.target.path),
+    resolveExistingDirectoryAnchor(spec.stateDir),
   ]);
   if (source.path !== source.existing) throw new Error(`Missing source directory: ${source.path}`);
   if (
     containsPath(target.path, source.path)
     || containsPath(state.path, source.path)
-    || containsPath(target.path, state.path)
-    || containsPath(state.path, target.path)
+    || pathsOverlap(target.path, state.path)
   ) {
     throw new Error('Source, target and run state must use distinct non-overlapping roots');
   }
-  const readMode = preservesPosixMode() ? constants.R_OK | constants.X_OK : constants.R_OK;
-  const writeMode = preservesPosixMode() ? constants.W_OK | constants.X_OK : constants.W_OK;
-  await access(source.path, readMode);
+  await accessPath(source.path, 'read-dir');
   for (const dir of [target.existing, state.existing]) {
-    await access(dir, writeMode);
-    if (!(await statfs(dir)).bavail) throw new Error(`No disk space at ${dir}`);
+    await accessPath(dir, 'write-dir');
+    if (!await hasDiskSpace(dir)) throw new Error(`No disk space at ${dir}`);
   }
   if (spec.target.oracle?.readablePaths?.length) {
     for (const entry of spec.target.oracle.readablePaths) {
-      const info = await stat(entry);
-      const canonical = await realpath(entry);
-      if (containsPath(state.path, canonical) || containsPath(canonical, state.path)) {
+      const info = await statPath(entry);
+      const canonical = await realpathPath(entry);
+      if (pathsOverlap(state.path, canonical)) {
         throw new Error(`Oracle readablePaths cannot overlap stateDir: ${entry}`);
       }
-      await access(canonical, info.isDirectory() ? readMode : constants.R_OK);
+      await accessPath(canonical, info.isDirectory() ? 'read-dir' : 'read');
     }
   }
   return { source, target, state };
@@ -85,10 +74,7 @@ async function gitHealth(target: string, autoInit: boolean, signal: AbortSignal)
     throw new Error(`Git 2.38 or newer is required for git merge-tree --write-tree: ${version}`);
   }
   const directory = join(target, '.git');
-  try {
-    await lstat(directory);
-  } catch (error) {
-    if (errorCode(error) !== 'ENOENT') throw error;
+  if (!await lstatIfPresent(directory)) {
     if (!autoInit) throw new Error(`No Git repository at ${target} and autoInit is disabled`);
     return { version, initializationRequired: true };
   }
@@ -138,11 +124,7 @@ async function probeRuntime(spec: Spec, sandbox: Sandbox, cwd: string, signal: A
   if (!resolved) {
     throw new Error(`Missing agent runtime executable for ${runtime}: ${command}`);
   }
-  const canonical = await realpath(resolved).catch((error: unknown) => {
-    const code = errorCode(error);
-    if (code === 'ENOENT' || code === 'ELOOP' || code === 'ENOTDIR') return resolve(resolved);
-    throw error;
-  });
+  const canonical = await resolveCanonicalPath(resolved, { allowUnresolvable: true });
   const readableRoots = [...new Set([dirname(resolve(resolved)), dirname(canonical)])];
   const result = await sandbox.exec({
     command: resolved,
@@ -168,9 +150,7 @@ export async function preflight(spec: Spec, skipIndex: boolean, signal: AbortSig
   const git = await gitHealth(target.path, spec.target.git.autoInit, signal);
   const source = await probeSource(spec, skipIndex, signal);
   const commands = targetTools(spec);
-  const scratch = join(state.existing, `.raa-probe-${randomUUID()}`);
-  await mkdir(scratch, { mode: 0o700 });
-  try {
+  return withTempDir(state.existing, '.raa-probe-', async scratch => {
     const sandbox = new Sandbox({ scratchBaseDir: scratch });
     const confinement = await sandbox.verify();
     if (!confinement.confined || !confinement.ok) throw new Error('OS confinement is required');
@@ -186,7 +166,5 @@ export async function preflight(spec: Spec, skipIndex: boolean, signal: AbortSig
       files: source.files.length,
       indexers: source.indexers,
     };
-  } finally {
-    await rm(scratch, { recursive: true, force: true });
-  }
+  });
 }

@@ -1,8 +1,8 @@
-import { existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { isSqliteBusyError, sqliteErrorCode } from '../advisory-lock.ts';
 import { sourceRange, type FileUnitOwnership, type GuidanceRecord, type SourceRange } from '../contracts.ts';
+import { statIfPresentSync } from '../fs.ts';
 import { readLiveObservation, type LiveObservation } from './live.ts';
 import { open, SCHEMA_VERSION, snapshot } from './schema.ts';
 import * as sql from './sql.generated.ts';
@@ -473,7 +473,7 @@ export function readReadyRun<T>(
   body: (db: DatabaseSync, marker: RunMarker & { readonly owner: string | null }) => T,
   busyTimeoutMs = 5000,
 ): { readonly availability: 'ready'; readonly value: T } | { readonly availability: Exclude<RunAvailability, 'ready'> } {
-  if (!existsSync(file)) return { availability: 'absent' };
+  if (!statIfPresentSync(file)) return { availability: 'absent' };
   try {
     using db = new DatabaseSync(file, { readOnly: true });
     db.exec(`PRAGMA busy_timeout=${Math.max(0, Math.trunc(busyTimeoutMs))}`);
@@ -491,7 +491,7 @@ export function readReadyRun<T>(
   } catch (error) {
     if (isSqliteBusyError(error)) throw error;
     const code = sqliteErrorCode(error);
-    if (code !== undefined && (code & 0xff) === 14 && !existsSync(file)) {
+    if (code !== undefined && (code & 0xff) === 14 && !statIfPresentSync(file)) {
       return { availability: 'absent' };
     }
     if (error instanceof z.ZodError || (code !== undefined && unreadableSqliteCodes.has(code & 0xff))) {

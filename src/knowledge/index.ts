@@ -1,7 +1,5 @@
 import { isUtf8 } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream, existsSync } from 'node:fs';
-import { lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { matchesGlob } from 'node:path/posix';
@@ -36,13 +34,32 @@ import {
   type UnitGraphFile,
   type UnitGraphResult,
 } from '../contracts.ts';
+import {
+  createFileReadStream,
+  ensureDir,
+  ensureDirectories,
+  isExistingFileSync,
+  lstatIfPresent,
+  lstatPath,
+  openExclusiveWrite,
+  promoteDir,
+  readBytesFile,
+  readDirectory,
+  readdirIfPresent,
+  realpathIfPresent,
+  realpathPath,
+  removeTree,
+  renamePath,
+  statPath,
+  unlinkIfPresent,
+  withTempDir,
+  writeFileExclusive,
+} from '../fs.ts';
 import { sourceAdapters } from '../languages/index.ts';
 import {
   DEFAULT_IO_CONCURRENCY,
-  ensureDirectories,
   errorCode,
   preservesPosixMode,
-  removeTree,
   runBounded,
   traverseBounded,
 } from '../platform.ts';
@@ -148,13 +165,13 @@ export async function promoteLoreDatabase(staging: string, target: string): Prom
     db.close();
   }
   await Promise.all([
-    rm(`${staging}-wal`, { force: true }),
-    rm(`${staging}-shm`, { force: true }),
+    unlinkIfPresent(`${staging}-wal`),
+    unlinkIfPresent(`${staging}-shm`),
   ]);
-  await rename(staging, target);
+  await renamePath(staging, target);
   await Promise.all([
-    rm(`${target}-wal`, { force: true }),
-    rm(`${target}-shm`, { force: true }),
+    unlinkIfPresent(`${target}-wal`),
+    unlinkIfPresent(`${target}-shm`),
   ]);
 }
 
@@ -238,8 +255,8 @@ interface RegularFileInfo {
 
 async function regular(root: string, file: string): Promise<RegularFileInfo> {
   const input = join(root, path.parse(file));
-  const metadata = await stat(input);
-  if (!metadata.isFile() || await realpath(input) !== input) {
+  const metadata = await statPath(input);
+  if (!metadata.isFile() || await realpathPath(input) !== input) {
     throw new Error(`Expected a regular, non-symlink source file: ${file}`);
   }
   return {
@@ -256,7 +273,7 @@ function createRegularVerifier(rootDir: string) {
     if (dir === rootDir) return Promise.resolve(true);
     let check = verifiedDirs.get(dir);
     if (!check) {
-      check = realpath(dir).then(resolved => resolved === dir);
+      check = realpathPath(dir).then(resolved => resolved === dir);
       verifiedDirs.set(dir, check);
     }
     return check;
@@ -266,7 +283,7 @@ function createRegularVerifier(rootDir: string) {
     async verifyWalked(file: string): Promise<RegularFileInfo> {
       const input = join(rootDir, path.parse(file));
       const parent = dirname(input);
-      const [parentCanonical, metadata] = await Promise.all([verifyCanonicalDir(parent), lstat(input)]);
+      const [parentCanonical, metadata] = await Promise.all([verifyCanonicalDir(parent), lstatPath(input)]);
       if (!parentCanonical || metadata.isSymbolicLink() || !metadata.isFile()) {
         throw new Error(`Expected a regular, non-symlink source file: ${file}`);
       }
@@ -313,9 +330,9 @@ async function streamCaptureFile(
   let totalBytes = 0;
   let newlineCount = 0;
   let endsWithNewline = false;
-  const handle = await open(dest, 'wx', mode);
+  const handle = await openExclusiveWrite(dest, mode);
   try {
-    const stream = addAbortSignal(signal, createReadStream(src));
+    const stream = addAbortSignal(signal, createFileReadStream(src));
     for await (const rawChunk of stream) {
       signal.throwIfAborted();
       const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
@@ -351,13 +368,13 @@ async function captureFile(params: {
   const { src, dest, file, size, mode, countLines, expectedDigest, signal } = params;
   signal.throwIfAborted();
   if (size <= STREAM_HASH_THRESHOLD_BYTES) {
-    const bytes = await readFile(src, { signal });
+    const bytes = await readBytesFile(src, { signal });
     const digest = sha256(bytes);
     if (expectedDigest !== undefined && digest !== expectedDigest) {
       throw new SourceIdentityChangedError();
     }
     const lineCount = countLines ? validateAndCountLines(bytes, file) : undefined;
-    await writeFile(dest, bytes, { flag: 'wx', mode, signal });
+    await writeFileExclusive(dest, bytes, { mode, signal });
     return { digest, ...(lineCount !== undefined ? { lines: lineCount } : {}) };
   }
   const inspected = await streamCaptureFile(src, dest, mode, countLines, signal);
@@ -400,7 +417,7 @@ async function walkRepository(params: {
     DEFAULT_IO_CONCURRENCY,
     async ({ dir, codeExcluded }, enqueue, laneSignal) => {
       laneSignal.throwIfAborted();
-      const entries = await readdir(join(rootDir, dir), { withFileTypes: true });
+      const entries = await readDirectory(join(rootDir, dir), { withFileTypes: true });
       for (const entry of entries) {
         const rel = dir ? `${dir}/${entry.name}` : entry.name;
         if (entry.isDirectory()) {
@@ -455,7 +472,7 @@ async function walkRepository(params: {
 
 async function selection(spec: Spec, skipIndex: boolean, signal?: AbortSignal) {
   const { source } = spec;
-  const rootDir = await realpath(source.path);
+  const rootDir = await realpathPath(source.path);
   const codeExcludeGlobs = [...source.exclude, ...source.indexing.exclude];
   const mirrorExclude = [...source.indexing.exclude];
   const nestedSkips: string[] = [];
@@ -611,7 +628,7 @@ export async function readBoundFile(source: Source, file: string, signal: AbortS
   const expected = saved?.digests.get(file);
   if (!saved || !expected) throw new Error(`File not in source manifest: ${file}`);
   const { input, executable } = await regular(source.root, file);
-  const bytes = await readFile(input, { signal });
+  const bytes = await readBytesFile(input, { signal });
   if (sha256(bytes) !== expected || executable !== saved.executable.has(file)) {
     throw new Error(`Source snapshot changed: ${file}`);
   }
@@ -619,10 +636,7 @@ export async function readBoundFile(source: Source, file: string, signal: AbortS
 }
 
 async function sweepEntries(dir: string, match: (name: string) => boolean): Promise<void> {
-  const entries = await readdir(dir).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === 'ENOENT') return [];
-    throw error;
-  });
+  const entries = await readdirIfPresent(dir);
   for (const name of entries) {
     if (!match(name)) continue;
     await removeTree(join(dir, name));
@@ -630,10 +644,7 @@ async function sweepEntries(dir: string, match: (name: string) => boolean): Prom
 }
 
 export async function cleanupOrphans(stateDir: string, keepFingerprint?: string): Promise<void> {
-  const root = await realpath(resolve(stateDir)).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === 'ENOENT') return null;
-    throw error;
-  });
+  const root = await realpathIfPresent(resolve(stateDir));
   if (!root) return;
   await sweepEntries(
     root,
@@ -974,27 +985,8 @@ function snapshotPathFor(state: string, fingerprint: string): string | null {
 }
 
 async function hasPersistedSnapshot(target: string): Promise<boolean> {
-  try {
-    const info = await lstat(target);
-    return !info.isSymbolicLink() && info.isDirectory();
-  } catch (error) {
-    const code = errorCode(error);
-    if (code === 'ENOENT' || code === 'ENOTDIR') return false;
-    throw error;
-  }
-}
-
-async function promoteSnapshot(staged: string, target: string): Promise<void> {
-  await mkdir(dirname(target), { recursive: true, mode: 0o700 });
-  try {
-    await rename(staged, target);
-  } catch (error) {
-    const code = errorCode(error);
-    if (code !== 'EEXIST' && code !== 'ENOTEMPTY' && code !== 'EPERM' && code !== 'EACCES') {
-      throw error;
-    }
-    if (!await hasPersistedSnapshot(target)) throw error;
-  }
+  const info = await lstatIfPresent(target);
+  return Boolean(info && !info.isSymbolicLink() && info.isDirectory());
 }
 
 function assertSelectionMatchesExpected(
@@ -1018,13 +1010,10 @@ export async function reuseSource(
   signal.throwIfAborted();
   const expected = parseExpectedBinding(binding);
   if (!expected) return null;
-  const state = await realpath(resolve(spec.stateDir)).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === 'ENOENT') return null;
-    throw error;
-  });
+  const state = await realpathIfPresent(resolve(spec.stateDir));
   if (!state) return null;
   const dbPath = join(state, 'lore.db');
-  if (!existsSync(dbPath)) return null;
+  if (!isExistingFileSync(dbPath)) return null;
 
   let verified = false;
   try {
@@ -1076,9 +1065,9 @@ export async function reuseSource(
   const run = join(state, `source-${randomUUID()}`);
   const staged = join(run, 'snapshot');
   try {
-    await mkdir(staged, { recursive: true, mode: 0o700 });
+    await ensureDir(staged, 0o700);
     const { lines, digests, executable } = await capture(selected, staged, signal, expected);
-    await promoteSnapshot(staged, persistedRoot);
+    await promoteDir(staged, persistedRoot);
     await removeTree(run);
     return createSourceSnapshot({
       root: persistedRoot,
@@ -1106,8 +1095,8 @@ export async function indexSource(
   expected?: string | SourceBinding,
 ): Promise<Source> {
   signal.throwIfAborted();
-  await mkdir(resolve(spec.stateDir), { recursive: true, mode: 0o700 });
-  const state = await realpath(resolve(spec.stateDir));
+  await ensureDir(resolve(spec.stateDir), 0o700);
+  const state = await realpathPath(resolve(spec.stateDir));
   const expectedFingerprint = typeof expected === 'string' ? expected : expected?.fingerprint;
   const expectedParsed = typeof expected === 'object' ? parseExpectedBinding(expected) : null;
   const selected = await selection(spec, false, signal);
@@ -1125,12 +1114,11 @@ export async function indexSource(
   }
 
   try {
-    await mkdir(staged, { recursive: true, mode: 0o700 });
+    await ensureDir(staged, 0o700);
     const { lines, digests, executable } = await capture(selected, staged, signal, expectedParsed ?? undefined);
     const indexer = indexerConfiguration(spec);
-    const indexRoot = await mkdtemp(join(await realpath(tmpdir()), 'raa-index-'));
-    const rootDir = join(indexRoot, 'project');
-    try {
+    await withTempDir(await realpathPath(tmpdir()), 'raa-index-', async indexRoot => {
+      const rootDir = join(indexRoot, 'project');
       await projectInputs(
         spec,
         sourceRootDir,
@@ -1154,9 +1142,7 @@ export async function indexSource(
         ...(indexer.timeoutMs !== undefined ? { timeoutMs: indexer.timeoutMs } : {}),
         signal,
       });
-    } finally {
-      await removeTree(indexRoot);
-    }
+    });
     signal.throwIfAborted();
     const lore = openLore(staging);
     let digestInfo: { readonly structure: string; readonly totalSymbols: number };
@@ -1181,7 +1167,7 @@ export async function indexSource(
       throw new SourceIdentityChangedError();
     }
     const persistedRoot = snapshotPathFor(state, fingerprint)!;
-    await promoteSnapshot(staged, persistedRoot);
+    await promoteDir(staged, persistedRoot);
     await promoteLoreDatabase(staging, dbPath);
     await removeTree(run);
     return createSourceSnapshot({

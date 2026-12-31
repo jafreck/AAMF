@@ -1,18 +1,26 @@
-import { constants, readFileSync, realpathSync, statSync } from 'node:fs';
-import { copyFile, mkdir, readdir, realpath, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { matchesGlob } from 'node:path/posix';
 import type { Spec } from '../config.ts';
 import { path } from '../contracts.ts';
+import {
+  copyFilePath,
+  ensureDir,
+  ensureDirectories,
+  isExistingDirSync,
+  isExistingFileSync,
+  normalizeComparablePath,
+  readDirectory,
+  readTextFileSync,
+  realpathPath,
+  resolveCanonicalPathSync,
+  toPosixPath,
+  writeFileExclusive,
+} from '../fs.ts';
 import { isMetadataFile, language, sourceAdapters, type LanguageAdapter } from '../languages/index.ts';
 import {
   DEFAULT_IO_CONCURRENCY,
-  ensureDirectories,
-  errorCode,
-  normalizeComparablePath,
   preservesPosixMode,
   runBounded,
-  toPosixPath,
   traverseBounded,
 } from '../platform.ts';
 import { defaultIndexers } from './indexers.ts';
@@ -39,36 +47,8 @@ function resolveAdapters(spec: Pick<Spec, 'languages'>, languages: readonly stri
   })).values()];
 }
 
-function isMissingFsError(error: unknown): boolean {
-  const code = errorCode(error);
-  return code === 'ENOENT' || code === 'ENOTDIR';
-}
-
 function canonicalFilePath(filePath: string): string {
-  try {
-    return realpathSync(filePath);
-  } catch (error) {
-    if (isMissingFsError(error)) return filePath;
-    throw error;
-  }
-}
-
-function isExistingDir(dirPath: string): boolean {
-  try {
-    return statSync(dirPath).isDirectory();
-  } catch (error) {
-    if (isMissingFsError(error)) return false;
-    throw error;
-  }
-}
-
-function isExistingFile(filePath: string): boolean {
-  try {
-    return statSync(filePath).isFile();
-  } catch (error) {
-    if (isMissingFsError(error)) return false;
-    throw error;
-  }
+  return resolveCanonicalPathSync(filePath, { allowUnresolvable: true });
 }
 
 function splitCommandLine(command: string): string[] {
@@ -116,7 +96,7 @@ function splitCommandLine(command: string): string[] {
 function hasCompleteResponseFiles(args: readonly string[], workingDirectory: string): boolean {
   for (const arg of args) {
     if (!arg.startsWith('@') || arg.length === 1) continue;
-    if (!isExistingFile(resolve(workingDirectory, arg.slice(1)))) return false;
+    if (!isExistingFileSync(resolve(workingDirectory, arg.slice(1)))) return false;
   }
   return true;
 }
@@ -126,10 +106,10 @@ function inspectCompilationDatabase(compdbPath: string): {
   readonly viableEntries: number;
   readonly entries: readonly CompilationEntry[];
 } | null {
-  if (!isExistingFile(compdbPath)) return null;
+  if (!isExistingFileSync(compdbPath)) return null;
   let raw: unknown;
   try {
-    raw = JSON.parse(readFileSync(compdbPath, 'utf8'));
+    raw = JSON.parse(readTextFileSync(compdbPath));
   } catch (error) {
     if (error instanceof SyntaxError) return null;
     throw error;
@@ -150,9 +130,9 @@ function inspectCompilationDatabase(compdbPath: string): {
     }
     if (!directory || !file || !args?.length) continue;
     const workingDirectory = resolve(baseDir, directory);
-    if (!isExistingDir(workingDirectory)) continue;
+    if (!isExistingDirSync(workingDirectory)) continue;
     const resolvedFile = canonicalFilePath(resolve(workingDirectory, file));
-    if (!isExistingFile(resolvedFile)) continue;
+    if (!isExistingFileSync(resolvedFile)) continue;
     viableEntries++;
     entries.push({
       filePath: resolvedFile,
@@ -222,13 +202,13 @@ async function resolveCommandDirectory(root: string, workingDirectory: string, m
   if (!relCwd || relCwd === '.') return mirrorRoot;
   if (!path.safeParse(relCwd).success) return mirrorRoot;
   const directory = join(mirrorRoot, relCwd);
-  await mkdir(directory, { recursive: true, mode: 0o700 });
+  await ensureDir(directory, 0o700);
   return directory;
 }
 
 async function stageFile(src: string, dest: string, signal: AbortSignal): Promise<void> {
   signal.throwIfAborted();
-  await copyFile(src, dest, constants.COPYFILE_FICLONE | constants.COPYFILE_EXCL);
+  await copyFilePath(src, dest, { cow: true, exclusive: true });
 }
 
 async function projectFiles(
@@ -239,7 +219,7 @@ async function projectFiles(
   const files: string[] = [];
   await traverseBounded([''], DEFAULT_IO_CONCURRENCY, async (dir, enqueue, laneSignal) => {
     laneSignal.throwIfAborted();
-    for (const entry of await readdir(join(root, dir), { withFileTypes: true })) {
+    for (const entry of await readDirectory(join(root, dir), { withFileTypes: true })) {
       if (IGNORED_MIRROR_ENTRIES.has(entry.name)) continue;
       const file = dir ? `${dir}/${entry.name}` : entry.name;
       if (entry.isDirectory()) {
@@ -267,7 +247,7 @@ export async function projectInputs(
     readonly explicitIndexing?: boolean;
   } = {},
 ): Promise<void> {
-  const canonicalRoot = await realpath(root);
+  const canonicalRoot = await realpathPath(root);
   const adapters = resolveAdapters(spec, languages);
   const configuredAdapters = sourceAdapters(spec);
   const metadataAdapters = [...new Map([...configuredAdapters, ...adapters].map(item => [item.id, item])).values()];
@@ -306,13 +286,13 @@ export async function projectInputs(
   const metadataFiles: string[] = [];
   await runBounded([...dirs], DEFAULT_IO_CONCURRENCY, async (dir, laneSignal) => {
     laneSignal.throwIfAborted();
-    const entries = await readdir(join(canonicalRoot, dir), { withFileTypes: true });
+    const entries = await readDirectory(join(canonicalRoot, dir), { withFileTypes: true });
     for (const entry of entries) {
       if (!isMetadataFile(metadataAdapters, entry.name)) continue;
       const file = path.parse(toPosixPath(join(dir, entry.name)));
       if (code.has(file) || contextExclude.some(pattern => matchesGlob(file, pattern))) continue;
       const original = join(canonicalRoot, file);
-      if (!entry.isFile() || await realpath(original) !== original) {
+      if (!entry.isFile() || await realpathPath(original) !== original) {
         throw new Error(`Invalid index input: ${file}`);
       }
       if (!mirrored.has(file)) {
@@ -342,7 +322,7 @@ export async function projectInputs(
         arguments: entry.arguments.map(arg => relocate(arg, canonicalRoot, mirror.root)),
       });
     }
-    await writeFile(join(mirror.root, native.file), JSON.stringify(commands), { flag: 'wx', signal });
+    await writeFileExclusive(join(mirror.root, native.file), JSON.stringify(commands), { signal });
   }
 
   const compDbList = [...compDbFiles];

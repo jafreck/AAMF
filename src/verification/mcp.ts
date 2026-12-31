@@ -1,13 +1,17 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { createReadStream } from 'node:fs';
-import { lstat, readdir, realpath } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { Socket } from 'node:net';
-import { isAbsolute, join, posix, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { z } from 'zod';
 import type { CheckResult, VerifyMcpOptions, VerifyMcpServer } from '../contracts.ts';
-import { containsPath, errorCode, normalizeComparablePath } from '../platform.ts';
+import {
+  listFilesWithSize,
+  normalizeComparablePath,
+  openConfinedRead,
+  resolveCanonicalPath,
+} from '../fs.ts';
+import { errorCode } from '../platform.ts';
 import { sliceHeadUtf8 } from './index.ts';
 
 const PROTOCOL_VERSION = '2025-03-26';
@@ -100,38 +104,8 @@ function truncateUtf8(text: string, maxBytes: number): string {
   return `${sliceHeadUtf8(text, budget)}${LINE_TRUNCATION_SUFFIX}`;
 }
 
-async function listFilesRecursive(
-  rootDir: string,
-): Promise<readonly { readonly path: string; readonly bytes: number }[]> {
-  const entries: { path: string; bytes: number }[] = [];
-  async function walk(rel: string, depth: number): Promise<void> {
-    if (depth > MAX_LIST_DEPTH || entries.length >= MAX_LIST_ENTRIES) return;
-    const dir = rel ? join(rootDir, rel) : rootDir;
-    const dirents = await readdir(dir, { withFileTypes: true });
-    for (const dirent of dirents) {
-      if (entries.length >= MAX_LIST_ENTRIES) break;
-      const nextRel = rel ? posix.join(rel, dirent.name) : dirent.name;
-      const fullPath = join(dir, dirent.name);
-      if (dirent.isDirectory()) {
-        await walk(nextRel, depth + 1);
-      } else if (dirent.isFile()) {
-        const info = await lstat(fullPath);
-        if (info.isFile()) {
-          entries.push({ path: nextRel, bytes: info.size });
-        }
-      }
-    }
-  }
-  await walk('', 0);
-  return entries.sort((a, b) => a.path.localeCompare(b.path));
-}
-
 async function canonicalKey(dir: string): Promise<string> {
-  const canonical = await realpath(resolve(dir)).catch((error: unknown) => {
-    if (errorCode(error) === 'ENOENT') return resolve(dir);
-    throw error;
-  });
-  return normalizeComparablePath(canonical);
+  return normalizeComparablePath(await resolveCanonicalPath(dir, { allowUnresolvable: true }));
 }
 
 async function resolveAllowedLogDir(
@@ -156,30 +130,8 @@ async function readSafeLogSlice(
   relFile: string,
   options: { readonly offsetLine: number; readonly limitLines: number; readonly contains?: string },
 ) {
-  if (
-    !relFile
-    || relFile.includes('\0')
-    || relFile.includes('\\')
-    || isAbsolute(relFile)
-    || relFile.split('/').some(part => part === '' || part === '.' || part === '..')
-  ) {
-    throw new Error(`Invalid relative log path: ${relFile}`);
-  }
-  const canonicalRoot = await realpath(allowedDir);
-  const candidate = resolve(canonicalRoot, relFile);
-  if (!containsPath(canonicalRoot, candidate)) {
-    throw new Error(`Path escapes oracle log directory: ${relFile}`);
-  }
-  const canonicalFile = await realpath(candidate);
-  if (!containsPath(canonicalRoot, canonicalFile)) {
-    throw new Error(`Symlink escapes oracle log directory: ${relFile}`);
-  }
-  const info = await lstat(canonicalFile);
-  if (!info.isFile()) {
-    throw new Error(`Log target is not a regular file: ${relFile}`);
-  }
-
-  const stream = createReadStream(canonicalFile, { encoding: 'utf8' });
+  const handle = await openConfinedRead(allowedDir, relFile);
+  const stream = handle.createReadStream({ encoding: 'utf8', autoClose: false });
   const reader = createInterface({ input: stream, crlfDelay: Infinity });
 
   let totalLines = 0;
@@ -221,6 +173,7 @@ async function readSafeLogSlice(
   } finally {
     reader.close();
     stream.destroy();
+    await handle.close();
   }
 
   return {
@@ -399,7 +352,10 @@ function createVerifyMcpRuntime(
           };
         }
         try {
-          const files = await listFilesRecursive(dir);
+          const files = await listFilesWithSize(dir, {
+            maxDepth: MAX_LIST_DEPTH,
+            maxEntries: MAX_LIST_ENTRIES,
+          });
           return {
             jsonrpc: '2.0',
             id,

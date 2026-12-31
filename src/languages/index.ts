@@ -1,8 +1,8 @@
-import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { basename, dirname, join as posixJoin, matchesGlob, normalize } from 'node:path/posix';
 import type { Spec } from '../config.ts';
 import { path } from '../contracts.ts';
+import { readTextFile } from '../fs.ts';
 import { cacheEnvironment, sharedCacheEnvironment } from './cache.ts';
 import type {
   DependencyEntry,
@@ -222,7 +222,7 @@ export async function readManifests(
   const deps = adapter.dependencies;
   if (!deps) return result;
   for (const file of files.filter(item => deps.matches(item))) {
-    const text = await readFile(join(cwd, path.parse(file)), 'utf8');
+    const text = await readTextFile(join(cwd, path.parse(file)));
     try {
       result.set(file, deps.parse(text, file));
     } catch (error) {

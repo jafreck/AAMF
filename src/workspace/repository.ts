@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
-import { lstat, realpath } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import type { Spec } from '../config.ts';
+import { lstatIfPresent, realpathPath } from '../fs.ts';
 import { nullDevice } from '../platform.ts';
 
 interface GitExecResult {
@@ -121,11 +121,9 @@ export function runner(spec: Spec, defaultGitDir?: string, defaultCwd = spec.tar
 }
 
 export async function repository(spec: Spec) {
-  const targetPath = await realpath(spec.target.path);
+  const targetPath = await realpathPath(spec.target.path);
   const directory = join(targetPath, '.git');
-  const stat = await lstat(directory).catch((error: NodeJS.ErrnoException) => {
-    if (error.code !== 'ENOENT') throw error;
-  });
+  const stat = await lstatIfPresent(directory);
   if (!stat) return { gitDir: directory, common: directory, exists: false };
   if (!stat.isDirectory() && !stat.isFile()) throw new Error(`Invalid Git directory: ${directory}`);
   const lines = (await runner(spec, directory)(['rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir']))
@@ -136,8 +134,8 @@ export async function repository(spec: Spec) {
   const [rawGitDir, rawCommon] = lines;
   if (!rawGitDir || !rawCommon) throw new Error(`Unable to resolve Git directory: ${directory}`);
   return {
-    gitDir: await realpath(resolve(targetPath, rawGitDir)),
-    common: await realpath(resolve(targetPath, rawCommon)),
+    gitDir: await realpathPath(resolve(targetPath, rawGitDir)),
+    common: await realpathPath(resolve(targetPath, rawCommon)),
     exists: true,
   };
 }

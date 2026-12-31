@@ -4,21 +4,20 @@ import { join } from 'node:path';
 import type { ConfinementCheckResult } from '@cadre-dev/framework/sandbox';
 import { describe, expect, it, vi } from 'vitest';
 import { parseConfig } from '../../../src/config.ts';
-import { language } from '../../../src/languages/index.ts';
 import {
+  cloneDirectory,
   containsPath,
-  errorCode,
   makeWritableRecursive,
+  openExclusiveLogStream,
   resolveExecutable,
-  verifyConfinement,
-} from '../../../src/platform.ts';
+} from '../../../src/fs.ts';
+import { language } from '../../../src/languages/index.ts';
+import { errorCode, verifyConfinement } from '../../../src/platform.ts';
 import { targetTools } from '../../../src/preflight.ts';
 import { trimOutput } from '../../../src/verification/index.ts';
 import {
-  cloneDirectory,
   directCommand,
   formatInSandbox,
-  openExclusiveLogStream,
   resolveLanguageHostPaths,
 } from '../../../src/verification/sandbox.ts';
 
