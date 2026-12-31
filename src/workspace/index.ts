@@ -1,9 +1,10 @@
 import { WorktreeManager } from '@cadre-dev/workspace';
-import { lstat, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile as readFsFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import type { Spec } from '../config.ts';
 import { id, path, type Revision } from '../contracts.ts';
 import { isIgnoredPath, language } from '../languages/index.ts';
+import { errorCode } from '../platform.ts';
 import { workspaceDirectory } from './lock.ts';
 import { repository, runner } from './repository.ts';
 
@@ -45,6 +46,13 @@ export interface ReplayOutcome {
   readonly conflictResolved: readonly CommitRecord[];
 }
 
+export interface DiffStatEntry {
+  readonly path: string;
+  readonly added: number;
+  readonly deleted: number;
+  readonly binary: boolean;
+}
+
 export interface Git extends AsyncDisposable {
   readonly format: 'sha1' | 'sha256';
   readonly runPrefix: string;
@@ -82,6 +90,7 @@ export interface Git extends AsyncDisposable {
   listFiles(rev: Revision): Promise<string[]>;
   readFile(rev: Revision, filePath: string): Promise<Buffer | null>;
   diff(base: Revision, head: Revision, paths?: readonly string[]): Promise<string>;
+  diffStat(base: Revision, head: Revision, paths?: readonly string[]): Promise<DiffStatEntry[]>;
   observeRef(ref: string): Promise<string>;
   exportRef(rev: Revision, ref: string, expected?: string): Promise<void>;
 }
@@ -96,7 +105,7 @@ function formatCommitMessage(subject: string, trailers?: CommitTrailers): string
   return lines.length ? `${subject}\n\n${lines.join('\n')}\n` : `${subject}\n`;
 }
 
-function parseTrailers(body: string): CommitTrailers {
+function parseTrailers(raw: string): CommitTrailers {
   const result: {
     runId?: string;
     unitId?: string;
@@ -104,7 +113,7 @@ function parseTrailers(body: string): CommitTrailers {
     attemptId?: number;
     kind?: string;
   } = {};
-  for (const line of body.split('\n')) {
+  for (const line of raw.split('\x1d')) {
     const match = /^RAA-(Run|Unit|Task|Attempt|Kind):\s*(.+)$/.exec(line.trim());
     if (!match) continue;
     const [, key, value] = match;
@@ -298,17 +307,87 @@ export async function openGit(
     ])).stdout.toString('utf8');
   }
 
-  async function assertRegularTree(tree: string): Promise<void> {
-    const out = (await run(['ls-tree', '-r', '-z', assertOid(tree)])).stdout.toString('utf8');
+  async function diffStat(base: Revision, head: Revision, paths?: readonly string[]): Promise<DiffStatEntry[]> {
+    if (base.tree === head.tree || paths?.length === 0) return [];
+    const scoped = paths?.includes('.') ? [] : (paths ?? []).map(item => path.parse(item));
+    const out = (await run([
+      'diff-tree', '-r', '-z', '--numstat', '--no-renames', assertOid(base.tree), assertOid(head.tree),
+      ...(scoped.length ? ['--', ...scoped] : []),
+    ])).stdout.toString('utf8');
+    const entries: DiffStatEntry[] = [];
     for (const record of out.split('\0')) {
       if (!record) continue;
-      const space = record.indexOf(' ');
-      const tab = record.indexOf('\t');
-      const mode = space >= 0 ? record.slice(0, space) : '';
-      const entryPath = tab >= 0 ? record.slice(tab + 1) : record;
-      if (mode === '120000') throw new Error(`Refusing to commit symlink: ${entryPath}`);
-      if (mode === '160000') throw new Error(`Refusing to commit gitlink: ${entryPath}`);
+      const firstTab = record.indexOf('\t');
+      const secondTab = firstTab >= 0 ? record.indexOf('\t', firstTab + 1) : -1;
+      if (firstTab < 0 || secondTab < 0) continue;
+      const addedRaw = record.slice(0, firstTab);
+      const deletedRaw = record.slice(firstTab + 1, secondTab);
+      const filePath = record.slice(secondTab + 1);
+      const binary = addedRaw === '-' || deletedRaw === '-';
+      entries.push({
+        path: filePath,
+        added: binary ? 0 : Number(addedRaw),
+        deleted: binary ? 0 : Number(deletedRaw),
+        binary,
+      });
     }
+    return entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  }
+
+  async function assertRegularTreeDiff(parentTree: string, tree: string): Promise<void> {
+    const out = (await run(['diff-tree', '-r', '-z', '--no-renames', assertOid(parentTree), assertOid(tree)])).stdout.toString('utf8');
+    const tokens = out.split('\0');
+    for (let i = 0; i + 1 < tokens.length; i += 2) {
+      const meta = tokens[i];
+      const entryPath = tokens[i + 1] ?? '';
+      if (!meta?.startsWith(':')) continue;
+      const newMode = meta.slice(1).split(' ')[1] ?? '';
+      if (newMode === '120000') throw new Error(`Refusing to commit symlink: ${entryPath}`);
+      if (newMode === '160000') throw new Error(`Refusing to commit gitlink: ${entryPath}`);
+    }
+  }
+
+  async function resolveWorktreeIndexPath(cwd: string): Promise<string | null> {
+    const dotGit = join(cwd, '.git');
+    let info;
+    try {
+      info = await lstat(dotGit);
+    } catch (error) {
+      if (errorCode(error) === 'ENOENT') return null;
+      throw error;
+    }
+    if (info.isDirectory()) return join(dotGit, 'index');
+    if (info.isFile()) {
+      let content: string;
+      try {
+        content = await readFsFile(dotGit, 'utf8');
+      } catch (error) {
+        if (errorCode(error) === 'ENOENT') return null;
+        throw error;
+      }
+      const match = /^gitdir:\s*(.+)$/m.exec(content);
+      if (match?.[1]) return join(resolve(cwd, match[1].trim()), 'index');
+    }
+    return null;
+  }
+
+  async function seedStageIndex(cwd: string, parentTree: string, indexFile: string): Promise<void> {
+    const warmIndex = await resolveWorktreeIndexPath(cwd);
+    if (warmIndex) {
+      let copied = false;
+      try {
+        await copyFile(warmIndex, indexFile);
+        copied = true;
+      } catch (error) {
+        if (errorCode(error) !== 'ENOENT') throw error;
+      }
+      if (copied) {
+        const writeTree = await run(['write-tree'], { cwd, workTree: cwd, indexFile, allowExitCodes: [1, 128] });
+        if (writeTree.exitCode === 0 && writeTree.stdout.toString('utf8').trim() === parentTree) return;
+        await rm(indexFile, { force: true });
+      }
+    }
+    await run(['read-tree', parentTree], { cwd, workTree: cwd, indexFile });
   }
 
   async function createStageDir(): Promise<string> {
@@ -328,19 +407,22 @@ export async function openGit(
       const excludeFile = join(tempDir, 'exclude');
       await writeFile(excludeFile, `${adapter.ignorePatterns.join('\n')}\n`, 'utf8');
       const wtOptions = { cwd, workTree: cwd, indexFile };
-      await run(['read-tree', parent.tree], wtOptions);
+      await seedStageIndex(cwd, parent.tree, indexFile);
       await run(['-c', `core.excludesFile=${excludeFile}`, 'add', '-A'], wtOptions);
       let tree = assertOid((await run(['write-tree'], wtOptions)).stdout.toString('utf8').trim());
       if (tree === parent.tree) return { revision: parent, changed: [] };
       let diffPaths = await changed(parent, { commit: parent.commit, tree });
       const ignored = diffPaths.filter(file => isIgnoredPath(adapter, file));
       if (ignored.length) {
-        await run(['reset', '-q', parent.tree, '--', ...ignored], wtOptions);
+        await run(
+          ['reset', '-q', parent.tree, '--pathspec-from-file=-', '--pathspec-file-nul'],
+          { ...wtOptions, input: `${ignored.join('\0')}\0` },
+        );
         tree = assertOid((await run(['write-tree'], wtOptions)).stdout.toString('utf8').trim());
         if (tree === parent.tree) return { revision: parent, changed: [] };
         diffPaths = await changed(parent, { commit: parent.commit, tree });
       }
-      await assertRegularTree(tree);
+      await assertRegularTreeDiff(parent.tree, tree);
       const revision = await commitTree(tree, message, parent, { runId, ...trailers });
       return { revision, changed: diffPaths };
     } finally {
@@ -371,25 +453,23 @@ export async function openGit(
 
   async function listCommits(base: string, tip: string): Promise<CommitRecord[]> {
     if (base === tip) return [];
-    const formatStr = '%H%x1f%T%x1f%P%x1f%B%x1e';
-    const raw = (await run(['rev-list', '--first-parent', '--reverse', `--format=${formatStr}`, `${base}..${tip}`]))
-      .stdout.toString('utf8');
+    const formatStr = '%H%x1f%T%x1f%P%x1f%s%x1f%(trailers:key=RAA-Run,key=RAA-Unit,key=RAA-Task,key=RAA-Attempt,key=RAA-Kind,separator=%x1d,unfold)%x1e';
+    const raw = (await run([
+      'rev-list', '--first-parent', '--reverse', '--no-commit-header', `--format=${formatStr}`, `${base}..${tip}`,
+    ])).stdout.toString('utf8');
     const records: CommitRecord[] = [];
     for (const chunk of raw.split('\x1e')) {
       const trimmed = chunk.trim();
       if (!trimmed) continue;
-      const lines = trimmed.split('\n');
-      const payload = lines[0]?.startsWith('commit ') ? lines.slice(1).join('\n') : trimmed;
-      const [commit, tree, parents, body = ''] = payload.split('\x1f');
+      const [commit, tree, parents, subject = '', trailersRaw = ''] = trimmed.split('\x1f');
       if (!commit || !tree) continue;
       const firstParent = parents?.trim().split(' ')[0] || null;
-      const subject = body.split('\n')[0]?.trim() ?? '';
       records.push({
         commit: assertOid(commit.trim()),
         tree: assertOid(tree.trim()),
         parent: firstParent ? assertOid(firstParent) : null,
-        message: subject,
-        trailers: parseTrailers(body),
+        message: subject.trim(),
+        trailers: parseTrailers(trailersRaw),
       });
     }
     return records;
@@ -496,6 +576,7 @@ export async function openGit(
     listFiles,
     readFile,
     diff,
+    diffStat,
     observeRef,
     exportRef,
   };

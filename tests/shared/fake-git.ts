@@ -6,6 +6,7 @@ import type { Revision } from '../../src/contracts.ts';
 import type {
   CommitRecord,
   CommitTrailers,
+  DiffStatEntry,
   Git,
   MergeOutcome,
   ReplayConflictContext,
@@ -282,6 +283,43 @@ export class FakeGit implements Git {
     return files
       .map(file => `--- a/${file}\n+++ b/${file}\n-${a.get(file) ?? ''}\n+${b.get(file) ?? ''}`)
       .join('\n');
+  }
+
+  async diffStat(base: Revision, head: Revision, paths?: readonly string[]): Promise<DiffStatEntry[]> {
+    if (base.tree === head.tree || paths?.length === 0) return [];
+    const a = this.commits.get(base.commit)!.files;
+    const b = this.commits.get(head.commit)!.files;
+    const files = (await this.changed(base, head)).filter(
+      file => !paths?.length || paths.includes('.') || paths.some(p => file === p || file.startsWith(`${p}/`)),
+    );
+    return files.map(file => {
+      const before = a.get(file);
+      const after = b.get(file);
+      const binary = (before?.includes('\0') ?? false) || (after?.includes('\0') ?? false);
+      if (binary) return { path: file, added: 0, deleted: 0, binary: true };
+      const beforeLines = before ? before.split('\n') : [];
+      const afterLines = after ? after.split('\n') : [];
+      if (beforeLines.at(-1) === '') beforeLines.pop();
+      if (afterLines.at(-1) === '') afterLines.pop();
+      let prefix = 0;
+      while (prefix < beforeLines.length && prefix < afterLines.length && beforeLines[prefix] === afterLines[prefix]) {
+        prefix++;
+      }
+      let suffix = 0;
+      while (
+        suffix < beforeLines.length - prefix
+        && suffix < afterLines.length - prefix
+        && beforeLines[beforeLines.length - 1 - suffix] === afterLines[afterLines.length - 1 - suffix]
+      ) {
+        suffix++;
+      }
+      return {
+        path: file,
+        added: afterLines.length - prefix - suffix,
+        deleted: beforeLines.length - prefix - suffix,
+        binary: false,
+      };
+    });
   }
 
   async observeRef(ref: string): Promise<string> {

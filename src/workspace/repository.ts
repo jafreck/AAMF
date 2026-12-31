@@ -61,8 +61,6 @@ function gitEnv(spec: Spec) {
 export function runner(spec: Spec, defaultGitDir?: string, defaultCwd = spec.target.path): GitRun {
   const { sink, env } = gitEnv(spec);
   const baseOptions = [
-    '-c', 'core.fsync=all',
-    '-c', 'core.fsyncMethod=fsync',
     '-c', `core.hooksPath=${sink}`,
     '-c', 'gc.auto=0',
     '-c', 'maintenance.auto=false',
@@ -70,7 +68,6 @@ export function runner(spec: Spec, defaultGitDir?: string, defaultCwd = spec.tar
     '-c', 'core.fsmonitor=false',
     '-c', 'core.ignoreCase=false',
     '-c', 'core.sparseCheckout=false',
-    '-c', 'core.commitGraph=false',
     '-c', `core.attributesFile=${sink}`,
     '-c', 'commit.gpgSign=false',
     '--literal-pathspecs',

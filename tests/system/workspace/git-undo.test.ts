@@ -414,4 +414,196 @@ describe('real Git state store and selective replay undo', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it('uses warm index on clean worktrees, falls back on dirty, mismatched, or corrupt indices, keeps splitIndex disabled, and rethrows permission errors', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-warm-index-'));
+    let lockedIndexPath: string | null = null;
+    try {
+      const targetDir = join(root, 'target');
+      await mkdir(join(root, 'source'), { recursive: true });
+      await mkdir(targetDir, { recursive: true });
+
+      execFileSync('git', ['init', '-q', '--initial-branch=main'], { cwd: targetDir, env: gitEnv });
+      await writeFile(join(targetDir, 'base.js'), 'export const base = 1;\n', 'utf8');
+      execFileSync('git', ['add', 'base.js'], { cwd: targetDir, env: gitEnv });
+      execFileSync('git', ['commit', '-q', '-m', 'initial'], { cwd: targetDir, env: gitEnv });
+      execFileSync('git', ['config', 'core.splitIndex', 'true'], { cwd: targetDir, env: gitEnv });
+
+      const spec = parseConfig({
+        name: 'git-warm-index',
+        stateDir: join(root, 'state'),
+        source: { path: join(root, 'source'), languages: ['typescript'] },
+        target: { path: targetDir, language: 'javascript' },
+      }, root);
+
+      await using git = await openGit(spec, 'run-warm');
+      const init = await git.initial();
+
+      await writeFile(join(targetDir, 'main-wt.js'), 'export const mainWt = 0;\n', 'utf8');
+      const mainWtCommit = await git.commitWorktree(targetDir, init, 'warm hit on main worktree .git dir', { unitId: 'u0', kind: 'task' });
+      expect(mainWtCommit.changed).toEqual(['main-wt.js']);
+      expect((await readdir(join(targetDir, '.git'))).some(name => name.startsWith('sharedindex.'))).toBe(false);
+
+      const c1 = await git.checkout(init, async cwd => {
+        const dotGit = await readFile(join(cwd, '.git'), 'utf8');
+        expect(dotGit).toMatch(/^gitdir:\s*.+$/m);
+        const gitDir = dotGit.replace(/^gitdir:\s*/m, '').trim();
+        const sharedBefore = (await readdir(gitDir)).filter(name => name.startsWith('sharedindex.')).sort();
+        await writeFile(join(cwd, 'a.js'), 'export const a = 1;\n', 'utf8');
+        const committed = await git.commitWorktree(cwd, init, 'warm hit on linked worktree', { unitId: 'u1', taskId: 't1', attemptId: 1, kind: 'task' });
+        const sharedAfter = (await readdir(gitDir)).filter(name => name.startsWith('sharedindex.')).sort();
+        expect(sharedAfter).toEqual(sharedBefore);
+        return committed.revision;
+      });
+      expect(await git.listFiles(c1)).toEqual(['a.js', 'base.js']);
+
+      const mismatched = await git.checkout(c1, async cwd => {
+        await writeFile(join(cwd, 'b.js'), 'export const b = 2;\n', 'utf8');
+        return git.commitWorktree(cwd, init, 'fallback on mismatched parent tree', { unitId: 'u1', kind: 'task' });
+      });
+      expect(mismatched.changed).toEqual(['a.js', 'b.js']);
+      expect(await git.listFiles(mismatched.revision)).toEqual(['a.js', 'b.js', 'base.js']);
+
+      const dirtyFallback = await git.checkout(c1, async cwd => {
+        const dotGit = await readFile(join(cwd, '.git'), 'utf8');
+        const gitDir = dotGit.replace(/^gitdir:\s*/m, '').trim();
+        await writeFile(join(cwd, 'staged-extra.js'), 'export const staged = true;\n', 'utf8');
+        execFileSync('git', ['add', 'staged-extra.js'], { cwd, env: gitEnv });
+        await writeFile(join(cwd, 'c.js'), 'export const c = 3;\n', 'utf8');
+        const committedDirty = await git.commitWorktree(cwd, c1, 'fallback on dirty worktree index', { unitId: 'u1', kind: 'task' });
+
+        await writeFile(join(gitDir, 'index'), 'not-a-valid-git-index', 'utf8');
+        await writeFile(join(cwd, 'd.js'), 'export const d = 4;\n', 'utf8');
+        const committedCorrupt = await git.commitWorktree(cwd, committedDirty.revision, 'fallback on corrupt worktree index', { unitId: 'u1', kind: 'task' });
+        return { committedDirty, committedCorrupt };
+      });
+      expect(dirtyFallback.committedDirty.changed).toEqual(['c.js', 'staged-extra.js']);
+      expect(dirtyFallback.committedCorrupt.changed).toEqual(['d.js']);
+
+      const gitDirEntries = await readdir(join(targetDir, '.git'));
+      expect(gitDirEntries.some(name => name.startsWith('sharedindex.'))).toBe(false);
+
+      if (preservesPosixMode() && process.getuid?.() !== 0) {
+        await git.checkout(c1, async cwd => {
+          const dotGit = await readFile(join(cwd, '.git'), 'utf8');
+          const gitDir = dotGit.replace(/^gitdir:\s*/m, '').trim();
+          lockedIndexPath = join(gitDir, 'index');
+          await chmod(lockedIndexPath, 0o000);
+          await writeFile(join(cwd, 'unreadable.js'), 'export const x = 1;\n', 'utf8');
+          await expect(
+            git.commitWorktree(cwd, c1, 'should rethrow permission error', { unitId: 'u1', kind: 'task' }),
+          ).rejects.toThrow(/EACCES|permission denied/i);
+          await chmod(lockedIndexPath, 0o600);
+          lockedIndexPath = null;
+        });
+      }
+    } finally {
+      if (lockedIndexPath) await chmod(lockedIndexPath, 0o600);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects regular-to-symlink replacements, resets multiple ignored paths via pathspec-from-file, parses listCommits trailers, and computes diffStat', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-git-scaling-'));
+    try {
+      const targetDir = join(root, 'target');
+      await mkdir(join(root, 'source'), { recursive: true });
+      await mkdir(join(targetDir, 'dist/nested'), { recursive: true });
+      await mkdir(join(targetDir, 'node_modules/pkg'), { recursive: true });
+      await writeFile(join(targetDir, 'app.js'), 'export const v = 1;\n', 'utf8');
+      await writeFile(join(targetDir, 'dist/tracked file.js'), 'orig-1\n', 'utf8');
+      await writeFile(join(targetDir, 'dist/nested/tracked two.js'), 'orig-2\n', 'utf8');
+      await writeFile(join(targetDir, 'node_modules/pkg/kept.js'), 'orig-3\n', 'utf8');
+
+      execFileSync('git', ['init', '-q', '--initial-branch=main'], { cwd: targetDir, env: gitEnv });
+      execFileSync('git', ['add', '-f', 'app.js', 'dist/tracked file.js', 'dist/nested/tracked two.js', 'node_modules/pkg/kept.js'], { cwd: targetDir, env: gitEnv });
+      execFileSync('git', ['commit', '-q', '-m', 'seed'], { cwd: targetDir, env: gitEnv });
+
+      const spec = parseConfig({
+        name: 'git-scaling',
+        stateDir: join(root, 'state'),
+        source: { path: join(root, 'source'), languages: ['typescript'] },
+        target: { path: targetDir, language: 'javascript' },
+      }, root);
+
+      await using git = await openGit(spec, 'run-scaling');
+      const init = await git.initial();
+
+      const c1 = await git.checkout(init, async cwd => {
+        await writeFile(join(cwd, 'dist/tracked file.js'), 'dirty-1\n', 'utf8');
+        await writeFile(join(cwd, 'dist/nested/tracked two.js'), 'dirty-2\n', 'utf8');
+        await writeFile(join(cwd, 'node_modules/pkg/kept.js'), 'dirty-3\n', 'utf8');
+        await writeFile(join(cwd, 'app.js'), 'export const v = 2;\nexport const w = 3;\n', 'utf8');
+        return git.commitWorktree(cwd, init, 'task(u1/t1): update app', {
+          unitId: 'u1',
+          taskId: 't1',
+          attemptId: 2,
+          kind: 'task',
+        });
+      });
+
+      expect(c1.changed).toEqual(['app.js']);
+      expect((await git.readFile(c1.revision, 'dist/tracked file.js'))?.toString('utf8')).toBe('orig-1\n');
+      expect((await git.readFile(c1.revision, 'dist/nested/tracked two.js'))?.toString('utf8')).toBe('orig-2\n');
+      expect((await git.readFile(c1.revision, 'node_modules/pkg/kept.js'))?.toString('utf8')).toBe('orig-3\n');
+
+      const c2 = await git.checkout(c1.revision, async cwd => {
+        await mkdir(join(cwd, 'assets'), { recursive: true });
+        await writeFile(join(cwd, 'assets/blob.bin'), Buffer.from([0x00, 0x01, 0x02, 0xff]));
+        await writeFile(join(cwd, 'notes.js'), 'line1\nline2\n', 'utf8');
+        return (await git.commitWorktree(cwd, c1.revision, 'unit(u2): add assets and notes', {
+          unitId: 'u2',
+          kind: 'unit',
+        })).revision;
+      });
+
+      const history = await git.listCommits(init.commit, c2.commit);
+      expect(history).toHaveLength(2);
+      expect(history[0]).toEqual({
+        commit: c1.revision.commit,
+        tree: c1.revision.tree,
+        parent: init.commit,
+        message: 'task(u1/t1): update app',
+        trailers: {
+          runId: 'run-scaling',
+          unitId: 'u1',
+          taskId: 't1',
+          attemptId: 2,
+          kind: 'task',
+        },
+      });
+      expect(history[1]).toEqual({
+        commit: c2.commit,
+        tree: c2.tree,
+        parent: c1.revision.commit,
+        message: 'unit(u2): add assets and notes',
+        trailers: {
+          runId: 'run-scaling',
+          unitId: 'u2',
+          kind: 'unit',
+        },
+      });
+
+      expect(await git.diffStat(init, c2)).toEqual([
+        { path: 'app.js', added: 2, deleted: 1, binary: false },
+        { path: 'assets/blob.bin', added: 0, deleted: 0, binary: true },
+        { path: 'notes.js', added: 2, deleted: 0, binary: false },
+      ]);
+      expect(await git.diffStat(init, c2, ['assets'])).toEqual([
+        { path: 'assets/blob.bin', added: 0, deleted: 0, binary: true },
+      ]);
+
+      await expect(
+        git.checkout(c1.revision, async cwd => {
+          const outside = join(root, 'outside-target.js');
+          await writeFile(outside, 'export const bad = true;\n', 'utf8');
+          await rm(join(cwd, 'app.js'));
+          await symlink(outside, join(cwd, 'app.js'));
+          await git.commitWorktree(cwd, c1.revision, 'replace file with symlink', { kind: 'task' });
+        }),
+      ).rejects.toThrow(/symlink/i);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });
