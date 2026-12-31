@@ -16,6 +16,7 @@ import { targetTools } from '../../../src/preflight.ts';
 import { trimOutput } from '../../../src/verification/index.ts';
 import {
   cloneDirectory,
+  collectLocalBinReadRoots,
   directCommand,
   formatInSandbox,
   openExclusiveLogStream,
@@ -414,6 +415,113 @@ describe('sandbox directCommand parser', () => {
         /Expected a relative POSIX path/,
       );
       await expect(formatInSandbox(spec, root, ['.git/config', '.git'], 'false', signal)).resolves.toBeUndefined();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('collects narrow symlink-target read roots for localBinDirs without ever granting home or home ancestors', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-local-bin-roots-unit-'));
+    try {
+      const canonicalRoot = await realpath(root);
+      const fakeHome = join(canonicalRoot, 'home');
+      const sourceDir = join(fakeHome, 'workspace', 'source');
+      const stateDir = join(canonicalRoot, 'state');
+      const venvBin = join(sourceDir, '.venv', 'bin');
+      const pyenvPrefix = join(fakeHome, '.pyenv', 'versions', '3.12');
+      const pyenvBin = join(pyenvPrefix, 'bin');
+      const plainExtBin = join(fakeHome, 'custom-tools', 'bin');
+      const homeBin = join(fakeHome, 'bin');
+      const hopAliasDir = join(fakeHome, 'tool-alias');
+      const hopRealPrefix = join(fakeHome, 'tool-real');
+      const hopRealBin = join(hopRealPrefix, 'bin');
+
+      await Promise.all([
+        mkdir(venvBin, { recursive: true }),
+        mkdir(join(sourceDir, 'scripts'), { recursive: true }),
+        mkdir(stateDir, { recursive: true }),
+        mkdir(pyenvBin, { recursive: true }),
+        mkdir(join(pyenvPrefix, 'lib'), { recursive: true }),
+        mkdir(plainExtBin, { recursive: true }),
+        mkdir(homeBin, { recursive: true }),
+        mkdir(join(fakeHome, 'lib'), { recursive: true }),
+        mkdir(hopAliasDir, { recursive: true }),
+        mkdir(hopRealBin, { recursive: true }),
+      ]);
+
+      const pyenvPython = join(pyenvBin, 'python3.12');
+      const plainTool = join(plainExtBin, 'linter');
+      const homeBinTool = join(homeBin, 'helper');
+      const directHomeFile = join(fakeHome, 'direct-home-tool');
+      const parentOfHomeFile = join(canonicalRoot, 'parent-of-home-tool');
+      const stateSecret = join(stateDir, 'run.db');
+      const internalScript = join(sourceDir, 'scripts', 'local.sh');
+      const hopRealTool = join(hopRealBin, 'chained-real');
+      const hopMidLink = join(hopAliasDir, 'chained-mid');
+
+      await Promise.all([
+        writeFile(pyenvPython, '#!/bin/sh\n', 'utf8'),
+        writeFile(plainTool, '#!/bin/sh\n', 'utf8'),
+        writeFile(homeBinTool, '#!/bin/sh\n', 'utf8'),
+        writeFile(directHomeFile, '#!/bin/sh\n', 'utf8'),
+        writeFile(parentOfHomeFile, '#!/bin/sh\n', 'utf8'),
+        writeFile(stateSecret, 'secret', 'utf8'),
+        writeFile(internalScript, '#!/bin/sh\n', 'utf8'),
+        writeFile(hopRealTool, '#!/bin/sh\n', 'utf8'),
+      ]);
+
+      await Promise.all([
+        symlink(hopRealTool, hopMidLink),
+        symlink(pyenvPython, join(venvBin, 'python3')),
+        symlink(plainTool, join(venvBin, 'linter')),
+        symlink(homeBinTool, join(venvBin, 'helper')),
+        symlink(directHomeFile, join(venvBin, 'direct-home-tool')),
+        symlink(parentOfHomeFile, join(venvBin, 'parent-of-home-tool')),
+        symlink(fakeHome, join(venvBin, 'dir-to-home')),
+        symlink(canonicalRoot, join(venvBin, 'dir-to-home-parent')),
+        symlink(stateSecret, join(venvBin, 'state-leak')),
+        symlink(internalScript, join(venvBin, 'internal-tool')),
+        symlink(join(canonicalRoot, 'does-not-exist'), join(venvBin, 'broken-link')),
+        symlink(hopMidLink, join(venvBin, 'chained-tool')),
+      ]);
+
+      const collected = await collectLocalBinReadRoots(
+        sourceDir,
+        ['.venv/bin', 'venv/bin', '../outside'],
+        stateDir,
+        fakeHome,
+      );
+
+      expect(collected.binDirs).toEqual([venvBin]);
+      expect(collected.readRoots).toContain(pyenvPrefix);
+      expect(collected.readRoots).toContain(plainExtBin);
+      expect(collected.readRoots).toContain(homeBin);
+      expect(collected.readRoots).toContain(directHomeFile);
+      expect(collected.readRoots).toContain(parentOfHomeFile);
+      expect(collected.readRoots).toContain(hopAliasDir);
+      expect(collected.readRoots).toContain(hopRealBin);
+
+      for (const readRoot of collected.readRoots) {
+        expect(containsPath(readRoot, fakeHome)).toBe(false);
+        expect(containsPath(readRoot, canonicalRoot)).toBe(false);
+        expect(containsPath(readRoot, stateDir)).toBe(false);
+        expect(containsPath(stateDir, readRoot)).toBe(false);
+      }
+
+      const externalVenv = join(fakeHome, 'external-venv');
+      await mkdir(join(externalVenv, 'bin'), { recursive: true });
+      await writeFile(join(externalVenv, 'pyvenv.cfg'), 'home = /usr/bin\n', 'utf8');
+      await symlink(externalVenv, join(sourceDir, 'venv'));
+      await symlink(fakeHome, join(sourceDir, 'home-bin'));
+
+      const withExternalVenv = await collectLocalBinReadRoots(
+        sourceDir,
+        ['venv/bin', 'home-bin'],
+        stateDir,
+        fakeHome,
+      );
+      expect(withExternalVenv.binDirs).toEqual([join(sourceDir, 'venv', 'bin')]);
+      expect(withExternalVenv.readRoots).toEqual([externalVenv]);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

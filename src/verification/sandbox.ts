@@ -11,19 +11,22 @@ import {
   readlink,
   realpath,
   rm,
+  stat,
   symlink,
   writeFile,
 } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { Sandbox, type NetworkPolicy, type SandboxExecResult } from '@cadre-dev/framework/sandbox';
 import { cloneDirCow } from '@cadre-dev/workspace';
-import type { OracleConfinement, OracleNetwork, Spec } from '../config.ts';
+import type { OracleConfinement, OracleNetwork, OracleService, Spec } from '../config.ts';
 import { path as relPath, type Environment } from '../contracts.ts';
 import {
   cacheEnvironment,
   isIgnoredPath,
   language,
   sharedCacheEnvironment,
+  sourceAdapters,
   type CommandOutput,
   type LanguageAdapter,
   type SandboxCommandRunner,
@@ -287,6 +290,44 @@ interface SandboxContext {
   ): Promise<SandboxExecResult>;
 }
 
+function mergeAdapterEnv(
+  adapters: readonly LanguageAdapter[],
+  select: (adapter: LanguageAdapter) => Readonly<Record<string, string>>,
+): Record<string, string> {
+  const merged: Record<string, string> = {};
+  for (const adapter of adapters) {
+    for (const [key, value] of Object.entries(select(adapter))) {
+      if (!(key in merged)) merged[key] = value;
+    }
+  }
+  return merged;
+}
+
+async function prepareSharedCache(
+  state: string,
+  root: string,
+  adapters: readonly LanguageAdapter[],
+): Promise<{ readonly root?: string; readonly env: Record<string, string> }> {
+  if (!adapters.some(adapter => Object.keys(adapter.env.sharedCache).length > 0)) {
+    return { env: {} };
+  }
+  const sharedCacheSource = join(state, 'sandbox', 'shared-cache');
+  const sharedCacheStat = await statIfPresent(sharedCacheSource);
+  if (sharedCacheStat?.isSymbolicLink()) {
+    throw new Error(`Refusing to clone symlinked shared cache: ${sharedCacheSource}`);
+  }
+  if (!sharedCacheStat?.isDirectory()) return { env: {} };
+  const sharedCacheRoot = join(root, 'shared-cache');
+  const canonicalShared = await realpath(sharedCacheSource);
+  if (!await cloneDirCow(canonicalShared, sharedCacheRoot, { fallbackToCopy: true })) {
+    throw new Error(`Cannot clone shared cache ${sharedCacheSource}`);
+  }
+  return {
+    root: sharedCacheRoot,
+    env: mergeAdapterEnv(adapters, adapter => sharedCacheEnvironment(adapter, sharedCacheRoot)),
+  };
+}
+
 async function withSandbox<T>(
   spec: Spec,
   prefix: string,
@@ -313,24 +354,10 @@ async function withSandbox<T>(
       [join(resolve(sourceCwd), '.git'), state],
       signal,
     );
-    const sharedCacheSource = join(state, 'sandbox', 'shared-cache');
-    const sharedCacheStat = options.sharedCache
-      && Object.keys(adapter.env.sharedCache).length > 0
-      ? await statIfPresent(sharedCacheSource)
-      : undefined;
-    if (sharedCacheStat?.isSymbolicLink()) {
-      throw new Error(`Refusing to clone symlinked shared cache: ${sharedCacheSource}`);
-    }
-    const sharedCacheRoot = sharedCacheStat?.isDirectory()
-      ? join(root, 'shared-cache')
-      : undefined;
-    if (sharedCacheRoot) {
-      const canonicalShared = await realpath(sharedCacheSource);
-      if (!await cloneDirCow(canonicalShared, sharedCacheRoot, { fallbackToCopy: true })) {
-        throw new Error(`Cannot clone shared cache ${sharedCacheSource}`);
-      }
-    }
-    const sharedCache = sharedCacheRoot ? sharedCacheEnvironment(adapter, sharedCacheRoot) : undefined;
+    const sharedCache = options.sharedCache
+      ? await prepareSharedCache(state, root, [adapter])
+      : { root: undefined, env: {} };
+    const sharedCacheRoot = sharedCache.root;
     const sandbox = new Sandbox({
       mode: 'auto',
       scratchBaseDir: scratch,
@@ -354,7 +381,7 @@ async function withSandbox<T>(
           ...execOptions.defaultVars,
           CI: '1',
           ...cacheEnvironment(adapter, scratch),
-          ...sharedCache,
+          ...sharedCache.env,
           PATH: [
             ...adapter.env.localBinDirs.map(dir => join(cwd, dir)),
             dirname(process.execPath),
@@ -529,6 +556,367 @@ export async function openExclusiveLogStream(
       });
     },
   };
+}
+
+const MAX_SYMLINK_HOPS = 40;
+
+async function pathVariants(target: string): Promise<string[]> {
+  const resolved = resolve(target);
+  const canonical = await realpath(resolved).catch((error: unknown) => {
+    const code = errorCode(error);
+    if (code === 'ENOENT' || code === 'ENOTDIR') return resolved;
+    throw error;
+  });
+  return canonical === resolved ? [resolved] : [resolved, canonical];
+}
+
+function isDisallowedBinReadRoot(
+  candidate: string,
+  blockedAncestors: readonly string[],
+  stateRoots: readonly string[],
+): boolean {
+  if (dirname(candidate) === candidate) return true;
+  if (blockedAncestors.some(root => containsPath(candidate, root))) return true;
+  if (stateRoots.some(state => containsPath(candidate, state) || containsPath(state, candidate))) return true;
+  return false;
+}
+
+function isShallowRoot(candidate: string): boolean {
+  const parent = dirname(candidate);
+  return parent === candidate || dirname(parent) === parent;
+}
+
+async function hasToolchainLayout(dir: string): Promise<boolean> {
+  for (const marker of ['lib', 'Lib', 'Frameworks', 'pyvenv.cfg']) {
+    if (await statIfPresent(join(dir, marker))) return true;
+  }
+  return false;
+}
+
+async function narrowTargetRoot(
+  targetPath: string,
+  isDirectory: boolean,
+  allowPrefixAscent: boolean,
+  blockedAncestors: readonly string[],
+  stateRoots: readonly string[],
+): Promise<string | undefined> {
+  if (stateRoots.some(state => containsPath(state, targetPath) || containsPath(targetPath, state))) {
+    return undefined;
+  }
+  if (isDirectory) {
+    if (isDisallowedBinReadRoot(targetPath, blockedAncestors, stateRoots)) return undefined;
+    if (allowPrefixAscent && /^(?:bin|scripts)$/i.test(basename(targetPath))) {
+      const prefix = dirname(targetPath);
+      if (
+        !isShallowRoot(prefix)
+        && !isDisallowedBinReadRoot(prefix, blockedAncestors, stateRoots)
+        && await hasToolchainLayout(prefix)
+      ) {
+        return prefix;
+      }
+    }
+    return targetPath;
+  }
+  const parentDir = dirname(targetPath);
+  if (isDisallowedBinReadRoot(parentDir, blockedAncestors, stateRoots)) {
+    return isDisallowedBinReadRoot(targetPath, blockedAncestors, stateRoots) ? undefined : targetPath;
+  }
+  if (allowPrefixAscent && /^(?:bin|scripts)$/i.test(basename(parentDir))) {
+    const prefix = dirname(parentDir);
+    if (
+      !isShallowRoot(prefix)
+      && !isDisallowedBinReadRoot(prefix, blockedAncestors, stateRoots)
+      && await hasToolchainLayout(prefix)
+    ) {
+      return prefix;
+    }
+  }
+  return parentDir;
+}
+
+export async function collectLocalBinReadRoots(
+  sourceRoot: string,
+  localBinDirs: readonly string[],
+  stateDir: string,
+  homeDir: string = homedir(),
+): Promise<{ readonly binDirs: readonly string[]; readonly readRoots: readonly string[] }> {
+  const canonicalSourceRoot = await realpath(resolve(sourceRoot));
+  const [homeVariants, tmpVariants, stateRoots] = await Promise.all([
+    homeDir ? pathVariants(homeDir) : Promise.resolve<string[]>([]),
+    pathVariants(tmpdir()),
+    pathVariants(stateDir),
+  ]);
+  const blockedAncestors = [...new Set([...homeVariants, ...tmpVariants])];
+  const binDirs: string[] = [];
+  const seenBinDirs = new Set<string>();
+  const readRoots = new Set<string>();
+
+  for (const relDir of localBinDirs) {
+    const candidate = resolve(canonicalSourceRoot, relDir);
+    if (!containsPath(canonicalSourceRoot, candidate) || seenBinDirs.has(candidate)) continue;
+    let candidateStat;
+    try {
+      candidateStat = await stat(candidate);
+    } catch (error) {
+      const code = errorCode(error);
+      if (code === 'ENOENT' || code === 'ELOOP' || code === 'ENOTDIR') continue;
+      throw error;
+    }
+    if (!candidateStat.isDirectory()) continue;
+    const canonicalBinDir = await realpath(candidate);
+    if (!containsPath(canonicalSourceRoot, canonicalBinDir)) {
+      const dirRoot = await narrowTargetRoot(canonicalBinDir, true, true, blockedAncestors, stateRoots);
+      if (!dirRoot) continue;
+      readRoots.add(dirRoot);
+    }
+    seenBinDirs.add(candidate);
+    binDirs.push(candidate);
+
+    for (const entry of await readdir(canonicalBinDir, { withFileTypes: true })) {
+      if (!entry.isSymbolicLink()) continue;
+      const entryPath = join(canonicalBinDir, entry.name);
+      let current = entryPath;
+      for (let hop = 0; hop < MAX_SYMLINK_HOPS; hop++) {
+        let linkTarget: string;
+        try {
+          linkTarget = await readlink(current);
+        } catch (error) {
+          const code = errorCode(error);
+          if (code === 'EINVAL' || code === 'ENOENT' || code === 'ENOTDIR') break;
+          throw error;
+        }
+        const next = resolve(dirname(current), linkTarget);
+        let nextStat;
+        try {
+          nextStat = await lstat(next);
+        } catch (error) {
+          const code = errorCode(error);
+          if (code === 'ENOENT' || code === 'ELOOP' || code === 'ENOTDIR') break;
+          throw error;
+        }
+        if (!nextStat.isSymbolicLink()) break;
+        if (!containsPath(canonicalSourceRoot, next)) {
+          const hopRoot = await narrowTargetRoot(next, false, false, blockedAncestors, stateRoots);
+          if (hopRoot) readRoots.add(hopRoot);
+        }
+        current = next;
+      }
+      let canonicalTarget: string;
+      try {
+        canonicalTarget = await realpath(entryPath);
+      } catch (error) {
+        const code = errorCode(error);
+        if (code === 'ENOENT' || code === 'ELOOP' || code === 'ENOTDIR') continue;
+        throw error;
+      }
+      if (containsPath(canonicalSourceRoot, canonicalTarget)) continue;
+      const targetInfo = await lstat(canonicalTarget);
+      const targetRoot = await narrowTargetRoot(
+        canonicalTarget,
+        targetInfo.isDirectory(),
+        true,
+        blockedAncestors,
+        stateRoots,
+      );
+      if (targetRoot) readRoots.add(targetRoot);
+    }
+  }
+
+  return { binDirs, readRoots: [...readRoots] };
+}
+
+export interface CertifySandboxOptions {
+  readonly confinement?: OracleConfinement;
+  readonly network?: OracleNetwork;
+  readonly services?: readonly OracleService[];
+  readonly oracleFilter?: string;
+  readonly readableRoots?: readonly string[];
+  readonly timeoutMs?: number;
+  readonly extraEnv?: Readonly<Record<string, string | undefined>>;
+}
+
+export interface CertifySandboxExecOptions {
+  readonly cwd?: string;
+  readonly vars?: Readonly<Record<string, string | undefined>>;
+  readonly readableRoots?: readonly string[];
+  readonly timeoutMs?: number;
+  readonly onOutput?: (chunk: string, stream: 'stdout' | 'stderr') => void;
+  readonly maxBuffer?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface CertifySandboxJob {
+  readonly sourceRoot: string;
+  readonly workDir: string;
+  readonly scratch: string;
+  readonly socketDir?: string;
+  exec(
+    command: string,
+    options?: CertifySandboxExecOptions,
+  ): Promise<SandboxExecResult>;
+}
+
+export async function runCertifyInSandbox<T>(
+  spec: Spec,
+  signal: AbortSignal,
+  options: CertifySandboxOptions,
+  fn: (job: CertifySandboxJob) => Promise<T>,
+): Promise<T> {
+  signal.throwIfAborted();
+  const confinement: OracleConfinement = options.confinement ?? 'confined';
+  const selectedServices = selectOracleServices(options.services ?? [], options.oracleFilter);
+  if (selectedServices.length > 0 && confinement !== 'none' && options.network !== 'loopback') {
+    throw new Error('Certify sandbox services require network: loopback when confined');
+  }
+  const sourceRoot = await realpath(resolve(spec.source.path));
+  const state = resolve(spec.stateDir);
+  const adapters = sourceAdapters(spec);
+  const [baseReadableRoots, localBins, languageHostPaths] = await Promise.all([
+    resolveReadablePathRoots([spec.source.path, ...(options.readableRoots ?? [])], state),
+    collectLocalBinReadRoots(
+      sourceRoot,
+      adapters.flatMap(adapter => adapter.env.localBinDirs),
+      state,
+    ),
+    resolveLanguageHostPaths(spec, process.env, spec.source.languages),
+  ]);
+  const base = join(state, 'checks');
+  await mkdir(base, { recursive: true, mode: 0o700 });
+  const root = await mkdtemp(join(base, 'certify-'));
+  let services: OracleServiceCluster | undefined;
+  try {
+    const workDir = join(root, 'work');
+    const scratch = join(root, 'scratch');
+    await mkdir(workDir);
+    await mkdir(scratch);
+    const oracleNetworkDir = options.network === 'unix-socket' ? join(root, 'oracle-network') : undefined;
+    const oracleSocketDir = oracleNetworkDir ? join(oracleNetworkDir, 'sockets') : undefined;
+    if (oracleSocketDir) await mkdir(oracleSocketDir, { recursive: true, mode: 0o700 });
+
+    const sharedCache = confinement !== 'none' || spec.checks.offline
+      ? await prepareSharedCache(state, root, adapters)
+      : { root: undefined, env: {} };
+    const cacheEnv = mergeAdapterEnv(adapters, adapter => cacheEnvironment(adapter, scratch));
+    const offlineEnv = confinement === 'none' && !spec.checks.offline
+      ? {}
+      : mergeAdapterEnv(adapters, adapter => adapter.env.offline);
+
+    const sandbox = confinement === 'none'
+      ? new Sandbox({ mode: 'disabled', scratchBaseDir: scratch })
+      : new Sandbox({
+          mode: 'auto',
+          scratchBaseDir: scratch,
+          protectedRoots: {
+            defaultDenyParentRoots: [state],
+            deniedWriteRoots: [...new Set([spec.target.path, spec.source.path, sourceRoot])],
+          },
+        });
+    if (confinement !== 'none') {
+      await verifyConfinement(sandbox, state, `certify:${spec.target.path}:${sourceRoot}`);
+    }
+
+    if (selectedServices.length > 0) {
+      services = await startOracleServices(selectedServices, {
+        cwd: workDir,
+        env: sanitizeServiceHostEnv(process.env, {
+          ...languageHostPaths.env,
+          RAA_SOURCE_PATH: sourceRoot,
+          ...(oracleSocketDir ? { RAA_ORACLE_SOCKET_DIR: oracleSocketDir } : undefined),
+        }),
+        signal,
+      });
+    }
+
+    const baseEnv: Record<string, string | undefined> = {
+      ...services?.env,
+      CI: '1',
+      ...cacheEnv,
+      ...sharedCache.env,
+      PATH: [
+        ...localBins.binDirs,
+        dirname(process.execPath),
+        process.env.PATH ?? '',
+      ].filter(Boolean).join(delimiter),
+      ...offlineEnv,
+      ...languageHostPaths.env,
+      RAA_SOURCE_PATH: sourceRoot,
+      ...(oracleSocketDir ? { RAA_ORACLE_SOCKET_DIR: oracleSocketDir } : undefined),
+      ...options.extraEnv,
+    };
+
+    const writableRoots = [
+      scratch,
+      workDir,
+      ...(sharedCache.root ? [sharedCache.root] : []),
+      ...(oracleNetworkDir ? [oracleNetworkDir] : []),
+    ];
+    const staticReadableRoots = [
+      ...new Set([
+        root,
+        ...baseReadableRoots,
+        ...localBins.readRoots,
+        ...languageHostPaths.roots,
+      ]),
+    ];
+
+    return await fn({
+      sourceRoot,
+      workDir,
+      scratch,
+      ...(oracleSocketDir ? { socketDir: oracleSocketDir } : undefined),
+      async exec(command, execOptions = {}) {
+        const signals = [signal, services?.signal, execOptions.signal].filter(
+          (item): item is AbortSignal => item !== undefined,
+        );
+        const execSignal = signals.length > 1 ? AbortSignal.any(signals) : signals[0]!;
+        execSignal.throwIfAborted();
+        const extraReadableRoots = execOptions.readableRoots?.length
+          ? await resolveReadablePathRoots(execOptions.readableRoots, state)
+          : [];
+        const cwd = execOptions.cwd ? resolve(workDir, execOptions.cwd) : workDir;
+        const direct = directCommand(command);
+        const timeoutMs = execOptions.timeoutMs ?? options.timeoutMs ?? spec.checks.timeoutMs;
+        const env = { ...baseEnv, ...execOptions.vars };
+        const result = confinement === 'none'
+          ? await sandbox.exec({
+              command: direct ? direct.command : command,
+              args: direct?.args,
+              cwd,
+              shell: !direct,
+              signal: execSignal,
+              network: { mode: 'none' },
+              timeout: { totalMs: timeoutMs },
+              onOutput: execOptions.onOutput,
+              maxBuffer: execOptions.maxBuffer ?? NON_ORACLE_MAX_BUFFER_BYTES,
+              env,
+            })
+          : await sandbox.exec({
+              command: direct ? direct.command : command,
+              args: direct?.args,
+              cwd,
+              shell: !direct,
+              signal: execSignal,
+              network: resolveSandboxNetwork(options.network, services?.ports),
+              writableRoots,
+              readableRoots: extraReadableRoots.length
+                ? [...new Set([...staticReadableRoots, ...extraReadableRoots])]
+                : staticReadableRoots,
+              timeout: { totalMs: timeoutMs },
+              unixSocketDir: oracleSocketDir,
+              onOutput: execOptions.onOutput,
+              maxBuffer: execOptions.maxBuffer ?? NON_ORACLE_MAX_BUFFER_BYTES,
+              env,
+            });
+        if (services?.signal.aborted && !signal.aborted) {
+          services.signal.throwIfAborted();
+        }
+        return result;
+      },
+    });
+  } finally {
+    await services?.close();
+    await removeTree(root);
+  }
 }
 
 export async function runInSandbox<T>(

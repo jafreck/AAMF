@@ -747,4 +747,17 @@ describe('unified LanguageAdapter registry', () => {
       args: ['-m', 'pytest', 'pkg/store'],
     });
   });
+
+  it('declares localBinDirs for Python virtual environments and PHP Composer vendor binaries', () => {
+    const spec = parseConfig({
+      name: 'local-bin-dirs',
+      source: { path: './src', languages: ['python', 'php'] },
+      target: { path: './out', language: 'rust' },
+    }, '/workspace');
+
+    expect(language(spec, 'python').env.localBinDirs).toEqual(
+      preservesPosixMode() ? ['.venv/bin', 'venv/bin'] : ['.venv/Scripts', 'venv/Scripts'],
+    );
+    expect(language(spec, 'php').env.localBinDirs).toEqual(['vendor/bin']);
+  });
 });

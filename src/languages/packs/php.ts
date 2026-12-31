@@ -23,5 +23,6 @@ export const phpAdapter = defineAdapter({
   env: {
     cache: { COMPOSER_CACHE_DIR: 'composer' },
     sharedCache: { COMPOSER_CACHE_DIR: 'composer' },
+    localBinDirs: ['vendor/bin'],
   },
 });

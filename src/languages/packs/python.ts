@@ -94,5 +94,6 @@ export const pythonAdapter = defineAdapter({
     cache: { PIP_CACHE_DIR: 'pip' },
     sharedCache: { PIP_CACHE_DIR: 'pip' },
     offline: { PIP_NO_INDEX: '1' },
+    localBinDirs: preservesPosixMode() ? ['.venv/bin', 'venv/bin'] : ['.venv/Scripts', 'venv/Scripts'],
   },
 });
