@@ -94,7 +94,7 @@ export class PathConfinementError extends Error {
   }
 }
 
-export function isMissingPathError(error: unknown): boolean {
+function isMissingPathError(error: unknown): boolean {
   const code = errorCode(error);
   return code === 'ENOENT' || code === 'ENOTDIR';
 }
@@ -662,7 +662,7 @@ export async function removeTree(root: string): Promise<void> {
   }
 }
 
-export async function assertSafeSymlink(
+async function assertSafeSymlink(
   entryPath: string,
   srcRoot: string,
 ): Promise<{ readonly target: string; readonly isDirectory: boolean }> {

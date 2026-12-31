@@ -6,7 +6,7 @@ import type { RunStatus } from './records.ts';
 import * as sql from './sql.generated.ts';
 import { atomic, write, type Writer } from './transaction.ts';
 
-export { atomic, write, type Writer } from './transaction.ts';
+export { write, type Writer } from './transaction.ts';
 export type { RunStatus };
 
 export const SCHEMA_VERSION = 302;

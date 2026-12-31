@@ -13,7 +13,7 @@ import {
   type SourceRange,
 } from '../contracts.ts';
 
-export const runStatusSchema = z.enum([
+const runStatusSchema = z.enum([
   'init',
   'planned',
   'scaffolded',
@@ -25,19 +25,19 @@ export const runStatusSchema = z.enum([
 ]);
 export type RunStatus = z.infer<typeof runStatusSchema>;
 
-export const unitStatusSchema = z.enum(['pending', 'running', 'verifying', 'reviewing', 'done', 'paused', 'failed']);
+const unitStatusSchema = z.enum(['pending', 'running', 'verifying', 'reviewing', 'done', 'paused', 'failed']);
 export type UnitStatus = z.infer<typeof unitStatusSchema>;
 
-export const taskStatusSchema = z.enum(['pending', 'running', 'done', 'paused', 'failed']);
+const taskStatusSchema = z.enum(['pending', 'running', 'done', 'paused', 'failed']);
 export type TaskStatus = z.infer<typeof taskStatusSchema>;
 
-export const attemptScopeSchema = z.enum(['setup', 'unit', 'finalization']);
+const attemptScopeSchema = z.enum(['setup', 'unit', 'finalization']);
 export type AttemptScope = z.infer<typeof attemptScopeSchema>;
 
-export const reviewModeSchema = z.enum(['none', 'unit', 'task']);
+const reviewModeSchema = z.enum(['none', 'unit', 'task']);
 export type ReviewMode = z.infer<typeof reviewModeSchema>;
 
-export const attemptKindSchema = z.enum([
+const attemptKindSchema = z.enum([
   'plan',
   'plan-unit',
   'replan',
@@ -51,10 +51,10 @@ export const attemptKindSchema = z.enum([
 ]);
 export type AttemptKind = z.infer<typeof attemptKindSchema>;
 
-export const attemptStatusSchema = z.enum(['running', 'passed', 'failed', 'paused', 'cancelled', 'interrupted']);
+const attemptStatusSchema = z.enum(['running', 'passed', 'failed', 'paused', 'cancelled', 'interrupted']);
 export type AttemptStatus = z.infer<typeof attemptStatusSchema>;
 
-export const eventKindSchema = z.enum([
+const eventKindSchema = z.enum([
   'session',
   'checkpoint',
   'undo',
@@ -66,8 +66,8 @@ export const eventKindSchema = z.enum([
 ]);
 export type EventKind = z.infer<typeof eventKindSchema>;
 
-export const guidanceScopeSchema = z.enum(['global', 'unit', 'task']);
-export const guidanceOriginSchema = z.enum(['config', 'operator', 'replan']);
+const guidanceScopeSchema = z.enum(['global', 'unit', 'task']);
+const guidanceOriginSchema = z.enum(['config', 'operator', 'replan']);
 
 export interface RunRecord {
   readonly id: string;
@@ -174,7 +174,7 @@ export interface EventRecord {
   readonly createdAt: number;
 }
 
-export const runRowSchema = z.object({
+const runRowSchema = z.object({
   id: z.string(),
   name: z.string(),
   identity: z.string(),
@@ -191,7 +191,7 @@ export const runRowSchema = z.object({
   updated_at: z.number(),
 });
 
-export const unitRowSchema = z.object({
+const unitRowSchema = z.object({
   id: z.string(),
   root: z.string(),
   package_name: z.string().nullable(),
@@ -210,7 +210,7 @@ export const unitRowSchema = z.object({
   updated_at: z.number(),
 });
 
-export const taskRowSchema = z.object({
+const taskRowSchema = z.object({
   id: z.string(),
   unit_id: z.string(),
   description: z.string(),
@@ -226,7 +226,7 @@ export const taskRowSchema = z.object({
   updated_at: z.number(),
 });
 
-export const guidanceRowSchema = z.object({
+const guidanceRowSchema = z.object({
   id: z.number(),
   scope: guidanceScopeSchema,
   target_id: z.string().nullable(),
@@ -236,7 +236,7 @@ export const guidanceRowSchema = z.object({
   created_at: z.number(),
 });
 
-export const attemptRowSchema = z.object({
+const attemptRowSchema = z.object({
   id: z.number(),
   session_id: z.string(),
   unit_id: z.string().nullable(),
@@ -263,13 +263,13 @@ export const attemptRowSchema = z.object({
   ended_at: z.number().nullable(),
 });
 
-export const attemptSummaryRowSchema = attemptRowSchema.omit({
+const attemptSummaryRowSchema = attemptRowSchema.omit({
   diagnostics: true,
   findings_json: true,
   checks_json: true,
 });
 
-export const checkpointRowSchema = z.object({
+const checkpointRowSchema = z.object({
   name: z.string(),
   stage: z.number(),
   commit_sha: z.string(),
@@ -278,7 +278,7 @@ export const checkpointRowSchema = z.object({
   created_at: z.number(),
 });
 
-export const eventRowSchema = z.object({
+const eventRowSchema = z.object({
   id: z.number(),
   session_id: z.string().nullable(),
   kind: eventKindSchema,

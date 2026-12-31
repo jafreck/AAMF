@@ -27,8 +27,8 @@ import {
 } from './dispatch.ts';
 import { MigrationPausedError, type Services } from './services.ts';
 
-export const INLINE_TASKS_MAX_FILES = 20;
-export const INLINE_TASKS_MAX_LINES = 5_000;
+const INLINE_TASKS_MAX_FILES = 20;
+const INLINE_TASKS_MAX_LINES = 5_000;
 const MAX_PROMPT_RESERVED_IDS = 200;
 const MAX_SCOPED_TARGET_FILES = 500;
 

@@ -14,6 +14,7 @@ import {
   tokensMatch,
 } from '../http.ts';
 import { lorePathForRun, readLoreCommunityDetail, readLoreCommunityGraph } from '../knowledge/index.ts';
+import { errorMessage } from '../platform.ts';
 import type { LoreRunState } from '../state/read-model.ts';
 import type {
   ConfigDocument,
@@ -499,7 +500,7 @@ export async function serve(
       return c.json(record, 200, NO_STORE_HEADERS);
     } catch (error) {
       if (error instanceof DomainError) throw error;
-      throw new HTTPException(400, { message: error instanceof Error ? error.message : String(error) });
+      throw new HTTPException(400, { message: errorMessage(error) });
     }
   });
 
@@ -512,8 +513,7 @@ export async function serve(
     if (error instanceof DomainError) {
       return c.json({ error: error.message }, domainErrorStatus[error.code], NO_STORE_HEADERS);
     }
-    const message = error instanceof Error ? error.message : String(error);
-    return c.json({ error: message }, 500, NO_STORE_HEADERS);
+    return c.json({ error: errorMessage(error) }, 500, NO_STORE_HEADERS);
   });
 
   let server: Server;

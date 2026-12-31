@@ -27,7 +27,7 @@ import {
   checkBearerAuth,
   listenLoopbackServer,
 } from '../http.ts';
-import { errorCode } from '../platform.ts';
+import { errorCode, errorMessage } from '../platform.ts';
 import { sliceHeadUtf8 } from './index.ts';
 
 const MAX_READ_BYTES = 64 * 1024;
@@ -37,8 +37,6 @@ const DEFAULT_PROGRESS_INTERVAL_MS = 15_000;
 const MAX_LIST_DEPTH = 16;
 const MAX_LIST_ENTRIES = 10_000;
 const LINE_TRUNCATION_SUFFIX = '... [line truncated]';
-
-export type { VerifyMcpOptions, VerifyMcpServer };
 
 interface JsonRpcResponse {
   readonly jsonrpc: '2.0';
@@ -304,7 +302,7 @@ function createVerifyMcpServer(runtime: VerifyMcpRuntime, requestSignal?: AbortS
         return toolTextResult({ passed, checks });
       } catch (error) {
         return toolTextResult(
-          { error: error instanceof Error ? error.message : String(error) },
+          { error: errorMessage(error) },
           true,
         );
       } finally {
@@ -336,7 +334,7 @@ function createVerifyMcpServer(runtime: VerifyMcpRuntime, requestSignal?: AbortS
       } catch (error) {
         const code = errorCode(error);
         return toolTextResult(
-          { error: code === 'ENOENT' ? `Oracle log directory not found: ${dir}` : (error instanceof Error ? error.message : String(error)) },
+          { error: code === 'ENOENT' ? `Oracle log directory not found: ${dir}` : errorMessage(error) },
           true,
         );
       }
@@ -366,7 +364,7 @@ function createVerifyMcpServer(runtime: VerifyMcpRuntime, requestSignal?: AbortS
         return toolTextResult({ logDir: dir, file: args.file, ...sliced });
       } catch (error) {
         return toolTextResult(
-          { error: error instanceof Error ? error.message : String(error) },
+          { error: errorMessage(error) },
           true,
         );
       }

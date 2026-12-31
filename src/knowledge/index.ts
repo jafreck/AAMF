@@ -10,9 +10,9 @@ import {
   type Unit,
 } from '../contracts.ts';
 import { ensureDir, isExistingFileSync, realpathIfPresent, realpathPath } from '../fs.ts';
+import { promoteWalDatabase } from '../sqlite.ts';
 import {
   createLoreQueryFacade,
-  promoteLoreDatabase,
   runLoreIndexing,
   verifyReusableLore,
 } from './lore.ts';
@@ -33,13 +33,7 @@ import {
 } from './snapshot.ts';
 
 export { computeCommunityCycles, readLoreCommunityDetail, readLoreCommunityGraph } from './lore-dashboard.ts';
-export {
-  isRecoverableLoreError,
-  lorePathForRun,
-  LoreSnapshotMismatchError,
-  loreStructuralDigest,
-  promoteLoreDatabase,
-} from './lore.ts';
+export { lorePathForRun, loreStructuralDigest } from './lore.ts';
 export {
   cleanupOrphans,
   probeSource,
@@ -264,7 +258,7 @@ export async function indexSource(
       return { persistedRoot: targetRoot, value: { stagingDb, manifest, fingerprint } };
     },
     async afterPromote({ value }) {
-      await promoteLoreDatabase(value.stagingDb, dbPath);
+      await promoteWalDatabase(value.stagingDb, dbPath);
     },
   });
 

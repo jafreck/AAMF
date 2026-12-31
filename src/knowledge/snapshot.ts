@@ -105,7 +105,7 @@ export function sha256(bytes: Buffer | string): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
-export async function regular(root: string, file: string): Promise<RegularFileInfo> {
+async function regular(root: string, file: string): Promise<RegularFileInfo> {
   const input = join(root, path.parse(file));
   const metadata = await statPath(input);
   if (!metadata.isFile() || await realpathPath(input) !== input) {
@@ -416,7 +416,7 @@ export async function probeSource(spec: Spec, skipIndex = false, signal?: AbortS
   return { files, indexers };
 }
 
-export async function capture(
+async function capture(
   selected: SelectedSource,
   root: string,
   signal: AbortSignal,
@@ -531,10 +531,6 @@ export function assertSelectionMatchesExpected(
   }
 }
 
-export function promoteSnapshot(staged: string, persistedRoot: string): Promise<void> {
-  return promoteDir(staged, persistedRoot);
-}
-
 export async function stageAndPromoteSnapshot<T>(params: {
   readonly state: string;
   readonly selected: SelectedSource;
@@ -562,7 +558,7 @@ export async function stageAndPromoteSnapshot<T>(params: {
     await ensureDir(stagedRoot, 0o700);
     const captured = await capture(params.selected, stagedRoot, params.signal, params.expected);
     const { persistedRoot, value } = await params.finalize({ runDir, stagedRoot, captured });
-    await promoteSnapshot(stagedRoot, persistedRoot);
+    await promoteDir(stagedRoot, persistedRoot);
     if (params.afterPromote) {
       await params.afterPromote({ runDir, persistedRoot, captured, value });
     }

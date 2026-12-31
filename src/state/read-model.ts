@@ -363,7 +363,7 @@ const unitSourceRow = z.object({
   ranges_json: z.string().nullable(),
 });
 
-export function readUnitSourceOwnership(db: Statements): FileUnitOwnership[] {
+function readUnitSourceOwnership(db: Statements): FileUnitOwnership[] {
   const ownership: FileUnitOwnership[] = [];
   for (const raw of db.prepare(sql.READ_UNIT_SOURCES).all()) {
     const row = unitSourceRow.parse(raw);

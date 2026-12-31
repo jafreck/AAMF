@@ -66,4 +66,45 @@ describe('change lint', () => {
     expect(lintChanges('tests/unit/state/store.test.ts', '', 'this.db.prepare("SELECT id FROM runs").all();')).toEqual([]);
     expect(lintChanges('tests/shared/fakes.ts', '', 'db.prepare("SELECT id FROM runs").all();')).toEqual([]);
   });
+
+  it('enforces fs, sqlite, and http module boundaries under src/ via AST', () => {
+    expect(lintChanges('src/fs.ts', '', 'import { readFileSync } from "node:fs";\nimport { stat } from "node:fs/promises";')).toEqual([]);
+    expect(lintChanges('src/sqlite.ts', '', 'import { DatabaseSync } from "node:sqlite";')).toEqual([]);
+    expect(lintChanges('src/advisory-lock.ts', '', 'import { DatabaseSync } from "node:sqlite";')).toEqual([]);
+    expect(lintChanges('src/state/schema.ts', '', 'import { DatabaseSync } from "node:sqlite";')).toEqual([]);
+    expect(lintChanges('src/http.ts', '', 'import type { IncomingMessage } from "node:http";')).toEqual([]);
+    expect(lintChanges('src/observability/server.ts', '', 'import { createServer } from "node:http";')).toEqual([]);
+    expect(lintChanges('src/verification/mcp.ts', '', 'import { createServer } from "node:http";')).toEqual([]);
+
+    const fsViolations = [
+      'import { readFileSync } from "node:fs";',
+      'import { stat } from "node:fs/promises";',
+      'import type { Stats } from "fs";',
+      'const mod = await import("fs/promises");',
+      'type Direct = import("node:fs").Dirent;',
+    ].join('\n');
+    expect(lintChanges('src/config.ts', '', fsViolations).map(item => item.line)).toEqual([1, 2, 3, 4, 5]);
+    expect(lintChanges('src/run.ts', '', 'import type { DatabaseSync } from "node:sqlite";')).toHaveLength(1);
+    expect(lintChanges('src/knowledge/lore.ts', '', 'export { DatabaseSync } from "sqlite";')).toHaveLength(1);
+    expect(lintChanges('src/index.ts', '', 'import type { Server } from "node:http";')).toHaveLength(1);
+    expect(lintChanges('src/observability/sse.ts', '', 'import { createServer } from "http";')).toHaveLength(1);
+  });
+
+  it('keeps dashboard Lore and task-code DTO declarations out of src/contracts.ts via AST', () => {
+    const cleanContracts = [
+      'export interface Plan { readonly architecture: string; }',
+      'export const note = "DashboardLoreGraph TaskCodePayload CodeFileContent";',
+    ].join('\n');
+    expect(lintChanges('src/contracts.ts', '', cleanContracts)).toEqual([]);
+
+    const pollutedContracts = [
+      'export interface DashboardLoreGraph { readonly nodes: readonly string[]; }',
+      'export type TaskCodePayload = { readonly taskId: string };',
+      'export interface CodeFileContent { readonly content: string; }',
+      'interface LocalDto { readonly id: string; }',
+      'export type { LocalDto as TaskCodeFile };',
+    ].join('\n');
+    expect(lintChanges('src/contracts.ts', '', pollutedContracts).map(item => item.line)).toEqual([1, 2, 3, 5]);
+    expect(lintChanges('src/observability/model.ts', '', pollutedContracts)).toEqual([]);
+  });
 });

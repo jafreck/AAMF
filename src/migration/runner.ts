@@ -629,7 +629,7 @@ async function runUnit(
   }
 }
 
-export async function initialize(s: Services): Promise<void> {
+async function initialize(s: Services): Promise<void> {
   if (getCheckpoint(s.writer.db, 'init')) return;
   s.onPhase?.('indexing', 'Capturing initial target revision');
   const first = await s.git.initial();
@@ -640,7 +640,7 @@ export async function initialize(s: Services): Promise<void> {
   await recordHeadCheckpoint(s, { name: 'init', stage: 0, revision: first, runStatus: 'init' });
 }
 
-export async function scaffold(s: Services, signal: AbortSignal): Promise<void> {
+async function scaffold(s: Services, signal: AbortSignal): Promise<void> {
   if (getCheckpoint(s.writer.db, 'skeleton')) return;
   s.onPhase?.('scaffolding', 'Creating compiling target skeleton');
   const plan = loadPlan(s.writer.db);
@@ -853,7 +853,7 @@ async function migrateUnits(s: Services, stop: Stop, signal: AbortSignal): Promi
   }
 }
 
-export async function finalize(s: Services, signal: AbortSignal): Promise<void> {
+async function finalize(s: Services, signal: AbortSignal): Promise<void> {
   if (getCheckpoint(s.writer.db, 'final')) return;
   s.onPhase?.('finalizing', 'Running full-workspace verification');
   const plan = loadPlan(s.writer.db);

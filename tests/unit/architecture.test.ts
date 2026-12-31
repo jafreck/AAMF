@@ -77,10 +77,32 @@ const allowedTypeOnlyLayers: Partial<Readonly<Record<Layer, readonly Layer[]>>> 
 
 const forbiddenExternals: Partial<Readonly<Record<Layer, ReadonlySet<string>>>> = {
   backend: new Set(['commander', 'node:process', 'process']),
-  migration: new Set(['node:sqlite', 'sqlite', 'node:child_process', 'child_process', '@cadre-dev/framework/sandbox']),
-  observability: new Set(['node:sqlite', 'sqlite']),
-  reporting: new Set(['node:sqlite', 'sqlite']),
+  migration: new Set(['node:child_process', 'child_process', '@cadre-dev/framework/sandbox']),
 };
+
+interface EncapsulatedExternalRule {
+  readonly specifiers: ReadonlySet<string>;
+  readonly allowed: (file: string) => boolean;
+  readonly boundary: string;
+}
+
+const encapsulatedExternals: readonly EncapsulatedExternalRule[] = [
+  {
+    specifiers: new Set(['node:fs', 'fs', 'node:fs/promises', 'fs/promises']),
+    allowed: file => file === 'fs.ts',
+    boundary: 'fs.ts',
+  },
+  {
+    specifiers: new Set(['node:sqlite', 'sqlite']),
+    allowed: file => file === 'sqlite.ts' || file === 'advisory-lock.ts' || file.startsWith('state/'),
+    boundary: 'sqlite.ts, advisory-lock.ts, and state/',
+  },
+  {
+    specifiers: new Set(['node:http', 'http']),
+    allowed: file => file === 'http.ts' || file === 'observability/server.ts' || file === 'verification/mcp.ts',
+    boundary: 'http.ts, observability/server.ts, and verification/mcp.ts',
+  },
+];
 
 const forbiddenLocalTargets: Partial<Readonly<Record<Layer, ReadonlySet<string>>>> = {
   observability: new Set(['state/sql.generated.ts']),
@@ -264,6 +286,42 @@ function isPlainClientBundle(text: string): boolean {
     && isSingleJsonStringLiteral(codeLine.slice('const client: string = '.length, -1));
 }
 
+function isForbiddenContractName(name: string): boolean {
+  return name.startsWith('DashboardLore') || name.startsWith('TaskCode') || name === 'CodeFileContent';
+}
+
+function collectContractPurityViolations(file: string, text: string): string[] {
+  if (file !== 'contracts.ts') return [];
+  const ast = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const errors: string[] = [];
+
+  function checkName(name: string | undefined) {
+    if (name && isForbiddenContractName(name)) {
+      errors.push(`${file}: forbidden dashboard/task-code contract declaration ${name}`);
+    }
+  }
+
+  function visit(node: ts.Node) {
+    if (
+      ts.isInterfaceDeclaration(node)
+      || ts.isTypeAliasDeclaration(node)
+      || ts.isClassDeclaration(node)
+      || ts.isEnumDeclaration(node)
+      || ts.isFunctionDeclaration(node)
+    ) {
+      checkName(node.name?.text);
+    } else if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
+      checkName(node.name.text);
+    } else if (ts.isExportSpecifier(node)) {
+      checkName(node.name.text);
+    }
+    ts.forEachChild(node, visit);
+  }
+
+  visit(ast);
+  return errors;
+}
+
 function sourceViolations(files: Record<string, string>): string[] {
   const errors: string[] = [];
 
@@ -279,6 +337,8 @@ function sourceViolations(files: Record<string, string>): string[] {
       }
       continue;
     }
+
+    errors.push(...collectContractPurityViolations(file, text));
 
     const allowed = new Set<Layer>([fromLayer, ...allowedLayers[fromLayer]]);
     const allowedTypeOnly = new Set<Layer>(allowedTypeOnlyLayers[fromLayer] ?? []);
@@ -298,11 +358,18 @@ function sourceViolations(files: Record<string, string>): string[] {
           if (!browserPackages.has(name) || !Object.hasOwn(packageManifest.devDependencies, packageName(name))) {
             errors.push(`${file}: undeclared browser dependency ${name}`);
           }
-        } else if (
-          !isBuiltin(name)
-          && (!serverPackages.has(name) || !Object.hasOwn(packageManifest.dependencies, packageName(name)))
-        ) {
-          errors.push(`${file}: undeclared server dependency ${name}`);
+        } else {
+          if (
+            !isBuiltin(name)
+            && (!serverPackages.has(name) || !Object.hasOwn(packageManifest.dependencies, packageName(name)))
+          ) {
+            errors.push(`${file}: undeclared server dependency ${name}`);
+          }
+          for (const rule of encapsulatedExternals) {
+            if (rule.specifiers.has(name) && !rule.allowed(file)) {
+              errors.push(`${file}: forbidden external ${name} outside ${rule.boundary}`);
+            }
+          }
         }
         if (blockedExternals?.has(name)) {
           errors.push(`${file}: forbidden external ${name} in ${fromLayer}`);
@@ -453,7 +520,7 @@ it('enforces the layer matrix and allowlists directly', () => {
     'migration/runner.ts: outside production graph ../../outside.ts',
     'migration/runner.ts: undeclared server dependency @jafreck/lore/dist/private',
     'migration/runner.ts: unresolvable module expression',
-    'migration/runner.ts: forbidden external node:sqlite in migration',
+    'migration/runner.ts: forbidden external node:sqlite outside sqlite.ts, advisory-lock.ts, and state/',
     'state/store.ts: layer state may not import migration (migration/runner.ts)',
     'observability/view.ts: layer observability may not import client (observability/client/main.tsx)',
     'observability/view.ts: layer observability may not import state (state/store.ts)',
@@ -488,5 +555,66 @@ it('enforces the layer matrix and allowlists directly', () => {
     'tests/unit/example.test.ts: forbidden runtime import node:child_process',
     'tests/unit/example.test.ts: forbidden source import src/run.ts',
     'tests/unit/example.test.ts: cross-suite import tests/system/helper.ts',
+  ]);
+});
+
+it('enforces fs, sqlite, http, and contracts purity boundaries via AST', () => {
+  expect(sourceViolations({
+    'fs.ts': `
+      import { readFileSync } from 'node:fs';
+      import { readFile } from 'node:fs/promises';
+      export { readFileSync, readFile };
+    `,
+    'sqlite.ts': `import { DatabaseSync } from 'node:sqlite'; export { DatabaseSync };`,
+    'advisory-lock.ts': `import { DatabaseSync } from 'node:sqlite'; export { DatabaseSync };`,
+    'state/schema.ts': `import { DatabaseSync } from 'node:sqlite'; export { DatabaseSync };`,
+    'http.ts': `import type { IncomingMessage } from 'node:http'; export type { IncomingMessage };`,
+    'observability/server.ts': `import { createServer } from 'node:http'; export { createServer };`,
+    'verification/mcp.ts': `import { createServer } from 'node:http'; export { createServer };`,
+    'contracts.ts': `
+      export interface Plan { readonly architecture: string; }
+      export const label = 'DashboardLoreGraph TaskCodePayload CodeFileContent';
+    `,
+    'observability/model.ts': `
+      export interface DashboardLoreGraph { readonly nodes: readonly string[]; }
+      export interface TaskCodePayload { readonly taskId: string; }
+      export interface CodeFileContent { readonly path: string; }
+    `,
+  })).toEqual([]);
+
+  expect(sourceViolations({
+    'config.ts': `
+      import { readFileSync } from 'node:fs';
+      import { stat } from 'node:fs/promises';
+      import type { Stats } from 'fs';
+      const promises = await import('fs/promises');
+      export { readFileSync, stat, promises };
+      export type { Stats };
+    `,
+    'run.ts': `import type { DatabaseSync } from 'node:sqlite'; export type { DatabaseSync };`,
+    'knowledge/lore.ts': `import { DatabaseSync } from 'sqlite'; export { DatabaseSync };`,
+    'index.ts': `import type { Server } from 'node:http'; export type { Server };`,
+    'observability/sse.ts': `import { createServer } from 'http'; export { createServer };`,
+    'contracts.ts': `
+      export interface DashboardLoreNode { readonly id: string; }
+      export type TaskCodeSummary = { readonly id: string };
+      export interface CodeFileContent { readonly content: string; }
+      interface LocalHelper { readonly id: string; }
+      export type { LocalHelper as DashboardLoreAlias };
+    `,
+  })).toEqual([
+    'config.ts: forbidden external node:fs outside fs.ts',
+    'config.ts: forbidden external node:fs/promises outside fs.ts',
+    'config.ts: forbidden external fs outside fs.ts',
+    'config.ts: forbidden external fs/promises outside fs.ts',
+    'run.ts: forbidden external node:sqlite outside sqlite.ts, advisory-lock.ts, and state/',
+    'knowledge/lore.ts: undeclared server dependency sqlite',
+    'knowledge/lore.ts: forbidden external sqlite outside sqlite.ts, advisory-lock.ts, and state/',
+    'index.ts: forbidden external node:http outside http.ts, observability/server.ts, and verification/mcp.ts',
+    'observability/sse.ts: forbidden external http outside http.ts, observability/server.ts, and verification/mcp.ts',
+    'contracts.ts: forbidden dashboard/task-code contract declaration DashboardLoreNode',
+    'contracts.ts: forbidden dashboard/task-code contract declaration TaskCodeSummary',
+    'contracts.ts: forbidden dashboard/task-code contract declaration CodeFileContent',
+    'contracts.ts: forbidden dashboard/task-code contract declaration DashboardLoreAlias',
   ]);
 });

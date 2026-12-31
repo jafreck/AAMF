@@ -23,12 +23,12 @@ import type {
 } from '../contracts.ts';
 import { realpathPath, withTempDir } from '../fs.ts';
 import { errorCode } from '../platform.ts';
-import { isRecoverableSqliteError, promoteWalDatabase } from '../sqlite.ts';
+import { isRecoverableSqliteError } from '../sqlite.ts';
 import { indexerConfiguration } from './indexers.ts';
 import { projectInputs } from './project.ts';
 import type { SelectedSource } from './snapshot.ts';
 
-export class LoreSnapshotMismatchError extends Error {
+class LoreSnapshotMismatchError extends Error {
   constructor(file: string) {
     super(`Lore snapshot mismatch: ${file}`);
     this.name = 'LoreSnapshotMismatchError';
@@ -60,11 +60,7 @@ export function lorePathForRun(runDbFile: string): string {
   return join(dirname(runDbFile), 'lore.db');
 }
 
-export function promoteLoreDatabase(staging: string, target: string): Promise<void> {
-  return promoteWalDatabase(staging, target);
-}
-
-export function isRecoverableLoreError(error: unknown): boolean {
+function isRecoverableLoreError(error: unknown): boolean {
   if (error instanceof LoreSchemaError || error instanceof LoreSnapshotMismatchError) {
     return true;
   }

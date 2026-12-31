@@ -1,5 +1,4 @@
 import { join } from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
 import { Scheduler } from '@cadre-dev/framework/graph';
 import { createDispatch } from './agents/index.ts';
 import { database, type Spec } from './config.ts';
@@ -86,7 +85,9 @@ function applyModelOverride(spec: Spec, modelName?: string): Spec {
   return immutable(next);
 }
 
-async function writeSessionReport(spec: Spec, db: DatabaseSync, session: string): Promise<string> {
+type RunDatabase = ReturnType<typeof open>;
+
+async function writeSessionReport(spec: Spec, db: RunDatabase, session: string): Promise<string> {
   const summary = readRunSummary(db);
   if (!summary) return join(spec.stateDir, 'reports');
   const directory = join(spec.stateDir, 'reports');
@@ -166,7 +167,7 @@ async function withRunSession<T>(
   options: { readonly preserveRunOnError?: boolean },
   signal: AbortSignal,
   adapters: Adapters,
-  body: (session: RecoverySession, db: DatabaseSync) => Promise<T>,
+  body: (session: RecoverySession, db: RunDatabase) => Promise<T>,
 ): Promise<T> {
   signal.throwIfAborted();
   const file = database(spec);
@@ -241,7 +242,7 @@ async function withExecutionServices<T>(
   options: { readonly preserveRunOnError?: boolean },
   signal: AbortSignal,
   adapters: Adapters,
-  body: (services: Services, db: DatabaseSync) => Promise<T>,
+  body: (services: Services, db: RunDatabase) => Promise<T>,
 ): Promise<T> {
   return withRunSession(spec, mode, options, signal, adapters, async (session, db) => {
     const runRow = getRun(db);

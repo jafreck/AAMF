@@ -24,6 +24,77 @@ const identity = /(?:^|\.)(?:project|repo(?:sitory)?|fixture|language|(?:languag
 const unitForbiddenImport = /^(?:(?:\.\.\/)+(?:fake-integration|live-agent|system)\/|(?:(?:\.\.\/)+src\/)?run\.ts$)/;
 const fakeIntegrationForbiddenImport = /^(?:(?:\.\.\/)+live-agent\/|(?:(?:\.\.\/)+src\/)?agents\/provider\.ts$|(?:node:)?(?:https?|net)$)/;
 
+interface SourceBoundaryRule {
+  readonly specifiers: ReadonlySet<string>;
+  readonly allowed: (path: string) => boolean;
+  readonly message: string;
+}
+
+const sourceBoundaryRules: readonly SourceBoundaryRule[] = [
+  {
+    specifiers: new Set(['node:fs', 'fs', 'node:fs/promises', 'fs/promises']),
+    allowed: path => path === 'src/fs.ts',
+    message: 'Import filesystem APIs through src/fs.ts instead of node:fs',
+  },
+  {
+    specifiers: new Set(['node:sqlite', 'sqlite']),
+    allowed: path => path === 'src/sqlite.ts' || path === 'src/advisory-lock.ts' || path.startsWith('src/state/'),
+    message: 'Keep node:sqlite imports inside src/sqlite.ts, src/advisory-lock.ts, or src/state/',
+  },
+  {
+    specifiers: new Set(['node:http', 'http']),
+    allowed: path => path === 'src/http.ts' || path === 'src/observability/server.ts' || path === 'src/verification/mcp.ts',
+    message: 'Keep node:http imports inside src/http.ts, src/observability/server.ts, or src/verification/mcp.ts',
+  },
+];
+
+function isForbiddenContractName(name: string): boolean {
+  return name.startsWith('DashboardLore') || name.startsWith('TaskCode') || name === 'CodeFileContent';
+}
+
+function moduleSpecifierText(node: ts.Node): string | undefined {
+  if (ts.isImportDeclaration(node) && ts.isStringLiteralLike(node.moduleSpecifier)) {
+    return node.moduleSpecifier.text;
+  }
+  if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteralLike(node.moduleSpecifier)) {
+    return node.moduleSpecifier.text;
+  }
+  if (ts.isExternalModuleReference(node) && ts.isStringLiteralLike(node.expression)) {
+    return node.expression.text;
+  }
+  if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument) && ts.isStringLiteralLike(node.argument.literal)) {
+    return node.argument.literal.text;
+  }
+  if (
+    ts.isCallExpression(node)
+    && node.expression.kind === ts.SyntaxKind.ImportKeyword
+    && node.arguments[0]
+    && ts.isStringLiteralLike(node.arguments[0])
+  ) {
+    return node.arguments[0].text;
+  }
+  return undefined;
+}
+
+function declaredOrExportedName(node: ts.Node): string | undefined {
+  if (
+    ts.isInterfaceDeclaration(node)
+    || ts.isTypeAliasDeclaration(node)
+    || ts.isClassDeclaration(node)
+    || ts.isEnumDeclaration(node)
+    || ts.isFunctionDeclaration(node)
+  ) {
+    return node.name?.text;
+  }
+  if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
+    return node.name.text;
+  }
+  if (ts.isExportSpecifier(node)) {
+    return node.name.text;
+  }
+  return undefined;
+}
+
 function receiverName(node: ts.Expression): string | undefined {
   if (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node)) return receiverName(node.expression);
   if (ts.isIdentifier(node)) return node.text;
@@ -33,6 +104,8 @@ function receiverName(node: ts.Expression): string | undefined {
 
 function findings(path: string, source: string): Finding[] {
   const file = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true);
+  const src = path.startsWith('src/');
+  const contractsFile = path === 'src/contracts.ts';
   const test = path.startsWith('tests/');
   const unitTest = path.startsWith('tests/unit/');
   const fakeIntegrationTest = path.startsWith('tests/fake-integration/');
@@ -64,6 +137,22 @@ function findings(path: string, source: string): Finding[] {
       if (readModel) reject('Keep visualizer and reporting queries in separate .sql files under src/state/sql/read-model/');
       else if (value.length > 240 || value.split('\n').length > 4) {
         reject('Move long SQL (>240 characters or >4 lines) into a .sql file under src/state/sql/');
+      }
+    }
+    if (src) {
+      const specifier = moduleSpecifierText(node);
+      if (specifier) {
+        for (const rule of sourceBoundaryRules) {
+          if (rule.specifiers.has(specifier) && !rule.allowed(path)) {
+            reject(rule.message);
+          }
+        }
+      }
+      if (contractsFile) {
+        const declared = declaredOrExportedName(node);
+        if (declared && isForbiddenContractName(declared)) {
+          reject(`Keep dashboard and task-code DTOs (${declared}) out of src/contracts.ts`);
+        }
       }
     }
     if (consumer && ts.isBinaryExpression(node) && ['===', '!==', '==', '!='].includes(node.operatorToken.getText(file))) {
