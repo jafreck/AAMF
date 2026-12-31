@@ -16,6 +16,7 @@ import {
 import { ConfigurationError, load } from './config.ts';
 import { stopSchema, type Stop } from './contracts.ts';
 import { readTextFileSync } from './fs.ts';
+import { errorMessage } from './platform.ts';
 import {
   formatAttemptHuman,
   formatCheckpointHuman,
@@ -408,7 +409,7 @@ export async function main(argv: string[]): Promise<number> {
     await cli.parseAsync(argv, { from: 'user' });
   } catch (error) {
     if (error instanceof CommanderError) return error.exitCode;
-    const message = error instanceof Error ? error.message : String(error);
+    const message = errorMessage(error);
     const detail = error instanceof ConfigurationError ? { code: error.code, issues: error.issues } : {};
     if (!jsonOutput()) {
       console.error(error instanceof ConfigurationError ? formatConfigErrorHuman(error) : `✗ ${message}`);

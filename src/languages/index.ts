@@ -3,6 +3,7 @@ import { basename, dirname, join as posixJoin, matchesGlob, normalize } from 'no
 import type { Spec } from '../config.ts';
 import { path } from '../contracts.ts';
 import { readTextFile } from '../fs.ts';
+import { errorMessage } from '../platform.ts';
 import { cacheEnvironment, sharedCacheEnvironment } from './cache.ts';
 import type {
   DependencyEntry,
@@ -227,7 +228,7 @@ export async function readManifests(
       result.set(file, deps.parse(text, file));
     } catch (error) {
       throw new Error(
-        `Invalid manifest ${file}: ${error instanceof Error ? error.message : String(error)}`,
+        `Invalid manifest ${file}: ${errorMessage(error)}`,
         { cause: error },
       );
     }
@@ -314,7 +315,7 @@ export async function checkDependencyPolicy(
     try {
       parsed = await readManifests(adapter, cwd, files);
     } catch (error) {
-      return { ok: false, output: error instanceof Error ? error.message : String(error) };
+      return { ok: false, output: errorMessage(error) };
     }
   }
   const normalizeDep = (name: string) => (adapter.dependencies?.normalizeName ? adapter.dependencies.normalizeName(name) : name.toLowerCase());

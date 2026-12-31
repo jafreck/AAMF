@@ -37,6 +37,7 @@ import { previewUndo, replanUnit, rewindTarget, undoTarget, type RewindResult, t
 import { execute } from './migration/runner.ts';
 import { MigrationPausedError, type RecoverySession, type Services, type UndoServices } from './migration/services.ts';
 import { atomicWriteFile, ensureDir, readBoundedPreview, statIfPresentSync } from './fs.ts';
+import { errorMessage } from './platform.ts';
 import { checkPaths } from './preflight.ts';
 import { generateReport } from './reporting/index.ts';
 import { openLiveSession } from './state/live.ts';
@@ -261,7 +262,7 @@ async function withRunSession<T>(
             : error instanceof MigrationPausedError
               ? 'paused'
               : 'failed';
-          finish(writer, outcome, error instanceof Error ? error.message : String(error));
+          finish(writer, outcome, errorMessage(error));
         }
         await writeSessionReport(spec, db, writer.session);
       }

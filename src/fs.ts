@@ -40,7 +40,8 @@ import {
 } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep, win32 } from 'node:path';
 import { cloneDirCow } from '@cadre-dev/workspace';
-import { DEFAULT_IO_CONCURRENCY, errorCode, preservesPosixMode, runBounded, traverseBounded } from './platform.ts';
+import { DEFAULT_IO_CONCURRENCY, runBounded, traverseBounded } from './concurrency.ts';
+import { errorCode, preservesPosixMode } from './platform.ts';
 
 const UNRESOLVABLE_PATH_CODES = new Set(['ENOENT', 'ENOTDIR', 'ELOOP']);
 const DEFAULT_MAX_LOG_BYTES = 128 * 1024 * 1024;
@@ -117,6 +118,17 @@ export function containsPath(parent: string, child: string, platform: NodeJS.Pla
 
 export function pathsOverlap(a: string, b: string, platform: NodeJS.Platform = process.platform): boolean {
   return containsPath(a, b, platform) || containsPath(b, a, platform);
+}
+
+export function assertNoPathOverlap(
+  a: string,
+  b: string,
+  errorOrMessage: string | (() => Error),
+  platform: NodeJS.Platform = process.platform,
+): void {
+  if (pathsOverlap(a, b, platform)) {
+    throw typeof errorOrMessage === 'function' ? errorOrMessage() : new Error(errorOrMessage);
+  }
 }
 
 function envValue(

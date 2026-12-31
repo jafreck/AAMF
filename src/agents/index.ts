@@ -15,6 +15,7 @@ import {
   type InvocationDiagnostics,
 } from '../contracts.ts';
 import { withTempDir, writeTextFile } from '../fs.ts';
+import { errorMessage } from '../platform.ts';
 import { buildPrompt, materializePrompt, type PromptAttachment } from './prompt.ts';
 import {
   createEventLogger,
@@ -300,7 +301,7 @@ export function createDispatch(spec: Spec, options?: DispatchOptions): Dispatch 
           throw corr;
         }
       } catch (error) {
-        failure = error instanceof Error ? error.message : String(error);
+        failure = errorMessage(error);
         throw error;
       } finally {
         if (activeId) accounting.finish(activeId, usage, failure, diagnostics);

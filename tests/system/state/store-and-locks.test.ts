@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
-import { acquireAdvisoryLock, isSqliteBusyError, probeAdvisoryLock } from '../../../src/advisory-lock.ts';
-import { promoteLoreDatabase } from '../../../src/knowledge/index.ts';
+import { acquireAdvisoryLock, probeAdvisoryLock } from '../../../src/advisory-lock.ts';
+import { isSqliteBusyError, promoteWalDatabase } from '../../../src/sqlite.ts';
 import { readHeadMarker, runAvailability } from '../../../src/state/read-model.ts';
 import { claim, finish, open, SCHEMA_VERSION } from '../../../src/state/schema.ts';
 import { getRun } from '../../../src/state/store.ts';
@@ -146,7 +146,7 @@ describe('advisory locks', () => {
     });
   });
 
-  it('checkpoints staging WAL and preserves concurrent old readers during promoteLoreDatabase', async () => {
+  it('checkpoints staging WAL and preserves concurrent old readers during promoteWalDatabase', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'raa-system-lore-wal-'));
     try {
       const target = join(dir, 'lore.db');
@@ -167,7 +167,7 @@ describe('advisory locks', () => {
         expect(existsSync(`${staging}-wal`)).toBe(true);
       }
 
-      await promoteLoreDatabase(staging, target);
+      await promoteWalDatabase(staging, target);
 
       expect(existsSync(staging)).toBe(false);
       expect(existsSync(`${staging}-wal`)).toBe(false);

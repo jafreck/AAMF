@@ -3,9 +3,11 @@ import { delimiter, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { Sandbox } from '@cadre-dev/framework/sandbox';
 import { defaultCliForRuntime } from './agents/provider.ts';
+import { isShellBuiltin } from './command.ts';
 import type { Spec } from './config.ts';
 import {
   accessPath,
+  assertNoPathOverlap,
   containsPath,
   hasDiskSpace,
   lstatIfPresent,
@@ -19,8 +21,7 @@ import {
 } from './fs.ts';
 import { probeSource } from './knowledge/index.ts';
 import { checkCapabilities, language, resolveCommands } from './languages/index.ts';
-import { nullDevice } from './platform.ts';
-import { isShellBuiltin } from './verification/sandbox.ts';
+import { gitEnv } from './workspace/repository.ts';
 
 const exec = promisify(execFile);
 
@@ -47,9 +48,7 @@ export async function checkPaths(spec: Spec) {
     for (const entry of spec.target.oracle.readablePaths) {
       const info = await statPath(entry);
       const canonical = await realpathPath(entry);
-      if (pathsOverlap(state.path, canonical)) {
-        throw new Error(`Oracle readablePaths cannot overlap stateDir: ${entry}`);
-      }
+      assertNoPathOverlap(state.path, canonical, `Oracle readablePaths cannot overlap stateDir: ${entry}`);
       await accessPath(canonical, info.isDirectory() ? 'read-dir' : 'read');
     }
   }
@@ -61,10 +60,7 @@ async function gitHealth(target: string, autoInit: boolean, signal: AbortSignal)
     timeout: 10000,
     signal,
     env: {
-      PATH: process.env.PATH,
-      LC_ALL: 'C',
-      GIT_CONFIG_NOSYSTEM: '1',
-      GIT_CONFIG_GLOBAL: nullDevice(),
+      ...gitEnv().env,
       GIT_OPTIONAL_LOCKS: '0',
     },
   };

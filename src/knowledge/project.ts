@@ -1,5 +1,7 @@
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { matchesGlob } from 'node:path/posix';
+import { splitCommandLine } from '../command.ts';
+import { DEFAULT_IO_CONCURRENCY, runBounded, traverseBounded } from '../concurrency.ts';
 import type { Spec } from '../config.ts';
 import { path } from '../contracts.ts';
 import {
@@ -17,12 +19,7 @@ import {
   writeFileExclusive,
 } from '../fs.ts';
 import { isMetadataFile, language, sourceAdapters, type LanguageAdapter } from '../languages/index.ts';
-import {
-  DEFAULT_IO_CONCURRENCY,
-  preservesPosixMode,
-  runBounded,
-  traverseBounded,
-} from '../platform.ts';
+import { preservesPosixMode } from '../platform.ts';
 import { defaultIndexers } from './indexers.ts';
 
 export const IGNORED_MIRROR_ENTRIES = new Set(['.git', '.hg', '.svn', '.lore']);
@@ -49,48 +46,6 @@ function resolveAdapters(spec: Pick<Spec, 'languages'>, languages: readonly stri
 
 function canonicalFilePath(filePath: string): string {
   return resolveCanonicalPathSync(filePath, { allowUnresolvable: true });
-}
-
-function splitCommandLine(command: string): string[] {
-  const args: string[] = [];
-  let current = '';
-  let quote: '"' | "'" | null = null;
-  let tokenStarted = false;
-  for (let i = 0; i < command.length; i++) {
-    const ch = command[i]!;
-    if (quote) {
-      if (ch === '\\' && quote === '"' && i + 1 < command.length) {
-        current += command[++i]!;
-      } else if (ch === quote) {
-        quote = null;
-      } else {
-        current += ch;
-      }
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      tokenStarted = true;
-      continue;
-    }
-    if (ch === '\\' && i + 1 < command.length) {
-      current += command[++i]!;
-      tokenStarted = true;
-      continue;
-    }
-    if (/\s/.test(ch)) {
-      if (tokenStarted) {
-        args.push(current);
-        current = '';
-        tokenStarted = false;
-      }
-      continue;
-    }
-    current += ch;
-    tokenStarted = true;
-  }
-  if (tokenStarted) args.push(current);
-  return args;
 }
 
 function hasCompleteResponseFiles(args: readonly string[], workingDirectory: string): boolean {

@@ -27,6 +27,7 @@ import {
   type Unit,
 } from '../contracts.ts';
 import { isIgnoredPath, language } from '../languages/index.ts';
+import { errorMessage } from '../platform.ts';
 
 export interface Evidence {
   readonly lines: ReadonlyMap<string, number>;
@@ -144,7 +145,7 @@ function checkTaskDagAndPaths(
   try {
     dag = planDag({ nodes: tasks, label: `Tasks in ${unitId}` });
   } catch (error) {
-    problems.push(error instanceof Error ? error.message : String(error));
+    problems.push(errorMessage(error));
     return;
   }
   const adapter = language(spec, spec.target.language);
@@ -572,7 +573,7 @@ export function validate(
   try {
     planDag({ nodes: plan.units, label: 'Units' });
   } catch (error) {
-    problems.push(error instanceof Error ? error.message : String(error));
+    problems.push(errorMessage(error));
   }
 
   const knownFiles = new Set(source.files);

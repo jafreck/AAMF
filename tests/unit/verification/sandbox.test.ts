@@ -3,7 +3,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ConfinementCheckResult } from '@cadre-dev/framework/sandbox';
 import { describe, expect, it, vi } from 'vitest';
+import { directCommand } from '../../../src/command.ts';
 import { parseConfig } from '../../../src/config.ts';
+import { verifyConfinement } from '../../../src/confinement.ts';
 import {
   cloneDirectory,
   containsPath,
@@ -12,11 +14,10 @@ import {
   resolveExecutable,
 } from '../../../src/fs.ts';
 import { language } from '../../../src/languages/index.ts';
-import { errorCode, verifyConfinement } from '../../../src/platform.ts';
+import { errorCode } from '../../../src/platform.ts';
 import { targetTools } from '../../../src/preflight.ts';
 import { trimOutput } from '../../../src/verification/index.ts';
 import {
-  directCommand,
   formatInSandbox,
   resolveLanguageHostPaths,
 } from '../../../src/verification/sandbox.ts';

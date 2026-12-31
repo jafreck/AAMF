@@ -3,7 +3,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { matchesGlob } from 'node:path/posix';
-import { DatabaseSync } from 'node:sqlite';
 import { addAbortSignal } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import {
@@ -17,6 +16,7 @@ import {
   type SymbolRecord,
 } from '@jafreck/lore';
 import { z } from 'zod';
+import { DEFAULT_IO_CONCURRENCY, runBounded, traverseBounded } from '../concurrency.ts';
 import { absolute, type Spec } from '../config.ts';
 import {
   canonical,
@@ -49,20 +49,13 @@ import {
   realpathIfPresent,
   realpathPath,
   removeTree,
-  renamePath,
   statPath,
-  unlinkIfPresent,
   withTempDir,
   writeFileExclusive,
 } from '../fs.ts';
 import { sourceAdapters } from '../languages/index.ts';
-import {
-  DEFAULT_IO_CONCURRENCY,
-  errorCode,
-  preservesPosixMode,
-  runBounded,
-  traverseBounded,
-} from '../platform.ts';
+import { errorCode, preservesPosixMode } from '../platform.ts';
+import { isRecoverableSqliteError, promoteWalDatabase } from '../sqlite.ts';
 import { deliverables } from './assets.ts';
 import { indexerConfiguration } from './indexers.ts';
 import { validate, validateUnitTasks, type Evidence, type ValidateOptions } from './plan.ts';
@@ -110,8 +103,6 @@ const SNAPSHOT_FINGERPRINT_PATTERN = /^[0-9a-f]{64}$/;
 const snapshots = new WeakMap<Source, Snapshot>();
 const released = new WeakSet<Source>();
 
-const recoverableSqliteErrCodes = new Set([1, 11, 14, 26]);
-const recoverableSqliteCodePrefixes = ['SQLITE_CORRUPT', 'SQLITE_NOTADB', 'SQLITE_ERROR', 'SQLITE_CANTOPEN'];
 const ignoredSourceDirs = new Set([
   ...IGNORED_MIRROR_ENTRIES,
   'node_modules',
@@ -143,36 +134,7 @@ function isRecoverableLoreError(error: unknown): boolean {
   if (error instanceof LoreSchemaError || error instanceof LoreSnapshotMismatchError) {
     return true;
   }
-  const code = errorCode(error);
-  if (code === 'ENOENT') return true;
-  if (code && recoverableSqliteCodePrefixes.some(prefix => code === prefix || code.startsWith(`${prefix}_`))) {
-    return true;
-  }
-  if (code === 'ERR_SQLITE_ERROR') {
-    const errcode = error && typeof error === 'object' && 'errcode' in error && typeof error.errcode === 'number'
-      ? error.errcode
-      : undefined;
-    return errcode === undefined || recoverableSqliteErrCodes.has(errcode & 0xff);
-  }
-  return false;
-}
-
-export async function promoteLoreDatabase(staging: string, target: string): Promise<void> {
-  const db = new DatabaseSync(staging);
-  try {
-    db.exec('PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;');
-  } finally {
-    db.close();
-  }
-  await Promise.all([
-    unlinkIfPresent(`${staging}-wal`),
-    unlinkIfPresent(`${staging}-shm`),
-  ]);
-  await renamePath(staging, target);
-  await Promise.all([
-    unlinkIfPresent(`${target}-wal`),
-    unlinkIfPresent(`${target}-shm`),
-  ]);
+  return errorCode(error) === 'ENOENT' || isRecoverableSqliteError(error);
 }
 
 export function loreStructuralDigest(
@@ -1168,7 +1130,7 @@ export async function indexSource(
     }
     const persistedRoot = snapshotPathFor(state, fingerprint)!;
     await promoteDir(staged, persistedRoot);
-    await promoteLoreDatabase(staging, dbPath);
+    await promoteWalDatabase(staging, dbPath);
     await removeTree(run);
     return createSourceSnapshot({
       root: persistedRoot,

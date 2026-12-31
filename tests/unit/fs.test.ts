@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  assertNoPathOverlap,
   atomicWriteFile,
   atomicWriteFileSync,
   cloneDirectory,
@@ -66,6 +67,10 @@ describe('fs path normalization and containment', () => {
     expect(pathsOverlap('/a/b', '/a/b/c', 'linux')).toBe(true);
     expect(pathsOverlap('/a/b/c', '/a/b', 'linux')).toBe(true);
     expect(pathsOverlap('/a/b', '/a/bc', 'linux')).toBe(false);
+
+    expect(() => assertNoPathOverlap('/a/b', '/a/bc', 'no overlap', 'linux')).not.toThrow();
+    expect(() => assertNoPathOverlap('/a/b', '/a/b/c', 'paths overlap', 'linux')).toThrow('paths overlap');
+    expect(() => assertNoPathOverlap('/a/b/c', '/a/b', () => new TypeError('custom overlap'), 'linux')).toThrow(TypeError);
   });
 });
 

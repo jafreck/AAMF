@@ -38,7 +38,7 @@ function gitSubcommand(args: readonly string[]): string {
 const GIT_AUTHOR_NAME = 'RAA Migration Bot';
 const GIT_AUTHOR_EMAIL = 'raa@local.invalid';
 
-function gitEnv() {
+export function gitEnv() {
   const sink = nullDevice();
   return {
     sink,

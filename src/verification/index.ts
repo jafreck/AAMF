@@ -10,6 +10,7 @@ import {
   resolveCommands,
   type ParsedPackageManifest,
 } from '../languages/index.ts';
+import { errorMessage } from '../platform.ts';
 import { formatInSandbox, reconcileInSandbox, runInSandbox, type SandboxJob } from './sandbox.ts';
 
 const MAX_OUTPUT_BYTES = 32 * 1024;
@@ -211,7 +212,7 @@ export function createChecker(spec: Spec): CheckRunner {
           repoFiles = await job.getFiles();
           parsedManifests = await readManifests(job.adapter, job.cwd, repoFiles);
         } catch (error) {
-          manifestError = error instanceof Error ? error.message : String(error);
+          manifestError = errorMessage(error);
         }
       } else if (job.adapter.dependencies && request.unit && !request.unit.packageName) {
         try {
@@ -224,7 +225,7 @@ export function createChecker(spec: Spec): CheckRunner {
             parsedManifests = await readManifests(job.adapter, job.cwd, localFiles);
           }
         } catch (error) {
-          manifestError = error instanceof Error ? error.message : String(error);
+          manifestError = errorMessage(error);
         }
       }
 

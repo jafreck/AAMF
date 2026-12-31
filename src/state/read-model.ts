@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { isSqliteBusyError, sqliteErrorCode } from '../advisory-lock.ts';
+import { isSqliteBusyError, isSqliteCantOpenError, isSqliteUnreadableError } from '../sqlite.ts';
 import { sourceRange, type FileUnitOwnership, type GuidanceRecord, type SourceRange } from '../contracts.ts';
 import { statIfPresentSync } from '../fs.ts';
 import { readLiveObservation, type LiveObservation } from './live.ts';
@@ -144,7 +144,6 @@ const attemptSummaryRow = z.object({
   started_at: z.number(),
   ended_at: z.number().nullable(),
 });
-const unreadableSqliteCodes = new Set([1, 3, 10, 11, 14, 26]);
 
 function aggregateStatusCounts(rows: readonly unknown[]): StatusCounts {
   let total = 0;
@@ -490,11 +489,10 @@ export function readReadyRun<T>(
     });
   } catch (error) {
     if (isSqliteBusyError(error)) throw error;
-    const code = sqliteErrorCode(error);
-    if (code !== undefined && (code & 0xff) === 14 && !statIfPresentSync(file)) {
+    if (isSqliteCantOpenError(error) && !statIfPresentSync(file)) {
       return { availability: 'absent' };
     }
-    if (error instanceof z.ZodError || (code !== undefined && unreadableSqliteCodes.has(code & 0xff))) {
+    if (error instanceof z.ZodError || isSqliteUnreadableError(error)) {
       return { availability: 'unreadable' };
     }
     throw error;

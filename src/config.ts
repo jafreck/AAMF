@@ -1,7 +1,7 @@
 import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { digest, globPath, id, immutable, isGlobPath, path, scope } from './contracts.ts';
-import { pathsOverlap, readTextFileSync, resolveCanonicalPathSync } from './fs.ts';
+import { assertNoPathOverlap, readTextFileSync, resolveCanonicalPathSync } from './fs.ts';
 
 const positive = z.int().positive();
 const timeout = positive.max(2_147_483_647);
@@ -301,12 +301,14 @@ export function parseConfig(input: unknown, baseDir = process.cwd()): Spec {
   if (spec.target.oracle?.readablePaths) {
     const resolved = [...new Set(spec.target.oracle.readablePaths.map(entry => absolute(baseDir, entry)))];
     for (const entry of resolved) {
-      if (pathsOverlap(spec.stateDir, entry)) {
-        throw new ConfigurationError([{
+      assertNoPathOverlap(
+        spec.stateDir,
+        entry,
+        () => new ConfigurationError([{
           path: ['target', 'oracle', 'readablePaths'],
           message: `Oracle readablePaths cannot overlap stateDir: ${entry}`,
-        }]);
-      }
+        }]),
+      );
     }
     spec.target.oracle.readablePaths = resolved;
   }
