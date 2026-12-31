@@ -162,13 +162,16 @@ describe('postgres example config and oracle', () => {
     expect(spec.source.languages).toEqual(['c']);
     expect(spec.source.include).toContain('src/fe_utils/**');
     expect(spec.source.include).toContain('src/interfaces/libpq/**');
+    expect(spec.source.include).toContain('src/pl/plperl/**');
+    expect(spec.source.include).toContain('src/pl/plpython/**');
     expect(spec.source.include).toContain('src/bin/**');
     expect(spec.source.include).toContain('contrib/**');
     expect(spec.source.exclude).not.toContain('src/backend/jit/llvm');
     expect(spec.source.exclude).not.toContain('src/backend/libpq/be-secure-gssapi.c');
     expect(spec.source.exclude).not.toContain('src/backend/utils/mb/conversion_procs');
+    expect(spec.source.exclude).not.toContain('contrib/hstore_plpython');
+    expect(spec.source.exclude).not.toContain('contrib/sslinfo');
     expect(spec.source.exclude).toContain('src/include/port/win32*');
-    expect(spec.source.exclude).toContain('contrib/hstore_plpython');
     expect(spec.source.exclude).toContain('src/backend/snowball/libstemmer');
     expect(spec.source.exclude).toContain('src/include/port/atomics');
     expect(spec.source.exclude).toContain('src/timezone/zic.c');
@@ -187,6 +190,10 @@ describe('postgres example config and oracle', () => {
     expect(assetPaths.has('contrib/*/*--*.sql')).toBe(true);
     expect(assetPaths.has('contrib/*/*.rules')).toBe(true);
     const expandedDeliverables = deliverables(spec, [
+      'src/pl/plperl/plperl.control',
+      'src/pl/plperl/plperl--1.0.sql',
+      'src/pl/plpython/plpython3u.control',
+      'src/pl/plpython/plpython3u--1.0.sql',
       'src/include/catalog/pg_proc.dat',
       'src/backend/libpq/pg_hba.conf.sample',
       'src/backend/snowball/stopwords/english.stop',
@@ -197,6 +204,14 @@ describe('postgres example config and oracle', () => {
       'contrib/pg_trgm/pg_trgm--1.6.sql',
       'contrib/unaccent/unaccent.rules',
     ]);
+    expect(expandedDeliverables).toContainEqual({
+      source: 'src/pl/plperl/plperl.control',
+      target: 'assets/postgres/plperl-control/plperl.control',
+    });
+    expect(expandedDeliverables).toContainEqual({
+      source: 'src/pl/plpython/plpython3u--1.0.sql',
+      target: 'assets/postgres/plpython-sql/plpython3u--1.0.sql',
+    });
     expect(expandedDeliverables).toContainEqual({
       source: 'src/include/catalog/pg_proc.dat',
       target: 'assets/postgres/catalog/pg_proc.dat',
@@ -262,6 +277,9 @@ describe('postgres example config and oracle', () => {
     expect(spec.policy.prohibitedDependencies).toContain('sqlx-postgres');
     expect(ALLOWED_SYS_CRATES.has('llvm-sys')).toBe(true);
     expect(ALLOWED_SYS_CRATES.has('libgssapi-sys')).toBe(true);
+    expect(ALLOWED_SYS_CRATES.has('python3-sys')).toBe(true);
+    expect(ALLOWED_SYS_CRATES.has('libperl-sys')).toBe(true);
+    expect(ALLOWED_SYS_CRATES.has('snowball-sys')).toBe(true);
     expect(isQuarantinedCrate('pg-sys-io')).toBe(true);
     expect(isQuarantinedCrate('pg-ffi-ext')).toBe(true);
     expect(isQuarantinedCrate('pg-ffi-libpq')).toBe(true);

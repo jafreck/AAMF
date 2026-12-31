@@ -320,7 +320,7 @@ export const REFERENCE_SUITE_SCENARIOS: readonly Scenario[] = Object.freeze<Scen
     id: 'ref-contrib-and-c-ext',
     category: 'reference-pg-suites',
     unit: 'contrib',
-    description: 'Differential parity for built-in contrib extensions (pg_stat_statements, pg_trgm, pgcrypto, citext, hstore, btree_gin/gist, uuid-ossp, ltree, unaccent, amcheck, pg_buffercache), dynamic LANGUAGE C .so loading, encoding conversions, and JIT',
+    description: 'Differential parity for built-in contrib extensions (incl. sslinfo), PL/Perl & PL/Python (when enabled), dynamic LANGUAGE C .so loading, encoding conversions, and JIT',
     async run(ctx) {
       const caseId = 'ref-contrib-and-c-ext';
       const refBinDir = dirname(ctx.reference.psql);
@@ -345,6 +345,7 @@ export const REFERENCE_SUITE_SCENARIOS: readonly Scenario[] = Object.freeze<Scen
               ['ext-uuid-ossp', "CREATE EXTENSION \"uuid-ossp\"; SELECT length(uuid_generate_v5(uuid_ns_dns(), 'postgresql.org')::text) AS ulen"],
               ['ext-ltree', "CREATE EXTENSION ltree; SELECT 'Top.Science.DB'::ltree <@ 'Top.Science'::ltree AS matched"],
               ['ext-unaccent', "CREATE EXTENSION unaccent; SELECT unaccent('Hôtel') AS plain"],
+              ['ext-sslinfo', 'CREATE EXTENSION sslinfo; SELECT ssl_is_used() AS used, ssl_client_cert_present() AS cert_present'],
               ['ext-amcheck-buffercache', 'CREATE EXTENSION amcheck; CREATE EXTENSION pg_buffercache; SELECT count(*) > 0 AS has_buffers FROM pg_buffercache'],
               ['encoding-conversion', "SELECT convert_from(E'\\\\xe9'::bytea, 'LATIN1') AS utf8_char, encode(convert(convert_to('é', 'UTF8'), 'UTF8', 'LATIN1'), 'hex') AS latin1_hex"],
               ['jit-execution', 'SET jit = on; SET jit_above_cost = 0; SELECT sum(g * 2)::bigint AS total FROM generate_series(1, 5000) AS g'],
@@ -352,6 +353,28 @@ export const REFERENCE_SUITE_SCENARIOS: readonly Scenario[] = Object.freeze<Scen
             for (const [phaseId, sql] of checks) {
               const out = await assertDiffQuery(rc, cc, sql, caseId, phaseId);
               trace.push(`${phaseId}:${JSON.stringify(canonicalizeOutcome(out, { ordered: true }))}`);
+            }
+            const availRes = await rc.query("SELECT name FROM pg_available_extensions WHERE name IN ('plperl', 'plpython3u')");
+            const availPl = new Set((availRes.results[0]?.rows ?? []).map(r => r[0]));
+            if (availPl.has('plperl')) {
+              const plperlOut = await assertDiffQuery(
+                rc,
+                cc,
+                "CREATE EXTENSION plperl; CREATE EXTENSION jsonb_plperl; CREATE FUNCTION raa_plperl_add(a int, b int) RETURNS int LANGUAGE plperl AS $$ return $_[0] + $_[1]; $$; SELECT raa_plperl_add(19, 23) AS sum",
+                caseId,
+                'plperl-parity',
+              );
+              trace.push(`plperl:${JSON.stringify(canonicalizeOutcome(plperlOut, { ordered: true }))}`);
+            }
+            if (availPl.has('plpython3u')) {
+              const plpyOut = await assertDiffQuery(
+                rc,
+                cc,
+                "CREATE EXTENSION plpython3u; CREATE EXTENSION jsonb_plpython3u; CREATE FUNCTION raa_plpy_mul(a int, b int) RETURNS int LANGUAGE plpython3u AS $$ return a * b $$; SELECT raa_plpy_mul(6, 7) AS prod",
+                caseId,
+                'plpython3u-parity',
+              );
+              trace.push(`plpython3u:${JSON.stringify(canonicalizeOutcome(plpyOut, { ordered: true }))}`);
             }
             if (hasRegressSo) {
               const escapedPath = regressSo.replaceAll("'", "''");
@@ -365,7 +388,7 @@ export const REFERENCE_SUITE_SCENARIOS: readonly Scenario[] = Object.freeze<Scen
               trace.push(`c-abi:${JSON.stringify(canonicalizeOutcome(cExtOut, { ordered: true }))}`);
             }
             return {
-              detail: `differential contrib extensions (10+), encoding conversion, JIT${hasRegressSo ? ', and dynamic LANGUAGE C .so ABI' : ''} matched`,
+              detail: `differential contrib extensions (incl. sslinfo), encoding conversion, JIT${availPl.has('plperl') ? ', PL/Perl' : ''}${availPl.has('plpython3u') ? ', PL/Python' : ''}${hasRegressSo ? ', and dynamic LANGUAGE C .so ABI' : ''} matched`,
               digest: sha256(trace.join('\n')),
             };
           } finally {

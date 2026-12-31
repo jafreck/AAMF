@@ -56,6 +56,11 @@ export const ALLOWED_SYS_CRATES: ReadonlySet<string> = new Set([
   'gssapi-sys',
   'krb5-sys',
   'pam-sys',
+  'python3-sys',
+  'libperl-sys',
+  'perl-sys',
+  'snowball-sys',
+  'libstemmer-sys',
 ]);
 
 export const TRANSITIVE_PROHIBITED_CRATES: readonly string[] = Object.freeze([

@@ -62,7 +62,7 @@ export async function buildReferenceBinaries(
   if (!(await fileExists(join(resolvedSource, 'meson.build')))) {
     throw new SetupError(`Missing PostgreSQL meson.build under ${resolvedSource}`);
   }
-  const cacheKey = sha256(`${await computeSourceFingerprint(resolvedSource, exec)}\0pg19-meson-v6`).slice(0, 16);
+  const cacheKey = sha256(`${await computeSourceFingerprint(resolvedSource, exec)}\0pg19-meson-v7`).slice(0, 16);
   const env = options.env ?? process.env;
   const cacheBase = options.cacheDir ?? env.RAA_POSTGRES_REF_CACHE;
   const cacheDir = cacheBase ? join(resolve(cacheBase), cacheKey) : join(here, '.ref-build', cacheKey);
@@ -107,6 +107,8 @@ export async function buildReferenceBinaries(
       '-Dllvm=auto',
       '-Dgssapi=auto',
       '-Dliburing=auto',
+      '-Dplperl=auto',
+      '-Dplpython=auto',
       '-Dtap_tests=enabled',
     ],
     setupOpts,
