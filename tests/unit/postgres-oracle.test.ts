@@ -29,7 +29,12 @@ import {
   usesInjectionPoints,
 } from '../../examples/postgres/oracle/scenarios/reference-suites.ts';
 import { parseWalDumpRecords } from '../../examples/postgres/oracle/scenarios/storage.ts';
-import { COVERAGE_CATEGORIES, type ExecFn, type QueryOutcome } from '../../examples/postgres/oracle/types.ts';
+import {
+  COVERAGE_CATEGORIES,
+  REQUIRED_CANDIDATE_BINARIES,
+  type ExecFn,
+  type QueryOutcome,
+} from '../../examples/postgres/oracle/types.ts';
 import { load } from '../../src/config.ts';
 import { deliverables } from '../../src/knowledge/assets.ts';
 import { checkCapabilities } from '../../src/languages/index.ts';
@@ -164,8 +169,10 @@ describe('postgres example config and oracle', () => {
     expect(spec.source.include).toContain('src/interfaces/libpq/**');
     expect(spec.source.include).toContain('src/pl/plperl/**');
     expect(spec.source.include).toContain('src/pl/plpython/**');
+    expect(spec.source.include).toContain('src/pl/tcl/**');
     expect(spec.source.include).toContain('src/bin/**');
     expect(spec.source.include).toContain('contrib/**');
+    expect(spec.source.exclude).not.toContain('src/bin/pg_walsummary');
     expect(spec.source.exclude).not.toContain('src/backend/jit/llvm');
     expect(spec.source.exclude).not.toContain('src/backend/libpq/be-secure-gssapi.c');
     expect(spec.source.exclude).not.toContain('src/backend/utils/mb/conversion_procs');
@@ -194,6 +201,8 @@ describe('postgres example config and oracle', () => {
       'src/pl/plperl/plperl--1.0.sql',
       'src/pl/plpython/plpython3u.control',
       'src/pl/plpython/plpython3u--1.0.sql',
+      'src/pl/tcl/pltcl.control',
+      'src/pl/tcl/pltcl--1.0.sql',
       'src/include/catalog/pg_proc.dat',
       'src/backend/libpq/pg_hba.conf.sample',
       'src/backend/snowball/stopwords/english.stop',
@@ -211,6 +220,14 @@ describe('postgres example config and oracle', () => {
     expect(expandedDeliverables).toContainEqual({
       source: 'src/pl/plpython/plpython3u--1.0.sql',
       target: 'assets/postgres/plpython-sql/plpython3u--1.0.sql',
+    });
+    expect(expandedDeliverables).toContainEqual({
+      source: 'src/pl/tcl/pltcl.control',
+      target: 'assets/postgres/pltcl-control/pltcl.control',
+    });
+    expect(expandedDeliverables).toContainEqual({
+      source: 'src/pl/tcl/pltcl--1.0.sql',
+      target: 'assets/postgres/pltcl-sql/pltcl--1.0.sql',
     });
     expect(expandedDeliverables).toContainEqual({
       source: 'src/include/catalog/pg_proc.dat',
@@ -261,6 +278,7 @@ describe('postgres example config and oracle', () => {
     expect(indexerCmd).toContain('-Dlibxml=enabled');
     expect(indexerCmd).toContain('-Dllvm=auto');
     expect(indexerCmd).toContain('-Dgssapi=auto');
+    expect(indexerCmd).toContain('-Dpltcl=auto');
     expect(spec.target.oracle?.network).toBe('loopback');
     expect(spec.target.oracle?.timeoutMs).toBe(14_400_000);
     expect(spec.agents.runtime).toBe('antigravity');
@@ -279,7 +297,9 @@ describe('postgres example config and oracle', () => {
     expect(ALLOWED_SYS_CRATES.has('libgssapi-sys')).toBe(true);
     expect(ALLOWED_SYS_CRATES.has('python3-sys')).toBe(true);
     expect(ALLOWED_SYS_CRATES.has('libperl-sys')).toBe(true);
+    expect(ALLOWED_SYS_CRATES.has('tcl-sys')).toBe(true);
     expect(ALLOWED_SYS_CRATES.has('snowball-sys')).toBe(true);
+    expect(REQUIRED_CANDIDATE_BINARIES).toContain('pg_walsummary');
     expect(isQuarantinedCrate('pg-sys-io')).toBe(true);
     expect(isQuarantinedCrate('pg-ffi-ext')).toBe(true);
     expect(isQuarantinedCrate('pg-ffi-libpq')).toBe(true);

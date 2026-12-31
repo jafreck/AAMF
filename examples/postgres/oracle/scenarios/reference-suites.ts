@@ -18,6 +18,7 @@ const TAP_SUITE_DIRS: readonly string[] = [
   'src/bin/pg_resetwal/t',
   'src/bin/pg_checksums/t',
   'src/bin/pg_waldump/t',
+  'src/bin/pg_walsummary/t',
   'src/bin/psql/t',
   'src/bin/pg_dump/t',
   'src/bin/pg_basebackup/t',
@@ -320,7 +321,7 @@ export const REFERENCE_SUITE_SCENARIOS: readonly Scenario[] = Object.freeze<Scen
     id: 'ref-contrib-and-c-ext',
     category: 'reference-pg-suites',
     unit: 'contrib',
-    description: 'Differential parity for built-in contrib extensions (incl. sslinfo), PL/Perl & PL/Python (when enabled), dynamic LANGUAGE C .so loading, encoding conversions, and JIT',
+    description: 'Differential parity for built-in contrib extensions (incl. sslinfo), PL/Perl, PL/Python, & PL/Tcl (when enabled), dynamic LANGUAGE C .so loading, encoding conversions, and JIT',
     async run(ctx) {
       const caseId = 'ref-contrib-and-c-ext';
       const refBinDir = dirname(ctx.reference.psql);
@@ -354,7 +355,7 @@ export const REFERENCE_SUITE_SCENARIOS: readonly Scenario[] = Object.freeze<Scen
               const out = await assertDiffQuery(rc, cc, sql, caseId, phaseId);
               trace.push(`${phaseId}:${JSON.stringify(canonicalizeOutcome(out, { ordered: true }))}`);
             }
-            const availRes = await rc.query("SELECT name FROM pg_available_extensions WHERE name IN ('plperl', 'plpython3u')");
+            const availRes = await rc.query("SELECT name FROM pg_available_extensions WHERE name IN ('plperl', 'plpython3u', 'pltcl')");
             const availPl = new Set((availRes.results[0]?.rows ?? []).map(r => r[0]));
             if (availPl.has('plperl')) {
               const plperlOut = await assertDiffQuery(
@@ -376,6 +377,16 @@ export const REFERENCE_SUITE_SCENARIOS: readonly Scenario[] = Object.freeze<Scen
               );
               trace.push(`plpython3u:${JSON.stringify(canonicalizeOutcome(plpyOut, { ordered: true }))}`);
             }
+            if (availPl.has('pltcl')) {
+              const pltclOut = await assertDiffQuery(
+                rc,
+                cc,
+                'CREATE EXTENSION pltcl; CREATE FUNCTION raa_pltcl_add(a int, b int) RETURNS int LANGUAGE pltcl AS $$ return [expr {$1 + $2}] $$; SELECT raa_pltcl_add(11, 31) AS sum',
+                caseId,
+                'pltcl-parity',
+              );
+              trace.push(`pltcl:${JSON.stringify(canonicalizeOutcome(pltclOut, { ordered: true }))}`);
+            }
             if (hasRegressSo) {
               const escapedPath = regressSo.replaceAll("'", "''");
               const cExtOut = await assertDiffQuery(
@@ -388,7 +399,7 @@ export const REFERENCE_SUITE_SCENARIOS: readonly Scenario[] = Object.freeze<Scen
               trace.push(`c-abi:${JSON.stringify(canonicalizeOutcome(cExtOut, { ordered: true }))}`);
             }
             return {
-              detail: `differential contrib extensions (incl. sslinfo), encoding conversion, JIT${availPl.has('plperl') ? ', PL/Perl' : ''}${availPl.has('plpython3u') ? ', PL/Python' : ''}${hasRegressSo ? ', and dynamic LANGUAGE C .so ABI' : ''} matched`,
+              detail: `differential contrib extensions (incl. sslinfo), encoding conversion, JIT${availPl.has('plperl') ? ', PL/Perl' : ''}${availPl.has('plpython3u') ? ', PL/Python' : ''}${availPl.has('pltcl') ? ', PL/Tcl' : ''}${hasRegressSo ? ', and dynamic LANGUAGE C .so ABI' : ''} matched`,
               digest: sha256(trace.join('\n')),
             };
           } finally {

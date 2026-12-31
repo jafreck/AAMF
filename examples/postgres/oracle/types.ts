@@ -6,6 +6,7 @@ export const REQUIRED_CANDIDATE_BINARIES = [
   'pg_resetwal',
   'pg_checksums',
   'pg_waldump',
+  'pg_walsummary',
   'psql',
   'pg_dump',
   'pg_dumpall',

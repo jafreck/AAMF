@@ -59,6 +59,8 @@ export const ALLOWED_SYS_CRATES: ReadonlySet<string> = new Set([
   'python3-sys',
   'libperl-sys',
   'perl-sys',
+  'tcl-sys',
+  'libtcl-sys',
   'snowball-sys',
   'libstemmer-sys',
 ]);
