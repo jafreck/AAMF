@@ -104,6 +104,7 @@ export function projectFacts(
       name: facts.run.name,
       status: facts.run.status,
       headCommit: facts.run.headCommit,
+      sourceFingerprint: facts.run.sourceFingerprint,
       architecture: facts.run.architecture,
       skippedSources: facts.run.skippedSources,
       error: facts.run.error,

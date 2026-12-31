@@ -26,7 +26,7 @@ import {
   formatCheckpointHuman,
   formatDryRunHuman,
   formatGuidanceHuman,
-  formatLiveStatusLine,
+  formatLiveSummaryLine,
   formatPreflightHuman,
   formatSnapshotHuman,
 } from './observability/cli-format.ts';
@@ -400,7 +400,7 @@ export async function main(argv: string[]): Promise<number> {
       });
       timer = setInterval(() => {
         try {
-          const line = formatLiveStatusLine(obs.snapshot(), companion?.url);
+          const line = formatLiveSummaryLine(obs.summary(), companion?.url);
           if (line !== lastLine) {
             lastLine = line;
             console.error(line);

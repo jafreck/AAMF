@@ -7,12 +7,14 @@ export interface EventStreamTarget {
   writeHead(statusCode: number, headers: Record<string, string>): unknown;
   write(chunk: string): unknown;
   end(): unknown;
-  once(event: 'close', listener: () => void): unknown;
+  once(event: 'close' | 'drain', listener: () => void): unknown;
 }
 
 interface StreamClient {
   readonly res: EventStreamTarget;
   lastKey: string;
+  backpressured: boolean;
+  pendingControlFrame: string | null;
   readonly close: () => void;
 }
 
@@ -22,12 +24,15 @@ export interface EventStreamHub {
   closeAll(): void;
 }
 
+const KEEPALIVE_INTERVAL_MS = 15_000;
+
 export function createEventStreamHub(
   observations: Pick<RunObservations, 'invalidation'>,
   pollMs = 500,
 ): EventStreamHub {
   const clients = new Set<StreamClient>();
   let timer: ReturnType<typeof setInterval> | null = null;
+  let lastKeepaliveAt = Date.now();
 
   const readCurrent = (): { readonly inv: RunInvalidation; readonly key: string } | null => {
     try {
@@ -39,19 +44,54 @@ export function createEventStreamHub(
     }
   };
 
-  const pushTo = (client: StreamClient, inv: RunInvalidation, key: string) => {
+  const onDrain = (client: StreamClient) => {
+    if (!clients.has(client)) return;
+    client.backpressured = false;
     if (client.res.destroyed || client.res.writableEnded) {
       client.close();
       return;
     }
-    if (client.lastKey === key) return;
-    client.lastKey = key;
-    const frame = `event: invalidation\ndata: ${JSON.stringify(inv)}\n\n`;
+    if (client.pendingControlFrame !== null) {
+      const frame = client.pendingControlFrame;
+      client.pendingControlFrame = null;
+      writeFrame(client, frame);
+    }
+    if (!client.backpressured && clients.has(client)) {
+      const current = readCurrent();
+      if (current) pushTo(client, current.inv, current.key);
+    }
+  };
+
+  const writeFrame = (client: StreamClient, frame: string): boolean => {
+    if (client.res.destroyed || client.res.writableEnded) {
+      client.close();
+      return false;
+    }
+    if (client.backpressured) return false;
     try {
-      client.res.write(frame);
+      const ok = client.res.write(frame);
+      if (ok === false) {
+        client.backpressured = true;
+        client.res.once('drain', () => onDrain(client));
+      }
+      return true;
     } catch {
       client.close();
+      return false;
     }
+  };
+
+  const pushTo = (client: StreamClient, inv: RunInvalidation, key: string): boolean => {
+    if (client.res.destroyed || client.res.writableEnded) {
+      client.close();
+      return false;
+    }
+    if (client.lastKey === key) return false;
+    if (writeFrame(client, `event: invalidation\ndata: ${JSON.stringify(inv)}\n\n`)) {
+      client.lastKey = key;
+      return true;
+    }
+    return false;
   };
 
   const stopTimer = () => {
@@ -66,10 +106,13 @@ export function createEventStreamHub(
       stopTimer();
       return;
     }
+    const now = Date.now();
+    const sendKeepalive = now - lastKeepaliveAt >= KEEPALIVE_INTERVAL_MS;
+    if (sendKeepalive) lastKeepaliveAt = now;
     const current = readCurrent();
-    if (!current) return;
     for (const client of clients) {
-      pushTo(client, current.inv, current.key);
+      const wrote = current ? pushTo(client, current.inv, current.key) : false;
+      if (sendKeepalive && !wrote) writeFrame(client, ': keepalive\n\n');
     }
   };
 
@@ -84,9 +127,13 @@ export function createEventStreamHub(
       const client: StreamClient = {
         res,
         lastKey: '',
+        backpressured: false,
+        pendingControlFrame: null,
         close: () => {
           if (closed) return;
           closed = true;
+          client.backpressured = false;
+          client.pendingControlFrame = null;
           clients.delete(client);
           if (!clients.size) stopTimer();
           if (!res.destroyed && !res.writableEnded) res.end();
@@ -97,6 +144,7 @@ export function createEventStreamHub(
       const initial = readCurrent();
       if (initial) pushTo(client, initial.inv, initial.key);
       if (timer === null && clients.size > 0) {
+        lastKeepaliveAt = Date.now();
         timer = setInterval(poll, pollMs);
       }
       return client.close;
@@ -104,14 +152,8 @@ export function createEventStreamHub(
     notifyControl(payload) {
       const frame = `event: control\ndata: ${JSON.stringify(payload)}\n\n`;
       for (const client of clients) {
-        if (client.res.destroyed || client.res.writableEnded) {
-          client.close();
-          continue;
-        }
-        try {
-          client.res.write(frame);
-        } catch {
-          client.close();
+        if (!writeFrame(client, frame) && client.backpressured) {
+          client.pendingControlFrame = frame;
         }
       }
       poll();

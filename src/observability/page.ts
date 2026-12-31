@@ -1,7 +1,11 @@
+import { createHash } from 'node:crypto';
 import type { DashboardLoreGraph } from '../contracts.ts';
 import client, { css as clientCss } from './client.generated.ts';
 import type { ControlBootstrap, DashboardSnapshot } from './model.ts';
 import { style as dashboardCss } from './style.ts';
+
+export const clientBundleJs = client;
+export const clientBundleEtag = `"${createHash('sha256').update(client).digest('hex').slice(0, 16)}"`;
 
 const encoded = (value: unknown) => JSON.stringify(value).replaceAll('<', '\\u003c');
 
@@ -28,5 +32,5 @@ export function renderDashboardPage(
 <style>${clientCss}${dashboardCss}</style></head>
 <body><div id="app"><noscript>Enable JavaScript to view the RAA dashboard.</noscript></div>
 <script type="application/json" id="snapshot">${encoded(snapshot)}</script>${loreTag}${controlTag}
-<script>${client}</script></body></html>`;
+<script src="/app.js"></script></body></html>`;
 }

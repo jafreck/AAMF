@@ -1,16 +1,30 @@
+import type { FileUnitOwnership } from '../contracts.ts';
 import { generateReport, type ReportJson } from '../reporting/index.ts';
 import {
   readAttemptById,
+  readAttemptsList,
+  readAttemptsPage,
+  readCheckpointsList,
+  readCostTotals,
+  readEventsList,
   readFacts,
+  readFailedAttempts,
+  readGuidanceList,
   readLiveObservation,
   readLoreRunState,
   readReadyRun,
-  readUnitSourceOwnership,
+  readRunSummary,
+  readTasksList,
+  readUnitsList,
+  readUnitsPage,
+  type AttemptSummaryRecord,
   type CachedLoreRunState,
   type LoreRunState,
-  type RunFacts,
+  type PageResult,
+  type RunAvailability,
+  type RunSummary,
 } from '../state/read-model.ts';
-import type { AttemptRecord } from '../state/store.ts';
+import type { AttemptRecord, UnitRecord } from '../state/store.ts';
 import type { DashboardCapabilities, DashboardSnapshot, RunInvalidation } from './model.ts';
 import { emptySnapshot, projectFacts } from './projection.ts';
 
@@ -27,6 +41,12 @@ export const inspectViews = [
 
 export type InspectView = (typeof inspectViews)[number];
 
+export interface LiveRunSummary {
+  readonly availability: RunAvailability;
+  readonly live: DashboardSnapshot['live'];
+  readonly summary: RunSummary | null;
+}
+
 function inactiveInvalidation(availability: RunInvalidation['availability']): RunInvalidation {
   return {
     revision: 0,
@@ -39,6 +59,22 @@ function inactiveInvalidation(availability: RunInvalidation['availability']): Ru
   };
 }
 
+function ownershipFromUnits(units: readonly UnitRecord[]): FileUnitOwnership[] {
+  const ownership: FileUnitOwnership[] = [];
+  for (const unit of units) {
+    const rangesByFile = unit.ranges?.length ? Map.groupBy(unit.ranges, range => range.path) : undefined;
+    for (const file of unit.sources) {
+      const fileRanges = rangesByFile?.get(file);
+      ownership.push({
+        unitId: unit.id,
+        file,
+        ranges: fileRanges?.length ? fileRanges.map(r => ({ start: r.start, end: r.end })) : null,
+      });
+    }
+  }
+  return ownership;
+}
+
 export class RunObservations {
   readonly dbPath: string;
   private readonly capabilities?: DashboardCapabilities;
@@ -49,11 +85,55 @@ export class RunObservations {
     this.capabilities = capabilities;
   }
 
-  private read(): RunFacts {
-    const res = readReadyRun(this.dbPath, db => readFacts(db));
+  private readRequired<T>(fn: (db: Parameters<typeof readFacts>[0]) => T): T {
+    const res = readReadyRun(this.dbPath, db => fn(db));
     if (res.availability !== 'ready') throw new Error(`Run ledger is ${res.availability}: ${this.dbPath}`);
-    if (!res.value) throw new Error(`Run ledger is empty: ${this.dbPath}`);
     return res.value;
+  }
+
+  summary(): LiveRunSummary {
+    const res = readReadyRun(this.dbPath, db => readRunSummary(db));
+    if (res.availability !== 'ready') {
+      return {
+        availability: res.availability,
+        live: { active: false, phase: null, detail: null, check: null },
+        summary: null,
+      };
+    }
+    if (!res.value) {
+      return {
+        availability: 'uninitialized',
+        live: { active: false, phase: null, detail: null, check: null },
+        summary: null,
+      };
+    }
+    const liveObs = readLiveObservation(this.dbPath, { runId: res.value.run.id, owner: res.value.run.owner });
+    return {
+      availability: 'ready',
+      live: {
+        active: liveObs.active === true,
+        phase: liveObs.status?.phase ?? null,
+        detail: liveObs.status?.detail ?? null,
+        check: liveObs.status?.check ?? null,
+      },
+      summary: res.value,
+    };
+  }
+
+  unitsPage(options: { readonly status?: string; readonly limit?: number; readonly offset?: number } = {}): PageResult<UnitRecord> {
+    const res = readReadyRun(this.dbPath, db => readUnitsPage(db, options));
+    return res.availability === 'ready' ? res.value : { items: [], total: 0, hasMore: false };
+  }
+
+  attemptsPage(options: {
+    readonly unitId?: string;
+    readonly taskId?: string;
+    readonly status?: string;
+    readonly limit?: number;
+    readonly offset?: number;
+  } = {}): PageResult<AttemptSummaryRecord> {
+    const res = readReadyRun(this.dbPath, db => readAttemptsPage(db, options));
+    return res.availability === 'ready' ? res.value : { items: [], total: 0, hasMore: false };
   }
 
   snapshot(): DashboardSnapshot {
@@ -69,7 +149,7 @@ export class RunObservations {
       const facts = readFacts(db);
       if (!facts) return null;
       const state: LoreRunState = {
-        ownership: readUnitSourceOwnership(db),
+        ownership: ownershipFromUnits(facts.units),
         skippedPaths: facts.run.skippedSources.map(item => item.path),
       };
       return { facts, state };
@@ -116,32 +196,41 @@ export class RunObservations {
   }
 
   inspect(view: InspectView): unknown {
-    const facts = this.read();
     switch (view) {
       case 'units':
-        return facts.units;
+        return this.readRequired(readUnitsList);
       case 'tasks':
-        return facts.tasks;
+        return this.readRequired(readTasksList);
       case 'guidance':
-        return facts.guidance;
+        return this.readRequired(readGuidanceList);
       case 'checkpoints':
-        return facts.checkpoints;
-      case 'cost':
-        return facts.totals;
+        return this.readRequired(readCheckpointsList);
+      case 'cost': {
+        const totals = this.readRequired(readCostTotals);
+        return {
+          calls: totals.calls,
+          inputTokens: totals.inputTokens,
+          outputTokens: totals.outputTokens,
+          cacheRead: totals.cacheRead,
+          cacheWrite: totals.cacheWrite,
+          cost: totals.cost,
+        };
+      }
       case 'failures':
-        return facts.attempts.filter(a => a.status === 'failed' || a.status === 'paused');
+        return this.readRequired(readFailedAttempts);
       case 'events':
-        return facts.events;
+        return this.readRequired(readEventsList);
       case 'attempts':
-        return facts.attempts;
+        return this.readRequired(readAttemptsList);
     }
   }
 
   report(format: 'json'): ReportJson;
   report(format?: 'markdown'): string;
   report(format: 'json' | 'markdown' = 'markdown'): ReportJson | string {
-    const facts = this.read();
-    return format === 'json' ? generateReport(facts, 'json') : generateReport(facts, 'markdown');
+    const summary = this.readRequired(db => readRunSummary(db));
+    if (!summary) throw new Error(`Run ledger is empty: ${this.dbPath}`);
+    return format === 'json' ? generateReport(summary, 'json') : generateReport(summary, 'markdown');
   }
 }
 

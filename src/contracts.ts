@@ -122,13 +122,17 @@ export interface DashboardLoreGraph extends Omit<CommunityGraphResult, 'nodes'> 
 export interface DashboardLoreCommunityUnitOwnership {
   readonly unitId: string;
   readonly wholeFiles: readonly string[];
+  readonly totalWholeFiles: number;
   readonly partialFiles: readonly {
     readonly filePath: string;
     readonly ranges: readonly LineRange[];
   }[];
+  readonly totalPartialFiles: number;
 }
 
 export interface DashboardLoreCommunityDetail extends CommunityResolution {
+  readonly totalWholeFiles: number;
+  readonly totalPartialFiles: number;
   readonly hasEntryPoint: boolean;
   readonly hasSplitFile: boolean;
   readonly unitIds: readonly string[];

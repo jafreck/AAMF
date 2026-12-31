@@ -13,10 +13,11 @@ import type {
   DashboardCapabilities,
 } from './model.ts';
 import { createObservations } from './observations.ts';
-import { renderDashboardPage } from './page.ts';
+import { clientBundleEtag, clientBundleJs, renderDashboardPage } from './page.ts';
 import { createEventStreamHub } from './sse.ts';
 
 const POSITIVE_INT = /^[1-9]\d*$/;
+const NON_NEGATIVE_INT = /^(?:0|[1-9]\d*)$/;
 const MAX_BODY_BYTES = 256 * 1024;
 
 const READ_ONLY_STATUS: ControlStatus = {
@@ -184,6 +185,29 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
   }
 }
 
+function parsePagination(url: URL): { readonly limit?: number; readonly offset?: number } | null {
+  const rawLimit = url.searchParams.get('limit');
+  const rawOffset = url.searchParams.get('offset');
+  let limit: number | undefined;
+  if (rawLimit !== null) {
+    if (!POSITIVE_INT.test(rawLimit)) return null;
+    limit = Number(rawLimit);
+    if (!Number.isSafeInteger(limit)) return null;
+  }
+  let offset: number | undefined;
+  if (rawOffset !== null) {
+    if (!NON_NEGATIVE_INT.test(rawOffset)) return null;
+    offset = Number(rawOffset);
+    if (!Number.isSafeInteger(offset)) return null;
+  }
+  return { limit, offset };
+}
+
+function optionalQueryParam(url: URL, name: string): string | undefined {
+  const value = url.searchParams.get(name);
+  return value && value.length > 0 ? value : undefined;
+}
+
 function decodeTaskId(rawTaskId: string): string {
   let taskId: string;
   try {
@@ -284,6 +308,46 @@ export async function serve(
           'cache-control': 'no-store',
         });
         res.end(renderDashboardPage(snapshot, lore, { ...currentControlState(), token }));
+        return;
+      }
+      if (pathname === '/app.js') {
+        if (req.headers['if-none-match'] === clientBundleEtag) {
+          res.writeHead(304, { etag: clientBundleEtag, 'cache-control': 'no-cache' });
+          res.end();
+          return;
+        }
+        res.writeHead(200, {
+          'content-type': 'application/javascript; charset=utf-8',
+          'cache-control': 'no-cache',
+          etag: clientBundleEtag,
+        });
+        res.end(clientBundleJs);
+        return;
+      }
+      if (pathname === '/api/summary') {
+        sendJson(res, 200, observations.summary());
+        return;
+      }
+      if (pathname === '/api/units') {
+        const pagination = parsePagination(url);
+        if (!pagination) {
+          sendJson(res, 400, { error: 'Invalid pagination parameters' });
+          return;
+        }
+        const status = optionalQueryParam(url, 'status');
+        sendJson(res, 200, observations.unitsPage({ status, ...pagination }));
+        return;
+      }
+      if (pathname === '/api/attempts') {
+        const pagination = parsePagination(url);
+        if (!pagination) {
+          sendJson(res, 400, { error: 'Invalid pagination parameters' });
+          return;
+        }
+        const unitId = optionalQueryParam(url, 'unit');
+        const taskId = optionalQueryParam(url, 'task');
+        const status = optionalQueryParam(url, 'status');
+        sendJson(res, 200, observations.attemptsPage({ unitId, taskId, status, ...pagination }));
         return;
       }
       if (pathname === '/api/snapshot') {

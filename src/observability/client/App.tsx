@@ -107,12 +107,13 @@ function countGraphStatuses(snapshot: DashboardSnapshot): ReadonlyMap<string, nu
 
 function loreScopeMembershipKey(snapshot: DashboardSnapshot): string {
   const runId = snapshot.run?.id ?? '';
+  const sourceFingerprint = snapshot.run?.sourceFingerprint ?? '';
   const unitKey = snapshot.units
     .map(u => `${u.id}:${u.root}:${u.sources.length}:${u.sourceLines}`)
     .join(',');
   const passedReplans = snapshot.attempts.filter(a => a.kind === 'replan' && a.status === 'passed').length;
   const skippedCount = snapshot.run?.skippedSources.length ?? 0;
-  return `${runId}|${unitKey}|r${passedReplans}|s${skippedCount}`;
+  return `${runId}|${sourceFingerprint}|${unitKey}|r${passedReplans}|s${skippedCount}`;
 }
 
 export function App({ initialRun, initialLore, initialControl }: AppProps) {
@@ -200,6 +201,7 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
       }
     }
     const requestKey = `${loreScopeKey}|${loreParentId ?? 'root'}`;
+    if (view !== 'lore') return;
     if (loadedLoreKeyRef.current === requestKey) return;
     const controller = new AbortController();
     const endpoint = loreParentId ? `/api/lore?parent=${encodeURIComponent(loreParentId)}` : '/api/lore';
@@ -224,7 +226,7 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
         setLore(parsed);
         displayedLoreParentRef.current = parsed?.parentId ?? null;
         loreLoadFailedRef.current = false;
-        loadedLoreKeyRef.current = parsed === null ? null : requestKey;
+        loadedLoreKeyRef.current = requestKey;
         setBannerErrors(prev => setLoreBannerError(prev, null));
       } catch (error) {
         if (controller.signal.aborted) return;
@@ -241,7 +243,7 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
     return () => {
       controller.abort();
     };
-  }, [loreScopeKey, loreParentId, loreRetryTick, snapshot.run?.id]);
+  }, [view, loreScopeKey, loreParentId, loreRetryTick, snapshot.run?.id]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -276,9 +278,17 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
       hadDisconnect = true;
       setBannerErrors(prev => ({ ...prev, sseError: 'Live updates disconnected; retrying...' }));
     };
+    let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleRefresh = () => {
+      if (refreshTimer !== null) return;
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null;
+        if (!cancelled) void refreshSnapshot();
+      }, 250);
+    };
     events.addEventListener('invalidation', () => {
-      void refreshSnapshot();
-      if (loadedLoreKeyRef.current === null || loreLoadFailedRef.current) {
+      scheduleRefresh();
+      if (loreLoadFailedRef.current) {
         setLoreRetryTick(prev => prev + 1);
       }
     });
@@ -297,6 +307,7 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
     return () => {
       mountedRef.current = false;
       cancelled = true;
+      if (refreshTimer !== null) clearTimeout(refreshTimer);
       events.close();
     };
   }, [applyControlState, refreshSnapshot]);

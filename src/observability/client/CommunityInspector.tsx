@@ -138,7 +138,8 @@ export function CommunityInspector({
           {detail.unitOwnership.map(owner => {
             const unit = unitById.get(owner.unitId);
             const shownWhole = owner.wholeFiles.slice(0, 8);
-            const extraWhole = owner.wholeFiles.length - shownWhole.length;
+            const extraWhole = owner.totalWholeFiles - shownWhole.length;
+            const extraPartial = owner.totalPartialFiles - owner.partialFiles.length;
             return (
               <div key={owner.unitId} className="community-owner-card">
                 <div className="community-owner-head">
@@ -153,9 +154,9 @@ export function CommunityInspector({
                     </span>
                   </button>
                   <span className="tabular-nums community-owner-count">
-                    {owner.wholeFiles.length > 0 ? `${owner.wholeFiles.length} whole` : ''}
-                    {owner.wholeFiles.length > 0 && owner.partialFiles.length > 0 ? ' · ' : ''}
-                    {owner.partialFiles.length > 0 ? `${owner.partialFiles.length} split` : ''}
+                    {owner.totalWholeFiles > 0 ? `${owner.totalWholeFiles} whole` : ''}
+                    {owner.totalWholeFiles > 0 && owner.totalPartialFiles > 0 ? ' · ' : ''}
+                    {owner.totalPartialFiles > 0 ? `${owner.totalPartialFiles} split` : ''}
                   </span>
                 </div>
                 <ul className="compact-list community-owner-files">
@@ -165,6 +166,7 @@ export function CommunityInspector({
                       <span className="lore-micro-badge lore-badge-split">SPLIT</span>
                     </li>
                   ))}
+                  {extraPartial > 0 ? <li className="community-muted">+{extraPartial} more split files</li> : null}
                   {shownWhole.map(file => (
                     <li key={`${owner.unitId}:whole:${file}`}>
                       <code>{file}</code>
@@ -221,47 +223,59 @@ export function CommunityInspector({
         </>
       ) : null}
 
-      {detail ? (
-        <>
-          <h4>Constituent Files ({detail.wholeFiles.length + detail.partialFiles.length})</h4>
-          <ul className="compact-list">
-            {detail.partialFiles.map(pf => (
-              <li key={`pf:${pf.filePath}`}>
-                <code>{pf.filePath}:{formatLineRanges(pf.ranges)}</code>{' '}
-                <span className="community-muted tabular-nums">({pf.ownedLines}/{pf.totalLines}L)</span>
-              </li>
-            ))}
-            {detail.wholeFiles.slice(0, 20).map(file => (
-              <li key={`wf:${file}`}><code>{file}</code></li>
-            ))}
-            {detail.wholeFiles.length > 20 ? (
-              <li className="community-muted">+{detail.wholeFiles.length - 20} more files</li>
-            ) : null}
-          </ul>
+      {detail ? (() => {
+        const totalFiles = detail.totalWholeFiles + detail.totalPartialFiles;
+        const shownFiles = detail.wholeFiles.length + detail.partialFiles.length;
+        const shownWhole = detail.wholeFiles.slice(0, 20);
+        const extraPartial = detail.totalPartialFiles - detail.partialFiles.length;
+        const extraWhole = detail.totalWholeFiles - shownWhole.length;
+        return (
+          <>
+            <h4>
+              Constituent Files ({shownFiles < totalFiles ? `showing ${shownFiles} of ${totalFiles}` : totalFiles})
+            </h4>
+            <ul className="compact-list">
+              {detail.partialFiles.map(pf => (
+                <li key={`pf:${pf.filePath}`}>
+                  <code>{pf.filePath}:{formatLineRanges(pf.ranges)}</code>{' '}
+                  <span className="community-muted tabular-nums">({pf.ownedLines}/{pf.totalLines}L)</span>
+                </li>
+              ))}
+              {extraPartial > 0 ? (
+                <li className="community-muted">+{extraPartial} more split files</li>
+              ) : null}
+              {shownWhole.map(file => (
+                <li key={`wf:${file}`}><code>{file}</code></li>
+              ))}
+              {extraWhole > 0 ? (
+                <li className="community-muted">+{extraWhole} more files</li>
+              ) : null}
+            </ul>
 
-          {detail.symbols.length > 0 ? (
-            <>
-              <h4>
-                Top-Level Symbols ({detail.symbols.length}
-                {detail.truncatedSymbols ? '+' : ''})
-              </h4>
-              <ul className="compact-list community-symbol-list">
-                {detail.symbols.map(sym => (
-                  <li key={sym.id}>
-                    <code>{sym.name}</code>{' '}
-                    <span className="community-muted">
-                      ({sym.kind}) {sym.filePath}:{sym.startLine}–{sym.endLine}
-                    </span>
-                  </li>
-                ))}
-                {detail.truncatedSymbols ? (
-                  <li className="community-muted">Showing first {detail.symbols.length} symbols (server limit)</li>
-                ) : null}
-              </ul>
-            </>
-          ) : null}
-        </>
-      ) : null}
+            {detail.symbols.length > 0 ? (
+              <>
+                <h4>
+                  Top-Level Symbols ({detail.symbols.length}
+                  {detail.truncatedSymbols ? '+' : ''})
+                </h4>
+                <ul className="compact-list community-symbol-list">
+                  {detail.symbols.map(sym => (
+                    <li key={sym.id}>
+                      <code>{sym.name}</code>{' '}
+                      <span className="community-muted">
+                        ({sym.kind}) {sym.filePath}:{sym.startLine}–{sym.endLine}
+                      </span>
+                    </li>
+                  ))}
+                  {detail.truncatedSymbols ? (
+                    <li className="community-muted">Showing first {detail.symbols.length} symbols (server limit)</li>
+                  ) : null}
+                </ul>
+              </>
+            ) : null}
+          </>
+        );
+      })() : null}
     </InspectorShell>
   );
 }
