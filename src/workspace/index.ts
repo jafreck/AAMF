@@ -52,6 +52,7 @@ export interface Git extends AsyncDisposable {
   resolveCommit(commit: string): Promise<Revision>;
   parentCommit(commit: string): Promise<Revision | null>;
   getRef(ref: string): Promise<Revision | null>;
+  listRefs(prefix: string): Promise<ReadonlyMap<string, string>>;
   setRef(ref: string, rev: Revision): Promise<void>;
   deleteRef(ref: string): Promise<void>;
   archiveRef(sourceRef: string, archiveRef: string): Promise<string | null>;
@@ -74,6 +75,7 @@ export interface Git extends AsyncDisposable {
     tip: Revision,
     excludedCommits: ReadonlySet<string>,
     resolveConflict: (ctx: ReplayConflictContext) => Promise<Revision>,
+    anchor?: Revision,
   ): Promise<ReplayOutcome>;
   listCommits(base: string, tip: string): Promise<CommitRecord[]>;
   changed(base: Revision, head: Revision): Promise<string[]>;
@@ -238,6 +240,20 @@ export async function openGit(
     return resolveCommit(commit);
   }
 
+  async function listRefs(prefix: string): Promise<ReadonlyMap<string, string>> {
+    const normalized = prefix.replace(/\/+$/, '');
+    const args = ['for-each-ref', '--format=%(refname)%00%(objectname)', ...(normalized ? [normalized] : [])];
+    const out = (await run(args)).stdout.toString('utf8');
+    const refs = new Map<string, string>();
+    for (const line of out.split('\n')) {
+      if (!line) continue;
+      const sep = line.indexOf('\0');
+      if (sep < 0) continue;
+      refs.set(line.slice(0, sep), assertOid(line.slice(sep + 1).trim()));
+    }
+    return refs;
+  }
+
   async function setRef(ref: string, rev: Revision): Promise<void> {
     await run(['update-ref', '--no-deref', ref, assertOid(rev.commit)]);
   }
@@ -384,14 +400,21 @@ export async function openGit(
     tip: Revision,
     excludedCommits: ReadonlySet<string>,
     resolveConflict: (ctx: ReplayConflictContext) => Promise<Revision>,
+    anchor: Revision = base,
   ): Promise<ReplayOutcome> {
     const history = await listCommits(base.commit, tip.commit);
-    let current = base;
+    const revisionsByCommit = new Map<string, Revision>([[base.commit, base]]);
+    for (const entry of history) {
+      revisionsByCommit.set(entry.commit, { commit: entry.commit, tree: entry.tree });
+    }
+    let current = anchor;
     const replayed: { original: CommitRecord; replayed: Revision }[] = [];
     const conflictResolved: CommitRecord[] = [];
     for (const entry of history) {
       if (excludedCommits.has(entry.commit)) continue;
-      const parentRev = entry.parent ? await resolveCommit(entry.parent) : base;
+      const parentRev = entry.parent
+        ? (revisionsByCommit.get(entry.parent) ?? await resolveCommit(entry.parent))
+        : base;
       const theirsRev: Revision = { commit: entry.commit, tree: entry.tree };
       const merged = await merge(parentRev, current, theirsRev, entry.message, entry.trailers);
       if (!merged.conflicts.length) {
@@ -457,6 +480,7 @@ export async function openGit(
     resolveCommit,
     parentCommit,
     getRef,
+    listRefs,
     setRef,
     deleteRef,
     archiveRef,

@@ -17,6 +17,7 @@ import {
   recordEvent,
   resolveSelector,
   savePlan,
+  saveUnitTasks,
   setGuidanceActive,
   startAttempt,
   syncConfigGuidance,
@@ -281,6 +282,42 @@ describe('relational SQLite plan and guidance store', () => {
     expect(isSqliteBusyError({ errcode: 262 })).toBe(true);
     expect(isSqliteBusyError({ errcode: 10 })).toBe(false);
     expect(isSqliteBusyError({ errcode: 14 })).toBe(false);
+  });
+
+  it('prunes orphaned task-scoped guidance in saveUnitTasks while keeping surviving task, unit, and global guidance', () => {
+    const spec = makeSpec('/tmp/store-save-unit-tasks', { guidance: ['Global rule'] });
+    using db = open(':memory:');
+    const writer = claim(db, spec);
+    const plan = makeMultiUnitPlan();
+    savePlan(writer, plan);
+    syncConfigGuidance(writer, spec.guidance);
+
+    addGuidance(db, { scope: 'unit', targetId: 'alpha', body: 'Unit alpha rule' });
+    addGuidance(db, { scope: 'task', targetId: 'alpha-a', body: 'Orphaned alpha-a rule' });
+    addGuidance(db, { scope: 'task', targetId: 'alpha-b', body: 'Kept alpha-b rule' });
+    addGuidance(db, { scope: 'task', targetId: 'beta-c', body: 'Other unit beta-c rule' });
+
+    saveUnitTasks(writer, 'alpha', [
+      { id: 'alpha-b', description: 'Keep B', sources: ['b.ts'], paths: ['src/alpha/b.js'], dependsOn: [] },
+      { id: 'alpha-c', description: 'New C', sources: ['a.ts'], paths: ['src/alpha/c.js'], dependsOn: ['alpha-b'] },
+    ]);
+
+    const facts = readFacts(db)!;
+    expect(facts.guidance.map(g => ({ scope: g.scope, targetId: g.targetId, body: g.body }))).toEqual([
+      { scope: 'global', targetId: null, body: 'Global rule' },
+      { scope: 'unit', targetId: 'alpha', body: 'Unit alpha rule' },
+      { scope: 'task', targetId: 'alpha-b', body: 'Kept alpha-b rule' },
+      { scope: 'task', targetId: 'beta-c', body: 'Other unit beta-c rule' },
+    ]);
+    expect(activeGuidanceFor(db, 'alpha', 'alpha-b')).toEqual([
+      'Global rule',
+      'Unit alpha rule',
+      'Kept alpha-b rule',
+    ]);
+    expect(activeGuidanceFor(db, 'alpha', 'alpha-a')).toEqual([
+      'Global rule',
+      'Unit alpha rule',
+    ]);
   });
 
   it('computes transitive dependents across DAG edges', () => {

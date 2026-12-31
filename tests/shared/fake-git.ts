@@ -107,6 +107,17 @@ export class FakeGit implements Git {
     return this.refs.get(ref) ?? null;
   }
 
+  async listRefs(prefix: string): Promise<ReadonlyMap<string, string>> {
+    const normalized = prefix.replace(/\/+$/, '');
+    const result = new Map<string, string>();
+    for (const [ref, rev] of this.refs) {
+      if (!normalized || ref === normalized || ref.startsWith(`${normalized}/`)) {
+        result.set(ref, rev.commit);
+      }
+    }
+    return result;
+  }
+
   async setRef(ref: string, rev: Revision): Promise<void> {
     this.refs.set(ref, rev);
   }
@@ -204,14 +215,21 @@ export class FakeGit implements Git {
     tip: Revision,
     excludedCommits: ReadonlySet<string>,
     resolveConflict: (ctx: ReplayConflictContext) => Promise<Revision>,
+    anchor: Revision = base,
   ): Promise<ReplayOutcome> {
     const history = await this.listCommits(base.commit, tip.commit);
-    let current = base;
+    const revisionsByCommit = new Map<string, Revision>([[base.commit, base]]);
+    for (const entry of history) {
+      revisionsByCommit.set(entry.commit, { commit: entry.commit, tree: entry.tree });
+    }
+    let current = anchor;
     const replayed: { original: CommitRecord; replayed: Revision }[] = [];
     const conflictResolved: CommitRecord[] = [];
     for (const entry of history) {
       if (excludedCommits.has(entry.commit)) continue;
-      const parentRev = entry.parent ? await this.resolveCommit(entry.parent) : base;
+      const parentRev = entry.parent
+        ? (revisionsByCommit.get(entry.parent) ?? await this.resolveCommit(entry.parent))
+        : base;
       const theirsRev: Revision = { commit: entry.commit, tree: entry.tree };
       const merged = await this.merge(parentRev, current, theirsRev, entry.message, entry.trailers);
       if (!merged.conflicts.length) {
