@@ -1,15 +1,15 @@
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { MismatchError, SetupError } from '../errors.ts';
+import { canonicalizeOutcome } from '../pgwire.ts';
 import type { Scenario, ScenarioContext, ScenarioResult } from '../types.ts';
 import { asUtf8, fileExists, sha256 } from '../util.ts';
-import { withCandidateServer } from './helpers.ts';
+import { assertDiffQuery, withCandidateServer, withPairedServers } from './helpers.ts';
 
-const C_ABI_SQL_PATTERN =
-  /\bLANGUAGE\s+C\b|:'regresslib'|\/regress\b|\bautoinc\b|\brefint\b|\bbinary_coercible\s*\(|\bexpanded_record_(?:identity|info|field_text)\b|\bwidget_(?:in|out)\b|\bCREATE\s+TYPE\s+widget\b|\boverpaid\s*\(|\bcity_budget\b|\binjection_points?\b/i;
+const INJECTION_POINTS_PATTERN = /\binjection_points?\b/i;
 
 const TAP_INCOMPATIBLE_PATTERN =
-  /\b(?:test_decoding|injection_points?|pg_prewarm|amcheck|test_rls_hooks|test_shm_mq|test_slru|test_oat_hooks|pg_rewind|pg_verifybackup|pg_combinebackup|pg_createsubscriber|pg_upgrade|pg_archivecleanup|pg_config|top_builddir|Makefile\.global|sslfiles|LANGUAGE\s+C)\b/i;
+  /\b(?:injection_points?|top_builddir|Makefile\.global|sslfiles)\b/i;
 
 const TAP_SUITE_DIRS: readonly string[] = [
   'src/bin/initdb/t',
@@ -18,10 +18,26 @@ const TAP_SUITE_DIRS: readonly string[] = [
   'src/bin/pg_resetwal/t',
   'src/bin/pg_checksums/t',
   'src/bin/pg_waldump/t',
+  'src/bin/psql/t',
+  'src/bin/pg_dump/t',
+  'src/bin/pg_basebackup/t',
+  'src/bin/pg_rewind/t',
+  'src/bin/pg_upgrade/t',
+  'src/bin/pg_verifybackup/t',
+  'src/bin/pg_combinebackup/t',
+  'src/bin/pg_createsubscriber/t',
+  'src/bin/pg_amcheck/t',
+  'src/bin/pg_archivecleanup/t',
+  'src/bin/pgbench/t',
+  'src/bin/scripts/t',
   'src/test/authentication/t',
   'src/test/recovery/t',
   'src/test/subscription/t',
 ];
+
+export function usesInjectionPoints(content: string): boolean {
+  return INJECTION_POINTS_PATTERN.test(content);
+}
 
 export function isIncompatibleTapTest(content: string): boolean {
   return TAP_INCOMPATIBLE_PATTERN.test(content);
@@ -41,38 +57,6 @@ export async function discoverCompatibleTapTests(suiteDir: string): Promise<{ in
     else included.push(full);
   }
   return { included, excluded };
-}
-
-export function usesCSharedLibrary(content: string): boolean {
-  return C_ABI_SQL_PATTERN.test(content);
-}
-
-export function stripRegressLibFromTestSetup(content: string): string {
-  const lines = content.split('\n');
-  const out: string[] = [];
-  let skipping = false;
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i];
-    if (!skipping && /^\s*CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\b/i.test(line)) {
-      let end = i;
-      let block = line;
-      while (end + 1 < lines.length && !lines[end].includes(';')) {
-        end += 1;
-        block += `\n${lines[end]}`;
-      }
-      if (/:'regresslib'/i.test(block) && /\bLANGUAGE\s+C\b/i.test(block)) {
-        skipping = true;
-        if (line.includes(';')) skipping = false;
-        continue;
-      }
-    }
-    if (skipping) {
-      if (line.includes(';')) skipping = false;
-      continue;
-    }
-    out.push(line);
-  }
-  return out.join('\n');
 }
 
 function requireSourceDir(ctx: ScenarioContext): string {
@@ -124,7 +108,7 @@ function collectScheduleTestNames(raw: string): string[] {
   return names;
 }
 
-export async function discoverCAbiExclusions(
+export async function discoverInjectionPointExclusions(
   inputDir: string,
   rawSchedule: string,
   kind: 'regress' | 'isolation',
@@ -133,30 +117,12 @@ export async function discoverCAbiExclusions(
   const subDir = kind === 'regress' ? 'sql' : 'specs';
   const ext = kind === 'regress' ? '.sql' : '.spec';
   for (const name of collectScheduleTestNames(rawSchedule)) {
-    if (kind === 'regress' && name === 'test_setup') continue;
     const filePath = join(inputDir, subDir, `${name}${ext}`);
     if (!(await fileExists(filePath))) continue;
     const content = await readFile(filePath, 'utf8');
-    if (usesCSharedLibrary(content)) exclusions.add(name);
+    if (usesInjectionPoints(content)) exclusions.add(name);
   }
   return exclusions;
-}
-
-async function stagePureTestSetup(inputDir: string, outDir: string): Promise<boolean> {
-  const sqlSrc = join(inputDir, 'sql', 'test_setup.sql');
-  const expSrc = join(inputDir, 'expected', 'test_setup.out');
-  if (!(await fileExists(sqlSrc)) || !(await fileExists(expSrc))) return false;
-  const sqlContent = stripRegressLibFromTestSetup(await readFile(sqlSrc, 'utf8'));
-  const expContent = stripRegressLibFromTestSetup(await readFile(expSrc, 'utf8'));
-  await Promise.all([
-    mkdir(join(outDir, 'sql'), { recursive: true }),
-    mkdir(join(outDir, 'expected'), { recursive: true }),
-  ]);
-  await Promise.all([
-    writeFile(join(outDir, 'sql', 'test_setup.sql'), sqlContent, 'utf8'),
-    writeFile(join(outDir, 'expected', 'test_setup.out'), expContent, 'utf8'),
-  ]);
-  return true;
 }
 
 function extractPassedTestsDigest(stdout: string): string {
@@ -187,14 +153,13 @@ async function runRegressRunner(
     throw new SetupError(`Missing PostgreSQL 19.0 schedule file at ${schedulePath}`);
   }
   const rawSchedule = await readFile(schedulePath, 'utf8');
-  const exclusions = await discoverCAbiExclusions(inputDir, rawSchedule, kind);
+  const exclusions = await discoverInjectionPointExclusions(inputDir, rawSchedule, kind);
   const filtered = filterScheduleContent(rawSchedule, exclusions);
   if (filtered.testCount === 0) {
     throw new SetupError(`Filtered schedule ${schedulePath} produced zero tests`);
   }
   const outDir = join(ctx.workDir, `${caseId}-out`);
   await mkdir(join(outDir, 'testtablespace'), { recursive: true });
-  const stagedSetup = kind === 'regress' ? await stagePureTestSetup(inputDir, outDir) : false;
   const filteredSchedulePath = join(outDir, `filtered_${scheduleName}`);
   await writeFile(filteredSchedulePath, filtered.content, 'utf8');
 
@@ -204,6 +169,10 @@ async function runRegressRunner(
     async server => {
       const ep = server.endpoint();
       const refBinDir = dirname(ctx.reference.psql);
+      const refInstallDir = dirname(refBinDir);
+      const regressLibDir = join(refInstallDir, 'lib', 'pgregress');
+      const hasDlPath = await fileExists(regressLibDir);
+      const dlSuffix = process.platform === 'darwin' ? '.dylib' : '.so';
       const args = [
         '--use-existing',
         `--bindir=${refBinDir}`,
@@ -213,7 +182,7 @@ async function runRegressRunner(
         '--dbname=regression',
         `--inputdir=${inputDir}`,
         `--outputdir=${outDir}`,
-        ...(stagedSetup ? [`--expecteddir=${outDir}`] : []),
+        ...(hasDlPath ? [`--dlpath=${regressLibDir}`] : []),
         `--schedule=${filteredSchedulePath}`,
       ];
       const result = ctx.exec(runner, args, {
@@ -222,6 +191,7 @@ async function runRegressRunner(
           PATH: `${refBinDir}:${process.env.PATH ?? ''}`,
           PG_ABS_SRCDIR: inputDir,
           PG_ABS_BUILDDIR: outDir,
+          ...(hasDlPath ? { PG_LIBDIR: regressLibDir, PG_DLSUFFIX: dlSuffix } : {}),
         },
         timeoutMs: ctx.suiteTimeoutMs,
       });
@@ -238,7 +208,7 @@ async function runRegressRunner(
         );
       }
       return {
-        detail: `${toolName} schedule passed (${filtered.testCount} tests, ${exclusions.size} C-ABI excluded)`,
+        detail: `${toolName} schedule passed (${filtered.testCount} tests, incl. C extensions; ${exclusions.size} injection_points excluded)`,
         digest: extractPassedTestsDigest(stdout),
       };
     },
@@ -265,7 +235,7 @@ export const REFERENCE_SUITE_SCENARIOS: readonly Scenario[] = Object.freeze<Scen
     id: 'ref-pg-regress',
     category: 'reference-pg-suites',
     unit: 'regress',
-    description: 'PostgreSQL 19.0 reference pg_regress parallel_schedule executed against candidate server',
+    description: 'Full PostgreSQL 19.0 reference pg_regress parallel_schedule (including LANGUAGE C regress.so tests) against candidate server',
     async run(ctx) {
       return runRegressRunner(
         'ref-pg-regress',
@@ -347,10 +317,71 @@ export const REFERENCE_SUITE_SCENARIOS: readonly Scenario[] = Object.freeze<Scen
     },
   },
   {
+    id: 'ref-contrib-and-c-ext',
+    category: 'reference-pg-suites',
+    unit: 'contrib',
+    description: 'Differential parity for built-in contrib extensions (pg_stat_statements, pg_trgm, pgcrypto, citext, hstore, btree_gin/gist, uuid-ossp, ltree, unaccent, amcheck, pg_buffercache), dynamic LANGUAGE C .so loading, encoding conversions, and JIT',
+    async run(ctx) {
+      const caseId = 'ref-contrib-and-c-ext';
+      const refBinDir = dirname(ctx.reference.psql);
+      const refInstallDir = dirname(refBinDir);
+      const shlibSuffix = process.platform === 'darwin' ? '.dylib' : '.so';
+      const regressSo = join(refInstallDir, 'lib', 'pgregress', `regress${shlibSuffix}`);
+      const hasRegressSo = await fileExists(regressSo);
+      return withPairedServers(
+        ctx,
+        'contrib',
+        async (refServer, candServer) => {
+          const [rc, cc] = await Promise.all([refServer.openClient(), candServer.openClient()]);
+          const trace: string[] = [];
+          try {
+            const checks: ReadonlyArray<readonly [string, string]> = [
+              ['ext-pg-stat-statements', 'CREATE EXTENSION pg_stat_statements; SELECT count(*) >= 0 AS ok FROM pg_stat_statements'],
+              ['ext-pg-trgm', "CREATE EXTENSION pg_trgm; SELECT similarity('postgresql', 'postgres') > 0.5 AS similar"],
+              ['ext-pgcrypto', "CREATE EXTENSION pgcrypto; SELECT encode(digest('pg19', 'sha256'), 'hex') AS h"],
+              ['ext-citext', "CREATE EXTENSION citext; SELECT 'PostGreSQL'::citext = 'postgresql'::citext AS eq"],
+              ['ext-hstore', "CREATE EXTENSION hstore; SELECT ('a=>1, b=>2'::hstore) -> 'b' AS v"],
+              ['ext-btree-gin-gist', 'CREATE EXTENSION btree_gin; CREATE EXTENSION btree_gist; CREATE TEMP TABLE ext_idx (k INT, t TEXT); CREATE INDEX ON ext_idx USING gin (k, t); CREATE INDEX ON ext_idx USING gist (k, t)'],
+              ['ext-uuid-ossp', "CREATE EXTENSION \"uuid-ossp\"; SELECT length(uuid_generate_v5(uuid_ns_dns(), 'postgresql.org')::text) AS ulen"],
+              ['ext-ltree', "CREATE EXTENSION ltree; SELECT 'Top.Science.DB'::ltree <@ 'Top.Science'::ltree AS matched"],
+              ['ext-unaccent', "CREATE EXTENSION unaccent; SELECT unaccent('Hôtel') AS plain"],
+              ['ext-amcheck-buffercache', 'CREATE EXTENSION amcheck; CREATE EXTENSION pg_buffercache; SELECT count(*) > 0 AS has_buffers FROM pg_buffercache'],
+              ['encoding-conversion', "SELECT convert_from(E'\\\\xe9'::bytea, 'LATIN1') AS utf8_char, encode(convert(convert_to('é', 'UTF8'), 'UTF8', 'LATIN1'), 'hex') AS latin1_hex"],
+              ['jit-execution', 'SET jit = on; SET jit_above_cost = 0; SELECT sum(g * 2)::bigint AS total FROM generate_series(1, 5000) AS g'],
+            ];
+            for (const [phaseId, sql] of checks) {
+              const out = await assertDiffQuery(rc, cc, sql, caseId, phaseId);
+              trace.push(`${phaseId}:${JSON.stringify(canonicalizeOutcome(out, { ordered: true }))}`);
+            }
+            if (hasRegressSo) {
+              const escapedPath = regressSo.replaceAll("'", "''");
+              const cExtOut = await assertDiffQuery(
+                rc,
+                cc,
+                `CREATE FUNCTION raa_c_coercible(oid, oid) RETURNS bool AS '${escapedPath}', 'binary_coercible' LANGUAGE C STRICT; SELECT raa_c_coercible('int4'::regtype, 'int4'::regtype) AS same_type`,
+                caseId,
+                'dynamic-c-extension-abi',
+              );
+              trace.push(`c-abi:${JSON.stringify(canonicalizeOutcome(cExtOut, { ordered: true }))}`);
+            }
+            return {
+              detail: `differential contrib extensions (10+), encoding conversion, JIT${hasRegressSo ? ', and dynamic LANGUAGE C .so ABI' : ''} matched`,
+              digest: sha256(trace.join('\n')),
+            };
+          } finally {
+            rc.close();
+            cc.close();
+          }
+        },
+        { extraArgs: ['-c', 'shared_preload_libraries=pg_stat_statements'] },
+      );
+    },
+  },
+  {
     id: 'ref-tap-suites',
     category: 'reference-pg-suites',
     unit: 'tap',
-    description: 'PostgreSQL 19.0 Perl TAP suites (initdb, pg_ctl, pg_controldata, pg_resetwal, pg_checksums, pg_waldump, authentication, recovery, subscription) filtered for C-ABI/out-of-scope exclusions',
+    description: 'PostgreSQL 19.0 Perl TAP suites across all core binaries, authentication, recovery, and subscription',
     async run(ctx) {
       const sourceDir = requireSourceDir(ctx);
       const perlCheck = ctx.exec('perl', ['-MIPC::Run', '-e', '1'], { isSetup: true, timeoutMs: 10_000 });
@@ -409,7 +440,7 @@ export const REFERENCE_SUITE_SCENARIOS: readonly Scenario[] = Object.freeze<Scen
         throw new SetupError(`Filtered TAP suites under ${sourceDir} produced zero runnable tests`);
       }
       return {
-        detail: `${tapResults.length} PostgreSQL 19.0 TAP suites passed (${totalIncluded} tests, ${totalExcluded} C-ABI/out-of-scope excluded)`,
+        detail: `${tapResults.length} PostgreSQL 19.0 TAP suites passed (${totalIncluded} tests, ${totalExcluded} excluded)`,
         digest: sha256(tapResults.join('\n')),
       };
     },

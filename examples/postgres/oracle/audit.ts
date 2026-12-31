@@ -7,10 +7,42 @@ import { asUtf8, defaultExec, fileExists } from './util.ts';
 const IGNORED_DIRS = new Set(['.git', '.raa', '.aamf', '.cargo', 'node_modules', 'target']);
 
 export const CONTAINED_UNSAFE_CRATE = 'pg-sys-io';
-const PROCESS_LAUNCHER_CRATES = new Set(['pg-ctl', 'initdb', 'pg-initdb', CONTAINED_UNSAFE_CRATE]);
-const PROCESS_LAUNCHER_BINS = new Set(['pg_ctl', 'initdb']);
+const QUARANTINED_CRATE_PATTERN = /^pg-(?:sys|ffi)(?:-[a-z0-9-]+)?$/;
+const PROCESS_LAUNCHER_BINS = new Set([
+  'pg_ctl',
+  'initdb',
+  'pg_upgrade',
+  'pg_rewind',
+  'pg_createsubscriber',
+  'psql',
+  'pgbench',
+  'createdb',
+  'dropdb',
+  'createuser',
+  'dropuser',
+  'vacuumdb',
+  'reindexdb',
+  'clusterdb',
+]);
+const PROCESS_LAUNCHER_CRATES = new Set([
+  'pg-ctl',
+  'initdb',
+  'pg-initdb',
+  'pg-upgrade',
+  'pg-rewind',
+  'pg-createsubscriber',
+  'psql',
+  'pg-psql',
+  'pgbench',
+  'pg-bench',
+  'pg-scripts',
+]);
 
-const ALLOWED_SYS_CRATES = new Set([
+export function isQuarantinedCrate(name: string): boolean {
+  return QUARANTINED_CRATE_PATTERN.test(normalizeCrateName(name));
+}
+
+export const ALLOWED_SYS_CRATES: ReadonlySet<string> = new Set([
   'windows-sys',
   'linux-raw-sys',
   'js-sys',
@@ -19,11 +51,15 @@ const ALLOWED_SYS_CRATES = new Set([
   'zstd-sys',
   'core-foundation-sys',
   'security-framework-sys',
+  'llvm-sys',
+  'libgssapi-sys',
+  'gssapi-sys',
+  'krb5-sys',
+  'pam-sys',
 ]);
 
 export const TRANSITIVE_PROHIBITED_CRATES: readonly string[] = Object.freeze([
   'arrow',
-  'bindgen',
   'cxx',
   'datafusion',
   'datafusion-sql',
@@ -32,7 +68,6 @@ export const TRANSITIVE_PROHIBITED_CRATES: readonly string[] = Object.freeze([
   'glommio',
   'gluesql',
   'heed',
-  'io-uring',
   'j4rs',
   'jni',
   'libduckdb-sys',
@@ -194,7 +229,6 @@ export async function auditCandidateWorkspace(
   const launcherBinRoots = new Set<string>();
   const launcherCrateNames = new Set<string>(PROCESS_LAUNCHER_CRATES);
   const crateDirs: Array<{ dir: string; name: string }> = [];
-  let containedUnsafeCrates = 0;
 
   for (const pkg of metadata.packages ?? []) {
     const normalized = normalizeCrateName(pkg.name);
@@ -212,14 +246,14 @@ export async function auditCandidateWorkspace(
     const pkgDir = resolve(dirname(pkg.manifest_path));
     const relDir = relative(resolvedTarget, pkgDir).replace(/\\/g, '/');
     crateDirs.push({ dir: relDir, name: normalized });
-    if (normalized === CONTAINED_UNSAFE_CRATE) {
-      containedUnsafeCrates += 1;
+    if (isQuarantinedCrate(normalized)) {
       if (!relDir) {
         failPolicy(
-          `Contained unsafe crate ${CONTAINED_UNSAFE_CRATE} must be an isolated workspace member, not the root package`,
+          `Quarantined sys/ffi crate ${pkg.name} must be an isolated workspace member, not the root package`,
           'contained-unsafe-isolation',
         );
       }
+      launcherCrateNames.add(normalized);
     }
     for (const dep of pkg.dependencies ?? []) {
       if (!dep.path) continue;
@@ -234,7 +268,7 @@ export async function auditCandidateWorkspace(
       if (tgt.kind.includes('custom-build')) {
         failPolicy(`First-party package ${pkg.name} declares forbidden custom build script ${tgt.src_path}`, 'no-build-rs');
       }
-      if (tgt.kind.some(k => k === 'lib' || k === 'bin' || k === 'proc-macro' || k === 'rlib')) {
+      if (tgt.kind.some(k => k === 'lib' || k === 'bin' || k === 'proc-macro' || k === 'rlib' || k === 'cdylib')) {
         const relSrc = relative(resolvedTarget, resolve(tgt.src_path)).replace(/\\/g, '/');
         crateRoots.add(relSrc);
         if (tgt.kind.includes('bin') && tgt.name && PROCESS_LAUNCHER_BINS.has(tgt.name)) {
@@ -249,9 +283,6 @@ export async function auditCandidateWorkspace(
       launcherCrateNames.add(normalized);
     }
   }
-  if (containedUnsafeCrates > 1) {
-    failPolicy(`Workspace defines multiple ${CONTAINED_UNSAFE_CRATE} crates`, 'contained-unsafe-isolation');
-  }
 
   crateDirs.sort((a, b) => b.dir.length - a.dir.length);
   const rsFiles = await collectRustFiles(resolvedTarget);
@@ -263,16 +294,16 @@ export async function auditCandidateWorkspace(
       failPolicy(`First-party build script ${rel} is forbidden in workspace`, 'no-build-rs');
     }
     const owner = crateDirs.find(e => e.dir === '' || rel.startsWith(`${e.dir}/`))?.name ?? null;
-    const isContained = owner === CONTAINED_UNSAFE_CRATE;
+    const isQuarantined = owner !== null && isQuarantinedCrate(owner);
     const source = await readFile(join(resolvedTarget, rel), 'utf8');
     const masked = maskRust(source);
 
-    if (isContained) {
+    if (isQuarantined) {
       if (crateRoots.has(rel) && !/#!\[\s*(?:deny|forbid)\s*\([^)]*\bunsafe_code\b[^)]*\)\s*\]/.test(masked)) {
-        failPolicy(`Crate root ${rel} in ${CONTAINED_UNSAFE_CRATE} is missing #![deny(unsafe_code)]`, 'deny-unsafe');
+        failPolicy(`Crate root ${rel} in quarantined crate ${owner} is missing #![deny(unsafe_code)]`, 'deny-unsafe');
       }
       if (/#!\[\s*(?:allow|warn|expect)\s*\([^)]*\bunsafe_code\b[^)]*\)\s*\]/.test(masked)) {
-        failPolicy(`Source ${rel} in ${CONTAINED_UNSAFE_CRATE} relaxes unsafe_code at crate/module level`, 'no-crate-unsafe-allow');
+        failPolicy(`Source ${rel} in quarantined crate ${owner} relaxes unsafe_code at crate/module level`, 'no-crate-unsafe-allow');
       }
       if (/\bunsafe\b/.test(masked)) containedUnsafeFiles += 1;
     } else {
@@ -280,18 +311,17 @@ export async function auditCandidateWorkspace(
         failPolicy(`Crate root ${rel} is missing #![forbid(unsafe_code)]`, 'forbid-unsafe');
       }
       if (/#\s*!?\s*\[\s*(?:allow|warn|expect)\s*\([^)]*\bunsafe_code\b[^)]*\)\s*\]/.test(masked)) {
-        failPolicy(`First-party source ${rel} relaxes unsafe_code lint outside ${CONTAINED_UNSAFE_CRATE}`, 'no-unsafe-allow');
+        failPolicy(`First-party source ${rel} relaxes unsafe_code lint outside quarantined pg-sys*/pg-ffi* crates`, 'no-unsafe-allow');
       }
       if (/\bunsafe\b/.test(masked)) {
-        failPolicy(`First-party source ${rel} contains forbidden unsafe code outside ${CONTAINED_UNSAFE_CRATE}`, 'no-unsafe');
+        failPolicy(`First-party source ${rel} contains forbidden unsafe code outside quarantined pg-sys*/pg-ffi* crates`, 'no-unsafe');
       }
-    }
-
-    if (/\bextern\s*\{/.test(masked)) {
-      failPolicy(`First-party source ${rel} contains forbidden extern FFI block`, 'no-ffi');
-    }
-    if (!isContained && /\bextern\s+fn\b/.test(masked)) {
-      failPolicy(`First-party source ${rel} contains forbidden extern fn outside ${CONTAINED_UNSAFE_CRATE}`, 'no-ffi');
+      if (/\bextern\s*\{/.test(masked)) {
+        failPolicy(`First-party source ${rel} contains forbidden extern FFI block outside quarantined pg-sys*/pg-ffi* crates`, 'no-ffi');
+      }
+      if (/\bextern\s+fn\b/.test(masked)) {
+        failPolicy(`First-party source ${rel} contains forbidden extern fn outside quarantined pg-sys*/pg-ffi* crates`, 'no-ffi');
+      }
     }
 
     const isProd = crateRoots.has(rel) || !/(?:^|\/)(?:tests|benches|examples)\//.test(rel);
@@ -300,14 +330,14 @@ export async function auditCandidateWorkspace(
     const canLaunch =
       (owner !== null && launcherCrateNames.has(owner)) ||
       launcherBinRoots.has(rel) ||
-      /(?:^|\/)src\/bin\/(?:pg[_-]?ctl|initdb)(?:\.rs|\/main\.rs)$/i.test(rel);
+      /(?:^|\/)src\/bin\/(?:pg[_-]?ctl|initdb|pg[_-]?upgrade|pg[_-]?rewind|pg[_-]?createsubscriber|psql|pgbench|createdb|dropdb|createuser|dropuser|vacuumdb|reindexdb|clusterdb)(?:\.rs|\/main\.rs)$/i.test(rel);
     if (
       !canLaunch &&
       (/\bprocess\s*::\s*(?:Command|\*|\{[^}]*\bCommand\b[^}]*\})/.test(prodMasked) ||
         /\bCommand\s*::\s*new\s*\(/.test(prodMasked))
     ) {
       failPolicy(
-        `First-party source ${rel} spawns external processes via Command outside pg_ctl, initdb, or ${CONTAINED_UNSAFE_CRATE}`,
+        `First-party source ${rel} spawns external processes via Command outside CLI launcher targets or quarantined pg-sys*/pg-ffi* crates`,
         'no-shellout',
       );
     }

@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { appendFile, cp, open, readFile, readdir } from 'node:fs/promises';
+import { appendFile, cp, mkdir, open, readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { MismatchError, SetupError } from '../errors.ts';
 import { PgWireClient, canonicalizeOutcome } from '../pgwire.ts';
@@ -491,6 +491,17 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
         if (norm(refDumpSql) !== norm(candDumpSql)) {
           throw new MismatchError('pg_dump plain output from candidate differs from reference C PostgreSQL 19.0', { caseId, phaseId: 'dump-compare' });
         }
+        const candDumpFromRefSql = mustExec(ctx.exec, ctx.candidate.pg_dump, ['-h', refEp.host, '-p', String(refEp.port), '-U', 'postgres', 'postgres'], {
+          timeoutMs: ctx.queryTimeoutMs,
+          caseId,
+          phaseId: 'cand-pg_dump-on-ref',
+        });
+        if (norm(refDumpSql) !== norm(candDumpFromRefSql)) {
+          throw new MismatchError('Candidate pg_dump output against reference server differs from reference pg_dump', {
+            caseId,
+            phaseId: 'cand-pg_dump-compare',
+          });
+        }
         const archive = join(ctx.workDir, 'ref.dump');
         mustExec(ctx.exec, ctx.reference.pg_dump, ['-Fc', '-f', archive, '-h', refEp.host, '-p', String(refEp.port), '-U', 'postgres', 'postgres'], {
           timeoutMs: ctx.queryTimeoutMs,
@@ -504,10 +515,10 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
         } finally {
           admin.close();
         }
-        mustExec(ctx.exec, ctx.reference.pg_restore, ['-h', candEp.host, '-p', String(candEp.port), '-U', 'postgres', '-d', 'dump_custom_check', archive], {
+        mustExec(ctx.exec, ctx.candidate.pg_restore, ['-h', candEp.host, '-p', String(candEp.port), '-U', 'postgres', '-d', 'dump_custom_check', archive], {
           timeoutMs: ctx.queryTimeoutMs,
           caseId,
-          phaseId: 'pg-restore-custom',
+          phaseId: 'cand-pg_restore-custom',
         });
         const refVerify = await verifyClusterState(refServer, verifySql, 'pgdump-ref-verify', false);
         const customClient = await candServer.openClient({ database: 'dump_custom_check' });
@@ -541,11 +552,34 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
       const pgOpts = `-h 127.0.0.1 -p ${port} -c listen_addresses=127.0.0.1 -c unix_socket_directories=`;
       let started = false;
       let corruptProbeRelPath = '';
+      const archiveDir = join(ctx.workDir, 'wal-archive');
+      await mkdir(archiveDir, { recursive: true });
+      const copyProgOut = join(ctx.workDir, 'copy-prog.txt');
       try {
         mustExec(ctx.exec, ctx.candidate.pg_ctl, ['-D', pgdata, '-l', logFile, '-o', pgOpts, 'start'], { timeoutMs: ctx.queryTimeoutMs, caseId, phaseId: 'pg_ctl-start' });
         started = true;
         mustExec(ctx.exec, ctx.candidate.pg_ctl, ['-D', pgdata, 'status'], { timeoutMs: ctx.queryTimeoutMs, caseId, phaseId: 'pg_ctl-status' });
-        await appendFile(join(pgdata, 'postgresql.conf'), "\nwork_mem = '8MB'\n", 'utf8');
+        mustExec(ctx.exec, ctx.candidate.pg_isready, ['-h', '127.0.0.1', '-p', String(port), '-U', 'postgres'], { timeoutMs: ctx.queryTimeoutMs, caseId, phaseId: 'pg_isready' });
+        mustExec(ctx.exec, ctx.candidate.createdb, ['-h', '127.0.0.1', '-p', String(port), '-U', 'postgres', 'cli_smoke_db'], { timeoutMs: ctx.queryTimeoutMs, caseId, phaseId: 'createdb' });
+        const psqlOut = mustExec(
+          ctx.exec,
+          ctx.candidate.psql,
+          ['-X', '-At', '-h', '127.0.0.1', '-p', String(port), '-U', 'postgres', '-d', 'cli_smoke_db', '-c', "SELECT 'cand-psql-ok'"],
+          { timeoutMs: ctx.queryTimeoutMs, caseId, phaseId: 'cand-psql' },
+        ).trim();
+        if (psqlOut !== 'cand-psql-ok') {
+          throw new MismatchError(`Candidate psql returned "${psqlOut}", expected "cand-psql-ok"`, { caseId, phaseId: 'cand-psql' });
+        }
+        mustExec(ctx.exec, ctx.candidate.dropdb, ['-h', '127.0.0.1', '-p', String(port), '-U', 'postgres', 'cli_smoke_db'], { timeoutMs: ctx.queryTimeoutMs, caseId, phaseId: 'dropdb' });
+        const pgCfgVer = mustExec(ctx.exec, ctx.candidate.pg_config, ['--version'], { timeoutMs: ctx.queryTimeoutMs, caseId, phaseId: 'pg_config' }).trim();
+        if (!pgCfgVer.includes('19')) {
+          throw new MismatchError(`Candidate pg_config --version did not report PostgreSQL 19: "${pgCfgVer}"`, { caseId, phaseId: 'pg_config' });
+        }
+        await appendFile(
+          join(pgdata, 'postgresql.conf'),
+          `\nwork_mem = '8MB'\narchive_mode = on\narchive_command = 'cp "%p" "${archiveDir}/%f"'\n`,
+          'utf8',
+        );
         mustExec(ctx.exec, ctx.candidate.pg_ctl, ['-D', pgdata, 'reload'], { timeoutMs: ctx.queryTimeoutMs, caseId, phaseId: 'pg_ctl-reload' });
         let workMem = '';
         const deadline = Date.now() + 5000;
@@ -572,6 +606,16 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
             caseId,
             'corrupt-probe-setup',
           );
+          await mustQuery(
+            probeSetup,
+            `COPY (SELECT 'copy-program-ok') TO PROGRAM 'cat > "${copyProgOut}"'`,
+            caseId,
+            'copy-program',
+          );
+          const progText = (await readFile(copyProgOut, 'utf8')).trim();
+          if (progText !== 'copy-program-ok') {
+            throw new MismatchError(`COPY TO PROGRAM output mismatch: "${progText}"`, { caseId, phaseId: 'copy-program' });
+          }
           await mustQuery(probeSetup, 'CHECKPOINT', caseId, 'corrupt-probe-setup');
           const relRes = await mustQuery(probeSetup, "SELECT pg_relation_filepath('corrupt_probe')", caseId, 'corrupt-probe-setup');
           corruptProbeRelPath = relRes.results[0]?.rows[0]?.[0] ?? '';
@@ -579,6 +623,25 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
           probeSetup.close();
         }
         mustExec(ctx.exec, ctx.candidate.pg_ctl, ['-D', pgdata, '-l', logFile, '-o', pgOpts, 'restart'], { timeoutMs: ctx.queryTimeoutMs, caseId, phaseId: 'pg_ctl-restart' });
+        const archClient = new PgWireClient({ host: '127.0.0.1', port, timeoutMs: ctx.queryTimeoutMs });
+        try {
+          await archClient.connect();
+          await mustQuery(archClient, 'SELECT pg_switch_wal()', caseId, 'archive-switch-wal');
+        } finally {
+          archClient.close();
+        }
+        const archiveDeadline = Date.now() + 10_000;
+        let archivedFiles: string[] = [];
+        while (Date.now() < archiveDeadline && archivedFiles.length === 0) {
+          archivedFiles = (await readdir(archiveDir)).filter(name => /^[0-9A-F]{24}$/.test(name));
+          if (archivedFiles.length === 0) await delay(100);
+        }
+        if (archivedFiles.length === 0) {
+          throw new MismatchError(`archive_command produced no archived WAL segments under ${archiveDir}`, {
+            caseId,
+            phaseId: 'archive-command',
+          });
+        }
         mustExec(ctx.exec, ctx.candidate.pg_ctl, ['-D', pgdata, '-m', 'fast', 'stop'], { timeoutMs: ctx.queryTimeoutMs, caseId, phaseId: 'pg_ctl-stop' });
         started = false;
       } finally {
@@ -866,9 +929,35 @@ export const STORAGE_SCENARIOS: readonly Scenario[] = Object.freeze<Scenario[]>(
                 caseId,
                 'cross-physical-verify',
               );
+              const crossLogSchema = 'CREATE TABLE repl_from_c (id INT PRIMARY KEY, val TEXT NOT NULL)';
+              await mustQuery(refPubClient, crossLogSchema, caseId, 'cross-logical-setup-ref', 'reference');
+              await mustQuery(subClient, crossLogSchema, caseId, 'cross-logical-setup-cand');
+              await mustQuery(refPubClient, 'CREATE PUBLICATION pub_from_c FOR TABLE repl_from_c', caseId, 'cross-create-pub', 'reference');
+              const refConnStr = `host=${refPrimaryEp.host} port=${refPrimaryEp.port} user=postgres dbname=postgres`;
+              await mustQuery(
+                subClient,
+                `CREATE SUBSCRIPTION sub_from_c CONNECTION '${refConnStr}' PUBLICATION pub_from_c`,
+                caseId,
+                'cross-create-sub',
+              );
+              for (const sql of [
+                "INSERT INTO repl_from_c VALUES (1, 'c-one'), (2, 'c-two')",
+                "UPDATE repl_from_c SET val = 'c-two-v2' WHERE id = 2",
+              ]) {
+                await mustQuery(refPubClient, sql, caseId, 'cross-logical-dml', 'reference');
+              }
+              const fromCRows = await waitForRows(
+                subClient,
+                'SELECT id, val FROM repl_from_c ORDER BY id',
+                [['1', 'c-one'], ['2', 'c-two-v2']],
+                20_000,
+                caseId,
+                'cross-logical-verify',
+              );
+              await subClient.query('DROP SUBSCRIPTION sub_from_c');
               return {
-                detail: 'cross-engine physical streaming (Cand->Cand & C->Cand) and logical pgoutput replication (Cand->Cand & Cand->C) verified',
-                digest: sha256(JSON.stringify({ phys: physRows, logical: logRows, refLogical: refLogRows, cross: crossRows })),
+                detail: '4-way cross-engine physical streaming (Cand->Cand & C->Cand) and logical pgoutput replication (Cand->Cand, Cand->C & C->Cand) verified',
+                digest: sha256(JSON.stringify({ phys: physRows, logical: logRows, refLogical: refLogRows, cross: crossRows, fromC: fromCRows })),
               };
             } finally {
               refPubClient.close();

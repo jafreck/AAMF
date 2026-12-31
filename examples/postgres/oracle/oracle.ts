@@ -8,17 +8,18 @@ import { auditCandidateWorkspace } from './audit.ts';
 import { MismatchError, SetupError } from './errors.ts';
 import { PINNED_REFERENCE, buildReferenceBinaries, verifyReferenceIdentity } from './reference.ts';
 import { SCENARIO_CATALOG, selectScenarios } from './scenarios/index.ts';
-import type {
-  CandidateBinarySet,
-  CargoProfile,
-  DifferentialReport,
-  ExecFn,
-  ReferenceBinarySet,
-  ReferenceBuildHandle,
-  ReleaseVerificationReport,
-  Scenario,
-  ScenarioOutcome,
-  ScenarioResult,
+import {
+  REQUIRED_CANDIDATE_BINARIES,
+  type CandidateBinarySet,
+  type CargoProfile,
+  type DifferentialReport,
+  type ExecFn,
+  type ReferenceBinarySet,
+  type ReferenceBuildHandle,
+  type ReleaseVerificationReport,
+  type Scenario,
+  type ScenarioOutcome,
+  type ScenarioResult,
 } from './types.ts';
 import {
   asUtf8,
@@ -430,15 +431,9 @@ export async function certifyReference(options: OracleCliOptions, deps: OracleDe
       category: options.category,
       filter: env.RAA_ORACLE_FILTER,
     });
-    const refAsCandidate: CandidateBinarySet = {
-      postgres: ref.binaries.postgres,
-      initdb: ref.binaries.initdb,
-      pg_ctl: ref.binaries.pg_ctl,
-      pg_controldata: ref.binaries.pg_controldata,
-      pg_resetwal: ref.binaries.pg_resetwal,
-      pg_checksums: ref.binaries.pg_checksums,
-      pg_waldump: ref.binaries.pg_waldump,
-    };
+    const refAsCandidate = Object.fromEntries(
+      REQUIRED_CANDIDATE_BINARIES.map(name => [name, ref.binaries[name]]),
+    ) as CandidateBinarySet;
 
     const outcomes = await executeScenarios(selected, {
       concurrency,
