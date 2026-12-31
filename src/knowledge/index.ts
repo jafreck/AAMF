@@ -1,7 +1,7 @@
 import { isUtf8 } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream, existsSync } from 'node:fs';
-import { lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { matchesGlob } from 'node:path/posix';
@@ -36,13 +36,20 @@ import {
   type UnitGraphFile,
   type UnitGraphResult,
 } from '../contracts.ts';
+import {
+  ensureDirectories,
+  isExistingFileSync,
+  lstatIfPresent,
+  readdirIfPresent,
+  realpathIfPresent,
+  removeTree,
+  withTempDir,
+} from '../fs.ts';
 import { sourceAdapters } from '../languages/index.ts';
 import {
   DEFAULT_IO_CONCURRENCY,
-  ensureDirectories,
   errorCode,
   preservesPosixMode,
-  removeTree,
   runBounded,
   traverseBounded,
 } from '../platform.ts';
@@ -619,10 +626,7 @@ export async function readBoundFile(source: Source, file: string, signal: AbortS
 }
 
 async function sweepEntries(dir: string, match: (name: string) => boolean): Promise<void> {
-  const entries = await readdir(dir).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === 'ENOENT') return [];
-    throw error;
-  });
+  const entries = await readdirIfPresent(dir);
   for (const name of entries) {
     if (!match(name)) continue;
     await removeTree(join(dir, name));
@@ -630,10 +634,7 @@ async function sweepEntries(dir: string, match: (name: string) => boolean): Prom
 }
 
 export async function cleanupOrphans(stateDir: string, keepFingerprint?: string): Promise<void> {
-  const root = await realpath(resolve(stateDir)).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === 'ENOENT') return null;
-    throw error;
-  });
+  const root = await realpathIfPresent(resolve(stateDir));
   if (!root) return;
   await sweepEntries(
     root,
@@ -974,14 +975,8 @@ function snapshotPathFor(state: string, fingerprint: string): string | null {
 }
 
 async function hasPersistedSnapshot(target: string): Promise<boolean> {
-  try {
-    const info = await lstat(target);
-    return !info.isSymbolicLink() && info.isDirectory();
-  } catch (error) {
-    const code = errorCode(error);
-    if (code === 'ENOENT' || code === 'ENOTDIR') return false;
-    throw error;
-  }
+  const info = await lstatIfPresent(target);
+  return Boolean(info && !info.isSymbolicLink() && info.isDirectory());
 }
 
 async function promoteSnapshot(staged: string, target: string): Promise<void> {
@@ -1018,13 +1013,10 @@ export async function reuseSource(
   signal.throwIfAborted();
   const expected = parseExpectedBinding(binding);
   if (!expected) return null;
-  const state = await realpath(resolve(spec.stateDir)).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === 'ENOENT') return null;
-    throw error;
-  });
+  const state = await realpathIfPresent(resolve(spec.stateDir));
   if (!state) return null;
   const dbPath = join(state, 'lore.db');
-  if (!existsSync(dbPath)) return null;
+  if (!isExistingFileSync(dbPath)) return null;
 
   let verified = false;
   try {
@@ -1128,9 +1120,8 @@ export async function indexSource(
     await mkdir(staged, { recursive: true, mode: 0o700 });
     const { lines, digests, executable } = await capture(selected, staged, signal, expectedParsed ?? undefined);
     const indexer = indexerConfiguration(spec);
-    const indexRoot = await mkdtemp(join(await realpath(tmpdir()), 'raa-index-'));
-    const rootDir = join(indexRoot, 'project');
-    try {
+    await withTempDir(await realpath(tmpdir()), 'raa-index-', async indexRoot => {
+      const rootDir = join(indexRoot, 'project');
       await projectInputs(
         spec,
         sourceRootDir,
@@ -1154,9 +1145,7 @@ export async function indexSource(
         ...(indexer.timeoutMs !== undefined ? { timeoutMs: indexer.timeoutMs } : {}),
         signal,
       });
-    } finally {
-      await removeTree(indexRoot);
-    }
+    });
     signal.throwIfAborted();
     const lore = openLore(staging);
     let digestInfo: { readonly structure: string; readonly totalSymbols: number };

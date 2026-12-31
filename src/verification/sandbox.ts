@@ -20,6 +20,15 @@ import { cloneDirCow } from '@cadre-dev/workspace';
 import type { OracleConfinement, OracleNetwork, Spec } from '../config.ts';
 import { path as relPath, type Environment } from '../contracts.ts';
 import {
+  containsPath,
+  fsPathsOverlap,
+  lstatIfPresent,
+  realpathIfPresent,
+  removeTree as removeDirectoryTree,
+  resolveCanonicalPath,
+  withTempDir,
+} from '../fs.ts';
+import {
   cacheEnvironment,
   isIgnoredPath,
   language,
@@ -28,7 +37,7 @@ import {
   type LanguageAdapter,
   type SandboxCommandRunner,
 } from '../languages/index.ts';
-import { containsPath, errorCode, preservesPosixMode, removeTree as removeDirectoryTree, verifyConfinement } from '../platform.ts';
+import { errorCode, preservesPosixMode, verifyConfinement } from '../platform.ts';
 import { sanitizeServiceHostEnv, selectOracleServices, startOracleServices, type OracleServiceCluster } from './services.ts';
 
 const SHELL_BUILTINS = new Set([
@@ -131,20 +140,7 @@ async function canonicalizeExcludePath(item: string): Promise<string> {
   const resolved = resolve(item);
   const parent = dirname(resolved);
   if (parent === resolved) return resolved;
-  const tail: string[] = [basename(resolved)];
-  let ancestor = parent;
-  for (;;) {
-    try {
-      const canonicalAncestor = await realpath(ancestor);
-      return join(canonicalAncestor, ...tail);
-    } catch (error) {
-      if (errorCode(error) !== 'ENOENT') throw error;
-      const next = dirname(ancestor);
-      if (next === ancestor) return join(ancestor, ...tail);
-      tail.unshift(basename(ancestor));
-      ancestor = next;
-    }
-  }
+  return join(await resolveCanonicalPath(parent, { allowUnresolvable: true }), basename(resolved));
 }
 
 async function assertSafeSymlinks(
@@ -201,20 +197,15 @@ export async function cloneDirectory(
   await walk(canonicalSrc, dest);
 }
 
+function warnRemoveTreeFailure(root: string, error: unknown): void {
+  process.emitWarning(`Failed to remove sandbox directory ${root}: ${error instanceof Error ? error.message : String(error)}`);
+}
+
 async function removeTree(root: string) {
   try {
     await removeDirectoryTree(root);
   } catch (error) {
-    process.emitWarning(`Failed to remove sandbox directory ${root}: ${error instanceof Error ? error.message : String(error)}`);
-  }
-}
-
-async function statIfPresent(target: string) {
-  try {
-    return await lstat(target);
-  } catch (error) {
-    if (errorCode(error) === 'ENOENT') return undefined;
-    throw error;
+    warnRemoveTreeFailure(root, error);
   }
 }
 
@@ -298,9 +289,7 @@ async function withSandbox<T>(
   signal.throwIfAborted();
   const state = resolve(spec.stateDir);
   const base = join(state, 'checks');
-  await mkdir(base, { recursive: true, mode: 0o700 });
-  const root = await mkdtemp(join(base, prefix));
-  try {
+  return withTempDir(base, prefix, async root => {
     const cwd = join(root, 'tree');
     const scratch = join(root, 'scratch');
     await mkdir(cwd);
@@ -316,7 +305,7 @@ async function withSandbox<T>(
     const sharedCacheSource = join(state, 'sandbox', 'shared-cache');
     const sharedCacheStat = options.sharedCache
       && Object.keys(adapter.env.sharedCache).length > 0
-      ? await statIfPresent(sharedCacheSource)
+      ? await lstatIfPresent(sharedCacheSource)
       : undefined;
     if (sharedCacheStat?.isSymbolicLink()) {
       throw new Error(`Refusing to clone symlinked shared cache: ${sharedCacheSource}`);
@@ -341,7 +330,7 @@ async function withSandbox<T>(
     });
     await verifyConfinement(sandbox, state, `sandbox:${spec.target.path}:${spec.source.path}`);
     let unconfinedSandbox: Sandbox | undefined;
-    return await fn({
+    return fn({
       root,
       cwd,
       scratch,
@@ -402,9 +391,9 @@ async function withSandbox<T>(
         });
       },
     });
-  } finally {
-    await removeTree(root);
-  }
+  }, {
+    onCleanupError: warnRemoveTreeFailure,
+  });
 }
 
 async function resolveReadablePathRoots(
@@ -412,27 +401,15 @@ async function resolveReadablePathRoots(
   stateDir: string,
   options: { readonly ignoreMissing?: boolean } = {},
 ): Promise<string[]> {
-  const canonicalState = await realpath(resolve(stateDir)).catch((error: unknown) => {
-    if (errorCode(error) === 'ENOENT') return resolve(stateDir);
-    throw error;
-  });
+  const canonicalState = await resolveCanonicalPath(stateDir, { allowUnresolvable: true });
   const roots: string[] = [];
   for (const rawPath of paths) {
     const resolved = resolve(rawPath);
-    let canonical: string;
-    try {
-      canonical = await realpath(resolved);
-    } catch (error) {
-      const code = errorCode(error);
-      if (options.ignoreMissing && (code === 'ENOENT' || code === 'ENOTDIR')) continue;
-      throw error;
-    }
-    if (
-      containsPath(canonicalState, resolved)
-      || containsPath(resolved, canonicalState)
-      || containsPath(canonicalState, canonical)
-      || containsPath(canonical, canonicalState)
-    ) {
+    const canonical = options.ignoreMissing
+      ? await realpathIfPresent(resolved)
+      : await realpath(resolved);
+    if (canonical === undefined) continue;
+    if (fsPathsOverlap(canonicalState, resolved) || fsPathsOverlap(canonicalState, canonical)) {
       throw new Error(`Readable path cannot overlap stateDir: ${rawPath}`);
     }
     roots.push(resolved);
@@ -697,7 +674,7 @@ export async function formatInSandbox(
       allowed = [];
       for (const file of validatedPaths) {
         if (isIgnoredPath(ctx.adapter, file)) continue;
-        if ((await statIfPresent(join(ctx.cwd, file)))?.isFile()) allowed.push(file);
+        if ((await lstatIfPresent(join(ctx.cwd, file)))?.isFile()) allowed.push(file);
       }
     }
     if (!allowed.length) return;
@@ -706,9 +683,9 @@ export async function formatInSandbox(
     if (result.timedOut || result.cancelled || result.signal || result.exitCode !== 0) return;
     for (const file of allowed) {
       const src = join(ctx.cwd, file);
-      if (!(await statIfPresent(src))?.isFile()) continue;
+      if (!(await lstatIfPresent(src))?.isFile()) continue;
       const dst = join(cwd, file);
-      const dstStat = await statIfPresent(dst);
+      const dstStat = await lstatIfPresent(dst);
       if (dstStat && !dstStat.isFile()) {
         throw new Error(`Refusing to overwrite non-file path during formatting: ${file}`);
       }
@@ -750,8 +727,8 @@ export async function reconcileInSandbox(
       const file = relPath.parse(raw);
       const src = join(ctx.cwd, file);
       const dst = join(cwd, file);
-      const srcStat = await statIfPresent(src);
-      const dstStat = await statIfPresent(dst);
+      const srcStat = await lstatIfPresent(src);
+      const dstStat = await lstatIfPresent(dst);
       if (dstStat && !dstStat.isFile()) {
         throw new Error(`Refusing to modify non-file path during lockfile reconciliation: ${file}`);
       }

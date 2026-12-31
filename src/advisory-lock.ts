@@ -1,34 +1,12 @@
-import { lstatSync, realpathSync } from 'node:fs';
-import { dirname, basename, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { DomainError } from './contracts.ts';
-import { errorCode, normalizeComparablePath } from './platform.ts';
+import { lstatIfPresentSync, resolveCanonicalPathSync } from './fs.ts';
+import { normalizeComparablePath } from './platform.ts';
 
 const inProcessLocks = new Set<string>();
 
-const IGNORED_PATH_ERROR_CODES = new Set(['ENOENT', 'ELOOP', 'ENOTDIR']);
-
-function isIgnoredPathError(error: unknown): boolean {
-  const code = errorCode(error);
-  return code !== undefined && IGNORED_PATH_ERROR_CODES.has(code);
-}
-
 function resolveLockKey(file: string): string {
-  const target = resolve(file);
-  try {
-    return normalizeComparablePath(realpathSync(target));
-  } catch (error) {
-    if (errorCode(error) === 'ENOENT') {
-      try {
-        return normalizeComparablePath(resolve(realpathSync(dirname(target)), basename(target)));
-      } catch (parentError) {
-        if (isIgnoredPathError(parentError)) return normalizeComparablePath(target);
-        throw parentError;
-      }
-    }
-    if (isIgnoredPathError(error)) return normalizeComparablePath(target);
-    throw error;
-  }
+  return normalizeComparablePath(resolveCanonicalPathSync(file, { allowUnresolvable: true }));
 }
 
 export function sqliteErrorCode(error: unknown): number | undefined {
@@ -42,12 +20,7 @@ export function isSqliteBusyError(error: unknown): boolean {
 }
 
 export function acquireAdvisoryLock(file: string, label: string): () => void {
-  let info;
-  try {
-    info = lstatSync(file);
-  } catch (error) {
-    if (errorCode(error) !== 'ENOENT') throw error;
-  }
+  const info = lstatIfPresentSync(file);
   if (info && (!info.isFile() || info.nlink !== 1 || info.size !== 0)) {
     throw new Error(`Invalid ${label.toLowerCase()} lock: ${file}`);
   }
@@ -77,13 +50,8 @@ export function acquireAdvisoryLock(file: string, label: string): () => void {
 }
 
 export function probeAdvisoryLock(file: string): boolean | undefined {
-  let info;
-  try {
-    info = lstatSync(file);
-  } catch (error) {
-    if (errorCode(error) === 'ENOENT') return undefined;
-    throw error;
-  }
+  const info = lstatIfPresentSync(file);
+  if (!info) return undefined;
   if (!info.isFile() || info.nlink !== 1 || info.size !== 0) {
     throw new Error(`Invalid advisory lock: ${file}`);
   }

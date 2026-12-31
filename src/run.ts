@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
-import { mkdir, open as openFile, realpath, rename, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { Scheduler } from '@cadre-dev/framework/graph';
 import { createDispatch } from './agents/index.ts';
@@ -38,8 +38,8 @@ import { CommitQueue, FileLockManager } from './migration/locks.ts';
 import { previewUndo, replanUnit, rewindTarget, undoTarget, type RewindResult, type UndoResult } from './migration/recovery.ts';
 import { execute } from './migration/runner.ts';
 import { MigrationPausedError, type RecoverySession, type Services, type UndoServices } from './migration/services.ts';
+import { atomicWriteFile, readBoundedPreview } from './fs.ts';
 import { checkPaths } from './preflight.ts';
-import { containsPath, errorCode } from './platform.ts';
 import { generateReport } from './reporting/index.ts';
 import { openLiveSession } from './state/live.ts';
 import { queryRun, readRunSummary, readTaskContext, runAvailability } from './state/read-model.ts';
@@ -100,10 +100,7 @@ async function writeSessionReport(spec: Spec, db: DatabaseSync, session: string)
     ['json', JSON.stringify(generateReport(summary, 'json'), null, 2)],
     ['md', generateReport(summary, 'markdown')],
   ] as const) {
-    const target = join(directory, `${session}.${ext}`);
-    const staged = `${target}.tmp`;
-    await writeFile(staged, content, { mode: 0o600 });
-    await rename(staged, target);
+    await atomicWriteFile(join(directory, `${session}.${ext}`), content);
   }
   return directory;
 }
@@ -438,7 +435,7 @@ export function previewUndoTarget(spec: Spec, target: string): UndoPreview {
 
 const MAX_CODE_PREVIEW_BYTES = 256 * 1024;
 
-function decodePreviewBuffer(filePath: string, raw: Buffer | null): CodeFileContent {
+function decodePreviewBuffer(filePath: string, raw: Buffer | null, alreadyTruncated = false): CodeFileContent {
   if (raw === null) {
     return { path: filePath, content: null, missing: true, binary: false, truncated: false };
   }
@@ -446,40 +443,17 @@ function decodePreviewBuffer(filePath: string, raw: Buffer | null): CodeFileCont
   if (sample.includes(0)) {
     return { path: filePath, content: null, missing: false, binary: true, truncated: false };
   }
-  const truncated = raw.length > MAX_CODE_PREVIEW_BYTES;
-  const slice = truncated ? raw.subarray(0, MAX_CODE_PREVIEW_BYTES) : raw;
+  const truncated = alreadyTruncated || raw.length > MAX_CODE_PREVIEW_BYTES;
+  const slice = raw.length > MAX_CODE_PREVIEW_BYTES ? raw.subarray(0, MAX_CODE_PREVIEW_BYTES) : raw;
   return { path: filePath, content: slice.toString('utf8'), missing: false, binary: false, truncated };
 }
 
 async function readSourcePreviewFile(sourceRoot: string, relPath: string): Promise<CodeFileContent> {
-  const missing: CodeFileContent = { path: relPath, content: null, missing: true, binary: false, truncated: false };
-  const abs = resolve(sourceRoot, relPath);
-  if (!containsPath(sourceRoot, abs)) return missing;
-  let realRoot: string;
-  let realAbs: string;
-  try {
-    [realRoot, realAbs] = await Promise.all([realpath(sourceRoot), realpath(abs)]);
-  } catch (error) {
-    const code = errorCode(error);
-    if (code === 'ENOENT' || code === 'ENOTDIR') return missing;
-    throw error;
+  const preview = await readBoundedPreview(sourceRoot, relPath, MAX_CODE_PREVIEW_BYTES);
+  if (preview === null) {
+    return { path: relPath, content: null, missing: true, binary: false, truncated: false };
   }
-  if (!containsPath(realRoot, realAbs)) return missing;
-  let handle: Awaited<ReturnType<typeof openFile>> | null = null;
-  try {
-    handle = await openFile(realAbs, 'r');
-    const info = await handle.stat();
-    if (!info.isFile()) return missing;
-    const buffer = Buffer.allocUnsafe(MAX_CODE_PREVIEW_BYTES + 1);
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-    return decodePreviewBuffer(relPath, buffer.subarray(0, bytesRead));
-  } catch (error) {
-    const code = errorCode(error);
-    if (code === 'ENOENT' || code === 'EISDIR' || code === 'ENOTDIR') return missing;
-    throw error;
-  } finally {
-    await handle?.close();
-  }
+  return decodePreviewBuffer(relPath, preview.bytes, preview.truncated);
 }
 
 function loadTaskCodeRecord(spec: Spec, taskId: string) {

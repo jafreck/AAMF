@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { parseConfig } from '../../../src/config.ts';
-import { makeWritableRecursive, nullDevice, preservesPosixMode } from '../../../src/platform.ts';
+import { makeWritableRecursive } from '../../../src/fs.ts';
+import { nullDevice, preservesPosixMode } from '../../../src/platform.ts';
 import { lock, openGit } from '../../../src/workspace/index.ts';
 import { targetLockDirectory } from '../../../src/workspace/lock.ts';
 
