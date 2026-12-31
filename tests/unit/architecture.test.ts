@@ -24,7 +24,7 @@ type Layer =
   | 'backend'
   | 'entry';
 
-const sharedFiles = new Set(['config.ts', 'contracts.ts', 'fs.ts', 'platform.ts', 'advisory-lock.ts']);
+const sharedFiles = new Set(['config.ts', 'contracts.ts', 'fs.ts', 'http.ts', 'platform.ts', 'advisory-lock.ts']);
 const runFiles = new Set(['run.ts', 'preflight.ts']);
 
 const dirLayers: Readonly<Record<string, Layer>> = {
@@ -86,6 +86,9 @@ const serverPackages = new Set([
   'saxes',
   'smol-toml',
   '@jafreck/lore',
+  '@modelcontextprotocol/sdk/server/index.js',
+  '@modelcontextprotocol/sdk/server/streamableHttp.js',
+  '@modelcontextprotocol/sdk/types.js',
   '@cadre-dev/workspace',
   '@cadre-dev/framework/agent',
   '@cadre-dev/framework/graph',

@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import type { Server } from 'node:http';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Command, CommanderError } from 'commander';
@@ -146,7 +145,7 @@ export async function main(argv: string[]): Promise<number> {
     signal: AbortSignal,
     body: () => Promise<T>,
   ): Promise<T> {
-    let uiServer: Server | null = null;
+    let uiServer: Awaited<ReturnType<typeof serve>> | null = null;
     let uiUrl: string | undefined;
     let timer: ReturnType<typeof setInterval> | null = null;
     try {

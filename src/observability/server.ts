@@ -1,7 +1,16 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { DomainError, id as idSchema, stopSchema, type DomainErrorCode } from '../contracts.ts';
+import {
+  InvalidJsonBodyError,
+  listenLoopbackServer,
+  PayloadTooLargeError,
+  readJsonBody,
+  tokensMatch,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from '../http.ts';
 import { lorePathForRun, readLoreCommunityDetail, readLoreCommunityGraph } from '../knowledge/index.ts';
 import type { LoreRunState } from '../state/read-model.ts';
 import type {
@@ -19,7 +28,6 @@ import { createEventStreamHub } from './sse.ts';
 
 const POSITIVE_INT = /^[1-9]\d*$/;
 const NON_NEGATIVE_INT = /^(?:0|[1-9]\d*)$/;
-const MAX_BODY_BYTES = 256 * 1024;
 
 const READ_ONLY_STATUS: ControlStatus = {
   writable: false,
@@ -143,13 +151,6 @@ function safeLoreCommunityDetail(
   );
 }
 
-function tokensMatch(expected: string, actual: string | undefined): boolean {
-  if (!actual) return false;
-  const a = Buffer.from(expected, 'utf8');
-  const b = Buffer.from(actual, 'utf8');
-  return a.length === b.length && timingSafeEqual(a, b);
-}
-
 function isAllowedOrigin(req: IncomingMessage, server: Server): boolean {
   const address = server.address();
   const localPort = address && typeof address === 'object' ? address.port : null;
@@ -160,25 +161,6 @@ function isAllowedOrigin(req: IncomingMessage, server: Server): boolean {
   const origin = req.headers.origin;
   if (origin && origin !== `http://${host}`) return false;
   return true;
-}
-
-async function readJsonBody(req: IncomingMessage): Promise<unknown> {
-  const chunks: Buffer[] = [];
-  let total = 0;
-  for await (const chunk of req) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
-    total += buf.length;
-    if (total > MAX_BODY_BYTES) {
-      throw new HttpError(413, 'Request body too large');
-    }
-    chunks.push(buf);
-  }
-  if (!total) return {};
-  try {
-    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
-  } catch {
-    throw new HttpError(400, 'Invalid JSON body');
-  }
 }
 
 function parsePagination(url: URL): { readonly limit?: number; readonly offset?: number } | null {
@@ -295,7 +277,7 @@ export async function serve(
     return result;
   };
 
-  const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+  const handleRequest = async (req: IncomingMessage, res: ServerResponse, server: Server): Promise<void> => {
     if (!isAllowedOrigin(req, server)) {
       sendJson(res, 403, { error: 'Forbidden origin or host' });
       return;
@@ -458,7 +440,7 @@ export async function serve(
         return;
       }
 
-      const rawBody = await readJsonBody(req);
+      const rawBody = await readJsonBody(req, { allowEmpty: true });
 
       if (pathname === '/api/preflight') {
         const body = parseBody(preflightBodySchema, rawBody);
@@ -543,20 +525,34 @@ export async function serve(
     res.end();
   };
 
-  const server = createServer((req, res) => {
-    void handleRequest(req, res).catch(error => {
-      if (error instanceof HttpError) {
-        sendJson(res, error.status, { error: error.message });
-        return;
-      }
-      if (error instanceof DomainError) {
-        sendJson(res, domainErrorStatus[error.code], { error: error.message });
-        return;
-      }
-      const message = error instanceof Error ? error.message : String(error);
-      sendJson(res, 500, { error: message });
-    });
-  });
+  let server: Server;
+  try {
+    server = await listenLoopbackServer((req, res, srv) => {
+      void handleRequest(req, res, srv).catch(error => {
+        if (error instanceof PayloadTooLargeError) {
+          sendJson(res, 413, { error: error.message });
+          return;
+        }
+        if (error instanceof InvalidJsonBodyError) {
+          sendJson(res, 400, { error: error.message });
+          return;
+        }
+        if (error instanceof HttpError) {
+          sendJson(res, error.status, { error: error.message });
+          return;
+        }
+        if (error instanceof DomainError) {
+          sendJson(res, domainErrorStatus[error.code], { error: error.message });
+          return;
+        }
+        const message = error instanceof Error ? error.message : String(error);
+        sendJson(res, 500, { error: message });
+      });
+    }, { port });
+  } catch (error) {
+    unsubscribeControl?.();
+    throw error;
+  }
 
   const originalClose = server.close.bind(server);
   server.close = function close(callback?: (err?: Error) => void) {
@@ -567,17 +563,5 @@ export async function serve(
     server.closeAllConnections();
     return result;
   };
-
-  await new Promise<void>((resolveListen, rejectListen) => {
-    const onError = (error: Error) => {
-      unsubscribeControl?.();
-      rejectListen(error);
-    };
-    server.once('error', onError);
-    server.listen(port, '127.0.0.1', () => {
-      server.off('error', onError);
-      resolveListen();
-    });
-  });
   return server;
 }

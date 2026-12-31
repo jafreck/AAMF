@@ -1,18 +1,30 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { lstat, readdir } from 'node:fs/promises';
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import type { Socket } from 'node:net';
 import { join, posix, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import {
+  CallToolRequestSchema,
+  ErrorCode,
+  ListToolsRequestSchema,
+  McpError,
+} from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import type { CheckResult, VerifyMcpOptions, VerifyMcpServer } from '../contracts.ts';
 import { openConfinedRead, resolveCanonicalPath } from '../fs.ts';
+import {
+  checkBearerAuth,
+  DEFAULT_MAX_JSON_BODY_BYTES,
+  InvalidJsonBodyError,
+  listenLoopbackServer,
+  PayloadTooLargeError,
+  readJsonBody,
+  type ServerResponse,
+} from '../http.ts';
 import { errorCode, normalizeComparablePath } from '../platform.ts';
 import { sliceHeadUtf8 } from './index.ts';
 
-const PROTOCOL_VERSION = '2025-03-26';
-const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2024-11-05', '2025-03-26', '2025-06-18']);
-const MAX_BODY_BYTES = 256 * 1024;
 const MAX_READ_BYTES = 64 * 1024;
 const DEFAULT_LIMIT_LINES = 200;
 const MAX_LIMIT_LINES = 500;
@@ -20,29 +32,6 @@ const DEFAULT_PROGRESS_INTERVAL_MS = 15_000;
 const MAX_LIST_DEPTH = 16;
 const MAX_LIST_ENTRIES = 10_000;
 const LINE_TRUNCATION_SUFFIX = '... [line truncated]';
-
-export type { VerifyMcpOptions, VerifyMcpServer };
-
-interface JsonRpcResponse {
-  readonly jsonrpc: '2.0';
-  readonly id: string | number | null;
-  readonly result?: unknown;
-  readonly error?: { readonly code: number; readonly message: string };
-}
-
-class PayloadTooLargeError extends Error {
-  constructor() {
-    super('Request body too large');
-    this.name = 'PayloadTooLargeError';
-  }
-}
-
-const jsonRpcRequestSchema = z.object({
-  jsonrpc: z.literal('2.0'),
-  id: z.union([z.string(), z.number(), z.null()]).optional(),
-  method: z.string().min(1),
-  params: z.record(z.string(), z.unknown()).optional(),
-});
 
 const verifyWorkspaceArgsSchema = z.strictObject({
   includeTest: z.boolean().optional().describe('Run target unit tests (default: true)'),
@@ -90,7 +79,7 @@ const TOOL_DEFINITIONS = [
 
 function toolTextResult(payload: unknown, isError = false) {
   return {
-    content: [{ type: 'text', text: JSON.stringify(payload) }],
+    content: [{ type: 'text' as const, text: JSON.stringify(payload) }],
     ...(isError ? { isError: true } : {}),
   };
 }
@@ -210,12 +199,34 @@ async function readSafeLogSlice(
   };
 }
 
-function createVerifyMcpRuntime(
-  options: VerifyMcpOptions,
-): {
-  readonly handleRpc: (rawRequest: unknown, requestSignal?: AbortSignal) => Promise<JsonRpcResponse | null>;
-  readonly waitIdle: () => Promise<void>;
-} {
+function requestHasProgressToken(body: unknown): boolean {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
+  const params = 'params' in body ? body.params : undefined;
+  if (!params || typeof params !== 'object') return false;
+  const meta = '_meta' in params ? params._meta : undefined;
+  if (!meta || typeof meta !== 'object') return false;
+  const token = 'progressToken' in meta ? meta.progressToken : undefined;
+  return typeof token === 'string' || typeof token === 'number';
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  if (!res.headersSent) {
+    res.writeHead(status, {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+    });
+  }
+  if (!res.writableEnded) {
+    res.end(JSON.stringify(body));
+  }
+}
+
+export interface VerifyMcpSession {
+  createServer(options?: { readonly requestSignal?: AbortSignal; readonly emitProgress?: boolean }): Server;
+  waitIdle(): Promise<void>;
+}
+
+export function createVerifyMcpSession(options: VerifyMcpOptions): VerifyMcpSession {
   const allowedLogDirs: string[] = [];
   const rememberLogDir = (dir: string | undefined): void => {
     if (!dir) return;
@@ -226,191 +237,162 @@ function createVerifyMcpRuntime(
   };
   for (const dir of options.oracleLogDirs ?? []) rememberLogDir(dir);
 
-  let activeVerify: Promise<void> | null = null;
-  const waitWithAbort = (promise: Promise<void>, signal: AbortSignal): Promise<void> => {
-    if (signal.aborted) return Promise.reject(signal.reason ?? new Error('Aborted'));
-    return new Promise<void>((resolveWait, rejectWait) => {
-      const onAbort = () => rejectWait(signal.reason ?? new Error('Aborted'));
-      signal.addEventListener('abort', onAbort, { once: true });
-      void promise.then(() => {
-        signal.removeEventListener('abort', onAbort);
-        resolveWait();
-      });
-    });
-  };
-  const runSerializedVerify = async (
-    verifyOptions: {
-      readonly includeTest: boolean;
-      readonly includeOracle: boolean;
-      readonly includeLint: boolean;
-      readonly oracleFilter?: string;
-    },
-    requestSignal?: AbortSignal,
-  ): Promise<CheckResult[]> => {
-    const effectiveSignal = requestSignal
-      ? AbortSignal.any([options.signal, requestSignal])
-      : options.signal;
-    while (activeVerify) {
-      await waitWithAbort(activeVerify, effectiveSignal);
-    }
-    effectiveSignal.throwIfAborted();
+  let verifyQueue: Promise<void> = Promise.resolve();
+  const progressIntervalMs = options.progressIntervalMs ?? DEFAULT_PROGRESS_INTERVAL_MS;
+
+  async function runSerializedVerify<T>(
+    signal: AbortSignal,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    signal.throwIfAborted();
+    const waitTurn = verifyQueue;
     let release!: () => void;
-    const current = new Promise<void>(resolveLock => {
-      release = resolveLock;
+    const myTurn = new Promise<void>(resolveTurn => {
+      release = resolveTurn;
     });
-    activeVerify = current;
+    const nextQueue = waitTurn.then(() => myTurn);
+    verifyQueue = nextQueue;
+    let abortedWhileWaiting = false;
     try {
-      const checks = await options.check({
-        cwd: options.cwd,
-        sourceRoot: options.sourceRoot,
-        signal: effectiveSignal,
-        scope: 'workspace',
-        includeTest: verifyOptions.includeTest,
-        includeOracle: verifyOptions.includeOracle,
-        includeLint: verifyOptions.includeLint,
-        oracleFilter: verifyOptions.oracleFilter,
+      await new Promise<void>((resolveWait, rejectWait) => {
+        const onAbort = () => {
+          abortedWhileWaiting = true;
+          rejectWait(signal.reason ?? new Error('Verification aborted'));
+        };
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+        waitTurn.then(
+          () => {
+            signal.removeEventListener('abort', onAbort);
+            resolveWait();
+          },
+          () => {
+            signal.removeEventListener('abort', onAbort);
+            resolveWait();
+          },
+        );
       });
-      for (const check of checks) rememberLogDir(check.logDir);
-      return checks;
+      signal.throwIfAborted();
+      return await fn();
     } finally {
-      if (activeVerify === current) activeVerify = null;
-      release();
+      if (abortedWhileWaiting) {
+        void waitTurn.finally(release);
+      } else {
+        release();
+      }
     }
-  };
+  }
 
-  const handleRpc = async (
-    rawRequest: unknown,
-    requestSignal?: AbortSignal,
-  ): Promise<JsonRpcResponse | null> => {
-    const parsed = jsonRpcRequestSchema.safeParse(rawRequest);
-    if (!parsed.success) {
-      return {
-        jsonrpc: '2.0',
-        id: null,
-        error: { code: -32600, message: 'Invalid JSON-RPC request' },
-      };
-    }
-    const req = parsed.data;
-    if (req.id === undefined) {
-      return null;
-    }
-    const id = req.id;
+  function createServer(
+    callOptions: { readonly requestSignal?: AbortSignal; readonly emitProgress?: boolean } = {},
+  ): Server {
+    const server = new Server(
+      { name: 'raa-verify', version: '0.1.0' },
+      { capabilities: { tools: {} } },
+    );
 
-    if (req.method === 'initialize') {
-      const requestedVersion = typeof req.params?.protocolVersion === 'string'
-        && SUPPORTED_PROTOCOL_VERSIONS.has(req.params.protocolVersion)
-        ? req.params.protocolVersion
-        : PROTOCOL_VERSION;
-      return {
-        jsonrpc: '2.0',
-        id,
-        result: {
-          protocolVersion: requestedVersion,
-          capabilities: { tools: {} },
-          serverInfo: { name: 'raa-verify', version: '0.1.0' },
-        },
-      };
-    }
+    server.setRequestHandler(ListToolsRequestSchema, async () => ({
+      tools: [...TOOL_DEFINITIONS],
+    }));
 
-    if (req.method === 'ping') {
-      return { jsonrpc: '2.0', id, result: {} };
-    }
-
-    if (req.method === 'tools/list') {
-      return { jsonrpc: '2.0', id, result: { tools: TOOL_DEFINITIONS } };
-    }
-
-    if (req.method === 'tools/call') {
-      const toolName = typeof req.params?.name === 'string' ? req.params.name : '';
-      const rawArgs = req.params?.arguments ?? {};
+    server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+      const toolName = request.params.name;
+      const rawArgs = request.params.arguments ?? {};
 
       if (toolName === 'verify_workspace') {
         const args = verifyWorkspaceArgsSchema.safeParse(rawArgs);
         if (!args.success) {
-          return {
-            jsonrpc: '2.0',
-            id,
-            result: toolTextResult({ error: args.error.message }, true),
-          };
+          return toolTextResult({ error: args.error.message }, true);
+        }
+        const signals = [options.signal, callOptions.requestSignal, extra.signal].filter(
+          (sig): sig is AbortSignal => Boolean(sig),
+        );
+        const combinedSignal = signals.length === 1 ? signals[0]! : AbortSignal.any(signals);
+        const progressToken = callOptions.emitProgress ? request.params._meta?.progressToken : undefined;
+        let tick = 0;
+        let timer: ReturnType<typeof setInterval> | undefined;
+        if (progressToken !== undefined) {
+          timer = setInterval(() => {
+            tick += 1;
+            void extra.sendNotification({
+              method: 'notifications/progress',
+              params: {
+                progressToken,
+                progress: tick,
+                message: 'verify_workspace running',
+              },
+            }).catch(() => undefined);
+          }, progressIntervalMs);
+          timer.unref?.();
         }
         try {
-          const checks = await runSerializedVerify({
+          const checks: readonly CheckResult[] = await runSerializedVerify(combinedSignal, () => options.check({
+            cwd: options.cwd,
+            sourceRoot: options.sourceRoot,
+            scope: 'workspace',
             includeTest: args.data.includeTest ?? true,
-            includeOracle: args.data.includeOracle ?? options.includeOracle ?? true,
+            includeOracle: args.data.includeOracle ?? true,
             includeLint: args.data.includeLint ?? true,
             oracleFilter: args.data.oracleFilter,
-          }, requestSignal);
-          const passed = checks.every(item => item.passed || item.severity !== 'hard');
-          return {
-            jsonrpc: '2.0',
-            id,
-            result: toolTextResult({ passed, checks }),
-          };
+            signal: combinedSignal,
+          }));
+          for (const check of checks) rememberLogDir(check.logDir);
+          const passed = checks.every(check => check.passed || check.severity === 'advisory');
+          return toolTextResult({
+            passed,
+            checks: checks.map(check => ({
+              name: check.name,
+              passed: check.passed,
+              severity: check.severity,
+              exitCode: check.exitCode,
+              durationMs: check.durationMs,
+              output: check.output,
+              ...(check.logDir ? { logDir: check.logDir } : {}),
+            })),
+            allowedLogDirs: [...allowedLogDirs],
+          });
         } catch (error) {
-          return {
-            jsonrpc: '2.0',
-            id,
-            result: toolTextResult(
-              { error: error instanceof Error ? error.message : String(error) },
-              true,
-            ),
-          };
+          return toolTextResult(
+            { error: error instanceof Error ? error.message : String(error) },
+            true,
+          );
+        } finally {
+          if (timer) clearInterval(timer);
         }
       }
 
       if (toolName === 'list_oracle_logs') {
         const args = listOracleLogsArgsSchema.safeParse(rawArgs);
         if (!args.success) {
-          return {
-            jsonrpc: '2.0',
-            id,
-            result: toolTextResult({ error: args.error.message }, true),
-          };
+          return toolTextResult({ error: args.error.message }, true);
         }
         const dir = await resolveAllowedLogDir(allowedLogDirs, args.data.logDir);
         if (!dir) {
-          return {
-            jsonrpc: '2.0',
-            id,
-            result: toolTextResult({ error: 'No permitted oracle log directory available', allowedLogDirs }, true),
-          };
+          return toolTextResult({ error: 'No permitted oracle log directory available', allowedLogDirs }, true);
         }
         try {
           const files = await listFilesRecursive(dir);
-          return {
-            jsonrpc: '2.0',
-            id,
-            result: toolTextResult({ logDir: dir, files }),
-          };
+          return toolTextResult({ logDir: dir, files });
         } catch (error) {
           const code = errorCode(error);
-          return {
-            jsonrpc: '2.0',
-            id,
-            result: toolTextResult(
-              { error: code === 'ENOENT' ? `Oracle log directory not found: ${dir}` : (error instanceof Error ? error.message : String(error)) },
-              true,
-            ),
-          };
+          return toolTextResult(
+            { error: code === 'ENOENT' ? `Oracle log directory not found: ${dir}` : (error instanceof Error ? error.message : String(error)) },
+            true,
+          );
         }
       }
 
       if (toolName === 'read_oracle_log') {
         const args = readOracleLogArgsSchema.safeParse(rawArgs);
         if (!args.success) {
-          return {
-            jsonrpc: '2.0',
-            id,
-            result: toolTextResult({ error: args.error.message }, true),
-          };
+          return toolTextResult({ error: args.error.message }, true);
         }
         const dir = await resolveAllowedLogDir(allowedLogDirs, args.data.logDir);
         if (!dir) {
-          return {
-            jsonrpc: '2.0',
-            id,
-            result: toolTextResult({ error: 'No permitted oracle log directory available', allowedLogDirs }, true),
-          };
+          return toolTextResult({ error: 'No permitted oracle log directory available', allowedLogDirs }, true);
         }
         try {
           const sliced = await readSafeLogSlice(dir, args.data.file, {
@@ -418,276 +400,143 @@ function createVerifyMcpRuntime(
             limitLines: args.data.limitLines ?? DEFAULT_LIMIT_LINES,
             contains: args.data.contains,
           });
-          return {
-            jsonrpc: '2.0',
-            id,
-            result: toolTextResult({ logDir: dir, file: args.data.file, ...sliced }),
-          };
+          return toolTextResult({ logDir: dir, file: args.data.file, ...sliced });
         } catch (error) {
-          return {
-            jsonrpc: '2.0',
-            id,
-            result: toolTextResult(
-              { error: error instanceof Error ? error.message : String(error) },
-              true,
-            ),
-          };
+          return toolTextResult(
+            { error: error instanceof Error ? error.message : String(error) },
+            true,
+          );
         }
       }
 
-      return {
-        jsonrpc: '2.0',
-        id,
-        error: { code: -32601, message: `Unknown tool: ${toolName}` },
-      };
-    }
+      throw new McpError(ErrorCode.MethodNotFound, `Unknown tool: ${toolName}`);
+    });
 
-    return {
-      jsonrpc: '2.0',
-      id,
-      error: { code: -32601, message: `Method not found: ${req.method}` },
-    };
-  };
+    return server;
+  }
 
   return {
-    handleRpc,
-    waitIdle: async () => {
-      while (activeVerify) await activeVerify;
-    },
+    createServer,
+    waitIdle: () => verifyQueue.catch(() => undefined),
   };
-}
-
-export function createVerifyMcpHandler(
-  options: VerifyMcpOptions,
-): (rawRequest: unknown, requestSignal?: AbortSignal) => Promise<JsonRpcResponse | null> {
-  return createVerifyMcpRuntime(options).handleRpc;
-}
-
-function checkBearerAuth(header: string | undefined, expectedToken: Buffer): boolean {
-  if (!header || !header.startsWith('Bearer ')) return false;
-  const candidate = Buffer.from(header.slice('Bearer '.length), 'utf8');
-  return candidate.length === expectedToken.length && timingSafeEqual(candidate, expectedToken);
-}
-
-function readJsonBody(req: IncomingMessage): Promise<unknown> {
-  return new Promise((resolveBody, rejectBody) => {
-    const chunks: Buffer[] = [];
-    let total = 0;
-    let rejected = false;
-    req.on('data', (chunk: Buffer) => {
-      if (rejected) return;
-      total += chunk.length;
-      if (total > MAX_BODY_BYTES) {
-        rejected = true;
-        chunks.length = 0;
-        req.pause();
-        rejectBody(new PayloadTooLargeError());
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.on('end', () => {
-      if (rejected) return;
-      try {
-        resolveBody(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-      } catch {
-        rejectBody(new Error('Invalid JSON body'));
-      }
-    });
-    req.on('error', error => {
-      if (!rejected) rejectBody(error);
-    });
-  });
-}
-
-function writeJson(res: ServerResponse, status: number, payload: unknown): void {
-  if (res.writableEnded || res.destroyed) return;
-  const body = JSON.stringify(payload);
-  res.writeHead(status, {
-    'content-type': 'application/json',
-    'content-length': String(Buffer.byteLength(body, 'utf8')),
-  });
-  res.end(body);
-}
-
-function extractProgressToken(body: unknown): string | number | undefined {
-  if (typeof body !== 'object' || body === null) return undefined;
-  const params = 'params' in body ? (body as { params?: unknown }).params : undefined;
-  if (typeof params !== 'object' || params === null) return undefined;
-  const meta = '_meta' in params ? (params as { _meta?: unknown })._meta : undefined;
-  if (typeof meta !== 'object' || meta === null) return undefined;
-  const token = 'progressToken' in meta ? (meta as { progressToken?: unknown }).progressToken : undefined;
-  return typeof token === 'string' || typeof token === 'number' ? token : undefined;
-}
-
-function isVerifyWorkspaceCall(body: unknown): boolean {
-  if (typeof body !== 'object' || body === null) return false;
-  const record = body as { jsonrpc?: unknown; id?: unknown; method?: unknown; params?: unknown };
-  if (record.jsonrpc !== '2.0' || record.id === undefined || record.method !== 'tools/call') return false;
-  return typeof record.params === 'object'
-    && record.params !== null
-    && (record.params as { name?: unknown }).name === 'verify_workspace';
-}
-
-function writeSseEvent(res: ServerResponse, payload: unknown): void {
-  if (res.writableEnded || res.destroyed) return;
-  res.write(`event: message\ndata: ${JSON.stringify(payload)}\n\n`);
-}
-
-function writeSseKeepalive(res: ServerResponse): void {
-  if (res.writableEnded || res.destroyed) return;
-  res.write(': keepalive\n\n');
 }
 
 export async function startVerifyMcpServer(options: VerifyMcpOptions): Promise<VerifyMcpServer> {
-  const token = randomBytes(32).toString('hex');
-  const expectedToken = Buffer.from(token, 'utf8');
-  const mcpAbort = new AbortController();
-  const onParentAbort = (): void => {
-    mcpAbort.abort(options.signal.reason);
-  };
-  if (options.signal.aborted) {
-    mcpAbort.abort(options.signal.reason);
-  } else {
-    options.signal.addEventListener('abort', onParentAbort, { once: true });
-  }
-  const { handleRpc, waitIdle } = createVerifyMcpRuntime({ ...options, signal: mcpAbort.signal });
-  const progressIntervalMs = Math.max(10, options.progressIntervalMs ?? DEFAULT_PROGRESS_INTERVAL_MS);
-  const sockets = new Set<Socket>();
+  const token = randomBytes(24).toString('hex');
+  const serverClosed = new AbortController();
+  const runtimeSignal = AbortSignal.any([options.signal, serverClosed.signal]);
+  const session = createVerifyMcpSession({ ...options, signal: runtimeSignal });
+  const progressIntervalMs = options.progressIntervalMs ?? DEFAULT_PROGRESS_INTERVAL_MS;
 
-  const server = createServer((req, res) => {
-    const urlPath = (req.url ?? '').split('?')[0];
-    if (urlPath !== '/mcp') {
-      res.writeHead(404).end();
-      return;
-    }
-    if (!checkBearerAuth(req.headers.authorization, expectedToken)) {
-      res.writeHead(401).end();
-      return;
-    }
-    if (req.method === 'DELETE') {
-      res.writeHead(204).end();
-      return;
-    }
-    if (req.method !== 'POST') {
-      res.writeHead(405, { allow: 'POST, DELETE' }).end();
-      return;
-    }
-    const acceptsSse = String(req.headers.accept ?? '').toLowerCase().includes('text/event-stream');
-    void readJsonBody(req)
-      .then(async body => {
-        if (acceptsSse && isVerifyWorkspaceCall(body)) {
-          const progressToken = extractProgressToken(body);
-          const requestAbort = new AbortController();
-          res.writeHead(200, {
-            'content-type': 'text/event-stream',
-            'cache-control': 'no-cache',
-            connection: 'keep-alive',
-          });
-          let step = 0;
-          const sendHeartbeat = (message: string): void => {
-            if (progressToken === undefined) {
-              writeSseKeepalive(res);
-              return;
-            }
-            step += 1;
-            writeSseEvent(res, {
-              jsonrpc: '2.0',
-              method: 'notifications/progress',
-              params: { progressToken, progress: step, message },
-            });
-          };
-          sendHeartbeat('Verification started');
-          const timer = setInterval(() => {
-            sendHeartbeat('Verification in progress');
-          }, progressIntervalMs);
-          timer.unref();
-          const onDisconnect = (): void => {
-            clearInterval(timer);
-            if (!res.writableEnded) {
-              requestAbort.abort(new Error('Verify MCP client disconnected'));
-            }
-          };
-          res.once('close', onDisconnect);
-          try {
-            const response = await handleRpc(body, requestAbort.signal);
-            if (response !== null) writeSseEvent(res, response);
-          } finally {
-            res.off('close', onDisconnect);
-            clearInterval(timer);
-            if (!res.writableEnded && !res.destroyed) res.end();
-          }
+  const server = await listenLoopbackServer((req, res) => {
+    void (async () => {
+      const pathName = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+      if (pathName !== '/mcp') {
+        sendJson(res, 404, { error: 'Not found' });
+        return;
+      }
+      if (!checkBearerAuth(req.headers.authorization, token)) {
+        sendJson(res, 401, { error: 'Unauthorized' });
+        return;
+      }
+      if (req.method !== 'POST') {
+        res.writeHead(405, { allow: 'POST', 'cache-control': 'no-store' });
+        res.end();
+        return;
+      }
+
+      let parsedBody: unknown;
+      try {
+        parsedBody = await readJsonBody(req, { maxBytes: DEFAULT_MAX_JSON_BODY_BYTES });
+      } catch (error) {
+        if (error instanceof PayloadTooLargeError) {
+          sendJson(res, 413, { error: error.message });
           return;
         }
-        const requestAbort = new AbortController();
-        const onDisconnect = (): void => {
-          if (!res.writableEnded) {
-            requestAbort.abort(new Error('Verify MCP client disconnected'));
-          }
-        };
-        res.once('close', onDisconnect);
-        try {
-          const response = await handleRpc(body, requestAbort.signal);
-          if (response === null) {
-            res.writeHead(202).end();
-            return;
-          }
-          writeJson(res, 200, response);
-        } finally {
-          res.off('close', onDisconnect);
-        }
-      })
-      .catch(error => {
-        if (res.headersSent) {
-          if (!res.writableEnded && !res.destroyed) res.end();
+        if (error instanceof InvalidJsonBodyError) {
+          sendJson(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
           return;
         }
-        const status = error instanceof PayloadTooLargeError ? 413 : 400;
-        writeJson(res, status, {
-          jsonrpc: '2.0',
-          id: null,
-          error: { code: -32700, message: error instanceof Error ? error.message : String(error) },
-        });
+        throw error;
+      }
+
+      if (res.destroyed || res.closed) return;
+
+      const accept = req.headers.accept ?? '';
+      const acceptsSse = accept.includes('text/event-stream');
+      const hasProgressToken = requestHasProgressToken(parsedBody);
+      req.headers.accept = 'application/json, text/event-stream';
+
+      const requestAbort = new AbortController();
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: undefined,
+        enableJsonResponse: !acceptsSse,
+        ...(acceptsSse && !hasProgressToken ? { keepAliveMs: progressIntervalMs } : {}),
       });
-  });
+      const mcpServer = session.createServer({
+        requestSignal: requestAbort.signal,
+        emitProgress: acceptsSse,
+      });
 
-  server.on('connection', socket => {
-    sockets.add(socket);
-    socket.on('close', () => sockets.delete(socket));
-  });
+      let cleaned = false;
+      const cleanup = async (): Promise<void> => {
+        if (cleaned) return;
+        cleaned = true;
+        await Promise.allSettled([transport.close(), mcpServer.close()]);
+      };
 
-  await new Promise<void>((resolveListen, rejectListen) => {
-    server.once('error', rejectListen);
-    server.listen(0, '127.0.0.1', () => {
-      server.off('error', rejectListen);
-      resolveListen();
+      let resolveDisconnect!: () => void;
+      const disconnected = new Promise<void>(resolveWait => {
+        resolveDisconnect = resolveWait;
+      });
+
+      const onClose = () => {
+        if (!res.writableEnded) {
+          requestAbort.abort(new Error('Client disconnected'));
+          resolveDisconnect();
+          void cleanup();
+        }
+      };
+      res.once('close', onClose);
+
+      try {
+        await mcpServer.connect(transport);
+        await Promise.race([
+          transport.handleRequest(req, res, parsedBody),
+          disconnected,
+        ]);
+      } finally {
+        res.off('close', onClose);
+        await cleanup();
+      }
+    })().catch(error => {
+      sendJson(res, 500, {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32603, message: error instanceof Error ? error.message : String(error) },
+      });
     });
   });
 
-  const addr = server.address();
-  if (!addr || typeof addr === 'string') {
-    options.signal.removeEventListener('abort', onParentAbort);
+  const address = server.address();
+  if (!address || typeof address !== 'object') {
     server.close();
-    throw new Error('Verify MCP server failed to bind TCP port');
+    throw new Error('Failed to bind verify MCP server');
   }
 
-  const url = `http://127.0.0.1:${addr.port}/mcp`;
-  const headers: Readonly<Record<string, string>> = { Authorization: `Bearer ${token}` };
   let closed = false;
-
   return {
-    url,
-    headers,
-    close: async () => {
+    url: `http://127.0.0.1:${address.port}/mcp`,
+    headers: { authorization: `Bearer ${token}` },
+    async close() {
       if (closed) return;
       closed = true;
-      options.signal.removeEventListener('abort', onParentAbort);
-      mcpAbort.abort(new Error('Verify MCP server closed'));
-      const serverClosed = new Promise<void>(resolveClose => server.close(() => resolveClose()));
-      server.closeAllConnections();
-      for (const socket of sockets) socket.destroy();
-      sockets.clear();
-      await Promise.all([serverClosed, waitIdle()]);
+      serverClosed.abort(new Error('Verify MCP server closed'));
+      await new Promise<void>(resolveClose => {
+        server.close(() => resolveClose());
+        server.closeAllConnections();
+      });
+      await session.waitIdle();
     },
   };
 }

@@ -91,7 +91,7 @@ describe('host-side verify MCP HTTP server', () => {
           '  return res.json();',
           '}',
           '(async () => {',
-          '  const init = await rpc(1, "initialize", { protocolVersion: "2025-03-26" });',
+          '  const init = await rpc(1, "initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "sandbox-client", version: "0.1.0" } });',
           '  const read = await rpc(2, "tools/call", { name: "read_oracle_log", arguments: { file: "scenario.log", contains: "FAIL_TOKEN" } });',
           '  const verify = await rpc(3, "tools/call", { name: "verify_workspace", arguments: { oracleFilter: "case-1" } });',
           '  console.log(JSON.stringify({ escaped, server: init.result.serverInfo.name, read: JSON.parse(read.result.content[0].text), verify: JSON.parse(verify.result.content[0].text) }));',

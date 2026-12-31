@@ -1,9 +1,74 @@
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import {
+  isJSONRPCErrorResponse,
+  isJSONRPCRequest,
+  isJSONRPCResultResponse,
+  JSONRPCMessageSchema,
+  type JSONRPCMessage,
+} from '@modelcontextprotocol/sdk/types.js';
 import { describe, expect, it } from 'vitest';
-import type { CheckResult } from '../../../src/contracts.ts';
-import { createVerifyMcpHandler } from '../../../src/verification/mcp.ts';
+import type { CheckResult, VerifyMcpOptions } from '../../../src/contracts.ts';
+import { createVerifyMcpSession } from '../../../src/verification/mcp.ts';
+
+interface JsonRpcResponse {
+  readonly jsonrpc: '2.0';
+  readonly id: string | number | null;
+  readonly result?: unknown;
+  readonly error?: { readonly code: number; readonly message: string };
+}
+
+function createTestHandler(options: VerifyMcpOptions) {
+  const session = createVerifyMcpSession(options);
+  return async (rawRequest: unknown, requestSignal?: AbortSignal): Promise<JsonRpcResponse | null> => {
+    const parsed = JSONRPCMessageSchema.safeParse(rawRequest);
+    if (!parsed.success) {
+      return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } };
+    }
+    const message: JSONRPCMessage = parsed.data;
+    const isRequest = isJSONRPCRequest(message);
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const mcpServer = session.createServer({ requestSignal });
+    let resolveResponse!: (value: JsonRpcResponse | null) => void;
+    let rejectResponse!: (error: unknown) => void;
+    const responsePromise = new Promise<JsonRpcResponse | null>((resolvePromise, rejectPromise) => {
+      resolveResponse = resolvePromise;
+      rejectResponse = rejectPromise;
+    });
+    let settled = false;
+    clientTransport.onmessage = response => {
+      if (isJSONRPCResultResponse(response)) {
+        settled = true;
+        resolveResponse({ jsonrpc: '2.0', id: response.id, result: response.result });
+      } else if (isJSONRPCErrorResponse(response)) {
+        settled = true;
+        resolveResponse({
+          jsonrpc: '2.0',
+          id: response.id ?? null,
+          error: { code: response.error.code, message: response.error.message },
+        });
+      }
+    };
+    clientTransport.onclose = () => {
+      if (!settled) rejectResponse(new Error('MCP test transport closed before response'));
+    };
+    await mcpServer.connect(serverTransport);
+    await clientTransport.start();
+    try {
+      await clientTransport.send(message);
+      if (!isRequest) {
+        await Promise.resolve();
+        settled = true;
+        return null;
+      }
+      return await responsePromise;
+    } finally {
+      await Promise.allSettled([clientTransport.close(), serverTransport.close(), mcpServer.close()]);
+    }
+  };
+}
 
 function parseToolPayload(response: { result?: unknown } | null): { payload: Record<string, unknown>; isError: boolean } {
   const result = response?.result as { content?: Array<{ text: string }>; isError?: boolean };
@@ -15,18 +80,23 @@ function parseToolPayload(response: { result?: unknown } | null): { payload: Rec
 
 describe('verify MCP JSON-RPC handler', () => {
   it('handles initialize, notifications, ping, tools/list, and unknown methods', async () => {
-    const handler = createVerifyMcpHandler({
+    const handler = createTestHandler({
       cwd: '/tmp/target',
       sourceRoot: '/tmp/source',
       signal: new AbortController().signal,
       check: async () => [],
     });
 
+    const initClient = {
+      capabilities: {},
+      clientInfo: { name: 'test-client', version: '0.1.0' },
+    };
+
     const init = await handler({
       jsonrpc: '2.0',
       id: 1,
       method: 'initialize',
-      params: { protocolVersion: '2025-03-26' },
+      params: { protocolVersion: '2025-03-26', ...initClient },
     });
     expect(init?.result).toMatchObject({
       protocolVersion: '2025-03-26',
@@ -80,7 +150,7 @@ describe('verify MCP JSON-RPC handler', () => {
       jsonrpc: '2.0',
       id: 6,
       method: 'initialize',
-      params: { protocolVersion: '2024-11-05' },
+      params: { protocolVersion: '2024-11-05', ...initClient },
     });
     expect(olderSupportedInit?.result).toMatchObject({
       protocolVersion: '2024-11-05',
@@ -90,7 +160,7 @@ describe('verify MCP JSON-RPC handler', () => {
       jsonrpc: '2.0',
       id: 7,
       method: 'initialize',
-      params: { protocolVersion: '2025-06-18' },
+      params: { protocolVersion: '2025-06-18', ...initClient },
     });
     expect(newerSupportedInit?.result).toMatchObject({
       protocolVersion: '2025-06-18',
@@ -100,10 +170,10 @@ describe('verify MCP JSON-RPC handler', () => {
       jsonrpc: '2.0',
       id: 5,
       method: 'initialize',
-      params: { protocolVersion: '1999-01-01' },
+      params: { protocolVersion: '1999-01-01', ...initClient },
     });
     expect(unsupportedInit?.result).toMatchObject({
-      protocolVersion: '2025-03-26',
+      protocolVersion: '2025-11-25',
     });
 
     const missingVersionInit = await handler({
@@ -112,9 +182,7 @@ describe('verify MCP JSON-RPC handler', () => {
       method: 'initialize',
       params: {},
     });
-    expect(missingVersionInit?.result).toMatchObject({
-      protocolVersion: '2025-03-26',
-    });
+    expect(missingVersionInit?.error).toBeDefined();
 
     const unknown = await handler({ jsonrpc: '2.0', id: 4, method: 'resources/list' });
     expect(unknown?.error?.code).toBe(-32601);
@@ -137,7 +205,7 @@ describe('verify MCP JSON-RPC handler', () => {
       await writeFile(join(logDir, 'scenarios', 'case.log'), 'detail\n', 'utf8');
       await symlink(join(outside, 'secret.txt'), join(logDir, 'escape.log'));
 
-      const handler = createVerifyMcpHandler({
+      const handler = createTestHandler({
         cwd: join(root, 'target'),
         sourceRoot: join(root, 'source'),
         signal: new AbortController().signal,
@@ -285,7 +353,7 @@ describe('verify MCP JSON-RPC handler', () => {
         includeLint?: boolean;
         oracleFilter?: string;
       }> = [];
-      const handler = createVerifyMcpHandler({
+      const handler = createTestHandler({
         cwd: join(root, 'target'),
         sourceRoot: join(root, 'source'),
         signal: new AbortController().signal,
@@ -365,7 +433,7 @@ describe('verify MCP JSON-RPC handler', () => {
     });
     let checkCalls = 0;
 
-    const handler = createVerifyMcpHandler({
+    const handler = createTestHandler({
       cwd: '/tmp/target',
       sourceRoot: '/tmp/source',
       signal: new AbortController().signal,

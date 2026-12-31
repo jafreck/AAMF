@@ -18,6 +18,30 @@
   },
   "overrides": [
     {
+      "files": ["src/**/*.ts", "src/**/*.tsx"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "paths": [
+              { "name": "node:http", "message": "Import HTTP primitives from src/http.ts." },
+              { "name": "http", "message": "Import HTTP primitives from src/http.ts." },
+              { "name": "node:https", "message": "Import HTTP primitives from src/http.ts." },
+              { "name": "https", "message": "Import HTTP primitives from src/http.ts." },
+              { "name": "node:http2", "message": "Import HTTP primitives from src/http.ts." },
+              { "name": "http2", "message": "Import HTTP primitives from src/http.ts." }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["src/http.ts"],
+      "rules": {
+        "no-restricted-imports": "off"
+      }
+    },
+    {
       "files": ["src/observability/client/**/*.ts", "src/observability/client/**/*.tsx"],
       "rules": {
         "import/no-nodejs-modules": "error",
