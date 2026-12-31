@@ -168,6 +168,10 @@ describe('postgres example config and oracle', () => {
     expect(spec.source.exclude).not.toContain('src/backend/libpq/be-secure-gssapi.c');
     expect(spec.source.exclude).not.toContain('src/backend/utils/mb/conversion_procs');
     expect(spec.source.exclude).toContain('src/include/port/win32*');
+    expect(spec.source.exclude).toContain('contrib/hstore_plpython');
+    expect(spec.source.exclude).toContain('src/backend/snowball/libstemmer');
+    expect(spec.source.exclude).toContain('src/include/port/atomics');
+    expect(spec.source.exclude).toContain('src/timezone/zic.c');
     expect(spec.source.assets.some(asset => asset.path.endsWith('.h'))).toBe(false);
     const assetPaths = new Set(spec.source.assets.map(asset => asset.path));
     expect(assetPaths.has('src/pl/plpgsql/src/pl_gram.y')).toBe(true);
@@ -177,14 +181,21 @@ describe('postgres example config and oracle', () => {
     expect(assetPaths.has('src/include/catalog/pg_*.dat')).toBe(true);
     expect(assetPaths.has('src/backend/snowball/stopwords/*.stop')).toBe(true);
     expect(assetPaths.has('src/timezone/data/tzdata.zi')).toBe(true);
+    expect(assetPaths.has('src/timezone/tznames/Default')).toBe(true);
+    expect(assetPaths.has('src/backend/utils/mb/Unicode/*.map')).toBe(true);
     expect(assetPaths.has('contrib/*/*.control')).toBe(true);
     expect(assetPaths.has('contrib/*/*--*.sql')).toBe(true);
+    expect(assetPaths.has('contrib/*/*.rules')).toBe(true);
     const expandedDeliverables = deliverables(spec, [
       'src/include/catalog/pg_proc.dat',
       'src/backend/libpq/pg_hba.conf.sample',
       'src/backend/snowball/stopwords/english.stop',
+      'src/timezone/tznames/America.txt',
+      'src/backend/utils/mb/Unicode/utf8_to_win1252.map',
+      'src/backend/tsearch/dicts/synonym_sample.syn',
       'contrib/pg_trgm/pg_trgm.control',
       'contrib/pg_trgm/pg_trgm--1.6.sql',
+      'contrib/unaccent/unaccent.rules',
     ]);
     expect(expandedDeliverables).toContainEqual({
       source: 'src/include/catalog/pg_proc.dat',
@@ -203,12 +214,32 @@ describe('postgres example config and oracle', () => {
       target: 'assets/postgres/stopwords/english.stop',
     });
     expect(expandedDeliverables).toContainEqual({
+      source: 'src/timezone/tznames/Default',
+      target: 'assets/postgres/tznames/Default',
+    });
+    expect(expandedDeliverables).toContainEqual({
+      source: 'src/timezone/tznames/America.txt',
+      target: 'assets/postgres/tznames/America.txt',
+    });
+    expect(expandedDeliverables).toContainEqual({
+      source: 'src/backend/utils/mb/Unicode/utf8_to_win1252.map',
+      target: 'assets/postgres/encoding-maps/utf8_to_win1252.map',
+    });
+    expect(expandedDeliverables).toContainEqual({
+      source: 'src/backend/tsearch/dicts/synonym_sample.syn',
+      target: 'assets/postgres/tsearch-data/dicts/synonym_sample.syn',
+    });
+    expect(expandedDeliverables).toContainEqual({
       source: 'contrib/pg_trgm/pg_trgm.control',
       target: 'assets/postgres/contrib-control/pg_trgm/pg_trgm.control',
     });
     expect(expandedDeliverables).toContainEqual({
       source: 'contrib/pg_trgm/pg_trgm--1.6.sql',
       target: 'assets/postgres/contrib-sql/pg_trgm/pg_trgm--1.6.sql',
+    });
+    expect(expandedDeliverables).toContainEqual({
+      source: 'contrib/unaccent/unaccent.rules',
+      target: 'assets/postgres/contrib-rules/unaccent/unaccent.rules',
     });
     const indexerCmd = spec.source.indexing.indexers.c?.args?.join(' ') ?? '';
     expect(indexerCmd).toContain('-Dssl=openssl');

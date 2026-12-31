@@ -23,7 +23,67 @@
       "build",
       "tmp_install",
       "src/bin/pgevent",
+      "src/bin/pg_test_fsync",
+      "src/bin/pg_test_timing",
+      "src/bin/pg_walsummary",
       "contrib/sepgsql",
+      "contrib/bool_plperl",
+      "contrib/hstore_plperl",
+      "contrib/hstore_plpython",
+      "contrib/jsonb_plperl",
+      "contrib/jsonb_plpython",
+      "contrib/ltree_plpython",
+      "contrib/sslinfo",
+      "contrib/xml2",
+      "contrib/oid2name",
+      "contrib/vacuumlo",
+      "src/backend/snowball/libstemmer",
+      "src/backend/port/sysv_shmem.c",
+      "src/backend/port/sysv_sema.c",
+      "src/backend/port/posix_sema.c",
+      "src/include/port/atomics",
+      "src/common/cryptohash_openssl.c",
+      "src/common/hmac_openssl.c",
+      "src/common/unicode/*_test.c",
+      "src/include/common/unicode_*_table.h",
+      "src/timezone/zic.c",
+      "src/port/bsearch_arg.c",
+      "src/port/dirent.c",
+      "src/port/dirmod.c",
+      "src/port/dlopen.c",
+      "src/port/erand48.c",
+      "src/port/explicit_bzero.c",
+      "src/port/fls.c",
+      "src/port/fseeko.c",
+      "src/port/getaddrinfo.c",
+      "src/port/getopt.c",
+      "src/port/getopt_long.c",
+      "src/port/getrusage.c",
+      "src/port/inet_aton.c",
+      "src/port/kill.c",
+      "src/port/mkdtemp.c",
+      "src/port/open.c",
+      "src/port/pg_crc32c_*",
+      "src/port/pg_popcount_*",
+      "src/port/pread.c",
+      "src/port/preadv.c",
+      "src/port/pwrite.c",
+      "src/port/pwritev.c",
+      "src/port/qsort.c",
+      "src/port/qsort_arg.c",
+      "src/port/random.c",
+      "src/port/snprintf.c",
+      "src/port/srandom.c",
+      "src/port/strerror.c",
+      "src/port/strlcat.c",
+      "src/port/strlcpy.c",
+      "src/port/strnlen.c",
+      "src/port/strsep.c",
+      "src/port/strtof.c",
+      "src/port/strtoull.c",
+      "src/port/system.c",
+      "src/port/timer.c",
+      "src/port/unsetenv.c",
       "src/port/win32*",
       "src/backend/port/win32*",
       "src/include/port/win32*",
@@ -213,6 +273,36 @@
         "role": "deliverable"
       },
       {
+        "path": "src/timezone/tznames/Default",
+        "targetPath": "assets/postgres/tznames/Default",
+        "role": "deliverable"
+      },
+      {
+        "path": "src/timezone/tznames/Australia",
+        "targetPath": "assets/postgres/tznames/Australia",
+        "role": "deliverable"
+      },
+      {
+        "path": "src/timezone/tznames/India",
+        "targetPath": "assets/postgres/tznames/India",
+        "role": "deliverable"
+      },
+      {
+        "path": "src/timezone/tznames/*.txt",
+        "targetPath": "assets/postgres/tznames",
+        "role": "deliverable"
+      },
+      {
+        "path": "src/backend/utils/mb/Unicode/*.map",
+        "targetPath": "assets/postgres/encoding-maps",
+        "role": "deliverable"
+      },
+      {
+        "path": "src/backend/tsearch/**/*.{syn,ths,affix,dict}",
+        "targetPath": "assets/postgres/tsearch-data",
+        "role": "deliverable"
+      },
+      {
         "path": "contrib/*/*.control",
         "targetPath": "assets/postgres/contrib-control",
         "role": "deliverable"
@@ -220,6 +310,11 @@
       {
         "path": "contrib/*/*--*.sql",
         "targetPath": "assets/postgres/contrib-sql",
+        "role": "deliverable"
+      },
+      {
+        "path": "contrib/*/*.rules",
+        "targetPath": "assets/postgres/contrib-rules",
         "role": "deliverable"
       }
     ]
@@ -256,8 +351,8 @@
     }
   },
   "guidance": [
-    "Build a complete, drop-in Rust replacement for PostgreSQL 19.0 (REL_19_0, commit 5c839a2a08b9b87a349be97371fac6c5a2873b10): server (`postgres`), PL/pgSQL, built-in `contrib/*` extensions, encoding conversions (`conversion_procs`), C extension ABI (`LANGUAGE C` / `.so` loading), JIT expression compilation, `libpq` C-ABI shared library (`libpq.so`/`libpq.dylib`), and the full CLI suite (`initdb`, `pg_ctl`, `pg_controldata`, `pg_resetwal`, `pg_checksums`, `pg_waldump`, `psql`, `pg_dump`, `pg_dumpall`, `pg_restore`, `pg_basebackup`, `pg_receivewal`, `pg_recvlogical`, `pg_rewind`, `pg_upgrade`, `pg_verifybackup`, `pg_combinebackup`, `pg_createsubscriber`, `pg_archivecleanup`, `pg_amcheck`, `pg_isready`, `pg_config`, `pgbench`, `createdb`, `dropdb`, `createuser`, `dropuser`, `vacuumdb`, `reindexdb`, `clusterdb`). Runtime bootstrap, catalog, SQL view, GUC, errcode, config sample, stopword, timezone, and contrib extension `.control`/`.sql` files are pre-copied verbatim under `assets/postgres/` as deliverable assets: embed or load them directly via `include_str!`/`include_bytes!` instead of transcribing them by hand. Keep `Cargo.lock` committed, run `cargo check` or `cargo test` after any `Cargo.toml` edit, and ensure `cargo build --release` compiles cleanly.",
-    "Safe Rust is the default across all core crates: every crate root EXCEPT isolated quarantined `pg-sys-*` and `pg-ffi-*` workspace member crates MUST declare `#![forbid(unsafe_code)]` with zero `unsafe` or `extern` declarations. Quarantine all low-level OS/IO, FFI, and C-ABI boundaries into dedicated workspace member crates matching `pg-sys-*` or `pg-ffi-*` (such as `pg-sys-io` for `setsid`/signals/`io_uring`/`sd_notify`/`COPY PROGRAM`/`archive_command`/`restore_command`/`ssl_passphrase_command`, `pg-sys-auth` for GSSAPI/Kerberos/PAM, `pg-ffi-ext` for PostgreSQL v1 C `.so` extension ABI + `dlopen` + `Datum`/`palloc`/`PG_TRY`, `pg-ffi-jit` for JIT compilation via Cranelift or LLVM, and `pg-ffi-libpq` for C-ABI `libpq` exports). Every quarantined crate MUST declare `#![deny(unsafe_code)]`, use narrow item-level `#[allow(unsafe_code)]` with `// SAFETY:` comments (enforced by `-D clippy::undocumented_unsafe_blocks` and `audit.ts`), and avoid first-party `build.rs`. Well-adopted non-database crates are permitted (`rustls` + `aws-lc-rs`, `rustix`, `nix`, `signal-hook`, `io-uring`, `libloading`, `cranelift-*`/`llvm-sys`, `libgssapi-sys`/`gssapi-sys`, `icu4x`, `flate2` with `miniz_oxide`, `lz4_flex`, `zstd`/`zstd-sys`, `roxmltree`/`quick-xml`, `crc32c`); third-party SQL/database/Postgres/wire-protocol crates, OpenSSL, C `libpq-sys`, `mmap`, and JVM/C++ bridge crates are prohibited transitively in `Cargo.lock`.",
+    "Build a complete, drop-in Rust replacement for PostgreSQL 19.0 (REL_19_0, commit 5c839a2a08b9b87a349be97371fac6c5a2873b10): server (`postgres`), PL/pgSQL, built-in `contrib/*` extensions, encoding conversions (`conversion_procs`), C extension ABI (`LANGUAGE C` / `.so` loading), JIT expression compilation, `libpq` C-ABI shared library (`libpq.so`/`libpq.dylib`), and the full CLI suite (`initdb`, `pg_ctl`, `pg_controldata`, `pg_resetwal`, `pg_checksums`, `pg_waldump`, `psql`, `pg_dump`, `pg_dumpall`, `pg_restore`, `pg_basebackup`, `pg_receivewal`, `pg_recvlogical`, `pg_rewind`, `pg_upgrade`, `pg_verifybackup`, `pg_combinebackup`, `pg_createsubscriber`, `pg_archivecleanup`, `pg_amcheck`, `pg_isready`, `pg_config`, `pgbench`, `createdb`, `dropdb`, `createuser`, `dropuser`, `vacuumdb`, `reindexdb`, `clusterdb`). Static runtime data files (bootstrap/catalog `.dat`, SQL views, GUCs, errcodes, config samples, stopwords, `tzdata.zi`, `tznames/`, `tsearch-data/`, encoding `.map` tables, and contrib `.control`/`.sql`/`.rules`) are pre-copied verbatim under `assets/postgres/` as deliverable assets: embed or parse them directly via `include_str!`/`include_bytes!` instead of transcribing them by hand. Keep `Cargo.lock` committed, run `cargo check` or `cargo test` after any `Cargo.toml` edit, and ensure `cargo build --release` compiles cleanly.",
+    "Safe Rust is the default across all core crates: every crate root EXCEPT isolated quarantined `pg-sys-*` and `pg-ffi-*` workspace member crates MUST declare `#![forbid(unsafe_code)]` with zero `unsafe` or `extern` declarations. Quarantine all low-level OS/IO, FFI, and C-ABI boundaries into dedicated workspace member crates matching `pg-sys-*` or `pg-ffi-*` (such as `pg-sys-io` for `setsid`/signals/`io_uring`/`sd_notify`/`COPY PROGRAM`/`archive_command`/`restore_command`/`ssl_passphrase_command`, `pg-sys-auth` for GSSAPI/Kerberos/PAM, `pg-ffi-ext` for PostgreSQL v1 C `.so` extension ABI + `dlopen` + `Datum`/`palloc`/`PG_TRY`, `pg-ffi-jit` for JIT compilation via Cranelift or LLVM, and `pg-ffi-libpq` for C-ABI `libpq` exports preserving `libpq-fe.h`/`postgres_ext.h`). Every quarantined crate MUST declare `#![deny(unsafe_code)]`, use narrow item-level `#[allow(unsafe_code)]` with `// SAFETY:` comments (enforced by `-D clippy::undocumented_unsafe_blocks` and `audit.ts`), and avoid first-party `build.rs`. Well-adopted non-database crates are permitted (`rustls` + `aws-lc-rs`, `rustix`, `nix`, `signal-hook`, `io-uring`, `libloading`, `cranelift-*`/`llvm-sys`, `libgssapi-sys`/`gssapi-sys`, `icu4x`, `unicode-normalization`, `rust-stemmers`, `encoding_rs`, `flate2` with `miniz_oxide`, `lz4_flex`, `zstd`/`zstd-sys`, `roxmltree`/`quick-xml`, `crc32c`); third-party SQL/database/Postgres/wire-protocol crates, OpenSSL, C `libpq-sys`, `mmap`, and JVM/C++ bridge crates are prohibited transitively in `Cargo.lock`.",
     "Preserve exact PostgreSQL 19.0 external contracts while using a Rust-native execution model (no fork-per-connection, no mmap shared memory): assign each session a unique positive i32 backend PID exposed consistently across BackendKeyData, pg_backend_pid(), pg_stat_activity, pg_locks, pg_stat_ssl, LISTEN/NOTIFY, and CancelRequest; implement PostgreSQL signal semantics (SIGTERM smart, SIGINT fast, SIGQUIT immediate, SIGHUP reload), systemd `sd_notify` when `$NOTIFY_SOCKET` is set, the 8-line postmaster.pid format, and PGDATA advisory locking; build a shared pure-Rust wire-protocol client crate powering `walreceiver`, logical `SUBSCRIPTION` apply workers, `postgres_fdw`/`dblink`, all Rust CLI binaries, and `pg-ffi-libpq`. Support wire protocol v3 over loopback TCP (-h/-p) and Unix domain sockets (-k), StartupMessage, SSLRequest (TLS 1.2/1.3 with `rustls`, `pg_stat_ssl`, `cert` mTLS auth, `pg_ident.conf`, and `SCRAM-SHA-256-PLUS` `tls-server-end-point` channel binding), GSSENCRequest, CancelRequest, trust/password/md5/scram-sha-256/peer/cert/gss auth with strict `pg_hba.conf` evaluation, Simple and Extended Query (Parse/Bind/Describe Statement & Portal/Execute with portal suspension and resumption, Close, Sync, ParseComplete/BindComplete/CloseComplete/NoData/ParameterDescription), COPY IN/OUT/BOTH/PROGRAM and CopyFail, LISTEN/NOTIFY, ParameterStatus, ReadyForQuery (I/T/E), exact 5-char SQLSTATE errors, and full text/binary OID codecs.",
     "Maintain bidirectional binary on-disk PGDATA, WAL, and 8 KiB page compatibility with C PostgreSQL 19.0 (MAXALIGN=8, host endianness, 8 KiB block size, 16 MiB WAL segments, parent-directory fsync on create/rename, and atomic fsynced pg_control updates): PG_VERSION = 19, PG_CONTROL_VERSION = 1905, CATALOG_VERSION_NO = 202610061, PG_PAGE_LAYOUT_VERSION = 4, XLOG_PAGE_MAGIC = 0xD122, CRC32C WAL and pg_control checksums, WAL compression (pglz/lz4/zstd), `archive_command`/`restore_command` PITR, heap/TOAST/B-tree/Hash/GiST/GIN/SP-GiST/BRIN pages, pg_xact, pg_multixact, pg_twophase, FSM, VM, and FNV-1a data page checksums. Clusters created or SIGKILL-crashed by C Postgres 19.0 must boot and recover on Rust Postgres, and clusters created or SIGKILL-crashed by Rust Postgres must pass C pg_controldata, pg_checksums --check, pg_waldump, amcheck (verify_heapam on heap and TOAST, bt_index_check), and query verification.",
     "Cover full PostgreSQL 19 SQL, SQL/XML (`xml`, `xpath`, `xmltable`), PL/pgSQL, `pg_catalog`/`information_schema`, built-in `contrib/*` extensions (`pg_stat_statements`, `pg_trgm`, `pgcrypto`, `citext`, `hstore`, `uuid-ossp`, `btree_gin`, `btree_gist`, `unaccent`, `fuzzystrmatch`, `ltree`, `intarray`, `tablefunc`, `amcheck`, `pg_buffercache`, `pgstattuple`, `pageinspect`, `postgres_fdw`, `dblink`, etc.), dynamic `LANGUAGE C` `.so` extension loading via `pg-ffi-ext`, JIT expression compilation (`jit=on`), encoding conversions (`conversion_procs`), planner/optimizer (including `enable_*` plan toggles that genuinely alter chosen plan nodes), executor, MVCC, Serializable Snapshot Isolation (SSI), deadlock detection (`40P01`), 2PC (`PREPARE TRANSACTION`), transactional DDL, savepoints, triggers, event triggers, rules, CTEs, window functions, partitioning, JSON/JSONB/SQL-JSON, arrays, ranges, multiranges, ICU collations, full-text search, cross-engine streaming and logical replication (`START_REPLICATION`, `BASE_BACKUP`, `pgoutput`, publications/subscriptions, slots interoperable bidirectionally with C Postgres 19.0), VACUUM, autovacuum, REPACK, checkpoints, live `SIGHUP` GUC reload, WAL-before-data crash recovery (`synchronous_commit=on`), strict GUC (`-c`/`-C`) validation, bounded buffer-pool memory under eviction pressure, concurrent non-global-lock execution, and safe handling of malformed frames or corrupt data pages (returning SQLSTATE `XX001` without panicking)."
