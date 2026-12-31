@@ -9,8 +9,6 @@ const timeout = positive.max(2_147_483_647);
 const nonNegInt = z.int().nonnegative();
 const text = z.string().regex(/\S/).refine(value => !value.includes('\0'), 'Unexpected NUL');
 const strings = z.array(text).default([]);
-const price = z.number().nonnegative();
-const key = text.refine(value => value !== '__proto__');
 const langName = z.string().trim().regex(/^[a-zA-Z0-9.+#_-]+$/).toLowerCase();
 const extension = z.string().regex(/^\.?[a-zA-Z0-9_+.-]*[a-zA-Z0-9_+]$/);
 const envMap = z.record(z.string().regex(/^[A-Z_][A-Z_0-9]*$/i), text).default({});
@@ -51,7 +49,6 @@ const customLanguageSchema = z.strictObject({
   test: scopedCommandInput.optional(),
   lint: scopedCommandInput.optional(),
   format: formatCommandInput.optional(),
-  scipCommand: text.optional(),
   lockfiles: z.array(path).optional(),
   cacheEnv: z.record(z.string().regex(/^[A-Z_][A-Z_0-9]*$/i), path).optional(),
 });
@@ -144,36 +141,14 @@ export type OracleService = z.infer<typeof oracleServiceSchema>;
 const oracleSchema = z.strictObject({
   command: text,
   timeoutMs: timeout.optional(),
-  assetsPath: text.optional(),
   readablePaths: z.array(text).optional(),
   network: oracleNetworkSchema.optional(),
   confinement: oracleConfinementSchema.default('confined'),
-  loopbackListeners: z.array(z.strictObject({
-    name: z.string().regex(/^[A-Za-z][A-Za-z0-9_.-]{0,63}$/),
-    host: z.literal('127.0.0.1').default('127.0.0.1'),
-  })).nonempty().refine(
-    listeners => new Set(listeners.map(item => item.name)).size === listeners.length,
-    'Duplicate loopback listener name',
-  ).optional(),
   services: z.array(oracleServiceSchema).nonempty().refine(
     services => new Set(services.map(item => item.name)).size === services.length,
     'Duplicate oracle service name',
   ).optional(),
 }).superRefine((value, ctx) => {
-  if (value.network === 'loopback' && value.loopbackListeners?.length) {
-    ctx.addIssue({
-      code: 'custom',
-      path: ['loopbackListeners'],
-      message: 'loopback network mode cannot be combined with explicit loopbackListeners',
-    });
-  }
-  if (value.confinement === 'none' && value.loopbackListeners?.length) {
-    ctx.addIssue({
-      code: 'custom',
-      path: ['loopbackListeners'],
-      message: 'loopbackListeners requires OS confinement',
-    });
-  }
   if (value.services?.length && value.confinement !== 'none' && value.network !== 'loopback') {
     ctx.addIssue({
       code: 'custom',
@@ -189,8 +164,6 @@ const targetSchema = z.strictObject({
   commands: targetCommandsSchema.prefault({}),
   oracle: oracleSchema.optional(),
   git: z.strictObject({
-    authorName: text.default('RAA Migration Bot'),
-    authorEmail: text.default('raa@local.invalid'),
     autoInit: z.boolean().default(true),
   }).prefault({}),
 });
@@ -235,12 +208,6 @@ const agentsSchema = z.strictObject({
     reviewer: modelRouteSchema.optional(),
     escalate: modelRouteSchema.extend({ onAttempt: positive }).optional(),
   }).prefault({}),
-  costOverrides: z.record(key, z.strictObject({
-    input: price,
-    output: price,
-    cacheRead: price.optional(),
-    cacheWrite: price.optional(),
-  })).optional(),
 });
 
 export const schema = z.strictObject({
@@ -324,9 +291,6 @@ export function parseConfig(input: unknown, baseDir = process.cwd()): Spec {
   spec.source.path = absolute(baseDir, spec.source.path);
   spec.target.path = absolute(baseDir, spec.target.path);
   spec.stateDir = absolute(baseDir, spec.stateDir);
-  if (spec.target.oracle?.assetsPath) {
-    spec.target.oracle.assetsPath = absolute(baseDir, spec.target.oracle.assetsPath);
-  }
   if (spec.target.oracle?.readablePaths) {
     const resolved = [...new Set(spec.target.oracle.readablePaths.map(entry => absolute(baseDir, entry)))];
     for (const entry of resolved) {

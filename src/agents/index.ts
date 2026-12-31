@@ -263,7 +263,7 @@ export function createDispatch(spec: Spec, options?: DispatchOptions): Dispatch 
         if (activeId) {
           accounting.finish(
             activeId,
-            lastResponse ? measured(lastResponse, agents.costOverrides) : { coverage: 'unknown' },
+            lastResponse ? measured(lastResponse) : { coverage: 'unknown' },
             lastResponse?.error?.message ?? 'Agent fallback retry',
             lastResponse && invocationDiagnostics(lastResponse),
           );
@@ -285,7 +285,7 @@ export function createDispatch(spec: Spec, options?: DispatchOptions): Dispatch 
           });
           return launch(assignment, materialized, route, env, wrapExec, inputDir, randomUUID());
         });
-        usage = measured(result, agents.costOverrides);
+        usage = measured(result);
         diagnostics = invocationDiagnostics(result);
         env.signal.throwIfAborted();
         const raw = extractTerminalContent(result);

@@ -208,12 +208,12 @@ Only `name`, `source.path`, `target.path`, and `stateDir` are bound to run ident
 |---|---|
 | Top-level | `name` (required ID), `stateDir` (`".raa"`), `guidance` (`string \| string[]`) |
 | `source` | `path`, `languages` (`string \| string[]`), `include` (`["**/*"]`), `exclude` (`[".git"]`), `entryPoints`, `assets` (paths or globs, `role: "deliverable" \| "reference"`, `targetPath`), `indexing` (`exclude`, `indexers` per-language SCIP overrides) |
-| `target` | `path`, `language`, `commands` (`build`, `test`, `lint`, `format`: string, `{ workspace, unit? }`, or `false` to disable), `oracle` (`command`, `timeoutMs`, `assetsPath`, `readablePaths`, `network: "none" \| "loopback" \| "unix-socket"`, `confinement: "confined" \| "none"`, `loopbackListeners`, `services`), `git` (`authorName`, `authorEmail`, `autoInit: true`) |
+| `target` | `path`, `language`, `commands` (`build`, `test`, `lint`, `format`: string, `{ workspace, unit? }`, or `false` to disable), `oracle` (`command`, `timeoutMs`, `readablePaths`, `network: "none" \| "loopback" \| "unix-socket"`, `confinement: "confined" \| "none"`, `services`), `git` (`autoInit: true`) |
 | `policy` | `allowExternalDependencies` (`true`), `allowedDependencies`, `prohibitedDependencies` |
 | `checks` | `lint` (`"advisory"` \| `"hard"` \| `"off"`), `autoFormat` (`true`), `review` (`"unit"` \| `"task"` \| `"none"`), `offline` (`false`), `timeoutMs` (`300000`) |
 | `budgets` | `maxRepairAttempts` (`3`), `maxReviewRounds` (`2`), `maxReplans` (`5`), `maxUnitFiles` (`100`), `maxUnitLines` (`25000`), `onExhausted` (`"pause"` \| `"continue"`), `tokenBudget` (optional) |
-| `agents` | `runtime` (`"copilot"` \| `"claude-code"` \| `"deepseek"` \| `"antigravity"`), `cliCommand`, `extraArgs`, `env`, `concurrency` (`4`), `timeoutMs` (`600000`), `inactivityTimeoutMs`, `progressTimeoutMs`, `transportRetries` (`1`), `schemaRetries` (`2`), `models` (`default`, `planner`, `worker`, `reviewer`, `escalate: { onAttempt, ... }`), `costOverrides` |
-| `languages` | Custom or overridden `LanguageAdapter` definitions (`aliases`, `extensions`, `ignorePatterns`, `build`, `test`, `lint`, `format`, `scipCommand`, `lockfiles`, `cacheEnv`) |
+| `agents` | `runtime` (`"copilot"` \| `"claude-code"` \| `"deepseek"` \| `"antigravity"`), `cliCommand`, `extraArgs`, `env`, `concurrency` (`4`), `timeoutMs` (`600000`), `inactivityTimeoutMs`, `progressTimeoutMs`, `transportRetries` (`1`), `schemaRetries` (`2`), `models` (`default`, `planner`, `worker`, `reviewer`, `escalate: { onAttempt, ... }`; each route accepts `model`, `effort`, and `context: "long_context" \| null` for Copilot's long-context tier) |
+| `languages` | Custom or overridden `LanguageAdapter` definitions (`aliases`, `extensions`, `ignorePatterns`, `build`, `test`, `lint`, `format`, `lockfiles`, `cacheEnv`); configure custom source SCIP indexers under `source.indexing.indexers` |
 
 ## Programmatic API
 

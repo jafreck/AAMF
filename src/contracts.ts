@@ -349,7 +349,7 @@ export interface Usage {
   byModel?: Record<string, { input?: number; output?: number; cacheRead?: number; cacheWrite?: number }>;
   coverage?: UsageCoverage;
   observedModel?: string;
-  costSource?: 'provider' | 'estimated' | 'simulated';
+  costSource?: 'provider' | 'simulated';
 }
 
 export interface InvocationDiagnostics {

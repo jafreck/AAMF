@@ -479,15 +479,15 @@ async function selection(spec: Spec, skipIndex: boolean, signal?: AbortSignal) {
   }, signal);
   const explicitAssets = new Set(literalAssets);
   const adapters = sourceAdapters(spec);
+  const indexer = indexerConfiguration(spec);
   const extToLang = new Map<string, string>();
   for (const adapter of adapters) {
-    if (!adapter.scip?.command) throw new Error(`No SCIP indexer for ${adapter.id}`);
+    if (!indexer.effective[adapter.id]?.command) throw new Error(`No SCIP indexer for ${adapter.id}`);
     for (const ext of adapter.extensions) {
       const key = ext.toLowerCase();
       if (!extToLang.has(key)) extToLang.set(key, adapter.id);
     }
   }
-  const indexer = indexerConfiguration(spec);
   const { codeEntries, globAssetFiles } = await walkRepository({
     rootDir,
     includeGlobs: source.include,

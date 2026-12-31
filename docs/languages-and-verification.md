@@ -15,7 +15,7 @@ Every language pack implements `LanguageAdapter` (`src/languages/contract.ts`), 
 
 ### Command Resolution & Customization
 1. Built-in adapters live in `src/languages/packs/`.
-2. `config.languages.<id>` can define a new language (requires `extensions`) or extend/override a built-in adapter (`aliases`, `ignorePatterns`, `build`, `test`, `lint`, `format`, `scipCommand`, `lockfiles`, `cacheEnv`).
+2. `config.languages.<id>` can define a new language (requires `extensions`) or extend/override a built-in adapter (`aliases`, `ignorePatterns`, `build`, `test`, `lint`, `format`, `lockfiles`, `cacheEnv`). Custom source SCIP indexers are configured under `source.indexing.indexers.<id>`.
 3. `config.target.commands.{build,test,lint,format}` overrides the target adapter per migration: pass a command string, `{ workspace, unit? }`, or `false` to disable a check entirely.
 
 ## Built-In Language Adapters (21)
@@ -57,8 +57,8 @@ flowchart LR
     Tree --> Exec["Direct exec or shell\nCI=1 + adapter cache/offline env\n+ RAA_SCOPE / RAA_UNIT_*"]
     Scratch --> Exec
     Src["Immutable Source Snapshot\n(read-only: RAA_SOURCE_PATH)"] -.-> Exec
-    OracleAssets["oracle.assetsPath\n(read-only: RAA_ORACLE_ASSETS)"] -.-> Exec
-    Net["Optional Oracle IPC\nunix-socket dir or loopbackListeners"] -.-> Exec
+    Readable["oracle.readablePaths\n(read-only mounts)"] -.-> Exec
+    Net["Optional Oracle Network\nloopback or unix-socket dir"] -.-> Exec
   end
 
   Exec --> Result["CheckResult\n(exitCode, durationMs, max 32 KiB output)"]
@@ -66,7 +66,7 @@ flowchart LR
 ```
 
 - **Environment variables exposed to checks:** `RAA_SCOPE` (`scaffold` | `unit` | `workspace`), `RAA_SOURCE_PATH`, `RAA_TARGET_PATH`, and when unit-scoped: `RAA_UNIT_ID`, `RAA_UNIT_PATH`, `RAA_UNIT_PACKAGE`.
-- **Oracle configuration (`target.oracle`):** Runs at `workspace` scope during `finalize`. Supports `command`, custom `timeoutMs`, read-only `assetsPath` (`$RAA_ORACLE_ASSETS`) and extra `readablePaths`, `confinement: "confined" | "none"`, `network: "none" | "loopback" | "unix-socket"` (`$RAA_ORACLE_SOCKET_DIR`), `loopbackListeners` (inherited loopback FDs managed by Cadre), and host-managed sidecar `services` (matched via `matchFilters` when filtering oracle runs). Untruncated oracle stdout/stderr logs are streamed to disk via pre-opened file descriptors under `<stateDir>/oracle-logs/` and exposed to confined repair agents through the host-side `raa-verify` HTTP MCP server (`verify_workspace`, `list_oracle_logs`, `read_oracle_log`).
+- **Oracle configuration (`target.oracle`):** Runs at `workspace` scope during `finalize`. Supports `command`, custom `timeoutMs`, read-only `readablePaths`, `confinement: "confined" | "none"`, `network: "none" | "loopback" | "unix-socket"` (`$RAA_ORACLE_SOCKET_DIR`), and host-managed sidecar `services` (matched via `matchFilters` when filtering oracle runs). Untruncated oracle stdout/stderr logs are streamed to disk via pre-opened file descriptors under `<stateDir>/oracle-logs/` and exposed to confined repair agents through the host-side `raa-verify` HTTP MCP server (`verify_workspace`, `list_oracle_logs`, `read_oracle_log`).
 - **Formatting & reconciliation write-back:** `formatInSandbox` and `reconcileInSandbox` execute in an isolated clone and copy back only changed regular files within the allowed target paths before committing.
 
 ## Cohesive Check, Repair & Review Loops
