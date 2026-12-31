@@ -2,30 +2,36 @@ import { existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { isSqliteBusyError, sqliteErrorCode } from '../advisory-lock.ts';
-import { sourceRange, type FileUnitOwnership, type GuidanceRecord, type SourceRange } from '../contracts.ts';
+import type { FileUnitOwnership, GuidanceRecord, SourceRange } from '../contracts.ts';
 import { readLiveObservation, type LiveObservation } from './live.ts';
-import { open, SCHEMA_VERSION, snapshot } from './schema.ts';
-import * as sql from './sql.generated.ts';
+import { readTaskDepsMap, readUnitDepsMap } from './plan-store.ts';
 import {
+  idRowSchema,
   mapAttempt,
+  mapAttemptSummary,
   mapCheckpoint,
   mapEvent,
   mapGuidance,
   mapRun,
   mapTask,
   mapUnit,
-  readTaskDepsMap,
-  readUnitDepsMap,
+  sourceRangeArraySchema,
+  stringArraySchema,
+  totalRowSchema,
+  unitDepRowSchema,
   type AttemptRecord,
+  type AttemptSummaryRecord,
   type CheckpointRecord,
   type EventRecord,
   type RunRecord,
   type TaskRecord,
   type UnitRecord,
-} from './store.ts';
+} from './records.ts';
+import { open, SCHEMA_VERSION, snapshot } from './schema.ts';
+import * as sql from './sql.generated.ts';
 import type { Statements } from './transaction.ts';
 
-export { readLiveObservation, type LiveObservation };
+export { readLiveObservation, type AttemptSummaryRecord, type LiveObservation };
 
 export type RunAvailability = 'absent' | 'uninitialized' | 'ready' | 'unreadable' | 'unsupported';
 
@@ -64,30 +70,6 @@ export interface RunSummary {
   readonly recentEvents: readonly EventRecord[];
 }
 
-export interface AttemptSummaryRecord {
-  readonly id: number;
-  readonly sessionId: string;
-  readonly unitId: string | null;
-  readonly taskId: string | null;
-  readonly scope: AttemptRecord['scope'];
-  readonly kind: AttemptRecord['kind'];
-  readonly role: AttemptRecord['role'];
-  readonly model: string | null;
-  readonly promptHash: string | null;
-  readonly baseCommit: string | null;
-  readonly resultCommit: string | null;
-  readonly status: AttemptRecord['status'];
-  readonly summary: string | null;
-  readonly inputTokens: number | null;
-  readonly outputTokens: number | null;
-  readonly cacheRead: number | null;
-  readonly cacheWrite: number | null;
-  readonly cost: number | null;
-  readonly durationMs: number | null;
-  readonly startedAt: number;
-  readonly endedAt: number | null;
-}
-
 export interface PageResult<T> {
   readonly items: readonly T[];
   readonly total: number;
@@ -109,9 +91,6 @@ export interface RunFacts {
 const versionRow = z.object({ user_version: z.number() });
 const unchangedRow = z.object({ id: z.string(), revision: z.number(), owner: z.string().nullable() });
 const statusCountRow = z.object({ status: z.string(), count: z.number() });
-const totalCountRow = z.object({ total: z.number() });
-const unitIdRow = z.object({ id: z.string() });
-const unitDepRow = z.object({ unit_id: z.string(), depends_on: z.string() });
 const costTotalsRow = z.object({
   calls: z.number(),
   input_tokens: z.number(),
@@ -120,29 +99,6 @@ const costTotalsRow = z.object({
   cache_write: z.number(),
   cost: z.number().nullable(),
   active_count: z.number(),
-});
-const attemptSummaryRow = z.object({
-  id: z.number(),
-  session_id: z.string(),
-  unit_id: z.string().nullable(),
-  task_id: z.string().nullable(),
-  scope: z.enum(['setup', 'unit', 'finalization']),
-  kind: z.enum(['plan', 'plan-unit', 'replan', 'scaffold', 'task', 'check', 'repair', 'review', 'conflict', 'merge']),
-  role: z.enum(['planner', 'worker', 'reviewer']).nullable(),
-  model: z.string().nullable(),
-  prompt_hash: z.string().nullable(),
-  base_commit: z.string().nullable(),
-  result_commit: z.string().nullable(),
-  status: z.enum(['running', 'passed', 'failed', 'paused', 'cancelled', 'interrupted']),
-  summary: z.string().nullable(),
-  input_tokens: z.number().nullable(),
-  output_tokens: z.number().nullable(),
-  cache_read: z.number().nullable(),
-  cache_write: z.number().nullable(),
-  cost: z.number().nullable(),
-  duration_ms: z.number().nullable(),
-  started_at: z.number(),
-  ended_at: z.number().nullable(),
 });
 const unreadableSqliteCodes = new Set([1, 3, 10, 11, 14, 26]);
 
@@ -256,7 +212,7 @@ function readUnitDepsForIds(db: Statements, unitIds: readonly string[]): Map<str
   const deps = new Map<string, string[]>();
   if (!unitIds.length) return deps;
   for (const raw of db.prepare(sql.READ_UNIT_DEPS_FOR_IDS).all(JSON.stringify(unitIds))) {
-    const row = unitDepRow.parse(raw);
+    const row = unitDepRowSchema.parse(raw);
     const list = deps.get(row.unit_id);
     if (list) list.push(row.depends_on);
     else deps.set(row.unit_id, [row.depends_on]);
@@ -271,9 +227,9 @@ export function readUnitsPage(
   const limit = Math.max(1, Math.min(500, Math.trunc(options.limit ?? 100)));
   const offset = Math.max(0, Math.trunc(options.offset ?? 0));
   const status = options.status ?? null;
-  const { total } = totalCountRow.parse(db.prepare(sql.READ_UNITS_COUNT).get(status, status));
+  const { total } = totalRowSchema.parse(db.prepare(sql.READ_UNITS_COUNT).get(status, status));
   const rawRows = db.prepare(sql.READ_UNITS_PAGE).all(status, status, limit, offset);
-  const deps = readUnitDepsForIds(db, rawRows.map(raw => unitIdRow.parse(raw).id));
+  const deps = readUnitDepsForIds(db, rawRows.map(raw => idRowSchema.parse(raw).id));
   const items = rawRows.map(row => mapUnit(row, deps));
   return { items, total, hasMore: offset + items.length < total };
 }
@@ -293,37 +249,12 @@ export function readAttemptsPage(
   const unitId = options.unitId ?? null;
   const taskId = options.taskId ?? null;
   const status = options.status ?? null;
-  const { total } = totalCountRow.parse(
+  const { total } = totalRowSchema.parse(
     db.prepare(sql.READ_ATTEMPTS_COUNT).get(unitId, unitId, taskId, taskId, status, status),
   );
   const items = db.prepare(sql.READ_ATTEMPTS_PAGE)
     .all(unitId, unitId, taskId, taskId, status, status, limit, offset)
-    .map(raw => {
-      const row = attemptSummaryRow.parse(raw);
-      return {
-        id: row.id,
-        sessionId: row.session_id,
-        unitId: row.unit_id,
-        taskId: row.task_id,
-        scope: row.scope,
-        kind: row.kind,
-        role: row.role,
-        model: row.model,
-        promptHash: row.prompt_hash,
-        baseCommit: row.base_commit,
-        resultCommit: row.result_commit,
-        status: row.status,
-        summary: row.summary,
-        inputTokens: row.input_tokens,
-        outputTokens: row.output_tokens,
-        cacheRead: row.cache_read,
-        cacheWrite: row.cache_write,
-        cost: row.cost,
-        durationMs: row.duration_ms,
-        startedAt: row.started_at,
-        endedAt: row.ended_at,
-      };
-    });
+    .map(mapAttemptSummary);
   return { items, total, hasMore: offset + items.length < total };
 }
 
@@ -432,10 +363,8 @@ const unitSourceRow = z.object({
   sources_json: z.string(),
   ranges_json: z.string().nullable(),
 });
-const stringArraySchema = z.array(z.string());
-const sourceRangeArraySchema = z.array(sourceRange);
 
-export function readUnitSourceOwnership(db: Statements): FileUnitOwnership[] {
+function readUnitSourceOwnership(db: Statements): FileUnitOwnership[] {
   const ownership: FileUnitOwnership[] = [];
   for (const raw of db.prepare(sql.READ_UNIT_SOURCES).all()) {
     const row = unitSourceRow.parse(raw);

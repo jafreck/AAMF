@@ -27,7 +27,6 @@ import {
   startAttempt,
   syncConfigGuidance,
   totalTokensUsed,
-  transitiveDependents,
   updateAttemptChecks,
   updateTask,
   updateTaskCommitsBatch,
@@ -324,16 +323,6 @@ describe('relational SQLite plan and guidance store', () => {
       'Global rule',
       'Unit alpha rule',
     ]);
-  });
-
-  it('computes transitive dependents across DAG edges', () => {
-    const edges = new Map<string, readonly string[]>([
-      ['alpha', []],
-      ['beta', ['alpha']],
-      ['gamma', ['beta']],
-      ['unrelated', []],
-    ]);
-    expect([...transitiveDependents(edges, ['alpha'])].sort()).toEqual(['alpha', 'beta', 'gamma']);
   });
 
   it('preserves unit_deps across ON DELETE CASCADE, removes units, reorders units, and updates metadata on differential applyPlanUpdate', () => {

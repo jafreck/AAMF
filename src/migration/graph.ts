@@ -51,3 +51,29 @@ export async function runGraph<T extends GraphContext>(
   signal.throwIfAborted();
   if (result.status !== 'completed') throw unwrapGraphError(result.error) ?? new Error(`${name}: ${result.status}`);
 }
+
+export function transitiveDependents(
+  edges: ReadonlyMap<string, readonly string[]>,
+  roots: readonly string[],
+): Set<string> {
+  const reverse = new Map<string, string[]>();
+  for (const [node, deps] of edges) {
+    for (const dep of deps) {
+      const list = reverse.get(dep);
+      if (list) list.push(node);
+      else reverse.set(dep, [node]);
+    }
+  }
+  const impacted = new Set<string>(roots);
+  const queue = [...roots];
+  for (let head = 0; head < queue.length; head++) {
+    const current = queue[head]!;
+    for (const dependent of reverse.get(current) ?? []) {
+      if (!impacted.has(dependent)) {
+        impacted.add(dependent);
+        queue.push(dependent);
+      }
+    }
+  }
+  return impacted;
+}
