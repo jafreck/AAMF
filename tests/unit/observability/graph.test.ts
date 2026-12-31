@@ -20,9 +20,9 @@ import {
   buildCoverageModel,
   disambiguateCommunityLabels,
 } from '../../../src/observability/client/lore-model.ts';
-import type { DashboardLoreGraph } from '../../../src/contracts.ts';
 import type {
   DashboardFinalization,
+  DashboardLoreGraph,
   DashboardSetup,
   DashboardStageStep,
   DashboardTask,

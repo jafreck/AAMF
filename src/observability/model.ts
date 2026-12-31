@@ -2,17 +2,19 @@ import type { Spec } from '../config.ts';
 import type {
   CheckName,
   CheckResult,
-  CodeFileContent,
   GuidanceRecord,
   GuidanceScope,
   Issue,
   SkippedSource,
   Stop,
-  TaskCodeFileResponse,
-  TaskCodePayload,
-  TaskTargetEntry,
   UndoPreview,
 } from '../contracts.ts';
+import type {
+  DashboardLoreCommunityDetail,
+  DashboardLoreCommunityUnitOwnership,
+  DashboardLoreGraph,
+  DashboardLoreNode,
+} from '../knowledge/lore-dashboard.ts';
 import type { LiveStatus } from '../state/live.ts';
 import type { CostTotals, RunAvailability, RunMarker } from '../state/read-model.ts';
 import type {
@@ -26,11 +28,11 @@ import type {
 
 export type {
   AttemptScope,
-  CodeFileContent,
+  DashboardLoreCommunityDetail,
+  DashboardLoreCommunityUnitOwnership,
+  DashboardLoreGraph,
+  DashboardLoreNode,
   ReviewMode,
-  TaskCodeFileResponse,
-  TaskCodePayload,
-  TaskTargetEntry,
 };
 export type RetryPreview = UndoPreview;
 
@@ -257,6 +259,35 @@ export interface ControlStateResponse {
 
 export interface ControlBootstrap extends ControlStateResponse {
   readonly token: string;
+}
+
+export interface CodeFileContent {
+  readonly path: string;
+  readonly content: string | null;
+  readonly missing: boolean;
+  readonly binary: boolean;
+  readonly truncated: boolean;
+}
+
+export interface TaskTargetEntry {
+  readonly path: string;
+  readonly change: 'added' | 'modified' | 'deleted' | 'planned';
+}
+
+export interface TaskCodePayload {
+  readonly taskId: string;
+  readonly unitId: string;
+  readonly status: 'pending' | 'running' | 'done' | 'paused' | 'failed';
+  readonly description: string;
+  readonly baseCommit: string | null;
+  readonly commitSha: string | null;
+  readonly sources: readonly string[];
+  readonly targets: readonly TaskTargetEntry[];
+}
+
+export interface TaskCodeFileResponse {
+  readonly file: CodeFileContent;
+  readonly diff: string | null;
 }
 
 export interface TaskCodeReader {

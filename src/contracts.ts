@@ -99,38 +99,6 @@ export interface FileUnitOwnership {
   readonly ranges: readonly LineRange[] | null;
 }
 
-export interface DashboardLoreNode extends CommunityGraphNode {
-  readonly unitIds: readonly string[];
-  readonly hasEntryPoint: boolean;
-  readonly hasSplitFile: boolean;
-  readonly skipped: boolean;
-}
-
-export interface DashboardLoreGraph extends Omit<CommunityGraphResult, 'nodes'> {
-  readonly nodes: readonly DashboardLoreNode[];
-  readonly cycles: readonly (readonly string[])[];
-}
-
-export interface DashboardLoreCommunityUnitOwnership {
-  readonly unitId: string;
-  readonly wholeFiles: readonly string[];
-  readonly totalWholeFiles: number;
-  readonly partialFiles: readonly {
-    readonly filePath: string;
-    readonly ranges: readonly LineRange[];
-  }[];
-  readonly totalPartialFiles: number;
-}
-
-export interface DashboardLoreCommunityDetail extends CommunityResolution {
-  readonly totalWholeFiles: number;
-  readonly totalPartialFiles: number;
-  readonly hasEntryPoint: boolean;
-  readonly hasSplitFile: boolean;
-  readonly unitIds: readonly string[];
-  readonly unitOwnership: readonly DashboardLoreCommunityUnitOwnership[];
-}
-
 export const issue = z.strictObject({
   id,
   message: z.string().min(1),
@@ -249,35 +217,6 @@ export interface RewindResult {
   readonly toCommit: string;
   readonly archiveRef: string | null;
   readonly discardedCheckpoints: readonly string[];
-}
-
-export interface CodeFileContent {
-  readonly path: string;
-  readonly content: string | null;
-  readonly missing: boolean;
-  readonly binary: boolean;
-  readonly truncated: boolean;
-}
-
-export interface TaskTargetEntry {
-  readonly path: string;
-  readonly change: 'added' | 'modified' | 'deleted' | 'planned';
-}
-
-export interface TaskCodePayload {
-  readonly taskId: string;
-  readonly unitId: string;
-  readonly status: 'pending' | 'running' | 'done' | 'paused' | 'failed';
-  readonly description: string;
-  readonly baseCommit: string | null;
-  readonly commitSha: string | null;
-  readonly sources: readonly string[];
-  readonly targets: readonly TaskTargetEntry[];
-}
-
-export interface TaskCodeFileResponse {
-  readonly file: CodeFileContent;
-  readonly diff: string | null;
 }
 
 export const checkNameSchema = z.enum(['build', 'test', 'lint', 'format', 'oracle', 'dependencies']);

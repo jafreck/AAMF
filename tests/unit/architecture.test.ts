@@ -72,6 +72,7 @@ const allowedLayers: Readonly<Record<Layer, readonly Layer[]>> = {
 const allowedTypeOnlyLayers: Partial<Readonly<Record<Layer, readonly Layer[]>>> = {
   observability: ['state'],
   client: ['state'],
+  run: ['observability'],
 };
 
 const forbiddenExternals: Partial<Readonly<Record<Layer, ReadonlySet<string>>>> = {
@@ -424,11 +425,17 @@ it('enforces the layer matrix and allowlists directly', () => {
       import { readFileSync } from 'node:fs';
       import { loadSpec } from '../../config.ts';
       import { serve } from '../server.ts';
-      import type { DashboardLoreGraph } from '../../contracts.ts';
-      import type { DashboardSnapshot } from '../model.ts';
+      import type { Stop } from '../../contracts.ts';
+      import type { DashboardLoreGraph, DashboardSnapshot } from '../model.ts';
       import type { AttemptRecord } from '../../state/store.ts';
       export { readFileSync, loadSpec, serve };
-      export type { DashboardLoreGraph, DashboardSnapshot, AttemptRecord };
+      export type { Stop, DashboardLoreGraph, DashboardSnapshot, AttemptRecord };
+    `,
+    'run.ts': `
+      import type { TaskCodePayload } from './observability/model.ts';
+      import { serve } from './observability/server.ts';
+      export { serve };
+      export type { TaskCodePayload };
     `,
     'observability/client.generated.ts': 'export const css: string = "body{}";\nconst client: string = "console.log(1);";\nexport default client;\n',
     'config.ts': '',
@@ -454,6 +461,7 @@ it('enforces the layer matrix and allowlists directly', () => {
     'observability/client/main.tsx: undeclared browser dependency node:fs',
     'observability/client/main.tsx: layer client may not import non-browser target config.ts',
     'observability/client/main.tsx: layer client may not import non-browser target observability/server.ts',
+    'run.ts: layer run may not import observability (observability/server.ts)',
     'backend.ts: forbidden external commander in backend',
     'reporting/index.ts: layer reporting may not import observability (observability/view.ts)',
     'languages/pack.ts: layer languages may not import state (state/store.ts)',

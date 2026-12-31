@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import type { DashboardLoreCommunityDetail, DashboardLoreGraph } from '../../contracts.ts';
-import type { DashboardSnapshot } from '../model.ts';
+import type { DashboardLoreCommunityDetail, DashboardLoreGraph, DashboardSnapshot } from '../model.ts';
 import { DiagnosticsBox, InspectorShell, MissingEntity } from './inspector-primitives.tsx';
 import { disambiguateCommunityLabels } from './lore-model.ts';
 import { CommunityFlags, formatCommunityStats, formatLineRanges } from './lore-shared.tsx';

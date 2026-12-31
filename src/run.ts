@@ -7,20 +7,22 @@ import {
   DomainError,
   immutable,
   type CheckRunner,
-  type CodeFileContent,
   type Dispatch,
   type GuidanceRecord,
   type GuidanceScope,
   type Plan,
   type Revision,
   type Stop,
-  type TaskCodeFileResponse,
-  type TaskCodePayload,
-  type TaskTargetEntry,
   type UndoPreview,
   type VerifyMcpOptions,
   type VerifyMcpServer,
 } from './contracts.ts';
+import type {
+  CodeFileContent,
+  TaskCodeFileResponse,
+  TaskCodePayload,
+  TaskTargetEntry,
+} from './observability/model.ts';
 import {
   cleanupOrphans,
   indexSource,

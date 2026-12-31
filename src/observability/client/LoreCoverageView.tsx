@@ -1,6 +1,5 @@
 import { useMemo, useState } from 'react';
-import type { DashboardLoreGraph } from '../../contracts.ts';
-import type { DashboardSnapshot, DashboardUnit } from '../model.ts';
+import type { DashboardLoreGraph, DashboardSnapshot, DashboardUnit } from '../model.ts';
 import { buildCoverageModel, type CoverageFilter } from './lore-model.ts';
 import { CommunityFlags, CommunityUnitChips, formatCommunityStats, LoreBreadcrumbs } from './lore-shared.tsx';
 

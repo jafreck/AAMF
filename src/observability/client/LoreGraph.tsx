@@ -1,7 +1,6 @@
 import { useMemo } from 'react';
 import { Handle, Position, type Edge, type Node, type NodeProps, type NodeTypes } from '@xyflow/react';
-import type { DashboardLoreGraph } from '../../contracts.ts';
-import type { DashboardSnapshot, DashboardUnit } from '../model.ts';
+import type { DashboardLoreGraph, DashboardSnapshot, DashboardUnit } from '../model.ts';
 import { buildOrthogonalEdges, GraphCanvas, useAsyncLayout, type EdgeStyleConfig } from './graph-shared.tsx';
 import { layoutGraph } from './layout.ts';
 import { buildArchitectureModel, type CoverageStatus } from './lore-model.ts';
