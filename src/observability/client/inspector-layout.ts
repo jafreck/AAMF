@@ -1,7 +1,7 @@
 export const DEFAULT_INSPECTOR_WIDTH = 380;
 export const MIN_INSPECTOR_WIDTH = 280;
-export const MIN_MAIN_PANE_WIDTH = 240;
-export const MAX_INSPECTOR_RATIO = 0.7;
+const MIN_MAIN_PANE_WIDTH = 240;
+const MAX_INSPECTOR_RATIO = 0.7;
 export const INSPECTOR_STEP_PX = 24;
 
 export function maxInspectorWidth(viewportWidth: number): number {

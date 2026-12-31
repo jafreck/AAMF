@@ -40,7 +40,7 @@ import { execute } from './migration/runner.ts';
 import { MigrationPausedError, type RecoverySession, type Services, type UndoServices } from './migration/services.ts';
 import { checkPaths } from './preflight.ts';
 import { containsPath, errorCode } from './platform.ts';
-import { ReportGenerator } from './reporting/index.ts';
+import { generateReport } from './reporting/index.ts';
 import { openLiveSession } from './state/live.ts';
 import { queryRun, readFacts, readTaskContext, runAvailability } from './state/read-model.ts';
 import { claim, finish, open, snapshot } from './state/schema.ts';
@@ -91,15 +91,14 @@ function applyModelOverride(spec: Spec, modelName?: string): Spec {
   return immutable(next);
 }
 
-export async function writeSessionReport(spec: Spec, db: DatabaseSync, session: string): Promise<string> {
+async function writeSessionReport(spec: Spec, db: DatabaseSync, session: string): Promise<string> {
   const facts = readFacts(db);
   if (!facts) return join(spec.stateDir, 'reports');
-  const generator = new ReportGenerator();
   const directory = join(spec.stateDir, 'reports');
   await mkdir(directory, { recursive: true, mode: 0o700 });
   for (const [ext, content] of [
-    ['json', JSON.stringify(generator.generate(facts, 'json'), null, 2)],
-    ['md', generator.generate(facts, 'markdown')],
+    ['json', JSON.stringify(generateReport(facts, 'json'), null, 2)],
+    ['md', generateReport(facts, 'markdown')],
   ] as const) {
     const target = join(directory, `${session}.${ext}`);
     const staged = `${target}.tmp`;

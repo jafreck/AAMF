@@ -29,7 +29,7 @@ export { database } from './run.ts';
 export type { Action, DryRunPreview } from './run.ts';
 export { inspectViews, RunObservations, type InspectView } from './observability/observations.ts';
 export type { DashboardCapabilities, DashboardSnapshot, RunInvalidation } from './observability/model.ts';
-export { ReportGenerator, type ReportJson } from './reporting/index.ts';
+export { generateReport, type ReportJson } from './reporting/index.ts';
 export { runAvailability, type CostTotals, type RunAvailability, type RunFacts, type RunMarker } from './state/read-model.ts';
 export type { RewindResult, UndoPreview, UndoResult } from './migration/recovery.ts';
 export type {
@@ -185,7 +185,7 @@ class RuntimeRun implements MigrationRun {
   }
 }
 
-export class RaaRuntime implements MigrationBackend {
+class RaaRuntime implements MigrationBackend {
   preflight(spec: MigrationSpec, options: PreflightOptions = {}): Promise<PreflightReport> {
     return runPreflight(spec, options.skipIndex ?? false, signalOf(options));
   }

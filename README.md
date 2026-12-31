@@ -26,7 +26,7 @@
 - **Durable, steerable runs:** Pause, stop, or recover from a crash and pick up where you left off. Plan state, costs, failures, and history persist across restarts, and you can add targeted guidance, adjust checks, or switch models between resumes without starting over.
 - **Focused, codebase-aware agents:** A simple three-role workflow (plan, build, review) keeps migrations predictable. Instead of stuffing your whole repo into prompts, agents query a structural index of your source code to pull in exact symbols and relationships on demand.
 - **Verified with your real toolchain:** Start with 21 built-in languages or configure your own. Each module is built, tested, and optionally checked against an oracle inside an isolated sandbox, and real failures feed directly into bounded repair loops.
-- **Real-time visibility:** Watch and steer migrations in a local workbench (`raa ui` / `raa visualize`). Explore module dependencies, Lore index coverage, attempt timelines, errors, config, and token cost live, or pull snapshots and summary reports from the CLI.
+- **Real-time visibility:** Watch and steer migrations in a local workbench (`raa ui`). Explore module dependencies, Lore index coverage, attempt timelines, errors, config, and token cost live, or pull snapshots and summary reports from the CLI.
 
 ## Projects Ported Using RAA
 
@@ -168,7 +168,7 @@ raa run -c migration.config.json --dry-run
 # 3. Execute the migration (add --ui --open for the live workbench, or stop early with --until plan | skeleton | unit:<id>)
 raa run -c migration.config.json
 
-# 4. Monitor or steer live in a browser (alias: raa visualize)
+# 4. Monitor or steer live in a browser
 raa ui -c migration.config.json --open
 
 # 5. Export the verified result to a target branch or tag
@@ -194,9 +194,9 @@ All commands accept `-c, --config <path>` (default `migration.config.json`) and 
 | `raa guidance list` | List stored guidance entries | `--active` |
 | `raa guidance enable\|disable <id>` | Toggle a guidance entry without deleting it | - |
 | `raa export [source]` | Compare-and-swap export `head` or a recorded checkpoint (`init`, `plan`, `skeleton`, `unit:<id>`, `final`) to a Git ref | `--ref <refs/heads/...\|refs/tags/...>`, `--expect <oid>` |
-| `raa inspect [view] [id]` (`status`) | Print dashboard snapshot, named view, or single `attempt <id>` | `--view overview\|units\|tasks\|guidance\|checkpoints\|cost\|failures\|events\|attempts` |
-| `raa report` | Render run summary as Markdown or JSON | `--json` |
-| `raa ui` (`visualize`) | Serve the live React Flow workbench and control plane on `127.0.0.1` | `--port <port>`, `--open`, `--read-only` |
+| `raa inspect [view] [id]` | Print dashboard snapshot, named view (`units\|tasks\|guidance\|checkpoints\|cost\|failures\|events\|attempts`), or single `attempt <id>` | - |
+| `raa report` | Render run summary as Markdown (or JSON with `--json`) | - |
+| `raa ui` | Serve the live React Flow workbench and control plane on `127.0.0.1` | `--port <port>`, `--open`, `--read-only` |
 
 `--until <boundary>` accepts `init`, `plan`, `skeleton`, `unit:<id>`, or `final` (default).
 

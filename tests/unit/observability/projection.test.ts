@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { invalidationKey, isUnitJitPending } from '../../../src/observability/model.ts';
 import { renderDashboardPage } from '../../../src/observability/page.ts';
 import { projectFacts } from '../../../src/observability/projection.ts';
-import { ReportGenerator } from '../../../src/reporting/index.ts';
+import { generateReport } from '../../../src/reporting/index.ts';
 import { readFacts } from '../../../src/state/read-model.ts';
 import { claim, finish, open } from '../../../src/state/schema.ts';
 import {
@@ -34,8 +34,7 @@ describe('observability projection and reporting', () => {
     addGuidance(db, { scope: 'unit', targetId: 'beta', body: 'Keep beta non-blocking' });
 
     const activeFacts = readFacts(db)!;
-    const generator = new ReportGenerator();
-    const activeJson = generator.generate(activeFacts, 'json');
+    const activeJson = generateReport(activeFacts, 'json');
     expect(activeJson.units).toEqual({
       total: 3,
       done: 1,
@@ -119,14 +118,14 @@ describe('observability projection and reporting', () => {
     expect(snapshot.guidance).toHaveLength(1);
     expect(snapshot.checkpoints[0].name).toBe('skeleton');
 
-    const json = generator.generate(failedFacts, 'json');
+    const json = generateReport(failedFacts, 'json');
     expect(json.units.done).toBe(1);
     expect(json.units.failed).toBe(1);
     expect(json.units.inProgress).toBe(0);
     expect(json.error).toContain('Verification failed on beta');
     expect(json.activeGuidance).toHaveLength(1);
 
-    const md = generator.generate(failedFacts, 'markdown');
+    const md = generateReport(failedFacts, 'markdown');
     expect(md).toContain('# Migration Report: sample');
     expect(md).toContain('0 in progress');
     expect(md).toContain('## Error\n\n````\nVerification failed on beta\n```ts\nexpect(1).toBe(2)\n```\n````');
@@ -142,7 +141,7 @@ describe('observability projection and reporting', () => {
     finish(writer, 'paused');
 
     const facts = readFacts(db)!;
-    const md = new ReportGenerator().generate(facts, 'markdown');
+    const md = generateReport(facts, 'markdown');
     expect(md).not.toContain('## Checkpoints');
     expect(md).not.toContain('## Error');
   });

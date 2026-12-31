@@ -1,6 +1,6 @@
 # Observability, React Flow Workbench & Reporting
 
-All observability reads (the live React Flow workbench, CLI `inspect`/`status`, and Markdown/JSON reports) go through a single read-only projection layer (`src/state/read-model.ts` -> `src/observability/observations.ts`). Observers never acquire write locks or mutate `run.db`; optional control-plane actions in `raa ui` delegate to the CLI/backend via authenticated `POST` endpoints.
+All observability reads (the live React Flow workbench, CLI `inspect`, and Markdown/JSON reports) go through a single read-only projection layer (`src/state/read-model.ts` -> `src/observability/observations.ts`). Observers never acquire write locks or mutate `run.db`; optional control-plane actions in `raa ui` delegate to the CLI/backend via authenticated `POST` endpoints.
 
 ## End-to-End Observability Data Flow
 
@@ -42,7 +42,7 @@ flowchart LR
 ### Live Session Detection (`src/state/live.ts`)
 While a session runs, `openLiveSession()` atomically writes `<stateDir>/live.json` with the active `phase` (`starting`, `indexing`, `planning`, `scaffolding`, `executing`, `finalizing`, `recovery`, `finishing`), `detail`, `runId`, `session`, and `pid`. Observers combine `probeSessionLock()` on `session.lock` with `live.json` and `runs.owner` to distinguish an actively running process from a crashed or idle run.
 
-## React Flow Workbench (`raa ui` / `raa visualize`)
+## React Flow Workbench (`raa ui`)
 
 Launch locally with:
 
@@ -79,10 +79,9 @@ The server binds strictly to `127.0.0.1`, validates `Host`/`Origin` headers, pro
 
 ## CLI Inspection & Reports
 
-### `raa inspect [view] [id]` (alias: `raa status`)
+### `raa inspect [view] [id]`
 - With no arguments, prints the full `DashboardSnapshot` JSON.
-- With a view name (or `--view <name>`):
-  - `overview`: JSON summary report (`ReportJson`)
+- With a view name:
   - `units`: All `units` rows with dependencies, commits, and repair/review counters
   - `tasks`: All `tasks` rows with sources, paths, dependencies, and commit SHAs
   - `guidance`: All stored guidance entries (active and disabled)

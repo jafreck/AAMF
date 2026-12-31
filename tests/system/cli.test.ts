@@ -48,10 +48,13 @@ describe('CLI guidance, inspect, and report commands', () => {
         expect(await main(['-c', cfgPath, 'inspect', 'units'])).toBe(0);
         expect(JSON.parse(logs.at(-1)!)).toHaveLength(3);
 
-        expect(await main(['-c', cfgPath, 'status', 'units'])).toBe(0);
-        expect(JSON.parse(logs.at(-1)!)).toHaveLength(3);
+        expect(await main(['-c', cfgPath, 'report'])).toBe(0);
+        expect(logs.at(-1)).toContain('# Migration Report: cli-test');
 
         expect(await main(['-c', cfgPath, 'report', '--json'])).toBe(0);
+        expect(JSON.parse(logs.at(-1)!).name).toBe('cli-test');
+
+        expect(await main(['--json', '-c', cfgPath, 'report'])).toBe(0);
         expect(JSON.parse(logs.at(-1)!).name).toBe('cli-test');
 
         const errors: string[] = [];
@@ -60,6 +63,11 @@ describe('CLI guidance, inspect, and report commands', () => {
         try {
           expect(await main(['--json', '-c', cfgPath, 'inspect'])).toBe(0);
           expect(JSON.parse(logs.at(-1)!).run.name).toBe('cli-test');
+          expect(await main(['-c', cfgPath, 'status', 'units'])).not.toBe(0);
+          expect(await main(['-c', cfgPath, 'visualize'])).not.toBe(0);
+          expect(await main(['-c', cfgPath, 'inspect', '--view', 'units'])).not.toBe(0);
+          expect(await main(['-c', cfgPath, 'inspect', 'overview'])).toBe(1);
+          expect(errors.at(-1)).toContain('Invalid inspection view: overview');
           expect(await main(['--unknown-flag', '-c', cfgPath, 'inspect'])).not.toBe(0);
           expect(await main(['-c', cfgPath, 'run'])).toBe(1);
           expect(errors.at(-1)).toContain('Run exists; use resume');
