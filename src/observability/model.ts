@@ -197,6 +197,12 @@ export function formatCost(cost: number | null | undefined, empty = '-'): string
   return cost !== null && cost !== undefined ? `$${cost.toFixed(4)}` : empty;
 }
 
+export function formatCompactCount(count: number): string {
+  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M`;
+  if (count >= 1_000) return `${(count / 1_000).toFixed(1)}k`;
+  return String(count);
+}
+
 export interface ConfigSummary {
   readonly name: string;
   readonly sourcePath: string;

@@ -1,6 +1,7 @@
 import type { Issue } from '../../contracts.ts';
 import type { AttemptRecord } from '../../state/store.ts';
 import {
+  formatCompactCount,
   formatCost,
   formatDuration,
   isBlockingFinding,
@@ -8,7 +9,7 @@ import {
   type StageStepStatus,
 } from '../model.ts';
 
-export { formatCost, formatDuration, isBlockingFinding, shortCommit };
+export { formatCompactCount, formatCost, formatDuration, isBlockingFinding, shortCommit };
 
 const kindLabels: Record<string, string> = {
   plan: 'Plan',
@@ -31,12 +32,6 @@ export function formatOracleStatus(status: StageStepStatus | null): string {
 
 export function formatStepStatus(status: StageStepStatus): string {
   return status === 'failed' ? 'fail' : status;
-}
-
-export function formatCompactCount(count: number): string {
-  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M`;
-  if (count >= 1_000) return `${(count / 1_000).toFixed(1)}k`;
-  return String(count);
 }
 
 export function latestReviewFindings(

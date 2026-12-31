@@ -5,7 +5,7 @@ import { runIdentityDigest, type Spec } from '../config.ts';
 import * as sql from './sql.generated.ts';
 import { atomic, write, type Writer } from './transaction.ts';
 
-export { atomic, write, type Statements, type Writer } from './transaction.ts';
+export { atomic, write, type Writer } from './transaction.ts';
 
 export const SCHEMA_VERSION = 302;
 export type RunStatus = 'init' | 'planned' | 'scaffolded' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled';

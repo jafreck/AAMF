@@ -18,16 +18,12 @@ import { defaultEnv } from './packs/shared.ts';
 export { builtins, cacheEnvironment, sharedCacheEnvironment };
 export type {
   CommandOutput,
-  DependencyCapability,
   DependencyEntry,
   FormatCapability,
   LanguageAdapter,
-  LanguageEnv,
-  LockfileCapability,
   ParsedPackageManifest,
   ResolvedCommands,
   SandboxCommandRunner,
-  ScipCapability,
   ScopedCommand,
 } from './contract.ts';
 

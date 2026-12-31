@@ -1,14 +1,8 @@
 import type { GuidanceRecord } from '../contracts.ts';
 import type { CheckpointRecord } from '../state/store.ts';
 import type { DashboardSnapshot, PreflightSummary } from './model.ts';
-import { formatCost, shortCommit } from './model.ts';
+import { formatCompactCount, formatCost, shortCommit } from './model.ts';
 import type { LiveRunSummary } from './observations.ts';
-
-function compactTokens(count: number): string {
-  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M`;
-  if (count >= 1_000) return `${(count / 1_000).toFixed(1)}k`;
-  return String(count);
-}
 
 export function formatPreflightHuman(report: PreflightSummary): string {
   if (!report.ok) {
@@ -42,7 +36,7 @@ export function formatSnapshotHuman(snapshot: DashboardSnapshot): string {
     `  Units:        ${unitsDone}/${snapshot.units.length} done`,
     `  Tasks:        ${tasksDone}/${snapshot.tasks.length} done${activeCount ? ` · ${activeCount} active` : ''}`,
     `  Finalization: ${snapshot.finalization.status}${snapshot.finalization.oracleConfigured && snapshot.finalization.oracleStatus ? ` · oracle ${snapshot.finalization.oracleStatus}` : ''}`,
-    `  Usage:        ${snapshot.totals.calls} calls · ${compactTokens(totalTokens)} tokens${snapshot.totals.cost !== null ? ` · ${formatCost(snapshot.totals.cost)}` : ''}`,
+    `  Usage:        ${snapshot.totals.calls} calls · ${formatCompactCount(totalTokens)} tokens${snapshot.totals.cost !== null ? ` · ${formatCost(snapshot.totals.cost)}` : ''}`,
   ];
   if (snapshot.run.error) {
     lines.push(`  Error:        ${snapshot.run.error}`);

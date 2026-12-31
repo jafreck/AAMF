@@ -21,7 +21,7 @@ import {
   type PreflightSummary,
 } from './backend.ts';
 import { ConfigurationError, load } from './config.ts';
-import { DomainError, id, type Stop } from './contracts.ts';
+import { DomainError, stopSchema, type Stop } from './contracts.ts';
 import {
   formatCheckpointHuman,
   formatDryRunHuman,
@@ -43,11 +43,6 @@ function openBrowser(url: string) {
   child.once('error', error => console.error(JSON.stringify({ error: error.message })));
   child.unref();
 }
-
-const stopSchema = z.union([
-  z.enum(['init', 'plan', 'skeleton', 'final']),
-  z.templateLiteral(['unit:', id]),
-]);
 
 function redactEnvMap(env: Readonly<Record<string, string>>): Record<string, string> {
   return Object.fromEntries(Object.keys(env).sort().map(key => [key, '[redacted]']));

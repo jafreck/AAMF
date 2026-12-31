@@ -41,12 +41,80 @@ describe('verify MCP JSON-RPC handler', () => {
 
     const listed = await handler({ jsonrpc: '2.0', id: 3, method: 'tools/list' });
     expect(listed).not.toBeNull();
-    const tools = (listed!.result as { tools: Array<{ name: string }> }).tools;
+    const tools = (listed!.result as {
+      tools: Array<{ name: string; inputSchema: Record<string, unknown> }>;
+    }).tools;
     expect(tools.map(tool => tool.name)).toEqual([
       'verify_workspace',
       'list_oracle_logs',
       'read_oracle_log',
     ]);
+    for (const tool of tools) {
+      expect(tool.inputSchema).not.toHaveProperty('$schema');
+      expect(tool.inputSchema.additionalProperties).toBe(false);
+    }
+    const verifyTool = tools.find(tool => tool.name === 'verify_workspace')!;
+    expect(verifyTool.inputSchema).toMatchObject({
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        oracleFilter: {
+          type: 'string',
+          pattern: '^[A-Za-z0-9_.:/-]{1,128}$',
+        },
+      },
+    });
+    const readTool = tools.find(tool => tool.name === 'read_oracle_log')!;
+    expect(readTool.inputSchema).toMatchObject({
+      type: 'object',
+      additionalProperties: false,
+      required: ['file'],
+      properties: {
+        file: { type: 'string', minLength: 1 },
+        offsetLine: { type: 'integer', minimum: 1 },
+        limitLines: { type: 'integer', minimum: 1, maximum: 500 },
+      },
+    });
+
+    const olderSupportedInit = await handler({
+      jsonrpc: '2.0',
+      id: 6,
+      method: 'initialize',
+      params: { protocolVersion: '2024-11-05' },
+    });
+    expect(olderSupportedInit?.result).toMatchObject({
+      protocolVersion: '2024-11-05',
+    });
+
+    const newerSupportedInit = await handler({
+      jsonrpc: '2.0',
+      id: 7,
+      method: 'initialize',
+      params: { protocolVersion: '2025-06-18' },
+    });
+    expect(newerSupportedInit?.result).toMatchObject({
+      protocolVersion: '2025-06-18',
+    });
+
+    const unsupportedInit = await handler({
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'initialize',
+      params: { protocolVersion: '1999-01-01' },
+    });
+    expect(unsupportedInit?.result).toMatchObject({
+      protocolVersion: '2025-03-26',
+    });
+
+    const missingVersionInit = await handler({
+      jsonrpc: '2.0',
+      id: 8,
+      method: 'initialize',
+      params: {},
+    });
+    expect(missingVersionInit?.result).toMatchObject({
+      protocolVersion: '2025-03-26',
+    });
 
     const unknown = await handler({ jsonrpc: '2.0', id: 4, method: 'resources/list' });
     expect(unknown?.error?.code).toBe(-32601);
@@ -110,6 +178,26 @@ describe('verify MCP JSON-RPC handler', () => {
         content: 'L4: line 4 ERROR beta',
       });
 
+      const truncatedSlice = parseToolPayload(await handler({
+        jsonrpc: '2.0',
+        id: 9,
+        method: 'tools/call',
+        params: {
+          name: 'read_oracle_log',
+          arguments: { file: 'oracle.stdout.log', contains: 'ERROR', offsetLine: 1, limitLines: 1 },
+        },
+      }));
+      expect(truncatedSlice.isError).toBe(false);
+      expect(truncatedSlice.payload).toMatchObject({
+        file: 'oracle.stdout.log',
+        totalLines: null,
+        matchedLines: null,
+        offsetLine: 1,
+        returnedLines: 1,
+        truncated: true,
+        content: 'L2: line 2 ERROR alpha',
+      });
+
       const hugeFirst = parseToolPayload(await handler({
         jsonrpc: '2.0',
         id: 3,
@@ -121,8 +209,8 @@ describe('verify MCP JSON-RPC handler', () => {
       }));
       expect(hugeFirst.isError).toBe(false);
       expect(hugeFirst.payload).toMatchObject({
-        totalLines: 2,
-        matchedLines: 2,
+        totalLines: null,
+        matchedLines: null,
         offsetLine: 1,
         returnedLines: 1,
         truncated: true,
@@ -140,6 +228,9 @@ describe('verify MCP JSON-RPC handler', () => {
       }));
       expect(hugeSecond.isError).toBe(false);
       expect(hugeSecond.payload).toMatchObject({
+        totalLines: 2,
+        matchedLines: 2,
+        offsetLine: 2,
         returnedLines: 1,
         truncated: false,
         content: 'second line',
@@ -261,5 +352,56 @@ describe('verify MCP JSON-RPC handler', () => {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  });
+
+  it('aborts a queued verify_workspace caller while waiting on the mutex without disrupting the active check', async () => {
+    let markFirstStarted!: () => void;
+    const firstStarted = new Promise<void>(resolveStart => {
+      markFirstStarted = resolveStart;
+    });
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>(resolveGate => {
+      releaseFirst = resolveGate;
+    });
+    let checkCalls = 0;
+
+    const handler = createVerifyMcpHandler({
+      cwd: '/tmp/target',
+      sourceRoot: '/tmp/source',
+      signal: new AbortController().signal,
+      check: async () => {
+        checkCalls += 1;
+        markFirstStarted();
+        await firstGate;
+        return [{ name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 5, output: 'OK' }];
+      },
+    });
+
+    const firstCall = handler({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'verify_workspace', arguments: {} },
+    });
+    await firstStarted;
+
+    const queuedAbort = new AbortController();
+    const queuedCall = handler({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'verify_workspace', arguments: {} },
+    }, queuedAbort.signal);
+
+    queuedAbort.abort(new Error('queued verify cancelled'));
+    const queuedRes = parseToolPayload(await queuedCall);
+    expect(queuedRes.isError).toBe(true);
+    expect(queuedRes.payload.error).toBe('queued verify cancelled');
+
+    releaseFirst();
+    const firstRes = parseToolPayload(await firstCall);
+    expect(firstRes.isError).toBe(false);
+    expect(firstRes.payload.passed).toBe(true);
+    expect(checkCalls).toBe(1);
   });
 });

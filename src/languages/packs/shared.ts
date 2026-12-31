@@ -1,6 +1,5 @@
 import { SaxesParser } from 'saxes';
 import { z } from 'zod';
-import { preservesPosixMode } from '../../platform.ts';
 import type {
   DependencyCapability,
   DependencyEntry,
@@ -15,8 +14,6 @@ import type {
 
 export const nonEmpty = z.string().min(1);
 export const attributes = z.record(z.string(), z.unknown());
-
-export const envReference = (name: string) => (preservesPosixMode() ? `$${name}` : `%${name}%`);
 
 export const defaultEnv = (overrides: Partial<LanguageEnv> = {}): LanguageEnv => ({
   cache: { XDG_CACHE_HOME: 'cache', ...overrides.cache },
