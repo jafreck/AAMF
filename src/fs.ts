@@ -30,14 +30,8 @@ import {
   type FileHandle,
 } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, posix, resolve, sep, win32 } from 'node:path';
-import {
-  DEFAULT_IO_CONCURRENCY,
-  errorCode,
-  normalizeComparablePath,
-  preservesPosixMode,
-  runBounded,
-  traverseBounded,
-} from './platform.ts';
+import { DEFAULT_IO_CONCURRENCY, runBounded, traverseBounded } from './concurrency.ts';
+import { errorCode, preservesPosixMode } from './platform.ts';
 
 const UNRESOLVABLE_PATH_CODES = new Set(['ENOENT', 'ENOTDIR', 'ELOOP']);
 
@@ -75,6 +69,12 @@ function isMissingPathError(error: unknown): boolean {
 
 export function toPosixPath(value: string): string {
   return value.split(sep).join('/').replaceAll('\\', '/');
+}
+
+export function normalizeComparablePath(value: string, platform: NodeJS.Platform = process.platform): string {
+  const pathApi = platform === 'win32' ? win32 : posix;
+  const normalized = platform === process.platform ? resolve(value) : pathApi.resolve(value);
+  return platform === 'win32' || platform === 'darwin' ? normalized.toLowerCase() : normalized;
 }
 
 export function containsPath(parent: string, child: string, platform: NodeJS.Platform = process.platform): boolean {

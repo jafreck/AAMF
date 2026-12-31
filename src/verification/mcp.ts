@@ -12,7 +12,7 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import type { CheckResult, VerifyMcpOptions, VerifyMcpServer } from '../contracts.ts';
-import { openConfinedRead, resolveCanonicalPath } from '../fs.ts';
+import { normalizeComparablePath, openConfinedRead, resolveCanonicalPath } from '../fs.ts';
 import {
   checkBearerAuth,
   DEFAULT_MAX_JSON_BODY_BYTES,
@@ -22,7 +22,7 @@ import {
   readJsonBody,
   type ServerResponse,
 } from '../http.ts';
-import { errorCode, normalizeComparablePath } from '../platform.ts';
+import { errorCode, errorMessage } from '../platform.ts';
 import { sliceHeadUtf8 } from './index.ts';
 
 const MAX_READ_BYTES = 64 * 1024;
@@ -356,7 +356,7 @@ export function createVerifyMcpSession(options: VerifyMcpOptions): VerifyMcpSess
           });
         } catch (error) {
           return toolTextResult(
-            { error: error instanceof Error ? error.message : String(error) },
+            { error: errorMessage(error) },
             true,
           );
         } finally {
@@ -379,7 +379,7 @@ export function createVerifyMcpSession(options: VerifyMcpOptions): VerifyMcpSess
         } catch (error) {
           const code = errorCode(error);
           return toolTextResult(
-            { error: code === 'ENOENT' ? `Oracle log directory not found: ${dir}` : (error instanceof Error ? error.message : String(error)) },
+            { error: code === 'ENOENT' ? `Oracle log directory not found: ${dir}` : errorMessage(error) },
             true,
           );
         }
@@ -403,7 +403,7 @@ export function createVerifyMcpSession(options: VerifyMcpOptions): VerifyMcpSess
           return toolTextResult({ logDir: dir, file: args.data.file, ...sliced });
         } catch (error) {
           return toolTextResult(
-            { error: error instanceof Error ? error.message : String(error) },
+            { error: errorMessage(error) },
             true,
           );
         }
@@ -513,7 +513,7 @@ export async function startVerifyMcpServer(options: VerifyMcpOptions): Promise<V
       sendJson(res, 500, {
         jsonrpc: '2.0',
         id: null,
-        error: { code: -32603, message: error instanceof Error ? error.message : String(error) },
+        error: { code: -32603, message: errorMessage(error) },
       });
     });
   });

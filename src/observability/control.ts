@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { database, type Spec } from '../config.ts';
 import { DomainError, type GuidanceRecord, type GuidanceScope } from '../contracts.ts';
+import { errorMessage } from '../platform.ts';
 import type { CheckpointRecord } from '../state/store.ts';
 import type {
   ConfigDocument,
@@ -216,7 +217,7 @@ export function createProcessControlPlane(
       try {
         return summarizePreflight(await runtimeBackend.preflight(spec, { skipIndex }));
       } catch (error) {
-        return { ok: false, error: error instanceof Error ? error.message : String(error) };
+        return { ok: false, error: errorMessage(error) };
       }
     },
     async start(options) {

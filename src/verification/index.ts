@@ -3,6 +3,7 @@ import { dirname, join as posixJoin } from 'node:path/posix';
 import type { Spec } from '../config.ts';
 import { packageName, type CheckName, type CheckRequest, type CheckResult, type CheckRunner, type Unit } from '../contracts.ts';
 import { readdirIfPresent } from '../fs.ts';
+import { errorMessage } from '../platform.ts';
 import {
   checkDependencyPolicy,
   language,
@@ -211,7 +212,7 @@ export function createChecker(spec: Spec): CheckRunner {
           repoFiles = await job.getFiles();
           parsedManifests = await readManifests(job.adapter, job.cwd, repoFiles);
         } catch (error) {
-          manifestError = error instanceof Error ? error.message : String(error);
+          manifestError = errorMessage(error);
         }
       } else if (job.adapter.dependencies && request.unit && !request.unit.packageName) {
         try {
@@ -224,7 +225,7 @@ export function createChecker(spec: Spec): CheckRunner {
             parsedManifests = await readManifests(job.adapter, job.cwd, localFiles);
           }
         } catch (error) {
-          manifestError = error instanceof Error ? error.message : String(error);
+          manifestError = errorMessage(error);
         }
       }
 

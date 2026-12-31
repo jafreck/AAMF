@@ -3,6 +3,7 @@ import { planDag } from '@cadre-dev/framework/graph';
 import { CommunityNotFoundError } from '@jafreck/lore';
 import { z } from 'zod';
 import type { Spec } from '../config.ts';
+import { errorMessage } from '../platform.ts';
 import {
   countScopedLines,
   deriveUnitScopeFromTasks,
@@ -144,7 +145,7 @@ function checkTaskDagAndPaths(
   try {
     dag = planDag({ nodes: tasks, label: `Tasks in ${unitId}` });
   } catch (error) {
-    problems.push(error instanceof Error ? error.message : String(error));
+    problems.push(errorMessage(error));
     return;
   }
   const adapter = language(spec, spec.target.language);
@@ -572,7 +573,7 @@ export function validate(
   try {
     planDag({ nodes: plan.units, label: 'Units' });
   } catch (error) {
-    problems.push(error instanceof Error ? error.message : String(error));
+    problems.push(errorMessage(error));
   }
 
   const knownFiles = new Set(source.files);

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isSqliteBusyError } from '../../../src/advisory-lock.ts';
+import { isSqliteBusyError } from '../../../src/sqlite.ts';
 import { readFacts } from '../../../src/state/read-model.ts';
 import { claim, finish, open } from '../../../src/state/schema.ts';
 import {

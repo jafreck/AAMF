@@ -5,6 +5,7 @@ import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { Sandbox } from '@cadre-dev/framework/sandbox';
 import { defaultCliForRuntime } from './agents/provider.ts';
+import { isShellBuiltin } from './command.ts';
 import type { Spec } from './config.ts';
 import {
   containsPath,
@@ -17,7 +18,6 @@ import {
 import { probeSource } from './knowledge/index.ts';
 import { checkCapabilities, language, resolveCommands } from './languages/index.ts';
 import { errorCode, nullDevice, preservesPosixMode } from './platform.ts';
-import { isShellBuiltin } from './verification/sandbox.ts';
 
 const exec = promisify(execFile);
 
@@ -84,6 +84,7 @@ async function gitHealth(target: string, autoInit: boolean, signal: AbortSignal)
       LC_ALL: 'C',
       GIT_CONFIG_NOSYSTEM: '1',
       GIT_CONFIG_GLOBAL: nullDevice(),
+      GIT_TERMINAL_PROMPT: '0',
       GIT_OPTIONAL_LOCKS: '0',
     },
   };

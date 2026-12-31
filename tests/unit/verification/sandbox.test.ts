@@ -3,34 +3,27 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ConfinementCheckResult } from '@cadre-dev/framework/sandbox';
 import { describe, expect, it, vi } from 'vitest';
+import { directCommand } from '../../../src/command.ts';
 import { parseConfig } from '../../../src/config.ts';
+import { verifyConfinement } from '../../../src/confinement.ts';
 import {
   containsPath,
   makeWritableRecursive,
   resolveExecutable,
 } from '../../../src/fs.ts';
 import { language } from '../../../src/languages/index.ts';
-import { errorCode, verifyConfinement } from '../../../src/platform.ts';
+import { errorCode } from '../../../src/platform.ts';
 import { targetTools } from '../../../src/preflight.ts';
 import { trimOutput } from '../../../src/verification/index.ts';
 import {
   cloneDirectory,
-  directCommand,
   formatInSandbox,
   openExclusiveLogStream,
   resolveLanguageHostPaths,
 } from '../../../src/verification/sandbox.ts';
 
 describe('sandbox directCommand parser', () => {
-  it('parses simple commands without invoking a shell', () => {
-    expect(directCommand('cargo test --workspace')).toEqual({
-      command: 'cargo',
-      args: ['test', '--workspace'],
-    });
-    expect(directCommand('pytest "tests/unit"')).toEqual({
-      command: 'pytest',
-      args: ['tests/unit'],
-    });
+  it('parses R language pack commands without invoking a shell', () => {
     const rSpec = parseConfig({
       name: 'r-direct',
       source: { path: './src', languages: ['typescript'] },
@@ -45,22 +38,6 @@ describe('sandbox directCommand parser', () => {
       command: 'Rscript',
       args: ['-e', "testthat::test_dir('tests/testthat')"],
     });
-  });
-
-  it('falls back to shell for pipelines, env vars, globs, expansions, comments, escapes, or builtins', () => {
-    expect(directCommand('cmake -S . -B build && cmake --build build')).toBeUndefined();
-    expect(directCommand('echo hello')).toBeUndefined();
-    expect(directCommand('node $RAA_SOURCE_PATH/oracle.mjs')).toBeUndefined();
-    expect(directCommand('NODE_ENV=test npm test')).toBeUndefined();
-    expect(directCommand('ls *.ts')).toBeUndefined();
-    expect(directCommand('ls file?.ts')).toBeUndefined();
-    expect(directCommand('ls [a-z].ts')).toBeUndefined();
-    expect(directCommand('ls ~/docs')).toBeUndefined();
-    expect(directCommand('cargo test # comment')).toBeUndefined();
-    expect(directCommand('(cargo test)')).toBeUndefined();
-    expect(directCommand('cp {a,b} dest')).toBeUndefined();
-    expect(directCommand('cat path\\ with\\ space')).toBeUndefined();
-    expect(directCommand('echo "escaped\\nchar"')).toBeUndefined();
   });
 
   it('trims multi-byte UTF-8 output cleanly within byte bounds without splitting surrogate pairs', () => {

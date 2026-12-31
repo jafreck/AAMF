@@ -9,6 +9,7 @@ import {
 } from '../contracts.ts';
 import { copyAssets, deliverables } from '../knowledge/assets.ts';
 import { readBoundFile, sourceAssetFiles, sourceManifest } from '../knowledge/index.ts';
+import { errorMessage } from '../platform.ts';
 import {
   activeGuidanceFor,
   finishAttempt,
@@ -366,7 +367,7 @@ export async function mergeUnitToHead(
         if (!attemptFinished) {
           finishAttempt(s.writer, mergeAttemptId, {
             status: mergeAttemptErrorStatus(error, signal),
-            diagnostics: error instanceof Error ? error.message : String(error),
+            diagnostics: errorMessage(error),
           });
         }
         throw error;
@@ -419,7 +420,7 @@ export async function mergeUnitToHead(
       if (!attemptFinished) {
         finishAttempt(s.writer, pendingPostMerge.mergeAttemptId, {
           status: mergeAttemptErrorStatus(error, signal),
-          diagnostics: error instanceof Error ? error.message : String(error),
+          diagnostics: errorMessage(error),
         });
       }
       throw error;
@@ -767,7 +768,7 @@ async function migrateUnits(s: Services, stop: Stop, signal: AbortSignal): Promi
               && !isReplanPassAbort(error, pendingReplan, signal, passController.signal)
             ) {
               updateUnit(s.writer, unit.id, { status: 'failed' });
-              failedUnits.set(unit.id, error instanceof Error ? error.message : String(error));
+              failedUnits.set(unit.id, errorMessage(error));
               return;
             }
             if (!isReplanPassAbort(error, pendingReplan, signal, passController.signal) && !hasFatalError) {

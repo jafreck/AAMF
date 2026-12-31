@@ -24,7 +24,18 @@ type Layer =
   | 'backend'
   | 'entry';
 
-const sharedFiles = new Set(['config.ts', 'contracts.ts', 'fs.ts', 'http.ts', 'platform.ts', 'advisory-lock.ts']);
+const sharedFiles = new Set([
+  'config.ts',
+  'contracts.ts',
+  'fs.ts',
+  'http.ts',
+  'platform.ts',
+  'advisory-lock.ts',
+  'sqlite.ts',
+  'concurrency.ts',
+  'command.ts',
+  'confinement.ts',
+]);
 const runFiles = new Set(['run.ts', 'preflight.ts']);
 
 const dirLayers: Readonly<Record<string, Layer>> = {

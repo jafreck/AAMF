@@ -15,6 +15,7 @@ import {
 } from '../contracts.ts';
 import { sourceRetrieval } from '../knowledge/index.ts';
 import { isLockfile, language } from '../languages/index.ts';
+import { errorMessage } from '../platform.ts';
 import {
   activeGuidanceFor,
   finishAttempt,
@@ -140,7 +141,7 @@ export async function dispatchAttempt(
   } catch (error) {
     finishAttempt(s.writer, attemptId, {
       status: signal.aborted ? 'cancelled' : 'failed',
-      diagnostics: error instanceof Error ? error.message : String(error),
+      diagnostics: errorMessage(error),
       usage: totalUsage,
     });
     throw error;
@@ -169,7 +170,7 @@ export function createSingleValidator<T>(
       try {
         cached = { candidate, value: validate(candidate) };
       } catch (error) {
-        throw new SemanticCorrection(error instanceof Error ? error.message : String(error), candidate);
+        throw new SemanticCorrection(errorMessage(error), candidate);
       }
     },
     resolve(output) {
@@ -177,7 +178,7 @@ export function createSingleValidator<T>(
       try {
         return validate(output);
       } catch (error) {
-        throw new SemanticCorrection(error instanceof Error ? error.message : String(error), output);
+        throw new SemanticCorrection(errorMessage(error), output);
       }
     },
   };

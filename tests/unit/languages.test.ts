@@ -2,10 +2,10 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { directCommand } from '../../src/command.ts';
 import { parseConfig } from '../../src/config.ts';
 import { resolveJvmHostPaths } from '../../src/languages/packs/jvm/index.ts';
 import { preservesPosixMode } from '../../src/platform.ts';
-import { directCommand } from '../../src/verification/sandbox.ts';
 import {
   builtins,
   checkCapabilities,

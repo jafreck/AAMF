@@ -12,6 +12,7 @@ import {
   type Task,
   type Unit,
 } from '../contracts.ts';
+import { errorMessage } from '../platform.ts';
 import {
   activeGuidanceFor,
   finishAttempt,
@@ -216,7 +217,7 @@ export async function runCheckAndRepair(
       }
       finishAttempt(s.writer, checkAttemptId, {
         status: signal.aborted ? 'cancelled' : 'failed',
-        diagnostics: error instanceof Error ? error.message : String(error),
+        diagnostics: errorMessage(error),
         ...(latestChecks.length ? { checks: latestChecks } : {}),
       });
       throw error;

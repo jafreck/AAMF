@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { isSqliteBusyError, sqliteErrorCode } from '../advisory-lock.ts';
+import { isSqliteBusyError, sqlitePrimaryCode } from '../sqlite.ts';
 import { sourceRange, type FileUnitOwnership, type GuidanceRecord, type SourceRange } from '../contracts.ts';
 import { readLiveObservation, type LiveObservation } from './live.ts';
 import { open, SCHEMA_VERSION, snapshot } from './schema.ts';
@@ -490,11 +490,11 @@ export function readReadyRun<T>(
     });
   } catch (error) {
     if (isSqliteBusyError(error)) throw error;
-    const code = sqliteErrorCode(error);
-    if (code !== undefined && (code & 0xff) === 14 && !existsSync(file)) {
+    const primary = sqlitePrimaryCode(error);
+    if (primary === 14 && !existsSync(file)) {
       return { availability: 'absent' };
     }
-    if (error instanceof z.ZodError || (code !== undefined && unreadableSqliteCodes.has(code & 0xff))) {
+    if (error instanceof z.ZodError || (primary !== undefined && unreadableSqliteCodes.has(primary))) {
       return { availability: 'unreadable' };
     }
     throw error;

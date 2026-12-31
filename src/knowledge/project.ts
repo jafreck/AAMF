@@ -2,23 +2,19 @@ import { constants, readFileSync } from 'node:fs';
 import { copyFile, mkdir, readdir, realpath, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { matchesGlob } from 'node:path/posix';
+import { DEFAULT_IO_CONCURRENCY, runBounded, traverseBounded } from '../concurrency.ts';
 import type { Spec } from '../config.ts';
 import { path } from '../contracts.ts';
 import {
   ensureDirectories,
   isExistingDirSync,
   isExistingFileSync,
+  normalizeComparablePath,
   resolveCanonicalPathSync,
   toPosixPath,
 } from '../fs.ts';
 import { isMetadataFile, language, sourceAdapters, type LanguageAdapter } from '../languages/index.ts';
-import {
-  DEFAULT_IO_CONCURRENCY,
-  normalizeComparablePath,
-  preservesPosixMode,
-  runBounded,
-  traverseBounded,
-} from '../platform.ts';
+import { preservesPosixMode } from '../platform.ts';
 import { defaultIndexers } from './indexers.ts';
 
 export const IGNORED_MIRROR_ENTRIES = new Set(['.git', '.hg', '.svn', '.lore']);

@@ -1,6 +1,5 @@
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
 import { Scheduler } from '@cadre-dev/framework/graph';
 import { createDispatch } from './agents/index.ts';
 import { database, type Spec } from './config.ts';
@@ -38,6 +37,7 @@ import { previewUndo, replanUnit, rewindTarget, undoTarget, type RewindResult, t
 import { execute } from './migration/runner.ts';
 import { MigrationPausedError, type RecoverySession, type Services, type UndoServices } from './migration/services.ts';
 import { atomicWriteFile, readBoundedPreview, statIfPresentSync } from './fs.ts';
+import { errorMessage } from './platform.ts';
 import { checkPaths } from './preflight.ts';
 import { generateReport } from './reporting/index.ts';
 import { openLiveSession } from './state/live.ts';
@@ -90,7 +90,9 @@ function applyModelOverride(spec: Spec, modelName?: string): Spec {
   return immutable(next);
 }
 
-async function writeSessionReport(spec: Spec, db: DatabaseSync, session: string): Promise<string> {
+type RunDatabase = ReturnType<typeof open>;
+
+async function writeSessionReport(spec: Spec, db: RunDatabase, session: string): Promise<string> {
   const summary = readRunSummary(db);
   if (!summary) return join(spec.stateDir, 'reports');
   const directory = join(spec.stateDir, 'reports');
@@ -164,7 +166,7 @@ export async function preview(
   });
 }
 
-async function reconcileGitRefs(db: DatabaseSync, git: Git): Promise<void> {
+async function reconcileGitRefs(db: RunDatabase, git: Git): Promise<void> {
   const run = getRun(db);
   if (!run) return;
   const existing = await git.listRefs(git.runPrefix);
@@ -206,7 +208,7 @@ async function withRunSession<T>(
   options: { readonly preserveRunOnError?: boolean },
   signal: AbortSignal,
   adapters: Adapters,
-  body: (session: RecoverySession, db: DatabaseSync) => Promise<T>,
+  body: (session: RecoverySession, db: RunDatabase) => Promise<T>,
 ): Promise<T> {
   signal.throwIfAborted();
   const file = database(spec);
@@ -262,7 +264,7 @@ async function withRunSession<T>(
             : error instanceof MigrationPausedError
               ? 'paused'
               : 'failed';
-          finish(writer, outcome, error instanceof Error ? error.message : String(error));
+          finish(writer, outcome, errorMessage(error));
         }
         await writeSessionReport(spec, db, writer.session);
       }
@@ -281,7 +283,7 @@ async function withExecutionServices<T>(
   options: { readonly preserveRunOnError?: boolean },
   signal: AbortSignal,
   adapters: Adapters,
-  body: (services: Services, db: DatabaseSync) => Promise<T>,
+  body: (services: Services, db: RunDatabase) => Promise<T>,
 ): Promise<T> {
   return withRunSession(spec, mode, options, signal, adapters, async (session, db) => {
     const runRow = getRun(db);

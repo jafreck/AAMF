@@ -19,10 +19,11 @@ import {
 } from '@cadre-dev/framework/agent';
 import { Sandbox } from '@cadre-dev/framework/sandbox';
 import type { ModelRoute, Spec } from '../config.ts';
+import { verifyConfinement } from '../confinement.ts';
 import type { AgentAssignment, DispatchEnvironment } from '../contracts.ts';
 import { ensureDirectories, removeTree } from '../fs.ts';
 import { cacheEnvironment, language, sharedCacheEnvironment } from '../languages/index.ts';
-import { verifyConfinement } from '../platform.ts';
+import { errorMessage } from '../platform.ts';
 import type { BuiltPrompt } from './prompt.ts';
 import { ROLES, type RoleGrants } from './roles.ts';
 
@@ -285,7 +286,7 @@ export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, 
         } catch (error) {
           logger.warn('Failed to remove agent cache directory', {
             cacheRoot,
-            error: error instanceof Error ? error.message : String(error),
+            error: errorMessage(error),
           });
         }
       }

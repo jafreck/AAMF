@@ -29,7 +29,9 @@
               { "name": "node:https", "message": "Import HTTP primitives from src/http.ts." },
               { "name": "https", "message": "Import HTTP primitives from src/http.ts." },
               { "name": "node:http2", "message": "Import HTTP primitives from src/http.ts." },
-              { "name": "http2", "message": "Import HTTP primitives from src/http.ts." }
+              { "name": "http2", "message": "Import HTTP primitives from src/http.ts." },
+              { "name": "node:sqlite", "message": "Import SQLite primitives from src/sqlite.ts or src/state/." },
+              { "name": "sqlite", "message": "Import SQLite primitives from src/sqlite.ts or src/state/." }
             ]
           }
         ]
@@ -38,7 +40,33 @@
     {
       "files": ["src/http.ts"],
       "rules": {
-        "no-restricted-imports": "off"
+        "no-restricted-imports": [
+          "error",
+          {
+            "paths": [
+              { "name": "node:sqlite", "message": "Import SQLite primitives from src/sqlite.ts or src/state/." },
+              { "name": "sqlite", "message": "Import SQLite primitives from src/sqlite.ts or src/state/." }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["src/sqlite.ts", "src/advisory-lock.ts", "src/state/**/*.ts"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "paths": [
+              { "name": "node:http", "message": "Import HTTP primitives from src/http.ts." },
+              { "name": "http", "message": "Import HTTP primitives from src/http.ts." },
+              { "name": "node:https", "message": "Import HTTP primitives from src/http.ts." },
+              { "name": "https", "message": "Import HTTP primitives from src/http.ts." },
+              { "name": "node:http2", "message": "Import HTTP primitives from src/http.ts." },
+              { "name": "http2", "message": "Import HTTP primitives from src/http.ts." }
+            ]
+          }
+        ]
       }
     },
     {

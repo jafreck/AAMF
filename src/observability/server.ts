@@ -12,6 +12,7 @@ import {
   type ServerResponse,
 } from '../http.ts';
 import { lorePathForRun, readLoreCommunityDetail, readLoreCommunityGraph } from '../knowledge/index.ts';
+import { errorMessage } from '../platform.ts';
 import type { LoreRunState } from '../state/read-model.ts';
 import type {
   ConfigDocument,
@@ -513,7 +514,7 @@ export async function serve(
           sendJson(res, 200, record);
         } catch (error) {
           if (error instanceof DomainError) throw error;
-          sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) });
+          sendJson(res, 400, { error: errorMessage(error) });
         }
         return;
       }
@@ -545,8 +546,7 @@ export async function serve(
           sendJson(res, domainErrorStatus[error.code], { error: error.message });
           return;
         }
-        const message = error instanceof Error ? error.message : String(error);
-        sendJson(res, 500, { error: message });
+        sendJson(res, 500, { error: errorMessage(error) });
       });
     }, { port });
   } catch (error) {
