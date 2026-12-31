@@ -1,8 +1,8 @@
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, onTestFinished } from 'vitest';
-import { ConfigurationError, load, parseConfig, runIdentityDigest } from '../../src/config.ts';
+import { ConfigurationError, generateConfigJsonSchema, load, parseConfig, runIdentityDigest } from '../../src/config.ts';
 
 describe('config schema', () => {
   it('parses minimal config with clean defaults', () => {
@@ -497,5 +497,79 @@ describe('config schema', () => {
       target: { path: './out', language: 'javascript' },
       agents: { runtime: 'antigravity', replayDir: './replay' },
     }, '/workspace')).toThrow(ConfigurationError);
+  });
+
+  it('generates a documented JSON Schema without removed keys', () => {
+    type SchemaObject = ReturnType<typeof generateConfigJsonSchema>;
+    const asSchema = (value: SchemaObject | boolean | undefined): SchemaObject => {
+      if (typeof value !== 'object' || value === null) {
+        throw new Error('Expected JSON Schema object');
+      }
+      return value;
+    };
+
+    const jsonSchema = generateConfigJsonSchema();
+    expect(jsonSchema.$schema).toBe('https://json-schema.org/draft/2020-12/schema');
+    expect(jsonSchema.title).toBe('RAA Migration Configuration');
+    expect(typeof jsonSchema.description).toBe('string');
+    expect(jsonSchema.type).toBe('object');
+    expect(jsonSchema.additionalProperties).toBe(false);
+    expect(jsonSchema.required).toEqual(['name', 'source', 'target']);
+
+    const properties = jsonSchema.properties ?? {};
+    const expectedTopLevel = [
+      '$schema',
+      'name',
+      'stateDir',
+      'source',
+      'target',
+      'guidance',
+      'dependencies',
+      'checks',
+      'planning',
+      'budgets',
+      'agents',
+      'languages',
+    ];
+    expect(Object.keys(properties)).toEqual(expectedTopLevel);
+    for (const key of expectedTopLevel) {
+      const description = asSchema(properties[key]).description;
+      expect(typeof description).toBe('string');
+      expect(String(description).length).toBeGreaterThan(0);
+    }
+
+    const agentsProps = asSchema(properties.agents).properties ?? {};
+    const modelsProps = asSchema(agentsProps.models).properties ?? {};
+    const defaultVariants = asSchema(modelsProps.default).anyOf ?? [];
+    expect(defaultVariants).toHaveLength(2);
+    const routeProps = asSchema(defaultVariants[1]).properties ?? {};
+    const contextDesc = asSchema(routeProps.context).description;
+    expect(contextDesc).toEqual(expect.stringContaining('Copilot'));
+    expect(contextDesc).toEqual(expect.stringContaining('long_context'));
+
+    const envPattern = asSchema(asSchema(agentsProps.env).propertyNames).pattern;
+    expect(typeof envPattern).toBe('string');
+    expect(new RegExp(String(envPattern)).test('http_proxy')).toBe(true);
+    expect(new RegExp(String(envPattern)).test('API_KEY')).toBe(true);
+
+    const languageSchema = asSchema(asSchema(properties.languages).additionalProperties);
+    const cacheEnvPattern = asSchema(asSchema(languageSchema.properties?.cacheEnv).propertyNames).pattern;
+    expect(typeof cacheEnvPattern).toBe('string');
+    expect(new RegExp(String(cacheEnvPattern)).test('http_proxy')).toBe(true);
+
+    expect(asSchema(properties.dependencies).anyOf ?? []).toHaveLength(3);
+
+    const sourceProps = asSchema(properties.source).properties ?? {};
+    expect(asSchema(sourceProps.languages).anyOf ?? []).toHaveLength(2);
+
+    const serialized = JSON.stringify(jsonSchema);
+    for (const removed of ['policy', 'replayDir', 'costOverrides', 'scipCommand', 'assetsPath', 'loopbackListeners']) {
+      expect(serialized).not.toContain(`"${removed}"`);
+    }
+  });
+
+  it('keeps checked-in config.schema.json in sync with generateConfigJsonSchema()', () => {
+    const onDisk = readFileSync(new URL('../../config.schema.json', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+    expect(onDisk).toBe(`${JSON.stringify(generateConfigJsonSchema(), null, 2)}\n`);
   });
 });

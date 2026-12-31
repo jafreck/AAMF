@@ -27,7 +27,8 @@
   },
   "type": "module",
   "files": [
-    "dist"
+    "dist",
+    "config.schema.json"
   ],
   "bin": {
     "raa": "dist/index.js"
@@ -37,6 +38,7 @@
       "types": "./dist/backend.d.ts",
       "default": "./dist/backend.js"
     },
+    "./config.schema.json": "./config.schema.json",
     "./package.json": "./package.json"
   },
   "engines": {
@@ -45,6 +47,7 @@
   "scripts": {
     "build": "node --eval \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc && node --eval \"require('node:fs').chmodSync('dist/index.js',0o755)\"",
     "client": "node scripts/client.ts",
+    "schema": "node scripts/schema.ts",
     "sql": "node scripts/sql.ts",
     "prebuild": "npm run sql && npm run client",
     "prepack": "npm run build",

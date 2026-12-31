@@ -25,6 +25,7 @@ import { ConfigurationError, load } from './config.ts';
 import { DomainError, stopSchema, type Stop } from './contracts.ts';
 import {
   formatCheckpointHuman,
+  formatConfigErrorHuman,
   formatDryRunHuman,
   formatGuidanceHuman,
   formatLiveSummaryLine,
@@ -625,7 +626,7 @@ export async function main(argv: string[]): Promise<number> {
     const message = error instanceof Error ? error.message : String(error);
     const detail = error instanceof ConfigurationError ? { code: error.code, issues: error.issues } : {};
     if (!jsonOutput()) {
-      console.error(`✗ ${message}`);
+      console.error(error instanceof ConfigurationError ? formatConfigErrorHuman(error) : `✗ ${message}`);
     } else {
       console.error(JSON.stringify({ ...detail, error: message }));
     }

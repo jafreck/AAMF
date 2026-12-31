@@ -145,4 +145,50 @@ describe('CLI guidance, inspect, and report commands', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it('formats invalid configuration errors as JSON in --json mode and as a multi-line list in TTY mode', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-cli-invalid-cfg-'));
+    try {
+      const invalidCfgPath = join(root, 'migration.config.json');
+      await writeFile(invalidCfgPath, JSON.stringify({
+        name: 'bad-config',
+        source: { path: './source', languages: ['typescript'] },
+        target: { path: './target', language: 'rust', commands: { lint: false } },
+        checks: { lint: 'hard' },
+        policy: { allowExternalDependencies: false },
+      }), 'utf8');
+
+      const errors: string[] = [];
+      const origError = console.error;
+      const origTty = Object.getOwnPropertyDescriptor(process.stdout, 'isTTY');
+      console.error = (msg?: unknown) => errors.push(typeof msg === 'string' ? msg : JSON.stringify(msg ?? ''));
+      try {
+        expect(await main(['--json', '-c', invalidCfgPath, 'inspect'])).toBe(1);
+        const parsed: unknown = JSON.parse(errors.at(-1)!);
+        expect(parsed).toMatchObject({
+          code: 'INVALID_CONFIGURATION',
+          issues: expect.arrayContaining([
+            expect.objectContaining({ path: expect.any(Array), message: expect.any(String) }),
+          ]),
+          error: expect.any(String),
+        });
+
+        Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+        expect(await main(['-c', invalidCfgPath, 'inspect'])).toBe(1);
+        const human = errors.at(-1)!;
+        const lines = human.split('\n');
+        expect(lines[0]).toBe('✗ Invalid configuration:');
+        expect(lines.length).toBeGreaterThanOrEqual(2);
+        for (const line of lines.slice(1)) {
+          expect(line).toMatch(/^  - .+?: .+/);
+        }
+      } finally {
+        console.error = origError;
+        if (origTty) Object.defineProperty(process.stdout, 'isTTY', origTty);
+        else Reflect.deleteProperty(process.stdout, 'isTTY');
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });
