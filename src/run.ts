@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { Scheduler } from '@cadre-dev/framework/graph';
 import { createDispatch } from './agents/index.ts';
-import type { Spec } from './config.ts';
+import { database, type Spec } from './config.ts';
 import {
   DomainError,
   immutable,
@@ -78,7 +78,7 @@ export interface Adapters {
   readonly startVerifyMcp?: (options: VerifyMcpOptions) => Promise<VerifyMcpServer>;
 }
 
-export const database = (spec: Pick<Spec, 'stateDir'>) => join(spec.stateDir, 'run.db');
+export { database };
 
 function applyModelOverride(spec: Spec, modelName?: string): Spec {
   if (!modelName) return spec;

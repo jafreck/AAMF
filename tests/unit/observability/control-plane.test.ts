@@ -1,12 +1,27 @@
 import { describe, expect, it } from 'vitest';
+import { DomainError } from '../../../src/contracts.ts';
 import { previewUndo } from '../../../src/migration/recovery.ts';
 import {
+  formatAttemptHuman,
   formatCheckpointHuman,
+  formatGuidanceChangeHuman,
   formatGuidanceHuman,
+  formatInspectViewHuman,
   formatLiveSummaryLine,
   formatPreflightHuman,
+  formatReplanHuman,
+  formatRewindHuman,
   formatSnapshotHuman,
+  formatUndoHuman,
 } from '../../../src/observability/cli-format.ts';
+import {
+  createProcessControlPlane,
+  parseChildError,
+  redactEnvMap,
+  summarizeConfig,
+  summarizePreflight,
+  type ControlPlaneBackend,
+} from '../../../src/observability/control.ts';
 import {
   activeWorkers,
   computeRunTelemetry,
@@ -226,5 +241,175 @@ describe('telemetry, live workers, unpriced cost, and CLI formatters', () => {
     const failed = readFailedAttempts(db);
     expect(failed.map(a => a.id)).toEqual([failedId, pausedId]);
     expect(failed[0]!.diagnostics).toBe('compile failed');
+  });
+
+  it('formats undo, rewind, replan, guidance changes, attempts, and all inspect views for human output', () => {
+    const plan = makeMultiUnitPlan();
+    const spec = makeSpec('/tmp/obs-cli-format');
+    using db = open(':memory:');
+    const writer = claim(db, spec);
+    savePlan(writer, plan);
+    const rev = { commit: 'a'.repeat(40), tree: 'b'.repeat(40) };
+    setRunHead(writer, rev, 'paused');
+    recordCheckpoint(writer, { name: 'init', stage: 0, revision: rev });
+    updateUnit(writer, 'alpha', { status: 'done', mergedCommit: rev.commit, repairAttempts: 1, reviewRounds: 1, needsReverify: true });
+    updateTask(writer, 'alpha-a', { status: 'done', commitSha: rev.commit, attempts: 2 });
+    const passId = startAttempt(writer, { unitId: 'alpha', taskId: 'alpha-a', kind: 'task', role: 'worker', model: 'sonnet' });
+    finishAttempt(writer, passId, {
+      status: 'passed',
+      resultCommit: rev.commit,
+      summary: 'Ported alpha-a',
+      checks: [{ name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 120, output: 'ok' }],
+      usage: { input: 1200, output: 300, cacheRead: 400, cacheWrite: 100, cost: 0.025 },
+      durationMs: 2500,
+    });
+    const failId = startAttempt(writer, { unitId: 'beta', kind: 'check', role: null, model: null });
+    finishAttempt(writer, failId, {
+      status: 'failed',
+      summary: 'Test failed',
+      diagnostics: 'AssertionError',
+      durationMs: 800,
+    });
+    finish(writer, 'paused');
+
+    const facts = readFacts(db)!;
+    const undoText = formatUndoHuman({
+      targetKind: 'task',
+      unitId: 'alpha',
+      taskId: 'alpha-b',
+      invalidatedUnits: ['alpha', 'app'],
+      invalidatedTasks: ['alpha-b', 'app-main'],
+      preservedUnits: ['beta'],
+      preservedTasks: ['alpha-a', 'beta-c'],
+      conflictResolved: ['beta-c'],
+      archiveRef: 'refs/raa/r1/archive/undo-1',
+      head: rev,
+    });
+    expect(undoText).toContain('✓ Undid task:alpha-b');
+    expect(undoText).toContain('Reset:      2 unit(s), 2 task(s)');
+    expect(undoText).toContain('Preserved:  1 unit(s), 2 task(s)');
+    expect(undoText).toContain('Conflicts:  1 resolved');
+    expect(undoText).toContain('Archived:   refs/raa/r1/archive/undo-1');
+
+    const rewindText = formatRewindHuman({
+      target: 'skeleton',
+      fromCommit: '1'.repeat(40),
+      toCommit: '2'.repeat(40),
+      archiveRef: 'refs/raa/r1/archive/rewind-1',
+      discardedCheckpoints: ['unit:alpha', 'final'],
+    });
+    expect(rewindText).toContain('✓ Rewound head to skeleton');
+    expect(rewindText).toContain('Discarded:  unit:alpha, final');
+    expect(rewindText).toContain('Archived:   refs/raa/r1/archive/rewind-1');
+
+    const replanText = formatReplanHuman(plan, 'alpha');
+    expect(replanText).toContain('✓ Replanned unit alpha');
+    expect(replanText).toContain('3 unit(s), 4 task(s)');
+    expect(replanText).toContain('alpha: 2 task(s)');
+
+    const guidanceRec = {
+      id: 7,
+      scope: 'unit' as const,
+      targetId: 'alpha',
+      body: 'Keep zero dependencies',
+      active: true,
+      origin: 'operator' as const,
+      createdAt: 1,
+    };
+    expect(formatGuidanceChangeHuman(guidanceRec, 'added')).toBe('✓ Guidance #7 added (unit:alpha): Keep zero dependencies');
+    expect(formatGuidanceChangeHuman({ ...guidanceRec, active: false }, 'disabled'))
+      .toBe('✓ Guidance #7 disabled (unit:alpha): Keep zero dependencies');
+    expect(formatGuidanceChangeHuman({ ...guidanceRec, scope: 'global', targetId: null }, 'enabled'))
+      .toBe('✓ Guidance #7 enabled (global): Keep zero dependencies');
+
+    const attemptText = formatAttemptHuman(facts.attempts[0]!);
+    expect(attemptText).toContain('Attempt #1 · task [passed]');
+    expect(attemptText).toContain('Target:   task:alpha-a');
+    expect(attemptText).toContain('Checks:   build:pass');
+
+    expect(formatInspectViewHuman({ view: 'units', data: facts.units })).toContain('alpha [done]');
+    expect(formatInspectViewHuman({ view: 'units', data: facts.units })).toContain('(needs-reverify)');
+    expect(formatInspectViewHuman({ view: 'units', data: [] })).toBe('No units recorded.');
+    expect(formatInspectViewHuman({ view: 'tasks', data: facts.tasks })).toContain('alpha-a [done] (alpha)');
+    expect(formatInspectViewHuman({ view: 'tasks', data: [] })).toBe('No tasks recorded.');
+    expect(formatInspectViewHuman({ view: 'guidance', data: [guidanceRec] })).toContain('#7 [active] (unit:alpha)');
+    expect(formatInspectViewHuman({ view: 'checkpoints', data: facts.checkpoints })).toContain('init (stage 0)');
+    expect(formatInspectViewHuman({ view: 'checkpoints', data: [] })).toBe('No checkpoints recorded.');
+    expect(formatInspectViewHuman({ view: 'cost', data: facts.totals })).toContain('Calls:   1');
+    expect(formatInspectViewHuman({ view: 'cost', data: facts.totals })).toContain('$0.0250');
+    expect(formatInspectViewHuman({ view: 'failures', data: facts.attempts.filter(a => a.status === 'failed') }))
+      .toContain('#2 [failed] check unit:beta');
+    expect(formatInspectViewHuman({ view: 'failures', data: [] })).toBe('No failed or paused attempts.');
+    expect(formatInspectViewHuman({ view: 'attempts', data: facts.attempts })).toContain('#1 [passed] task task:alpha-a');
+    expect(formatInspectViewHuman({ view: 'attempts', data: [] })).toBe('No attempts recorded.');
+    expect(formatInspectViewHuman({ view: 'events', data: facts.events })).toContain('checkpoint init');
+    expect(formatInspectViewHuman({ view: 'events', data: [] })).toBe('No events recorded.');
+  });
+
+  it('summarizes config, preflight, redacted env maps, and child stderr errors', () => {
+    const spec = makeSpec('/tmp/obs-ctrl-helpers');
+    const summary = summarizeConfig(spec);
+    expect(summary.name).toBe(spec.name);
+    expect(summary.hasOracle).toBe(false);
+    expect(redactEnvMap({ B: '2', A: '1' })).toEqual({ A: '[redacted]', B: '[redacted]' });
+    expect(summarizePreflight({
+      ok: true,
+      node: 'v26.0.0',
+      git: { version: 'git 2.45', initializationRequired: false },
+      files: 4,
+      indexers: ['ts'],
+      commands: ['node'],
+      confinement: { mechanism: 'seatbelt' },
+      agent: { runtime: 'copilot', version: '1.0.0' },
+    })).toMatchObject({
+      ok: true,
+      gitVersion: 'git 2.45',
+      confinement: 'seatbelt',
+      agentRuntime: 'copilot',
+      agentVersion: '1.0.0',
+    });
+    expect(parseChildError('noise\n{"error":"Run locked"}\n', 1)).toBe('Run locked');
+    expect(parseChildError('plain failure\n', 1)).toBe('plain failure');
+    expect(parseChildError('', 2)).toBe('Process exited with code 2');
+  });
+
+  it('guards live conflicts, summarizes preflight errors, and manages subscriptions in createProcessControlPlane', async () => {
+    const spec = makeSpec('/tmp/obs-ctrl-plane');
+    let inspectedTarget = '';
+    const fakeBackend: ControlPlaneBackend = {
+      async preflight() {
+        throw new Error('git unavailable');
+      },
+      open() {
+        throw new Error('unexpected open');
+      },
+      inspect(target) {
+        inspectedTarget = target;
+        return { invalidation: () => ({ liveActive: true }) };
+      },
+    };
+    const control = createProcessControlPlane('/tmp/obs-ctrl-plane/migration.config.json', spec, fakeBackend, '/tmp/cli.js');
+    expect(control.status()).toEqual({
+      writable: true,
+      managedActive: false,
+      activeAction: null,
+      lastError: null,
+    });
+    expect(await control.preflight()).toEqual({ ok: false, error: 'git unavailable' });
+
+    await expect(control.start({})).rejects.toThrow(DomainError);
+    await expect(control.resume({})).rejects.toThrow(DomainError);
+    await expect(control.retry('unit:alpha', {})).rejects.toThrow(DomainError);
+    expect(inspectedTarget).toMatch(/run\.db$/);
+
+    const unsubscribe = control.subscribe?.(() => {});
+    unsubscribe?.();
+    expect(await control.cancel()).toEqual({
+      writable: true,
+      managedActive: false,
+      activeAction: null,
+      lastError: null,
+    });
+    control.dispose?.();
   });
 });

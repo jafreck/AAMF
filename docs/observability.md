@@ -50,7 +50,7 @@ Launch locally with:
 raa ui -c migration.config.json --port 0 --open
 ```
 
-Pass `--read-only` to disable control-plane mutations, or attach a read-only companion dashboard directly to a CLI run with `raa run --ui --open` (also supported on `resume` and `retry`).
+Pass `--read-only` to disable control-plane mutations while keeping read-only task code diffs available, or attach an in-process read-only dashboard directly to a CLI run with `raa run --ui --open` (also supported on `resume` and `retry`).
 
 The server binds strictly to `127.0.0.1`, validates `Host`/`Origin` headers, protects mutating `POST` routes with a per-session `x-raa-token`, and serves an `esbuild`-bundled React 19 + `@xyflow/react` + ELK client with four workspace views, a resizable Inspector side pane, a Live Workers bar, and modals for Config inspection, Task Code diffs, and Git export:
 
@@ -74,13 +74,14 @@ The server binds strictly to `127.0.0.1`, validates `Host`/`Origin` headers, pro
 | `/api/config` | `GET` | Full redacted `migration.config.json` document (`agents.env` and indexer `env` values redacted) |
 | `/api/events` | `GET` | Server-Sent Events stream (`invalidation` and `control` events) polled every `500ms` |
 | `/api/attempt/:id` | `GET` | Detailed `AttemptRecord` JSON for a single attempt |
-| `/api/task/:id/code`, `/api/task/:id/file` | `GET` | Task source/target file list and side-by-side file content/diff (control-plane mode) |
+| `/api/task/:id/code`, `/api/task/:id/file` | `GET` | Task source/target file list and side-by-side file content/diff (available whenever a `codeReader` or `control` is configured, including `--read-only` and `--ui`) |
 | `/api/preflight`, `/api/run`, `/api/resume`, `/api/cancel`, `/api/retry/preview`, `/api/retry`, `/api/replan`, `/api/guidance`, `/api/guidance/:id/toggle`, `/api/export` | `POST` | Token-authenticated control-plane operations (disabled in `--read-only` mode) |
 
 ## CLI Inspection & Reports
 
 ### `raa inspect [view] [id]`
-- With no arguments, prints the full `DashboardSnapshot` JSON.
+Prints concise human-readable summaries in interactive terminals and JSON when `--json` is passed or stdout is non-TTY.
+- With no arguments, prints the `DashboardSnapshot`.
 - With a view name:
   - `units`: All `units` rows with dependencies, commits, and repair/review counters
   - `tasks`: All `tasks` rows with sources, paths, dependencies, and commit SHAs

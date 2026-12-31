@@ -1,4 +1,4 @@
-import type { FileUnitOwnership } from '../contracts.ts';
+import type { FileUnitOwnership, GuidanceRecord } from '../contracts.ts';
 import { generateReport, type ReportJson } from '../reporting/index.ts';
 import {
   readAttemptById,
@@ -19,12 +19,13 @@ import {
   readUnitsPage,
   type AttemptSummaryRecord,
   type CachedLoreRunState,
+  type CostTotals,
   type LoreRunState,
   type PageResult,
   type RunAvailability,
   type RunSummary,
 } from '../state/read-model.ts';
-import type { AttemptRecord, UnitRecord } from '../state/store.ts';
+import type { AttemptRecord, CheckpointRecord, EventRecord, TaskRecord, UnitRecord } from '../state/store.ts';
 import type { DashboardCapabilities, DashboardSnapshot, RunInvalidation } from './model.ts';
 import { emptySnapshot, projectFacts } from './projection.ts';
 
@@ -47,6 +48,20 @@ export interface LiveRunSummary {
   readonly summary: RunSummary | null;
 }
 
+export interface InspectViewMap {
+  readonly units: readonly UnitRecord[];
+  readonly tasks: readonly TaskRecord[];
+  readonly guidance: readonly GuidanceRecord[];
+  readonly checkpoints: readonly CheckpointRecord[];
+  readonly cost: CostTotals;
+  readonly failures: readonly AttemptRecord[];
+  readonly events: readonly EventRecord[];
+  readonly attempts: readonly AttemptRecord[];
+}
+
+export type InspectViewEntry = {
+  [V in InspectView]: { readonly view: V; readonly data: InspectViewMap[V] };
+}[InspectView];
 function inactiveInvalidation(availability: RunInvalidation['availability']): RunInvalidation {
   return {
     revision: 0,
@@ -195,34 +210,42 @@ export class RunObservations {
     return res.availability === 'ready' ? res.value : undefined;
   }
 
-  inspect(view: InspectView): unknown {
+  inspectEntry(view: InspectView): InspectViewEntry {
     switch (view) {
       case 'units':
-        return this.readRequired(readUnitsList);
+        return { view, data: this.readRequired(readUnitsList) };
       case 'tasks':
-        return this.readRequired(readTasksList);
+        return { view, data: this.readRequired(readTasksList) };
       case 'guidance':
-        return this.readRequired(readGuidanceList);
+        return { view, data: this.readRequired(readGuidanceList) };
       case 'checkpoints':
-        return this.readRequired(readCheckpointsList);
+        return { view, data: this.readRequired(readCheckpointsList) };
       case 'cost': {
         const totals = this.readRequired(readCostTotals);
         return {
-          calls: totals.calls,
-          inputTokens: totals.inputTokens,
-          outputTokens: totals.outputTokens,
-          cacheRead: totals.cacheRead,
-          cacheWrite: totals.cacheWrite,
-          cost: totals.cost,
+          view,
+          data: {
+            calls: totals.calls,
+            inputTokens: totals.inputTokens,
+            outputTokens: totals.outputTokens,
+            cacheRead: totals.cacheRead,
+            cacheWrite: totals.cacheWrite,
+            cost: totals.cost,
+          },
         };
       }
       case 'failures':
-        return this.readRequired(readFailedAttempts);
+        return { view, data: this.readRequired(readFailedAttempts) };
       case 'events':
-        return this.readRequired(readEventsList);
+        return { view, data: this.readRequired(readEventsList) };
       case 'attempts':
-        return this.readRequired(readAttemptsList);
+        return { view, data: this.readRequired(readAttemptsList) };
     }
+  }
+
+  inspect<V extends InspectView>(view: V): InspectViewMap[V];
+  inspect(view: InspectView): InspectViewMap[InspectView] {
+    return this.inspectEntry(view).data;
   }
 
   report(format: 'json'): ReportJson;

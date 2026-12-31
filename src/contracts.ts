@@ -237,6 +237,20 @@ export interface UndoPreview {
   readonly preservedTasks: readonly string[];
 }
 
+export interface UndoResult extends UndoPreview {
+  readonly conflictResolved: readonly string[];
+  readonly archiveRef: string | null;
+  readonly head: Revision;
+}
+
+export interface RewindResult {
+  readonly target: string;
+  readonly fromCommit: string | null;
+  readonly toCommit: string;
+  readonly archiveRef: string | null;
+  readonly discardedCheckpoints: readonly string[];
+}
+
 export interface CodeFileContent {
   readonly path: string;
   readonly content: string | null;

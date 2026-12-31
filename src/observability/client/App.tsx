@@ -125,6 +125,7 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
   const [control, setControl] = useState<ControlStateResponse>({
     config: initialControl.config,
     status: initialControl.status,
+    canReadCode: initialControl.canReadCode,
   });
   const client = useMemo(() => createControlClient(initialControl.token), [initialControl.token]);
   const initialLoreKey = initialLore ? `${loreScopeMembershipKey(initialRun)}|root` : null;
@@ -342,6 +343,7 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
   const canMutate = control.status.writable && !isRunning && !controlBusy;
   const canResume = hasRun && canMutate && resumableRunStatuses.has(snapshot.run?.status ?? '');
   const canExport = hasRun && canMutate && snapshot.checkpoints.length > 0;
+  const canReadCode = control.canReadCode;
   const externalCliRunning = snapshot.live.active && !control.status.managedActive;
 
   const toggleStatus = (status: string) => {
@@ -519,7 +521,7 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
   const inspectorActions: InspectorActions = useMemo(() => ({
     canMutate,
     canExport,
-    canReadCode: control.status.writable,
+    canReadCode,
     canWriteGuidance: control.status.writable,
     retryTarget: retryState.target,
     retryPreview: retryState.preview,
@@ -536,6 +538,7 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
   }), [
     canMutate,
     canExport,
+    canReadCode,
     control.config,
     control.status.writable,
     retryState,
@@ -820,7 +823,7 @@ export function App({ initialRun, initialLore, initialControl }: AppProps) {
                     onToggleContainer={toggleContainerExpanded}
                     onCollapseAll={handleCollapseAllContainers}
                     onSelect={handleGraphSelect}
-                    onOpenTaskCode={control.status.writable ? handleOpenTaskCodeSimple : undefined}
+                    onOpenTaskCode={canReadCode ? handleOpenTaskCodeSimple : undefined}
                   />
                 ) : null}
                 {view === 'lore' && loreMode === 'architecture' ? (

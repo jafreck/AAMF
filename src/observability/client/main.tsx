@@ -7,6 +7,7 @@ import { App } from './App.tsx';
 const defaultControl: ControlBootstrap = {
   config: null,
   status: { writable: false, managedActive: false, activeAction: null, lastError: null },
+  canReadCode: false,
   token: '',
 };
 

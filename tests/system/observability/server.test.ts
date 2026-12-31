@@ -8,7 +8,7 @@ import { acquireAdvisoryLock } from '../../../src/advisory-lock.ts';
 import { createBackend, type ControlPlane, type ControlStatus } from '../../../src/backend.ts';
 import { parseConfig } from '../../../src/config.ts';
 import { DomainError, type DashboardLoreCommunityDetail, type DashboardLoreGraph } from '../../../src/contracts.ts';
-import { sanitizeSpecForDisplay } from '../../../src/index.ts';
+import { createTaskCodeReader, sanitizeSpecForDisplay } from '../../../src/observability/control.ts';
 import { serve } from '../../../src/observability/server.ts';
 import { openLiveSession } from '../../../src/state/live.ts';
 import { claim, finish, open } from '../../../src/state/schema.ts';
@@ -154,6 +154,17 @@ describe('React Flow dashboard HTTP and SSE server', () => {
 
         const readOnlyConfigRes = await fetch(`${baseUrl}/api/config`);
         expect(readOnlyConfigRes.status).toBe(404);
+
+        const bareControlRes = await fetch(`${baseUrl}/api/control`);
+        expect(bareControlRes.status).toBe(200);
+        const bareControl = await bareControlRes.json() as { canReadCode: boolean; status: { writable: boolean } };
+        expect(bareControl.status.writable).toBe(false);
+        expect(bareControl.canReadCode).toBe(false);
+
+        const bareCodeRes = await fetch(`${baseUrl}/api/task/alpha-a/code`);
+        expect(bareCodeRes.status).toBe(501);
+        const bareFileRes = await fetch(`${baseUrl}/api/task/alpha-a/file?side=source&path=a.ts`);
+        expect(bareFileRes.status).toBe(501);
 
         const attRes = await fetch(`${baseUrl}/api/attempt/1`);
         expect(attRes.status).toBe(200);
@@ -637,6 +648,58 @@ describe('React Flow dashboard HTTP and SSE server', () => {
       } finally {
         if (server.listening) {
           await new Promise<void>(resolve => server.close(() => resolve()));
+        }
+      }
+
+      const readOnlyCodeServer = await serve(dbPath, 0, {
+        codeReader: createTaskCodeReader(spec, backend),
+      });
+      try {
+        const roAddr = readOnlyCodeServer.address();
+        if (!roAddr || typeof roAddr !== 'object') throw new Error('Expected TCP address');
+        const roBaseUrl = `http://127.0.0.1:${roAddr.port}`;
+
+        const roHtml = await (await fetch(`${roBaseUrl}/`)).text();
+        const roMatch = /<script type="application\/json" id="control">([\s\S]*?)<\/script>/.exec(roHtml);
+        expect(roMatch).not.toBeNull();
+        const roBootstrap = JSON.parse(roMatch![1]!) as {
+          token: string;
+          status: ControlStatus;
+          canReadCode: boolean;
+        };
+        expect(roBootstrap.status.writable).toBe(false);
+        expect(roBootstrap.canReadCode).toBe(true);
+
+        const roControlRes = await fetch(`${roBaseUrl}/api/control`);
+        expect(roControlRes.status).toBe(200);
+        const roControl = await roControlRes.json() as { status: ControlStatus; canReadCode: boolean };
+        expect(roControl.status.writable).toBe(false);
+        expect(roControl.canReadCode).toBe(true);
+
+        const roCodeRes = await fetch(`${roBaseUrl}/api/task/alpha-a/code`);
+        expect(roCodeRes.status).toBe(200);
+        const roCode = await roCodeRes.json() as {
+          sources: string[];
+          targets: { path: string; change: string }[];
+        };
+        expect(roCode.sources).toEqual(['a.ts']);
+        expect(roCode.targets).toEqual([{ path: 'src/alpha/a.js', change: 'added' }]);
+
+        const roFileRes = await fetch(`${roBaseUrl}/api/task/alpha-a/file?side=target&path=${encodeURIComponent('src/alpha/a.js')}`);
+        expect(roFileRes.status).toBe(200);
+        const roFile = await roFileRes.json() as { file: { content: string }; diff: string };
+        expect(roFile.file.content).toContain('answer = 42');
+        expect(roFile.diff).toContain('+export const answer = 42;');
+
+        const roMutateRes = await fetch(`${roBaseUrl}/api/run`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-raa-token': roBootstrap.token },
+          body: '{}',
+        });
+        expect(roMutateRes.status).toBe(501);
+      } finally {
+        if (readOnlyCodeServer.listening) {
+          await new Promise<void>(resolve => readOnlyCodeServer.close(() => resolve()));
         }
       }
     } finally {

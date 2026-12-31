@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { canonical, type Plan, type PlanPatch, type Revision, type UndoPreview } from '../contracts.ts';
+import { canonical, type Plan, type PlanPatch, type Revision, type RewindResult, type UndoPreview, type UndoResult } from '../contracts.ts';
 import { validatePlan } from '../knowledge/index.ts';
 import { mergePlanPatch } from '../knowledge/plan.ts';
 import { write } from '../state/schema.ts';
@@ -86,13 +86,7 @@ function remapTaskCommits(
   updateTaskCommitsBatch(s.writer, batch);
 }
 
-export type { UndoPreview };
-
-export interface UndoResult extends UndoPreview {
-  readonly conflictResolved: readonly string[];
-  readonly archiveRef: string | null;
-  readonly head: Revision;
-}
+export type { RewindResult, UndoPreview, UndoResult };
 
 export function previewUndo(db: Parameters<typeof listUnits>[0], selector: string): UndoPreview {
   const resolved = resolveSelector(db, selector);
@@ -468,14 +462,6 @@ export async function undoTarget(
     archiveRef,
     head: newHead,
   };
-}
-
-export interface RewindResult {
-  readonly target: string;
-  readonly fromCommit: string | null;
-  readonly toCommit: string;
-  readonly archiveRef: string | null;
-  readonly discardedCheckpoints: readonly string[];
 }
 
 export async function rewindTarget(

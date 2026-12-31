@@ -252,13 +252,19 @@ export interface ControlStatus {
 export interface ControlStateResponse {
   readonly config: ConfigSummary | null;
   readonly status: ControlStatus;
+  readonly canReadCode: boolean;
 }
 
 export interface ControlBootstrap extends ControlStateResponse {
   readonly token: string;
 }
 
-export interface ControlPlane {
+export interface TaskCodeReader {
+  taskCode(taskId: string): Promise<TaskCodePayload>;
+  taskCodeFile(taskId: string, side: 'source' | 'target', filePath: string): Promise<TaskCodeFileResponse>;
+}
+
+export interface ControlPlane extends TaskCodeReader {
   configSummary(): ConfigSummary;
   configDocument(): ConfigDocument;
   status(): ControlStatus;
@@ -282,8 +288,6 @@ export interface ControlPlane {
   }): Promise<GuidanceRecord>;
   setGuidanceActive(id: number, active: boolean): Promise<GuidanceRecord>;
   exportRef(source: string, options: { readonly ref: string; readonly expected?: string }): Promise<CheckpointRecord>;
-  taskCode(taskId: string): Promise<TaskCodePayload>;
-  taskCodeFile(taskId: string, side: 'source' | 'target', filePath: string): Promise<TaskCodeFileResponse>;
   subscribe?(listener: () => void): () => void;
   dispose?(): void;
 }

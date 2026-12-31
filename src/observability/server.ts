@@ -11,6 +11,7 @@ import type {
   ControlStateResponse,
   ControlStatus,
   DashboardCapabilities,
+  TaskCodeReader,
 } from './model.ts';
 import { createObservations } from './observations.ts';
 import { clientBundleEtag, clientBundleJs, renderDashboardPage } from './page.ts';
@@ -241,6 +242,7 @@ function parseBody<T>(schema: z.ZodType<T>, raw: unknown): T {
 export interface ServeOptions extends DashboardCapabilities {
   readonly entryPoints?: readonly string[];
   readonly control?: ControlPlane;
+  readonly codeReader?: TaskCodeReader;
   readonly configSummary?: ConfigSummary;
   readonly configDocument?: ConfigDocument;
 }
@@ -251,6 +253,8 @@ export async function serve(
   options: ServeOptions = {},
 ): Promise<Server> {
   const control = options.control;
+  const codeReader = options.codeReader ?? control;
+  const canReadCode = Boolean(codeReader);
   const token = randomBytes(24).toString('hex');
   const observations = createObservations(dbPath, {
     hasOracle: options.hasOracle,
@@ -267,6 +271,13 @@ export async function serve(
   const currentControlState = (): ControlStateResponse => ({
     config: resolvedConfigSummary(),
     status: control?.status() ?? READ_ONLY_STATUS,
+    canReadCode,
+  });
+
+  const controlResponse = (status: ControlStatus): ControlStateResponse => ({
+    config: resolvedConfigSummary(),
+    status,
+    canReadCode,
   });
 
   let controlBroadcastCount = 0;
@@ -407,18 +418,18 @@ export async function serve(
         return;
       }
       if (pathname.startsWith('/api/task/') && pathname.endsWith('/code')) {
-        if (!control) {
-          sendJson(res, 501, { error: 'Task code inspection requires control plane mode' });
+        if (!codeReader) {
+          sendJson(res, 501, { error: 'Task code inspection is unavailable' });
           return;
         }
         const taskId = decodeTaskId(pathname.slice('/api/task/'.length, -'/code'.length));
-        const payload = await control.taskCode(taskId);
+        const payload = await codeReader.taskCode(taskId);
         sendJson(res, 200, payload);
         return;
       }
       if (pathname.startsWith('/api/task/') && pathname.endsWith('/file')) {
-        if (!control) {
-          sendJson(res, 501, { error: 'Task code inspection requires control plane mode' });
+        if (!codeReader) {
+          sendJson(res, 501, { error: 'Task code inspection is unavailable' });
           return;
         }
         const taskId = decodeTaskId(pathname.slice('/api/task/'.length, -'/file'.length));
@@ -428,7 +439,7 @@ export async function serve(
           sendJson(res, 400, { error: 'Expected side (source|target) and path query parameters' });
           return;
         }
-        const payload = await control.taskCodeFile(taskId, side, filePath);
+        const payload = await codeReader.taskCodeFile(taskId, side, filePath);
         sendJson(res, 200, payload);
         return;
       }
@@ -457,18 +468,18 @@ export async function serve(
       if (pathname === '/api/run') {
         const body = parseBody(startBodySchema, rawBody);
         const status = await runControlMutation(() => control.start(body));
-        sendJson(res, 202, { config: control.configSummary(), status });
+        sendJson(res, 202, controlResponse(status));
         return;
       }
       if (pathname === '/api/resume') {
         const body = parseBody(startBodySchema, rawBody);
         const status = await runControlMutation(() => control.resume(body));
-        sendJson(res, 202, { config: control.configSummary(), status });
+        sendJson(res, 202, controlResponse(status));
         return;
       }
       if (pathname === '/api/cancel') {
         const status = await runControlMutation(() => control.cancel());
-        sendJson(res, 200, { config: control.configSummary(), status });
+        sendJson(res, 200, controlResponse(status));
         return;
       }
       if (pathname === '/api/retry/preview') {
@@ -483,7 +494,7 @@ export async function serve(
           model: body.model,
           guidance: body.guidance,
         }));
-        sendJson(res, 202, { config: control.configSummary(), status });
+        sendJson(res, 202, controlResponse(status));
         return;
       }
       if (pathname === '/api/replan') {
@@ -492,7 +503,7 @@ export async function serve(
           reason: body.reason,
           guidance: body.guidance,
         }));
-        sendJson(res, 202, { config: control.configSummary(), status });
+        sendJson(res, 202, controlResponse(status));
         return;
       }
       if (pathname === '/api/guidance') {
