@@ -11,19 +11,12 @@ import {
   type GuidanceRecord,
   type GuidanceScope,
   type Plan,
-  type Revision,
   type Source,
   type Stop,
   type UndoPreview,
   type VerifyMcpOptions,
   type VerifyMcpServer,
 } from './contracts.ts';
-import type {
-  CodeFileContent,
-  TaskCodeFileResponse,
-  TaskCodePayload,
-  TaskTargetEntry,
-} from './observability/model.ts';
 import {
   cleanupOrphans,
   indexSource,
@@ -35,17 +28,18 @@ import {
   type SourceBinding,
 } from './knowledge/index.ts';
 import { checkCapabilities } from './languages/index.ts';
+import { reconcileGitRefs } from './migration/commit-coordinator.ts';
 import { migrationLanes } from './migration/graph.ts';
 import { CommitQueue, FileLockManager } from './migration/locks.ts';
 import { previewUndo, replanUnit, rewindTarget, undoTarget, type RewindResult, type UndoResult } from './migration/recovery.ts';
 import { execute } from './migration/runner.ts';
 import { MigrationPausedError, type RecoverySession, type Services, type UndoServices } from './migration/services.ts';
-import { atomicWriteFile, ensureDir, readBoundedPreview, statIfPresentSync } from './fs.ts';
+import { atomicWriteFile, ensureDir, statIfPresentSync } from './fs.ts';
 import { errorMessage } from './platform.ts';
 import { checkPaths } from './preflight.ts';
 import { generateReport } from './reporting/index.ts';
 import { openLiveSession } from './state/live.ts';
-import { queryRun, readRunSummary, readTaskContext, runAvailability } from './state/read-model.ts';
+import { readRunSummary, runAvailability } from './state/read-model.ts';
 import { claim, finish, open, snapshot } from './state/schema.ts';
 import {
   addGuidance,
@@ -53,9 +47,7 @@ import {
   getRun,
   getSourceManifest,
   latestCheckpoint,
-  listCheckpoints,
   listGuidance,
-  listUnits,
   recordEvent,
   resolveSelector,
   setGuidanceActive,
@@ -166,42 +158,6 @@ export async function preview(
       ...(undoPreview ? { undoPreview } : {}),
     };
   });
-}
-
-async function reconcileGitRefs(db: DatabaseSync, git: Git): Promise<void> {
-  const run = getRun(db);
-  if (!run) return;
-  const existing = await git.listRefs(git.runPrefix);
-  const desired = new Map<string, string>();
-  if (run.headCommit) {
-    desired.set(`${git.runPrefix}/head`, run.headCommit);
-  }
-  for (const cp of listCheckpoints(db)) {
-    const suffix = cp.name.startsWith('unit:') ? `unit/${cp.name.slice(5)}` : cp.name;
-    desired.set(`${git.runPrefix}/checkpoints/${suffix}`, cp.commit);
-  }
-  for (const unit of listUnits(db)) {
-    if (unit.branchCommit) {
-      desired.set(`${git.runPrefix}/units/${unit.id}`, unit.branchCommit);
-    }
-  }
-  const resolved = new Map<string, Revision>();
-  for (const [ref, commit] of desired) {
-    if (existing.get(ref) === commit) continue;
-    let rev = resolved.get(commit);
-    if (!rev) {
-      rev = await git.resolveCommit(commit);
-      resolved.set(commit, rev);
-    }
-    await git.setRef(ref, rev);
-  }
-  const unitsPrefix = `${git.runPrefix}/units/`;
-  const checkpointsPrefix = `${git.runPrefix}/checkpoints/`;
-  for (const ref of existing.keys()) {
-    if ((ref.startsWith(unitsPrefix) || ref.startsWith(checkpointsPrefix)) && !desired.has(ref)) {
-      await git.deleteRef(ref);
-    }
-  }
 }
 
 async function withRunSession<T>(
@@ -434,128 +390,6 @@ export function previewUndoTarget(spec: Spec, target: string): UndoPreview {
   if (!statIfPresentSync(file)) throw new DomainError('bad_request', 'No run exists');
   using db = open(file, true);
   return snapshot(db, () => previewUndo(db, target));
-}
-
-const MAX_CODE_PREVIEW_BYTES = 256 * 1024;
-
-function decodePreviewBuffer(filePath: string, raw: Buffer | null, alreadyTruncated = false): CodeFileContent {
-  if (raw === null) {
-    return { path: filePath, content: null, missing: true, binary: false, truncated: false };
-  }
-  const sample = raw.subarray(0, Math.min(raw.length, 8192));
-  if (sample.includes(0)) {
-    return { path: filePath, content: null, missing: false, binary: true, truncated: false };
-  }
-  const truncated = alreadyTruncated || raw.length > MAX_CODE_PREVIEW_BYTES;
-  const slice = raw.length > MAX_CODE_PREVIEW_BYTES ? raw.subarray(0, MAX_CODE_PREVIEW_BYTES) : raw;
-  return { path: filePath, content: slice.toString('utf8'), missing: false, binary: false, truncated };
-}
-
-async function readSourcePreviewFile(sourceRoot: string, relPath: string): Promise<CodeFileContent> {
-  const preview = await readBoundedPreview(sourceRoot, relPath, MAX_CODE_PREVIEW_BYTES);
-  if (preview === null) {
-    return { path: relPath, content: null, missing: true, binary: false, truncated: false };
-  }
-  return decodePreviewBuffer(relPath, preview.bytes, preview.truncated);
-}
-
-function loadTaskCodeRecord(spec: Spec, taskId: string) {
-  const file = database(spec);
-  if (runAvailability(file) !== 'ready') throw new DomainError('bad_request', 'No run exists');
-  const context = queryRun(file, db => readTaskContext(db, taskId));
-  if (!context) throw new DomainError('not_found', `Unknown task: ${taskId}`);
-  return context;
-}
-
-export async function readTaskCode(spec: Spec, taskId: string, adapters: Adapters = {}): Promise<TaskCodePayload> {
-  const data = loadTaskCodeRecord(spec, taskId);
-  const commitSha = data.task.commitSha;
-
-  if (!commitSha) {
-    return {
-      taskId: data.task.id,
-      unitId: data.task.unitId,
-      status: data.task.status,
-      description: data.task.description,
-      baseCommit: data.task.baseCommit,
-      commitSha: null,
-      sources: [...data.task.sources],
-      targets: data.task.paths.map(filePath => ({ path: filePath, change: 'planned' })),
-    };
-  }
-
-  await using git = adapters.git ?? await openGit(spec, data.runId, { readOnly: true });
-  const headRev = await git.resolveCommit(commitSha);
-  const baseRev = await git.parentCommit(headRev.commit);
-  const changedMap = baseRev
-    ? await git.changedStatus(baseRev, headRev)
-    : new Map<string, 'added' | 'modified' | 'deleted'>();
-  const unchangedPlanned = data.task.paths.filter(filePath => !changedMap.has(filePath));
-  const existingPlanned = unchangedPlanned.length
-    ? new Set(await git.listFiles(headRev, unchangedPlanned))
-    : new Set<string>();
-  const targetPathSet = new Set<string>(data.task.paths);
-  for (const item of changedMap.keys()) targetPathSet.add(item);
-
-  const targets: TaskTargetEntry[] = [...targetPathSet].sort().map(filePath => {
-    const status = changedMap.get(filePath);
-    if (status) return { path: filePath, change: status };
-    return { path: filePath, change: existingPlanned.has(filePath) ? 'modified' : 'planned' };
-  });
-
-  return {
-    taskId: data.task.id,
-    unitId: data.task.unitId,
-    status: data.task.status,
-    description: data.task.description,
-    baseCommit: baseRev?.commit ?? null,
-    commitSha: headRev.commit,
-    sources: [...data.task.sources],
-    targets,
-  };
-}
-
-export async function readTaskCodeFile(
-  spec: Spec,
-  taskId: string,
-  side: 'source' | 'target',
-  filePath: string,
-  adapters: Adapters = {},
-): Promise<TaskCodeFileResponse> {
-  const data = loadTaskCodeRecord(spec, taskId);
-  if (side === 'source') {
-    if (!data.task.sources.includes(filePath)) {
-      throw new DomainError('not_found', `Unknown source file for task ${taskId}: ${filePath}`);
-    }
-    return { file: await readSourcePreviewFile(spec.source.path, filePath), diff: null };
-  }
-
-  const commitSha = data.task.commitSha;
-  if (!commitSha) {
-    if (!data.task.paths.includes(filePath)) {
-      throw new DomainError('not_found', `Unknown target file for task ${taskId}: ${filePath}`);
-    }
-    return {
-      file: { path: filePath, content: null, missing: true, binary: false, truncated: false },
-      diff: '',
-    };
-  }
-
-  await using git = adapters.git ?? await openGit(spec, data.runId, { readOnly: true });
-  const headRev = await git.resolveCommit(commitSha);
-  const baseRev = await git.parentCommit(headRev.commit);
-  const allowed = new Set<string>(data.task.paths);
-  if (baseRev) {
-    for (const changed of await git.changed(baseRev, headRev)) allowed.add(changed);
-  }
-  if (!allowed.has(filePath)) {
-    throw new DomainError('not_found', `Unknown target file for task ${taskId}: ${filePath}`);
-  }
-  const [raw, diff] = await Promise.all([
-    git.readFile(headRev, filePath),
-    baseRev ? git.diff(baseRev, headRev, [filePath]) : Promise.resolve(''),
-  ]);
-  return { file: decodePreviewBuffer(filePath, raw), diff };
 }
 
 export async function deliver(

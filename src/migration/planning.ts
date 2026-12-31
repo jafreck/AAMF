@@ -11,12 +11,12 @@ import {
   getRun,
   listWorkIds,
   loadPlan,
-  recordCheckpoint,
   savePlan,
   saveUnitTasks,
   TaskIdCollisionError,
   updateUnit,
 } from '../state/store.ts';
+import { recordHeadCheckpoint } from './commit-coordinator.ts';
 import {
   createSingleValidator,
   dispatchAttempt,
@@ -103,8 +103,7 @@ export async function planMigration(s: Services, signal: AbortSignal): Promise<v
     }
     const finalPlan = once.resolve(output)!;
     savePlan(s.writer, finalPlan);
-    await s.git.setRef(`${s.git.runPrefix}/checkpoints/plan`, base);
-    recordCheckpoint(s.writer, { name: 'plan', stage: 1, revision: base });
+    await recordHeadCheckpoint(s, { name: 'plan', stage: 1, revision: base, updateHead: false });
     return { ok: true, value: undefined };
   });
 }

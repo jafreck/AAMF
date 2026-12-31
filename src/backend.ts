@@ -14,8 +14,6 @@ import {
   migrate,
   preview,
   previewUndoTarget,
-  readTaskCode,
-  readTaskCodeFile,
   replan,
   rewind,
   toggleRunGuidance,
@@ -24,6 +22,7 @@ import {
   type DryRunPreview,
 } from './run.ts';
 import type { CheckpointRecord } from './state/store.ts';
+import { readTaskCode, readTaskCodeFile } from './task-code.ts';
 
 export { database } from './run.ts';
 export type { Action, DryRunPreview } from './run.ts';

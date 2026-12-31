@@ -24,6 +24,7 @@ import {
   updateUnit,
   type AttemptScope,
 } from '../state/store.ts';
+import { recordUnitBranch } from './commit-coordinator.ts';
 import { dispatchAttempt, toTaskRef, toUnitRef, upstreamContractsFor } from './dispatch.ts';
 import type { DiffStatEntry, Git } from '../workspace/index.ts';
 import { MigrationPausedError, type Services } from './services.ts';
@@ -244,18 +245,14 @@ export async function runCheckAndRepair(
           if (pauseMode === 'reverify') {
             updateUnit(s.writer, params.unit.id, { repairAttempts: totalRepairs });
           } else if (pauseMode === 'post-merge') {
-            await s.git.setRef(`${s.git.runPrefix}/units/${params.unit.id}`, current);
-            updateUnit(s.writer, params.unit.id, {
+            await recordUnitBranch(s, params.unit.id, current, {
               status: 'paused',
               baseCommit: params.base.commit,
-              branch: current,
               repairAttempts: totalRepairs,
             });
           } else {
-            await s.git.setRef(`${s.git.runPrefix}/units/${params.unit.id}`, current);
-            updateUnit(s.writer, params.unit.id, {
+            await recordUnitBranch(s, params.unit.id, current, {
               status: 'paused',
-              branch: current,
               repairAttempts: totalRepairs,
             });
           }
@@ -268,8 +265,7 @@ export async function runCheckAndRepair(
     if (params.unit) {
       const nextRepairs = priorRepairs + round + 1;
       if (pauseMode === 'branch') {
-        await s.git.setRef(`${s.git.runPrefix}/units/${params.unit.id}`, current);
-        updateUnit(s.writer, params.unit.id, { repairAttempts: nextRepairs, branch: current });
+        await recordUnitBranch(s, params.unit.id, current, { repairAttempts: nextRepairs });
       } else {
         updateUnit(s.writer, params.unit.id, { repairAttempts: nextRepairs });
       }
@@ -444,10 +440,8 @@ export async function runReviewLoop(
           throw new MigrationPausedError('task', params.task.id, round, detail);
         }
         if (params.unit) {
-          await s.git.setRef(`${s.git.runPrefix}/units/${params.unit.id}`, current);
-          updateUnit(s.writer, params.unit.id, {
+          await recordUnitBranch(s, params.unit.id, current, {
             status: 'paused',
-            branch: current,
             reviewRounds: priorReviews + round,
           });
         }
@@ -457,8 +451,7 @@ export async function runReviewLoop(
     }
 
     if (params.unit && params.scope === 'unit') {
-      await s.git.setRef(`${s.git.runPrefix}/units/${params.unit.id}`, current);
-      updateUnit(s.writer, params.unit.id, { reviewRounds: priorReviews + round + 1, branch: current });
+      await recordUnitBranch(s, params.unit.id, current, { reviewRounds: priorReviews + round + 1 });
     }
 
     const fixScope = params.scope === 'task'

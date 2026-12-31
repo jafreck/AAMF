@@ -412,13 +412,6 @@ export async function runInSandbox<T>(
   });
 }
 
-function isSafeGitPath(value: string): boolean {
-  if (/[\0\\:\r\n*?]/.test(value)) return false;
-  const parts = value.split('/');
-  return parts.every(part => part && part !== '.' && part !== '..')
-    && parts.some(part => part.toLowerCase() === '.git');
-}
-
 export async function formatInSandbox(
   spec: Spec,
   cwd: string,
@@ -430,8 +423,15 @@ export async function formatInSandbox(
   const formatAll = targetPaths.includes('.');
   const validatedPaths: string[] = [];
   for (const raw of new Set(targetPaths)) {
-    if (raw === '.' || isSafeGitPath(raw)) continue;
-    validatedPaths.push(relPath.parse(raw));
+    if (raw === '.') continue;
+    const parsed = relPath.safeParse(raw);
+    if (parsed.success) {
+      validatedPaths.push(parsed.data);
+      continue;
+    }
+    const withoutGit = raw.split('/').map(part => (part.toLowerCase() === '.git' ? 'git' : part)).join('/');
+    if (withoutGit !== raw && relPath.safeParse(withoutGit).success) continue;
+    throw parsed.error;
   }
   if (!formatAll && !validatedPaths.length) return;
   await withSandbox(spec, 'fmt-', cwd, signal, {}, async ctx => {

@@ -36,7 +36,7 @@ const sharedFiles = new Set([
   'command.ts',
   'confinement.ts',
 ]);
-const runFiles = new Set(['run.ts', 'preflight.ts']);
+const runFiles = new Set(['run.ts', 'preflight.ts', 'task-code.ts']);
 
 const dirLayers: Readonly<Record<string, Layer>> = {
   languages: 'languages',
