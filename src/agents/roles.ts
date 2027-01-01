@@ -9,6 +9,7 @@ import {
   taskSchema,
   type AgentAssignment,
   type AgentJob,
+  type AgentWorkflow,
   type Role,
 } from '../contracts.ts';
 
@@ -94,6 +95,31 @@ export const ROLES: Record<Role, RoleDefinition> = {
   },
 };
 
+const ORACLE_ROLE_DUTIES: Record<Role, string> = {
+  planner: [
+    'Design a modular differential verification oracle plan with an acyclic suite DAG.',
+    'Choose strictly disjoint suite roots inside the oracle repository and include a root smoke suite with no dependencies.',
+    'Map suites to Lore communities and source modules (overlapping source modules across suites are allowed for cross-cutting E2E coverage).',
+    'Ensure every configured source entryPoint is covered by at least one suite or justified in skippedSources.',
+    'Define a clear targetContract (boundary, entrypoint, invariants, outOfScope) and oracle.json layout in architecture.',
+  ].join('\n'),
+  worker: [
+    'Author, scaffold, repair, or resolve conflicts cleanly in the differential oracle checkout.',
+    'Maintain valid oracle.json metadata and a deterministic differential runner supporting RAA_ORACLE_MODE=certify (source-vs-source) and RAA_ORACLE_MODE=verify (source-vs-target) plus RAA_ORACLE_FILTER.',
+    'Ensure tests assert real behavioral parity so an empty target fails cleanly without timing out.',
+    'Never run git commit or modify .git directly; never attempt to write to the source or migration target repositories.',
+  ].join('\n'),
+  reviewer: [
+    'Independently audit the differential oracle for assertion strength, negative-control validity, over-normalization, mock fidelity, targetContract completeness, and Lore community coverage.',
+    'Do not modify files or run mutating commands.',
+    'Report only concrete, actionable gaps in findings with affected paths and severity.',
+  ].join('\n'),
+};
+
+export function roleDuties(role: Role, workflow: AgentWorkflow = 'migration'): string {
+  return workflow === 'oracle' ? ORACLE_ROLE_DUTIES[role] : ROLES[role].duties;
+}
+
 export function outputSchemaFor(job: AgentJob) {
   if (job === 'plan') return planOutput;
   if (job === 'plan-unit') return planUnitOutput;
@@ -102,7 +128,27 @@ export function outputSchemaFor(job: AgentJob) {
   return workOutput;
 }
 
-export function jobInstruction(job: AgentJob): string {
+export function jobInstruction(job: AgentJob, workflow: AgentWorkflow = 'migration'): string {
+  if (workflow === 'oracle') {
+    switch (job) {
+      case 'plan':
+        return 'Return the differential oracle suite plan in "plan", including targetContract and oracle.json architecture, disjoint suite roots, and a root smoke suite.';
+      case 'plan-unit':
+        return 'Decompose the assigned oracle suite into an acyclic list of differential scenario tasks in "tasks" grounded in the suite source graph. Prefix task IDs with "taskIdPrefixHint" from details when present.';
+      case 'replan':
+        return 'Return a minimal "planPatch" updating only the affected unfinished oracle suites without altering completed suites.';
+      case 'scaffold':
+        return 'Create oracle.json, the differential runner harness supporting RAA_ORACLE_MODE=certify|verify and RAA_ORACLE_FILTER, and the smoke suite. Ensure self-parity passes and empty-target negative control fails cleanly.';
+      case 'task':
+        return 'Implement the assigned differential oracle scenarios in the oracle target paths, keeping oracle.json accurate and preserving predecessor work.';
+      case 'repair':
+        return 'Diagnose and fix the reported oracle certification failures or review findings at their root cause.';
+      case 'conflict':
+        return 'Resolve every 3-way merge conflict marker in the listed oracle files, preserving valid changes from both sides.';
+      case 'review':
+        return 'Audit the differential oracle for assertion strength, negative-control rigor, over-normalization, mock fidelity, targetContract completeness, and Lore community coverage; report actionable gaps.';
+    }
+  }
   switch (job) {
     case 'plan':
       return 'Return the complete initial migration plan in "plan".';

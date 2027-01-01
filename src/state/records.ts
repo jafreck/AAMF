@@ -31,7 +31,13 @@ export type UnitStatus = z.infer<typeof unitStatusSchema>;
 const taskStatusSchema = z.enum(['pending', 'running', 'done', 'paused', 'failed']);
 export type TaskStatus = z.infer<typeof taskStatusSchema>;
 
-const attemptScopeSchema = z.enum(['setup', 'unit', 'finalization']);
+const workStageSchema = z.enum(['oracle', 'migration']);
+export type WorkStage = z.infer<typeof workStageSchema>;
+
+const checkpointRepoSchema = z.enum(['target', 'oracle']);
+export type CheckpointRepo = z.infer<typeof checkpointRepoSchema>;
+
+const attemptScopeSchema = z.enum(['setup', 'oracle', 'oracle-unit', 'unit', 'finalization']);
 export type AttemptScope = z.infer<typeof attemptScopeSchema>;
 
 export type ReviewMode = 'none' | 'unit' | 'task';
@@ -62,11 +68,12 @@ const eventKindSchema = z.enum([
   'replan',
   'guidance',
   'export',
+  'oracle',
 ]);
 export type EventKind = z.infer<typeof eventKindSchema>;
 
 const guidanceScopeSchema = z.enum(['global', 'unit', 'task']);
-const guidanceOriginSchema = z.enum(['config', 'operator', 'replan']);
+const guidanceOriginSchema = z.enum(['config', 'operator', 'replan', 'oracle']);
 
 export interface RunRecord {
   readonly id: string;
@@ -77,8 +84,12 @@ export interface RunRecord {
   readonly status: RunStatus;
   readonly headCommit: string | null;
   readonly headTree: string | null;
+  readonly oracleHeadCommit: string | null;
+  readonly oracleHeadTree: string | null;
   readonly sourceFingerprint: string | null;
   readonly architecture: string | null;
+  readonly oracleArchitecture: string | null;
+  readonly oracleDigest: string | null;
   readonly skippedSources: readonly SkippedSource[];
   readonly error: string | null;
   readonly createdAt: number;
@@ -87,6 +98,7 @@ export interface RunRecord {
 
 export interface UnitRecord {
   readonly id: string;
+  readonly stage: WorkStage;
   readonly root: string;
   readonly packageName: string | null;
   readonly contract: string;
@@ -155,6 +167,7 @@ export interface AttemptRecord extends AttemptSummaryRecord {
 export interface CheckpointRecord {
   readonly name: string;
   readonly stage: number;
+  readonly repo: CheckpointRepo;
   readonly commit: string;
   readonly tree: string;
   readonly unitId: string | null;
@@ -182,8 +195,12 @@ const runRowSchema = z.object({
   status: runStatusSchema,
   head_commit: z.string().nullable(),
   head_tree: z.string().nullable(),
+  oracle_head_commit: z.string().nullable(),
+  oracle_head_tree: z.string().nullable(),
   source_fingerprint: z.string().nullable(),
   architecture: z.string().nullable(),
+  oracle_architecture: z.string().nullable(),
+  oracle_digest: z.string().nullable(),
   skipped_sources_json: z.string(),
   error: z.string().nullable(),
   created_at: z.number(),
@@ -192,6 +209,7 @@ const runRowSchema = z.object({
 
 const unitRowSchema = z.object({
   id: z.string(),
+  stage: workStageSchema,
   root: z.string(),
   package_name: z.string().nullable(),
   contract: z.string(),
@@ -271,6 +289,7 @@ const attemptSummaryRowSchema = attemptRowSchema.omit({
 const checkpointRowSchema = z.object({
   name: z.string(),
   stage: z.number(),
+  repo: checkpointRepoSchema,
   commit_sha: z.string(),
   tree_sha: z.string(),
   unit_id: z.string().nullable(),
@@ -314,8 +333,12 @@ export function mapRun(raw: unknown): RunRecord {
     status: row.status,
     headCommit: row.head_commit,
     headTree: row.head_tree,
+    oracleHeadCommit: row.oracle_head_commit,
+    oracleHeadTree: row.oracle_head_tree,
     sourceFingerprint: row.source_fingerprint,
     architecture: row.architecture,
+    oracleArchitecture: row.oracle_architecture,
+    oracleDigest: row.oracle_digest,
     skippedSources: skippedSourceArraySchema.parse(JSON.parse(row.skipped_sources_json)),
     error: row.error,
     createdAt: row.created_at,
@@ -327,6 +350,7 @@ export function mapUnit(raw: unknown, depsByUnit: ReadonlyMap<string, readonly s
   const row = unitRowSchema.parse(raw);
   return {
     id: row.id,
+    stage: row.stage,
     root: row.root,
     packageName: row.package_name,
     contract: row.contract,
@@ -424,6 +448,7 @@ export function mapCheckpoint(raw: unknown): CheckpointRecord {
   return {
     name: row.name,
     stage: row.stage,
+    repo: row.repo,
     commit: row.commit_sha,
     tree: row.tree_sha,
     unitId: row.unit_id,

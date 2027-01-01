@@ -7,9 +7,13 @@ CREATE TABLE runs (
   status TEXT NOT NULL DEFAULT 'init' CHECK (status IN ('init', 'planned', 'scaffolded', 'running', 'paused', 'completed', 'failed', 'cancelled')),
   head_commit TEXT,
   head_tree TEXT,
+  oracle_head_commit TEXT,
+  oracle_head_tree TEXT,
   source_fingerprint TEXT,
   source_manifest TEXT,
   architecture TEXT,
+  oracle_architecture TEXT,
+  oracle_digest TEXT,
   skipped_sources_json TEXT NOT NULL DEFAULT '[]',
   error TEXT,
   created_at INTEGER NOT NULL,
@@ -18,6 +22,7 @@ CREATE TABLE runs (
 
 CREATE TABLE units (
   id TEXT NOT NULL PRIMARY KEY,
+  stage TEXT NOT NULL DEFAULT 'migration' CHECK (stage IN ('oracle', 'migration')),
   root TEXT NOT NULL,
   package_name TEXT,
   contract TEXT NOT NULL,
@@ -70,7 +75,7 @@ CREATE TABLE guidance (
   target_id TEXT,
   body TEXT NOT NULL,
   active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
-  origin TEXT NOT NULL DEFAULT 'operator' CHECK (origin IN ('config', 'operator', 'replan')),
+  origin TEXT NOT NULL DEFAULT 'operator' CHECK (origin IN ('config', 'operator', 'replan', 'oracle')),
   created_at INTEGER NOT NULL,
   CHECK ((scope = 'global' AND target_id IS NULL) OR (scope != 'global' AND target_id IS NOT NULL))
 ) STRICT;
@@ -80,7 +85,7 @@ CREATE TABLE attempts (
   session_id TEXT NOT NULL,
   unit_id TEXT,
   task_id TEXT,
-  scope TEXT NOT NULL CHECK (scope IN ('setup', 'unit', 'finalization')),
+  scope TEXT NOT NULL CHECK (scope IN ('setup', 'oracle', 'oracle-unit', 'unit', 'finalization')),
   kind TEXT NOT NULL CHECK (kind IN ('plan', 'plan-unit', 'replan', 'scaffold', 'task', 'check', 'repair', 'review', 'conflict', 'merge')),
   role TEXT CHECK (role IS NULL OR role IN ('planner', 'worker', 'reviewer')),
   model TEXT,
@@ -101,14 +106,15 @@ CREATE TABLE attempts (
   started_at INTEGER NOT NULL,
   ended_at INTEGER,
   CHECK (
-    (scope = 'unit' AND unit_id IS NOT NULL)
-    OR (scope != 'unit' AND unit_id IS NULL AND task_id IS NULL)
+    (scope IN ('unit', 'oracle-unit') AND unit_id IS NOT NULL)
+    OR (scope NOT IN ('unit', 'oracle-unit') AND unit_id IS NULL AND task_id IS NULL)
   )
 ) STRICT;
 
 CREATE TABLE checkpoints (
   name TEXT NOT NULL PRIMARY KEY,
-  stage INTEGER NOT NULL CHECK (stage >= 0 AND stage <= 4),
+  stage INTEGER NOT NULL CHECK (stage >= 0 AND stage <= 5),
+  repo TEXT NOT NULL DEFAULT 'target' CHECK (repo IN ('target', 'oracle')),
   commit_sha TEXT NOT NULL,
   tree_sha TEXT NOT NULL,
   unit_id TEXT,
@@ -118,7 +124,7 @@ CREATE TABLE checkpoints (
 CREATE TABLE events (
   id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
   session_id TEXT,
-  kind TEXT NOT NULL CHECK (kind IN ('session', 'checkpoint', 'undo', 'rewind', 'retry', 'replan', 'guidance', 'export')),
+  kind TEXT NOT NULL CHECK (kind IN ('session', 'checkpoint', 'undo', 'rewind', 'retry', 'replan', 'guidance', 'export', 'oracle')),
   target TEXT,
   from_commit TEXT,
   to_commit TEXT,
@@ -127,6 +133,7 @@ CREATE TABLE events (
   created_at INTEGER NOT NULL
 ) STRICT;
 
+CREATE INDEX IF NOT EXISTS idx_units_stage ON units(stage, order_index);
 CREATE INDEX IF NOT EXISTS idx_tasks_unit ON tasks(unit_id, order_index);
 CREATE INDEX IF NOT EXISTS idx_guidance_active ON guidance(active, id);
 CREATE INDEX IF NOT EXISTS idx_attempts_unit ON attempts(unit_id, id);

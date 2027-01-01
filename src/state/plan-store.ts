@@ -19,6 +19,7 @@ import {
   type TaskStatus,
   type UnitRecord,
   type UnitStatus,
+  type WorkStage,
 } from './records.ts';
 import { getRun } from './run-store.ts';
 import * as sql from './sql.generated.ts';
@@ -55,9 +56,12 @@ export function readTaskDepsMap(db: Statements): Map<string, string[]> {
   return map;
 }
 
-export function listUnits(db: Statements): UnitRecord[] {
+export function listUnits(db: Statements, stage?: WorkStage): UnitRecord[] {
   const deps = readUnitDepsMap(db);
-  return db.prepare(sql.READ_UNITS).all().map(row => mapUnit(row, deps));
+  const rows = stage === undefined
+    ? db.prepare(sql.READ_UNITS).all()
+    : db.prepare('SELECT * FROM units WHERE stage = ? ORDER BY order_index, id').all(stage);
+  return rows.map(row => mapUnit(row, deps));
 }
 
 export function getUnit(db: Statements, unitId: string): UnitRecord | undefined {
@@ -101,12 +105,14 @@ export function listWorkIds(db: Statements, excludeUnitId?: string): Set<string>
   return new Set(rows.map(raw => idRowSchema.parse(raw).id));
 }
 
-export function loadPlan(db: Statements): Plan | undefined {
+export function loadPlan(db: Statements, stage: WorkStage = 'migration'): Plan | undefined {
   const run = getRun(db);
-  if (!run?.architecture) return undefined;
-  const units = listUnits(db);
+  const architecture = stage === 'oracle' ? run?.oracleArchitecture : run?.architecture;
+  if (!run || !architecture) return undefined;
+  const units = listUnits(db, stage);
   if (!units.length) return undefined;
-  const tasks = listTasks(db);
+  const unitIds = new Set(units.map(u => u.id));
+  const tasks = listTasks(db).filter(t => unitIds.has(t.unitId));
   const byUnit = new Map<string, Task[]>();
   for (const task of tasks) {
     const entry: Task = {
@@ -123,8 +129,8 @@ export function loadPlan(db: Statements): Plan | undefined {
     else byUnit.set(task.unitId, [entry]);
   }
   return {
-    architecture: run.architecture,
-    skippedSources: [...run.skippedSources],
+    architecture,
+    skippedSources: stage === 'migration' ? [...run.skippedSources] : [],
     units: units.map((unit): Unit => ({
       id: unit.id,
       root: unit.root,
@@ -142,14 +148,17 @@ export function loadPlan(db: Statements): Plan | undefined {
 function writePlan(
   writer: Writer,
   plan: Plan,
-  options: { readonly status?: RunStatus; readonly preservedUnitIds?: ReadonlySet<string> },
+  options: { readonly stage: WorkStage; readonly status?: RunStatus; readonly preservedUnitIds?: ReadonlySet<string> },
 ): void {
   write(writer, db => {
     const now = Date.now();
     const preserved = options.preservedUnitIds;
     const keptIds = new Set<string>();
 
-    if (options.status) {
+    if (options.stage === 'oracle') {
+      db.prepare('UPDATE runs SET oracle_architecture = ?, updated_at = ? WHERE id = ?')
+        .run(plan.architecture, now, writer.runId);
+    } else if (options.status) {
       db.prepare('UPDATE runs SET architecture = ?, skipped_sources_json = ?, status = ?, updated_at = ? WHERE id = ?')
         .run(plan.architecture, JSON.stringify(plan.skippedSources), options.status, now, writer.runId);
     } else {
@@ -160,13 +169,13 @@ function writePlan(
     if (preserved?.size) {
       const nextIds = new Set(plan.units.map(u => u.id));
       const deleteUnit = db.prepare('DELETE FROM units WHERE id = ?');
-      for (const raw of db.prepare('SELECT id FROM units').all()) {
+      for (const raw of db.prepare('SELECT id FROM units WHERE stage = ?').all(options.stage)) {
         const id = idRowSchema.parse(raw).id;
         if (preserved.has(id) && nextIds.has(id)) keptIds.add(id);
         else deleteUnit.run(id);
       }
     } else {
-      db.prepare('DELETE FROM units').run();
+      db.prepare('DELETE FROM units WHERE stage = ?').run(options.stage);
     }
 
     const insertUnit = db.prepare(sql.INSERT_UNIT);
@@ -194,7 +203,7 @@ function writePlan(
         );
       } else {
         insertUnit.run(
-          unit.id, unit.root, unit.packageName ?? null, unit.contract,
+          unit.id, options.stage, unit.root, unit.packageName ?? null, unit.contract,
           JSON.stringify(unitSources),
           unitRanges,
           unit.sourceLines ?? 0,
@@ -231,12 +240,17 @@ function writePlan(
   });
 }
 
-export function savePlan(writer: Writer, plan: Plan): void {
-  writePlan(writer, plan, { status: 'planned' });
+export function savePlan(writer: Writer, plan: Plan, stage: WorkStage = 'migration'): void {
+  writePlan(writer, plan, { stage, ...(stage === 'migration' ? { status: 'planned' as const } : {}) });
 }
 
-export function applyPlanUpdate(writer: Writer, nextPlan: Plan, preservedUnitIds: ReadonlySet<string>): void {
-  writePlan(writer, nextPlan, { preservedUnitIds });
+export function applyPlanUpdate(
+  writer: Writer,
+  nextPlan: Plan,
+  preservedUnitIds: ReadonlySet<string>,
+  stage: WorkStage = 'migration',
+): void {
+  writePlan(writer, nextPlan, { stage, preservedUnitIds });
 }
 
 export function saveUnitTasks(
@@ -270,22 +284,21 @@ export function saveUnitTasks(
     db.prepare("DELETE FROM guidance WHERE scope = 'task' AND target_id NOT IN (SELECT id FROM tasks)").run();
 
     if (skippedSources.length) {
-      const run = getRun(db);
-      if (run) {
-        const merged = new Map(run.skippedSources.map(item => [item.path, item]));
-        const newlySkipped = new Set<string>();
-        for (const item of skippedSources) {
-          merged.set(item.path, item);
-          newlySkipped.add(item.path);
+      const newlySkipped = new Set<string>(skippedSources.map(item => item.path));
+      if (unit.stage === 'migration') {
+        const run = getRun(db);
+        if (run) {
+          const merged = new Map(run.skippedSources.map(item => [item.path, item]));
+          for (const item of skippedSources) merged.set(item.path, item);
+          const sortedSkipped = [...merged.values()].sort((a, b) => a.path.localeCompare(b.path));
+          db.prepare('UPDATE runs SET skipped_sources_json = ?, updated_at = ? WHERE id = ?')
+            .run(JSON.stringify(sortedSkipped), now, writer.runId);
         }
-        const sortedSkipped = [...merged.values()].sort((a, b) => a.path.localeCompare(b.path));
-        db.prepare('UPDATE runs SET skipped_sources_json = ?, updated_at = ? WHERE id = ?')
-          .run(JSON.stringify(sortedSkipped), now, writer.runId);
-        const remainingSources = unit.sources.filter(file => !newlySkipped.has(file));
-        const nextSourceLines = remainingSourceLines ?? unit.sourceLines;
-        db.prepare('UPDATE units SET sources_json = ?, source_lines = ?, updated_at = ? WHERE id = ?')
-          .run(JSON.stringify(remainingSources), nextSourceLines, now, unitId);
       }
+      const remainingSources = unit.sources.filter(file => !newlySkipped.has(file));
+      const nextSourceLines = remainingSourceLines ?? unit.sourceLines;
+      db.prepare('UPDATE units SET sources_json = ?, source_lines = ?, updated_at = ? WHERE id = ?')
+        .run(JSON.stringify(remainingSources), nextSourceLines, now, unitId);
     }
   });
 }

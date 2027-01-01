@@ -2,13 +2,16 @@ export type {
   AttemptRecord,
   AttemptScope,
   CheckpointRecord,
+  CheckpointRepo,
   EventRecord,
   ReviewMode,
   RunRecord,
   RunStatus,
   TaskRecord,
   UnitRecord,
+  WorkStage,
 } from './records.ts';
+
 export {
   applyPlanUpdate,
   getTask,
@@ -17,6 +20,8 @@ export {
   listUnits,
   listWorkIds,
   loadPlan,
+  readTaskDepsMap,
+  readUnitDepsMap,
   resolveSelector,
   savePlan,
   saveUnitTasks,
@@ -25,6 +30,7 @@ export {
   updateTaskCommitsBatch,
   updateUnit,
 } from './plan-store.ts';
+
 export {
   activeGuidanceFor,
   addGuidance,
@@ -45,10 +51,13 @@ export {
   setAttemptCommit,
   setAttemptModel,
   setGuidanceActive,
+  setOracleDigest,
+  setOracleHead,
   setRunHead,
   setSourceBinding,
   startAttempt,
   syncConfigGuidance,
+  syncOracleGuidance,
   totalTokensUsed,
   updateAttemptChecks,
 } from './run-store.ts';

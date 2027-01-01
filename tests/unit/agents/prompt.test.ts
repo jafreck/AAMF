@@ -447,4 +447,51 @@ describe('3-role agents and prompt builder', () => {
     expect(() => parseJsonResponse(adversarial, resultSchema)).toThrow(ResponseCorrection);
     expect(performance.now() - start).toBeLessThan(500);
   });
+
+  it('builds structurally distinct oracle workflow prompts with oracleLanguage and without migration dependency policy', () => {
+    const oracleSpec = parseConfig({
+      name: 'oracle-prompt-demo',
+      stateDir: '/tmp/oracle-prompt/state',
+      source: { path: '/tmp/oracle-prompt/src', languages: ['python'] },
+      target: {
+        path: '/tmp/oracle-prompt/out',
+        language: 'rust',
+        oracle: { dir: '/tmp/oracle-prompt/oracle', auto: true, language: 'typescript' },
+      },
+    }, '/tmp/oracle-prompt');
+
+    const migrationBuilt = buildPrompt(oracleSpec, {
+      role: 'planner',
+      job: 'plan',
+      workId: 'plan',
+      attempt: 1,
+      architecture: '',
+      scope: [],
+      guidance: [],
+    });
+    const oracleBuilt = buildPrompt(oracleSpec, {
+      workflow: 'oracle',
+      role: 'planner',
+      job: 'plan',
+      workId: 'oracle:plan',
+      attempt: 1,
+      architecture: '',
+      scope: [],
+      guidance: [],
+    });
+
+    expect(oracleBuilt.promptHash).not.toBe(migrationBuilt.promptHash);
+    const projectMatch = /## Project\n([^\n]+)/.exec(oracleBuilt.prompt);
+    expect(projectMatch).not.toBeNull();
+    const project = JSON.parse(projectMatch![1]) as Record<string, unknown>;
+    expect(project).toEqual({
+      oracleLanguage: 'typescript',
+      project: 'oracle-prompt-demo',
+      sourceLanguages: ['python'],
+      targetLanguage: 'rust',
+      workflow: 'oracle',
+    });
+    expect('dependencies' in project).toBe(false);
+    expect('commands' in project).toBe(false);
+  });
 });

@@ -150,30 +150,43 @@ function parseMergeTreeOutput(stdout: Buffer, exitCode: number): { tree: string;
   return { tree, conflicts };
 }
 
+export interface OpenGitOptions {
+  readonly readOnly?: boolean;
+  readonly repoPath?: string;
+  readonly languageId?: string;
+  readonly autoInit?: boolean;
+  readonly workspaceSubdir?: string;
+}
+
 export async function openGit(
   spec: Spec,
   runId: string,
-  options: { readonly readOnly?: boolean } = {},
+  options: OpenGitOptions = {},
 ): Promise<Git> {
-  const adapter = language(spec, spec.target.language);
+  const repoPath = options.repoPath ?? spec.target.path;
+  const adapter = language(spec, options.languageId ?? spec.target.language);
+  const autoInit = options.autoInit ?? spec.target.git.autoInit;
   const runPrefix = `refs/raa/${id.parse(runId)}`;
   const stateDir = resolve(spec.stateDir);
+  const worktreesBase = options.workspaceSubdir
+    ? join(workspaceDirectory(spec), options.workspaceSubdir)
+    : workspaceDirectory(spec);
 
   if (!options.readOnly) {
-    await mkdir(spec.target.path, { recursive: true });
+    await mkdir(repoPath, { recursive: true });
   }
-  const { gitDir, common, exists } = await repository(spec);
+  const { gitDir, common, exists } = await repository(spec, repoPath);
   if (!exists) {
     if (options.readOnly) {
-      throw new Error(`No Git repository at ${spec.target.path}`);
+      throw new Error(`No Git repository at ${repoPath}`);
     }
-    if (!spec.target.git.autoInit) {
-      throw new Error(`No Git repository at ${spec.target.path} and autoInit is disabled`);
+    if (!autoInit) {
+      throw new Error(`No Git repository at ${repoPath} and autoInit is disabled`);
     }
-    await runner(spec)(['init', '--quiet', '--template=', '--initial-branch=main', '--object-format=sha1']);
+    await runner(spec, undefined, repoPath)(['init', '--quiet', '--template=', '--initial-branch=main', '--object-format=sha1']);
   }
 
-  const run = runner(spec, gitDir);
+  const run = runner(spec, gitDir, repoPath);
   const text = async (...args: string[]) => (await run(args)).stdout.toString('utf8').trimEnd();
 
   for (const marker of ['objects/info/alternates', 'info/grafts']) {
@@ -203,7 +216,7 @@ export async function openGit(
         try {
           const manager = new WorktreeManager({
             gitDir: common,
-            stateDir: workspaceDirectory(spec),
+            stateDir: worktreesBase,
             runId: id.parse(runId),
             checkoutStrategy: 'auto',
           });

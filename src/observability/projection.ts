@@ -35,8 +35,11 @@ export function projectFacts(
   live?: LiveObservation,
   capabilities?: DashboardCapabilities,
 ): DashboardSnapshot {
+  const migrationUnits = facts.units.filter(u => u.stage === 'migration');
+  const migrationUnitIds = new Set(migrationUnits.map(u => u.id));
+  const migrationTasks = facts.tasks.filter(t => migrationUnitIds.has(t.unitId));
   const tasksByUnit = new Map<string, DashboardTask[]>();
-  const tasks: DashboardTask[] = facts.tasks.map(t => {
+  const tasks: DashboardTask[] = migrationTasks.map(t => {
     const item: DashboardTask = {
       id: t.id,
       unitId: t.unitId,
@@ -67,7 +70,7 @@ export function projectFacts(
     attemptsByUnit.set(attempt.unitId, entry);
   }
 
-  const units: DashboardUnit[] = facts.units.map(u => {
+  const units: DashboardUnit[] = migrationUnits.map(u => {
     const unitTasks = tasksByUnit.get(u.id) ?? [];
     const stats = attemptsByUnit.get(u.id) ?? { count: 0, cost: 0, priced: false };
     return {

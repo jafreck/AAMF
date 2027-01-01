@@ -217,7 +217,7 @@ export const agentResultSchema = z.strictObject({
 export type AgentResult = z.infer<typeof agentResultSchema>;
 
 export const stopSchema = z.union([
-  z.enum(['init', 'plan', 'skeleton', 'final']),
+  z.enum(['init', 'oracle', 'plan', 'skeleton', 'final']),
   z.templateLiteral(['unit:', id]),
 ]);
 export type Stop = z.infer<typeof stopSchema>;
@@ -296,7 +296,7 @@ export const checkResultSchema = z.strictObject({
 export type CheckResult = z.infer<typeof checkResultSchema>;
 
 export type GuidanceScope = 'global' | 'unit' | 'task';
-export type GuidanceOrigin = 'config' | 'operator' | 'replan';
+export type GuidanceOrigin = 'config' | 'operator' | 'replan' | 'oracle';
 
 export interface GuidanceRecord {
   readonly id: number;
@@ -388,7 +388,10 @@ export interface DispatchEnvironment extends Environment {
   readonly oracleLogDir?: string;
 }
 
+export type AgentWorkflow = 'migration' | 'oracle';
+
 export interface AgentAssignment {
+  readonly workflow?: AgentWorkflow;
   readonly role: Role;
   readonly job: AgentJob;
   readonly workId: string;
