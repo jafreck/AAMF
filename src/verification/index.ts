@@ -1,5 +1,6 @@
 import { join } from 'node:path';
 import { dirname, join as posixJoin } from 'node:path/posix';
+import type { SandboxExecResult } from '@cadre-dev/framework/sandbox';
 import type { Spec } from '../config.ts';
 import { packageName, type CheckName, type CheckRequest, type CheckResult, type CheckRunner, type Unit } from '../contracts.ts';
 import { readdirIfPresent } from '../fs.ts';
@@ -10,7 +11,17 @@ import {
   resolveCommands,
   type ParsedPackageManifest,
 } from '../languages/index.ts';
-import { formatInSandbox, reconcileInSandbox, runInSandbox, type SandboxJob } from './sandbox.ts';
+import {
+  formatInSandbox,
+  NON_ORACLE_MAX_BUFFER_BYTES,
+  ORACLE_SUMMARY_BUFFER_BYTES,
+  reconcileInSandbox,
+  resolveLanguageHostPaths,
+  resolveReadablePathRoots,
+  withOracleLogs,
+  withSandboxSession,
+} from './sandbox.ts';
+import { withOracleServices } from './services.ts';
 
 const MAX_OUTPUT_BYTES = 32 * 1024;
 const MAX_ORACLE_SUMMARY_BYTES = 4 * 1024;
@@ -123,18 +134,15 @@ function formatCheckOutput(
   return `${summary}\nFull logs: ${logDir}`;
 }
 
-async function runCommandCheck(
-  job: SandboxJob,
+function buildCheckResult(
   name: CheckName,
-  command: string,
   severity: 'hard' | 'advisory',
-  vars: Record<string, string>,
-  oracle = false,
-): Promise<CheckResult> {
-  const start = performance.now();
-  const result = await job.exec(command, vars, { oracle });
+  start: number,
+  result: SandboxExecResult,
+  logDir?: string,
+): CheckResult {
   const durationMs = Math.round(performance.now() - start);
-  const logDir = result.logDir ? { logDir: result.logDir } : {};
+  const logEntry = logDir ? { logDir } : {};
   if (result.timedOut) {
     return {
       name,
@@ -142,8 +150,8 @@ async function runCommandCheck(
       severity,
       exitCode: result.exitCode,
       durationMs,
-      output: formatCheckOutput(result.stdout, result.stderr, 'Timed out', result.logDir),
-      ...logDir,
+      output: formatCheckOutput(result.stdout, result.stderr, 'Timed out', logDir),
+      ...logEntry,
     };
   }
   if (result.cancelled) {
@@ -156,8 +164,8 @@ async function runCommandCheck(
       severity,
       exitCode: result.exitCode,
       durationMs,
-      output: formatCheckOutput(result.stdout, result.stderr, `Signal ${result.signal}`, result.logDir),
-      ...logDir,
+      output: formatCheckOutput(result.stdout, result.stderr, `Signal ${result.signal}`, logDir),
+      ...logEntry,
     };
   }
   const passed = result.exitCode === 0;
@@ -171,9 +179,9 @@ async function runCommandCheck(
       result.stdout,
       result.stderr,
       passed ? undefined : `Exit ${result.exitCode}`,
-      passed ? undefined : result.logDir,
+      passed ? undefined : logDir,
     ),
-    ...(passed ? {} : logDir),
+    ...(passed ? {} : logEntry),
   };
 }
 
@@ -197,7 +205,14 @@ export function createChecker(spec: Spec): CheckRunner {
   const commands = resolveCommands(spec);
   return async (request: CheckRequest): Promise<CheckResult[]> => {
     const results: CheckResult[] = [];
-    await runInSandbox(spec, request, async job => {
+    let targetHostPaths: Awaited<ReturnType<typeof resolveLanguageHostPaths>> | undefined;
+    let oracleHostPaths: Awaited<ReturnType<typeof resolveLanguageHostPaths>> | undefined;
+    await withSandboxSession(spec, request.signal, {
+      prefix: 'check-',
+      workspace: { kind: 'clone', sourceCwd: request.cwd },
+      sharedCache: true,
+    }, async session => {
+      const adapter = session.adapters[0]!;
       const scoped = request.scope === 'unit';
       const hasDepPolicy = spec.dependencies !== 'allow-all';
 
@@ -206,22 +221,22 @@ export function createChecker(spec: Spec): CheckRunner {
       let manifestError: string | undefined;
       let repoFiles: readonly string[] | undefined;
       const manifestStart = performance.now();
-      if (job.adapter.dependencies && hasDepPolicy) {
+      if (adapter.dependencies && hasDepPolicy) {
         try {
-          repoFiles = await job.getFiles();
-          parsedManifests = await readManifests(job.adapter, job.cwd, repoFiles);
+          repoFiles = await session.getFiles();
+          parsedManifests = await readManifests(adapter, session.cwd, repoFiles);
         } catch (error) {
           manifestError = error instanceof Error ? error.message : String(error);
         }
-      } else if (job.adapter.dependencies && request.unit && !request.unit.packageName) {
+      } else if (adapter.dependencies && request.unit && !request.unit.packageName) {
         try {
-          const unitDir = unitPath === '.' ? job.cwd : join(job.cwd, unitPath!);
+          const unitDir = unitPath === '.' ? session.cwd : join(session.cwd, unitPath!);
           const entries = await readdirIfPresent(unitDir, { withFileTypes: true });
           const localFiles = entries
             .filter(entry => entry.isFile())
             .map(entry => (unitPath === '.' ? entry.name : posixJoin(unitPath!, entry.name)));
           if (localFiles.length) {
-            parsedManifests = await readManifests(job.adapter, job.cwd, localFiles);
+            parsedManifests = await readManifests(adapter, session.cwd, localFiles);
           }
         } catch (error) {
           manifestError = error instanceof Error ? error.message : String(error);
@@ -250,12 +265,27 @@ export function createChecker(spec: Spec): CheckRunner {
         name: CheckName,
         command: string,
         severity: 'hard' | 'advisory',
-        oracle = false,
         checkVars: Record<string, string> = vars,
       ): Promise<CheckResult> => {
         request.signal.throwIfAborted();
         emitCheck('start', name);
-        const result = await runCommandCheck(job, name, command, severity, checkVars, oracle);
+        const start = performance.now();
+        const hostPaths = targetHostPaths ??= await resolveLanguageHostPaths(
+          spec,
+          process.env,
+          [spec.target.language],
+        );
+        const execResult = await session.exec(command, {
+          managedReadableRoots: [request.sourceRoot, ...hostPaths.roots],
+          maxBuffer: NON_ORACLE_MAX_BUFFER_BYTES,
+          vars: {
+            ...hostPaths.env,
+            RAA_SOURCE_PATH: request.sourceRoot,
+            RAA_TARGET_PATH: session.cwd,
+            ...checkVars,
+          },
+        });
+        const result = buildCheckResult(name, severity, start, execResult);
         results.push(result);
         emitCheck('finish', name);
         return result;
@@ -266,7 +296,7 @@ export function createChecker(spec: Spec): CheckRunner {
         emitCheck('start', 'dependencies');
         const depResult = manifestError
           ? { ok: false, output: manifestError }
-          : await checkDependencyPolicy(spec, job.adapter, job.cwd, repoFiles ?? await job.getFiles(), parsedManifests);
+          : await checkDependencyPolicy(spec, adapter, session.cwd, repoFiles ?? await session.getFiles(), parsedManifests);
         const depCheck: CheckResult = {
           name: 'dependencies',
           passed: depResult.ok,
@@ -321,10 +351,64 @@ export function createChecker(spec: Spec): CheckRunner {
       }
 
       if (request.scope === 'workspace' && request.includeOracle !== false && spec.target.oracle) {
+        request.signal.throwIfAborted();
+        emitCheck('start', 'oracle');
+        const start = performance.now();
+        const oracle = spec.target.oracle;
         const oracleVars = request.oracleFilter
           ? { ...vars, RAA_ORACLE_FILTER: request.oracleFilter }
           : vars;
-        await recordCheck('oracle', spec.target.oracle.command, 'hard', true, oracleVars);
+        const hostPaths = oracleHostPaths ??= await resolveLanguageHostPaths(
+          spec,
+          process.env,
+          [...spec.source.languages, spec.target.language],
+        );
+        const oracleReadableRoots = await resolveReadablePathRoots(
+          [spec.source.path, ...(oracle.readablePaths ?? [])],
+          spec.stateDir,
+        );
+        const { value: execResult, logDir } = await withOracleLogs(spec.stateDir, 'run-', async logs =>
+          withOracleServices(oracle.services, {
+            filter: oracleVars.RAA_ORACLE_FILTER,
+            cwd: session.cwd,
+            env: {
+              ...hostPaths.env,
+              RAA_SOURCE_PATH: spec.source.path,
+              RAA_TARGET_PATH: session.cwd,
+              RAA_ORACLE_LOG_DIR: logs.logDir,
+            },
+            signal: request.signal,
+            confinement: oracle.confinement,
+            network: oracle.network,
+            onCrash: () => logs.keep(),
+          }, async services => {
+            const res = await session.exec(oracle.command, {
+              defaultVars: services?.env,
+              vars: {
+                ...hostPaths.env,
+                RAA_SOURCE_PATH: spec.source.path,
+                RAA_TARGET_PATH: session.cwd,
+                RAA_ORACLE_LOG_DIR: logs.logDir,
+                ...oracleVars,
+              },
+              managedReadableRoots: [...oracleReadableRoots, ...hostPaths.roots],
+              extraWritableRoots: [logs.logDir],
+              timeoutMs: oracle.timeoutMs,
+              network: oracle.network,
+              confinement: oracle.confinement,
+              forwardHostPorts: services?.ports,
+              signal: services?.signal,
+              onOutput: logs.onOutput,
+              maxBuffer: ORACLE_SUMMARY_BUFFER_BYTES,
+            });
+            const failed = !res.cancelled && (res.timedOut || Boolean(res.signal) || res.exitCode !== 0);
+            if (failed) logs.keep();
+            return res;
+          }),
+        );
+        const result = buildCheckResult('oracle', 'hard', start, execResult, logDir);
+        results.push(result);
+        emitCheck('finish', 'oracle');
       }
     });
     return results;

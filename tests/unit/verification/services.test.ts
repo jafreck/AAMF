@@ -5,6 +5,7 @@ import {
   parseServiceReadyLine,
   sanitizeServiceHostEnv,
   selectOracleServices,
+  withOracleServices,
 } from '../../../src/verification/services.ts';
 
 describe('oracle service readiness parsing and merging', () => {
@@ -128,5 +129,30 @@ describe('oracle service readiness parsing and merging', () => {
       { name: 'a', ready: { ready: true, env: { ServicePort: '8080' }, ports: [] } },
       { name: 'b', ready: { ready: true, env: { serviceport: '8080' }, ports: [] } },
     ])).toThrow(OracleServiceError);
+  });
+
+  it('skips unselected services and enforces network: loopback when confined in withOracleServices', async () => {
+    const signal = new AbortController().signal;
+    const services = [
+      { name: 'api', command: 'nonexistent-service', matchFilters: ['api*'] },
+    ];
+
+    const skipped = await withOracleServices(
+      services,
+      { filter: 'other', cwd: process.cwd(), signal, confinement: 'confined', network: 'none' },
+      async cluster => {
+        expect(cluster).toBeUndefined();
+        return 'skipped';
+      },
+    );
+    expect(skipped).toBe('skipped');
+
+    await expect(
+      withOracleServices(
+        services,
+        { filter: 'api-suite', cwd: process.cwd(), signal, confinement: 'confined', network: 'none' },
+        async () => undefined,
+      ),
+    ).rejects.toThrow(/network: loopback/);
   });
 });
