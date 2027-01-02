@@ -2,7 +2,7 @@ use anyhow::{Result, ensure};
 #[cfg(unix)]
 use cadre::{Launch, Policy, Session};
 use raa::config::Spec;
-use raa::workspace::{Git, Locks, preflight, session_locked};
+use raa::workspace::{Git, Locks, session_locked};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
@@ -59,7 +59,10 @@ fn asset(git: &Git, snapshot: &Path, parent: &str, name: &str, contents: &[u8]) 
 #[tokio::test]
 async fn private_lease_exports_binary_and_mode_without_checkout_changes() -> Result<()> {
     let (root, mut spec) = fixture()?;
-    assert_eq!(preflight(&spec)?["initializationRequired"], true);
+    assert_eq!(
+        raa::workspace::preflight(&spec)?["initializationRequired"],
+        true
+    );
     assert!(!spec.target.path.exists() && !spec.state_dir.exists());
     let primary = Git::open(&spec, "private")?;
     let initial = primary.initial()?;

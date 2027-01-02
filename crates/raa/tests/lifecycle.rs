@@ -1,11 +1,8 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::{
-    env, fs,
-    io::{self, BufRead, Write},
-    path::Path,
-    process::Command,
-};
+#[path = "shared/acp.rs"]
+mod acp;
+use std::{env, fs, path::Path, process::Command};
 
 fn task(name: &str) -> Value {
     json!({"id":format!("port-{name}"),"description":format!("Implement {name}"),
@@ -74,38 +71,6 @@ fn answer(prompt: &str) -> Result<Value> {
     Ok(response)
 }
 
-fn peer() -> Result<()> {
-    for line in io::stdin().lock().lines() {
-        let req: Value = serde_json::from_str(&line?)?;
-        let result = match req["method"].as_str() {
-            Some("initialize") => {
-                json!({"protocolVersion":1,"agentCapabilities":{"cadreFinalMessage":true}})
-            }
-            Some("session/new") => json!({"sessionId":"fixture"}),
-            Some("session/prompt") => {
-                let prompt = req["params"]["prompt"][0]["text"]
-                    .as_str()
-                    .context("Missing prompt")?;
-                let response = answer(prompt)?;
-                println!(
-                    "{}",
-                    json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture",
-                    "update":{"sessionUpdate":"agent_message_chunk","messageId":"final",
-                    "content":{"type":"text","text":response.to_string()}}}})
-                );
-                json!({"stopReason":"end_turn","usage":{"inputTokens":3,"outputTokens":2,"totalTokens":5}})
-            }
-            _ => bail!("Unexpected request"),
-        };
-        println!(
-            "{}",
-            json!({"jsonrpc":"2.0","id":req["id"],"result":result})
-        );
-        io::stdout().flush()?;
-    }
-    Ok(())
-}
-
 fn cli(root: &Path, args: &[&str]) -> Result<Value> {
     let binary = env::var_os("RAA_ARCHIVE_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_raa").into());
     let output = Command::new(binary)
@@ -123,7 +88,7 @@ fn cli(root: &Path, args: &[&str]) -> Result<Value> {
 
 fn main() -> Result<()> {
     if env::args().nth(1).as_deref() == Some("acp") {
-        return peer();
+        return acp::serve(|prompt, _| Ok(Some(answer(prompt)?.to_string())));
     }
     let dir = tempfile::tempdir()?;
     let root = dir.path().canonicalize()?;

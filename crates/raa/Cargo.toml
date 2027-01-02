@@ -14,6 +14,10 @@ name = "lifecycle"
 harness = false
 required-features = ["lifecycle"]
 
+[[test]]
+name = "agents"
+harness = false
+
 [dependencies]
 anyhow = "1"
 async-stream = "0.3"
