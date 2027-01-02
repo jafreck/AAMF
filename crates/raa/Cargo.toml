@@ -1,0 +1,46 @@
+[package]
+name = "raa"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[features]
+ui = []
+lifecycle = []
+
+[[test]]
+name = "lifecycle"
+harness = false
+required-features = ["lifecycle"]
+
+[[test]]
+name = "agents"
+harness = false
+
+[dependencies]
+anyhow = "1"
+async-stream = "0.3"
+axum = "0.8"
+cadre.workspace = true
+clap = { version = "4", features = ["derive"] }
+globset = "0.4"
+lore.workspace = true
+lore-mcp.workspace = true
+quick-xml = "0.39"
+rusqlite = { version = "0.44", features = ["bundled"] }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+shlex = "1"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+toml = "1"
+uuid = { version = "1", features = ["v4"] }
+walkdir = "2"
+
+[lints.rust]
+unsafe_code = "forbid"

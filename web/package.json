@@ -1,0 +1,32 @@
+{
+  "name": "@rewrite-almost-anything/web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=26"
+  },
+  "scripts": {
+    "build": "node build.ts",
+    "typecheck": "tsc --noEmit",
+    "lint": "npm run typecheck && oxlint --type-aware --deny-warnings src tests build.ts",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@xyflow/react": "^13.1.0",
+    "elkjs": "^0.12.2",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "esbuild": "^0.28.2",
+    "oxlint": "^1.100.0",
+    "oxlint-tsgolint": "^7.1.2000",
+    "typescript": "npm:@typescript/typescript6@^6.0.2",
+    "vitest": "5.1.2"
+  }
+}

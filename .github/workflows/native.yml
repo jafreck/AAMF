@@ -1,0 +1,190 @@
+name: Native qualification and candidate archives
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy: &platforms
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify Linux confinement prerequisites
+        if: runner.os == 'Linux'
+        run: &linux |
+          sudo apt-get update -qq
+          sudo apt-get install -y bubblewrap apparmor-profiles
+          if [[ $(sysctl -n kernel.apparmor_restrict_unprivileged_userns) == 1 ]]; then
+            sudo apparmor_parser -r /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+          fi
+          /usr/bin/bwrap --unshare-all --unshare-user --disable-userns --cap-drop ALL \
+            --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 -- /usr/bin/true
+      - name: Verify macOS confinement prerequisites
+        if: runner.os == 'macOS'
+        run: |
+          xcode-select -p
+          /usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/perl -e 'exit 0'
+          /usr/bin/git --version
+      - name: Verify Windows confinement prerequisites
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if ((Get-Volume -DriveLetter $PWD.Drive.Name).FileSystem -ne 'NTFS') { throw 'NTFS required' }
+          & "$env:ProgramFiles\Git\cmd\git.exe" --version
+          powershell.exe -NoProfile -Command '$PSVersionTable.PSVersion'
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked -p raa --lib
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26.13.0'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            web/package-lock.json
+      - name: Install locked SCIP indexer for native lifecycle tests
+        if: runner.os != 'Windows'
+        run: |
+          npm ci --ignore-scripts
+          "$GITHUB_WORKSPACE/node_modules/.bin/scip-typescript" --version
+          echo "$GITHUB_WORKSPACE/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Check and bundle the workbench
+        working-directory: web
+        run: npm ci && npm run lint && npm test && npm run build
+      - name: Check and exercise native commands
+        env:
+          FEATURES: ${{ runner.os == 'Windows' && 'ui' || 'ui,lifecycle' }}
+        shell: bash
+        run: |
+          cargo clippy --locked --workspace --all-targets --features "$FEATURES" -- -D warnings
+          cargo test --locked --workspace --features "$FEATURES"
+      - name: Build native candidate
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          cargo build --locked --release -p raa --features ui
+          cargo run --locked --release -p raa --features ui --example schema > target/config.schema.json
+          cargo test --locked --release -p raa --features ui --test cli --no-run --message-format=json > target/tests.jsonl
+      - name: Package archive, license notices, checksums and provenance
+        if: github.event_name == 'workflow_dispatch'
+        shell: python {0}
+        run: |
+          import hashlib, json, os, shutil, subprocess, tarfile
+          from pathlib import Path
+          def output(*args):
+              return subprocess.check_output(args, text=True).strip()
+          def digest(path):
+              return hashlib.sha256(path.read_bytes()).hexdigest()
+          rust = output("rustc", "-vV")
+          host = next(line.removeprefix("host: ") for line in rust.splitlines() if line.startswith("host: "))
+          metadata = json.loads(output("cargo", "metadata", "--locked", "--format-version=1", "--filter-platform", host))
+          version = next(p["version"] for p in metadata["packages"] if p["id"] in metadata["workspace_members"] and p["name"] == "raa")
+          name = f"raa-v{version}-{host}"
+          stage = Path("target", name)
+          stage.mkdir()
+          binary = "raa.exe" if os.name == "nt" else "raa"
+          shutil.copy2(Path("target/release", binary), stage)
+          shutil.copy2("target/config.schema.json", stage)
+          shutil.copy2("LICENSE", stage)
+          notices, included = [], set()
+          def licenses(root):
+              if root in included:
+                  return
+              included.add(root)
+              for file in sorted(root.iterdir()):
+                  if not file.name.upper().startswith(("LICENSE", "LICENCE", "NOTICE", "COPYING")):
+                      continue
+                  if file.is_file():
+                      notices.append(file.read_text(encoding="utf-8"))
+          for p in metadata["packages"]:
+              notices.append(f"{p['name']} {p['version']} ({p['license']}) {p['repository'] or ''}")
+              root = Path(p["manifest_path"]).parent
+              licenses(root)
+              if (p["source"] or "").startswith("git+"):
+                  licenses(Path(output("git", "-C", root, "rev-parse", "--show-toplevel")))
+          web = json.loads(Path("web/package-lock.json").read_text(encoding="utf-8"))
+          for path, p in web["packages"].items():
+              if path and not p.get("dev") and Path("web", path).is_dir():
+                  notices.append(f"{path} {p['version']} ({p.get('license')})")
+                  licenses(Path("web", path))
+          notices.extend(line for line in Path("web/dist/app.js").read_text(encoding="utf-8").splitlines() if line.startswith("/*! Includes "))
+          (stage / "NOTICE").write_text("\n".join(notices), encoding="utf-8")
+          provenance = {
+              "revision": output("git", "rev-parse", "HEAD"), "rustc": rust, "version": version,
+              "build": f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
+              "sha256": {str(p): digest(p) for p in map(Path, ["Cargo.lock", "web/package-lock.json", "web/dist/app.js", "web/dist/app.css"])},
+          }
+          (stage / "provenance.json").write_text(json.dumps(provenance, indent=2), encoding="utf-8")
+          archive = Path(f"{name}.tar.gz")
+          with tarfile.open(archive, "w:gz") as tar:
+              tar.add(stage, arcname=name)
+          Path(f"{archive}.sha256").write_text(f"{digest(archive)}  {archive.name}\n", encoding="ascii")
+          tests = map(json.loads, Path("target/tests.jsonl").read_text(encoding="utf-8").splitlines())
+          driver = next(t["executable"] for t in tests if t.get("executable") and t["target"]["name"] == "cli")
+          shutil.copy2(driver, "cli-tests.exe" if os.name == "nt" else "cli-tests")
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: candidate-${{ matrix.os }}
+          path: raa-v*.tar.gz*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: test-driver-${{ matrix.os }}
+          path: cli-tests*
+          if-no-files-found: error
+          retention-days: 1
+
+  smoke:
+    if: github.event_name == 'workflow_dispatch'
+    needs: native
+    strategy: *platforms
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - name: Enable Linux confinement
+        if: runner.os == 'Linux'
+        run: *linux
+      - uses: actions/download-artifact@v7
+        with:
+          name: candidate-${{ matrix.os }}
+      - uses: actions/download-artifact@v7
+        with:
+          name: test-driver-${{ matrix.os }}
+      - name: Verify extracted archive without a source checkout
+        shell: python {0}
+        run: |
+          import hashlib, json, os, subprocess, tarfile
+          from pathlib import Path
+          archive, = Path.cwd().glob("raa-v*.tar.gz")
+          digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+          if Path(f"{archive}.sha256").read_text().strip() != f"{digest}  {archive.name}":
+              raise ValueError("Archive checksum mismatch")
+          with tarfile.open(archive, "r:gz") as tar:
+              tar.extractall(filter="data")
+          root = Path(archive.name.removesuffix(".tar.gz"))
+          binary = (root / ("raa.exe" if os.name == "nt" else "raa")).resolve(strict=True)
+          version = json.loads((root / "provenance.json").read_text())["version"]
+          json.loads((root / "config.schema.json").read_text(encoding="utf-8"))
+          env = dict(os.environ, PATH="")
+          subprocess.run([binary, "--help"], env=env, check=True)
+          actual = subprocess.check_output([binary, "--version"], env=env, text=True).strip()
+          if actual != version:
+              raise ValueError(f"Version mismatch: {actual}")
+          driver = Path("cli-tests.exe" if os.name == "nt" else "cli-tests").resolve(strict=True)
+          driver.chmod(0o755)
+          subprocess.run([driver], env=dict(os.environ, RAA_ARCHIVE_BIN=str(binary)), check=True, timeout=180)

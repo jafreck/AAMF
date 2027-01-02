@@ -1,0 +1,11 @@
+[workspace]
+members = ["crates/raa"]
+resolver = "3"
+
+[workspace.dependencies]
+cadre = { git = "https://github.com/jafreck/CADRE.git", rev = "64043a9e39841c46c7669b0eb90a93a38b952424" }
+lore = { git = "https://github.com/jafreck/Lore.git", rev = "00d8aa93bd0289629fde4d0596f3547734389b84", features = ["tokio"] }
+lore-mcp = { git = "https://github.com/jafreck/Lore.git", rev = "00d8aa93bd0289629fde4d0596f3547734389b84" }
+
+[profile.dev]
+debug = 1

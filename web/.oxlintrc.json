@@ -1,0 +1,40 @@
+{
+  "plugins": ["typescript", "unicorn", "oxc", "import"],
+  "rules": {
+    "import/no-cycle": "error",
+    "typescript/ban-ts-comment": "error",
+    "typescript/no-non-null-asserted-optional-chain": "error",
+    "no-constant-binary-expression": "error",
+    "no-debugger": "error",
+    "no-eval": "error",
+    "no-implied-eval": "error",
+    "no-new-func": "error",
+    "no-return-assign": "error",
+    "no-self-compare": "error",
+    "no-unreachable-loop": "error",
+    "no-useless-catch": "error",
+    "no-var": "error",
+    "eqeqeq": ["error", "always", { "null": "ignore" }]
+  },
+  "overrides": [
+    {
+      "files": ["src/**/*.ts", "src/**/*.tsx"],
+      "rules": {
+        "import/no-nodejs-modules": "error",
+        "no-restricted-globals": [
+          "error",
+          "process",
+          "Buffer",
+          "global",
+          "__dirname",
+          "__filename",
+          "require",
+          "module",
+          "exports",
+          "setImmediate",
+          "clearImmediate"
+        ]
+      }
+    }
+  ]
+}
