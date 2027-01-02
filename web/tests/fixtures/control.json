@@ -1,0 +1,9 @@
+{
+  "status": {
+    "writable": false,
+    "managedActive": false,
+    "activeAction": null,
+    "lastError": null
+  },
+  "canReadCode": true
+}

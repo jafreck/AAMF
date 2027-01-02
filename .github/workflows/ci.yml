@@ -18,9 +18,12 @@ env:
   NODE_COMPILE_CACHE: ${{ github.workspace }}/.cache/node-compile-cache
 
 jobs:
+  native:
+    uses: ./.github/workflows/native.yml
+
   qualify-linux:
-    name: qualify (ubuntu-latest)
-    runs-on: ubuntu-latest
+    name: reference (ubuntu-24.04)
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -35,8 +38,10 @@ jobs:
       - name: Install Linux confinement prerequisite
         run: |
           sudo apt-get update
-          sudo apt-get install -y bubblewrap
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo apt-get install -y bubblewrap apparmor-profiles
+          if [[ $(sysctl -n kernel.apparmor_restrict_unprivileged_userns) == 1 ]]; then
+            sudo apparmor_parser -r /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+          fi
       - name: Install dependencies
         run: npm ci
       - name: Verify native and indexing prerequisites
@@ -82,7 +87,7 @@ jobs:
             coverage/
 
   qualify-windows:
-    name: qualify (windows-latest)
+    name: reference (windows-latest)
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
@@ -113,18 +118,19 @@ jobs:
         run: npm run test:platform
 
   qualify:
-    needs: [qualify-linux, qualify-windows]
+    needs: [native, qualify-linux, qualify-windows]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require all blocking checks to pass
         run: |
+          test "${{ needs.native.result }}" = "success"
           test "${{ needs.qualify-linux.result }}" = "success"
           test "${{ needs.qualify-windows.result }}" = "success"
 
   qualify-macos:
-    name: qualify (macos-15)
+    name: reference (macos-15)
     if: github.event_name != 'pull_request'
     runs-on: macos-15
     timeout-minutes: 30
